@@ -3,7 +3,6 @@
 import hashlib
 import json
 import sys
-import time
 from contextlib import suppress
 from dataclasses import asdict
 
@@ -22,8 +21,6 @@ _CODEX = [
     {"type": "turn.started", "model": "served"},
     {"type": "turn.completed", "usage": {"input_tokens": 31, "cached_input_tokens": 7, "output_tokens": 9}},
 ]
-_SESSION = {"type": "session", "sessionId": "one", "cwd": "/work"}
-_MODEL_MESSAGE = {"source": {"kind": "model", "model": "served"}}
 
 
 def _jsonl(records):
@@ -44,31 +41,13 @@ def _jsonl(records):
     ("antigravity-cli", _jsonl([{"event": "init", "conversation_id": "one", "init": {"model": "served"}},
                                 {"event": "result", "result": {"conversation_id": "one", "usage": {"input_tokens": 278, "cache_read_tokens": 30214, "output_tokens": 4, "total_tokens": 282}}}]),
      ("served", TokenUsage(278, 30214, 4, False))),
-    ("deepseek-cli", _jsonl([_SESSION, {"type": "status", "phase": "turn_start", "turn": 1},
-                            {"type": "status", "phase": "step_start", "turn": 1, "step": 1},
-                            {"type": "status", "phase": "step_end", "turn": 1, "step": 1,
-                             "usage": {"inputTokens": 4, "outputTokens": 2, "cacheReadTokens": 3}},
-                            {"type": "status", "phase": "turn_end", "turn": 1, "reason": {"kind": "completed"}},
-                            {"type": "final", "sessionId": "one", "reason": {"kind": "completed"}, "text": "ok"}]),
-     (None, TokenUsage(4, 3, 2, False))),
-    ("deepseek-harness", json.dumps({"finish_reason": "completed", "events": [
-        {"type": "assistant/message", "data": {"message": _MODEL_MESSAGE, "usage": {"inputTokens": 11, "cacheReadTokens": 3}}},
-        {"type": "assistant/message", "data": {"message": _MODEL_MESSAGE, "usage": {"inputTokens": 4, "outputTokens": 6}}},
-    ]}).encode(), ("served", TokenUsage(15, None, None, False))),
-    ("deepseek-harness", json.dumps({"finish_reason": "completed", "events": [
-        {"type": "assistant/message", "data": {"usage": {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0}}},
-    ]}).encode(), (None, TokenUsage())),
     ("command", _jsonl(_CODEX), (None, TokenUsage())),
-    ("mini-swe-agent", json.dumps({"info": {"config": {"model_name": "configured"}},
-                                   "messages": [{"extra": {"response": {"model": "served",
-                                                "usage": {"prompt_tokens": 11}}}}]}).encode(), ("served", TokenUsage())),
 ])
 def test_provider_envelope(tmp_path, backend, raw, expected):
     adapter = backends.for_binding({"tool": backend, "model": "requested-only"})
     output = tmp_path / "attempt-1"
     output.mkdir()
-    directory = tmp_path / "attempt-1.protocol" if adapter.telemetry_in_protocol else output
-    directory.mkdir(exist_ok=True)
+    directory = output
     (directory / (adapter.telemetry_artifact or "stdout.txt")).write_bytes(raw)
     telemetry = adapter.telemetry(output, "completed", 123.5, source=backend)
     assert (telemetry.attempt_id, telemetry.source, telemetry.monotonic_seconds, telemetry.termination_reason) == (
@@ -121,58 +100,6 @@ def test_original_run_rechecks_adapter_claims_before_observer_count(tmp_path, mo
         observer_input._require_intact_telemetry(changed, attempt)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="SDK adapter and process tree observation require Linux")
-@pytest.mark.parametrize(("end", "reason"), [
-    ("complete", "completed"), ("stop", "cancelled"), ("wall", "timeout_wall"), ("stale", "timeout_inactivity"),
-])
-def test_silent_provider_progress_obeys_idle_stop_and_wall(tmp_path, end, reason):
-    # Stand in for the SDK interpreter at its normal process boundary.
-    cli = tmp_path / "provider"
-    cli.write_text(f"""#!{sys.executable}
-import json, subprocess, sys, time
-from pathlib import Path
-protocol = Path(sys.argv[-1]).parent
-child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-(protocol / "child.pid").write_text(str(child.pid))
-with (protocol / "native-events.jsonl").open("a") as stream:
-    for index in range(12 if {end!r} == "complete" else 100):
-        if {end!r} != "stale" or index == 0:
-            method = "session.heartbeat" if index % 2 == 0 else "session.status"
-            print(json.dumps({{"method": method, "payload": {{"status": "running"}}}}), file=stream, flush=True)
-        time.sleep(.08)
-print("finished", flush=True)
-print("diagnostic", file=sys.stderr, flush=True)
-""")
-    cli.chmod(0o700)
-    binding = {"tool": "deepseek-harness", "python": str(cli), "model": "requested",
-               "base_url": "http://127.0.0.1/v1", "api_key_env": "FIXTURE_KEY"}
-    events = []
-    start = time.monotonic()
-    result = invocation.invoke(binding, "reviewer", "go", tmp_path, tmp_path / "attempt", 4,
-                               mode="text-only", inactivity_timeout=.45, deadline=start + (.85 if end == "wall" else 4),
-                               stop_requested=lambda: end == "stop" and bool(events), on_progress=events.append)
-    telemetry = result["telemetry"]
-    assert telemetry["termination_reason"] == reason
-    assert telemetry["usage"] == asdict(TokenUsage()) and telemetry["observed_model_id"] is None
-    kinds = [event["kind"] for event in events]
-    assert kinds[0] in ("provider_heartbeat", "provider_progress")
-    stamps = [event["monotonic_seconds"] for event in events]
-    assert stamps == sorted(stamps)
-    if end == "complete":
-        assert {"provider_progress", "stdout", "stderr"} <= set(kinds)
-    elif end == "stale":
-        assert kinds == ["provider_heartbeat"]
-    elif end == "stop":
-        assert time.monotonic() - start < .8
-    elif end == "wall":
-        assert .85 <= time.monotonic() - start < 2
-    assert all(e["attempt_id"] == "attempt" and e["source"] == "deepseek-harness"
-               and start <= e["monotonic_seconds"] <= telemetry["monotonic_seconds"] for e in events)
-    child = int((tmp_path / "attempt.protocol" / "child.pid").read_text())
-    with suppress(FileNotFoundError):
-        assert process_identity.observe_process(child)[0] == "Z"
-
-
 def test_prelaunch_cancel_returns_bound_reason(tmp_path):
     binding = {"tool": "command", "argv": [sys.executable]}
     result = invocation.invoke(binding, "implementer", "", tmp_path, tmp_path / "stopped", 2, stop_requested=lambda: True)
@@ -216,27 +143,6 @@ def test_counters_reject_invalid_types_and_keep_cache_writes_separate(tmp_path):
     assert bad.evidence_state == "invalid" and bad.usage == TokenUsage()
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="SDK notification reader requires Linux")
-def test_sdk_reader_consumes_only_complete_new_local_notifications(tmp_path):
-    reader = backends.for_binding({"tool": "deepseek-harness"}).progress_reader(tmp_path)
-    assert reader is not None
-    stream = tmp_path / "native-events.jsonl"
-    (tmp_path / "native-identity.json").write_text('{"session_id":"mine"}')
-    with stream.open("wb", buffering=0) as writer:
-        writer.write(b'{"method":"session.status","payload":{"sessionId":"foreign"}}\n')
-        assert reader() is None
-        writer.write(b'{"method":"session.status","payload":{"sessionId":"mine"}}')
-        assert reader() is None
-        writer.write(b'\n')
-        assert reader() == "provider_progress"
-        assert reader() is None
-        writer.write(b'{}\nnot-json\n')
-        assert reader() is None
-    stream.rename(tmp_path / "previous")
-    stream.write_bytes(_jsonl([{"method": "session.heartbeat"}]))
-    assert reader() is None
-
-
 def test_idle_clock_rejects_replayed_and_future_progress(tmp_path, monkeypatch):
     clock = [100.0]
     monkeypatch.setattr(processes.time, "monotonic", lambda: clock[0])
@@ -259,20 +165,6 @@ def test_admitted_missing_executable_has_failed_envelope(tmp_path):
     telemetry = observed["telemetry"]
     assert telemetry["attempt_id"] == run["id"] and telemetry["termination_reason"] == "failed"
     assert telemetry["usage"] == asdict(TokenUsage())
-
-
-def test_deepseek_totals_include_retried_attempt_only_when_metered():
-    backend = backends.for_binding({"tool": "deepseek-harness"})
-    usage = {"totalTokens": 10, "inputTokens": 7, "outputTokens": 3}
-    record = {"type": "chunk", "time": 1, "chunk": {"type": "usage", "usage": usage}}
-    events = [{"type": "assistant/attempt", "data": {"stream": [record]}},
-              {"type": "assistant/message", "data": {"message": _MODEL_MESSAGE, "usage": usage}}]
-    native = {"finish_reason": "completed", "events": events}
-    measured = backend.provider_metrics(json.dumps(native).encode())
-    assert (measured.total_tokens, measured.observed_model_id) == (20, "served")
-    events[0]["data"] = {"stream": []}
-    unknown = backend.provider_metrics(json.dumps(native).encode())
-    assert unknown.total_tokens is None and unknown.usage == TokenUsage()
 
 
 def test_normalized_counters_do_not_mutate_or_double_count_native_evidence(tmp_path):

@@ -106,26 +106,11 @@ def test_doctor_cli_preserves_failed_version_probe_after_successful_login_check(
     assert "version=not_confirmed authentication=credentials_present connectivity=not_checked" in output
 
 
-def test_missing_reme_credential_is_distinct_from_tcp_reachable(project, monkeypatch):
-    state, _ = project
-    monkeypatch.delenv("ERGORA_TEST_REME_TOKEN", raising=False)
-    monkeypatch.setattr(agents, "available", lambda *args: False)
-    with socket.socket() as server:
-        server.bind(("127.0.0.1", 0))
-        server.listen()
-        port = server.getsockname()[1]
-        projects.bind(state, "demo", "memory", {"tool": "reme", "endpoint": f"http://127.0.0.1:{port}", "token_env": "ERGORA_TEST_REME_TOKEN"}, 1)
-        result = checks(tools.doctor(state, "demo", probe=True, timeout=5))["memory"]
-    assert result["authentication"] == "credentials_missing"
-    assert result["connectivity"] == "tcp_reachable" and result["installed"] is None
-    assert result["task_availability"] == "blocked"
-
-
 @pytest.mark.parametrize("address,port", [("http://127.0.0.1", "80"), ("https://example.invalid", "443")])
-def test_reme_probe_preserves_default_url_port(project, monkeypatch, address, port):
+def test_search_probe_preserves_default_url_port(project, monkeypatch, address, port):
     state, _ = project
     monkeypatch.setattr(agents, "available", lambda *args: False)
-    projects.bind(state, "demo", "memory", {"tool": "reme", "endpoint": address}, 1)
+    projects.bind(state, "demo", "research", {"tool": "search-endpoint", "endpoint": address, "allow_private": True}, 1)
     calls = []
     def run(argv, *args):
         calls.append(argv)

@@ -1,4 +1,4 @@
-"""Observe native session turns, authority and correction evidence."""
+"""Observe native session turns and authority."""
 
 import hashlib
 from pathlib import Path
@@ -7,7 +7,6 @@ import ergora.agents.attempts.invocation as agents
 import ergora.agents.backend_adapters.registry as agent_backends
 import ergora.configuration.projects as projects
 import ergora.evidence.agent_sources as agent_sources
-import ergora.improvement.document_corrections as document_corrections
 from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
 from ergora.definitions.bundles import parse_json
@@ -42,11 +41,11 @@ def _session_request(folder, document):
     return request
 
 
-def _observe_session_run(state, document, *, full_preview=False):
-    return _session_outcome(state, document, full_preview=full_preview)[0]
+def _observe_session_run(state, document):
+    return _session_outcome(state, document)[0]
 
 
-def _session_outcome(state, document, *, full_preview=False, request=None):
+def _session_outcome(state, document, *, request=None):
     folder = agent_sources.turn_folder(state, document['id'])
     if request is None:
         request = _session_request(folder, document)
@@ -68,8 +67,7 @@ def _session_outcome(state, document, *, full_preview=False, request=None):
         except (OSError, ValueError) as error:
             unavailable = dict(document, status='unknown', execution_stopped=False, stop_request=stop_request,
                                error='Final packet durability is unconfirmed: ' + str(error))
-            suggestion = _correction_observation(state, request, unavailable, include_preview=full_preview)
-            return {**unavailable, **active_notice, **({'correction_suggestion': suggestion} if suggestion is not None else {})}, False
+            return {**unavailable, **active_notice}, False
         if (not isinstance(final, dict) or any(final.get(key) != document[key]
                 for key in ('request_sha256', 'id', 'project', 'session', 'submitted'))
                 or final.get('status') not in ('succeeded', 'failed', 'cancelled', 'timed_out', 'unknown')
@@ -80,9 +78,7 @@ def _session_outcome(state, document, *, full_preview=False, request=None):
                             'result.json' if request['schema'] is not None else 'result.txt', 8_388_608)
             if hashlib.sha256(raw).hexdigest() != final.get('result_sha256'):
                 raise ValueError('Session result differs from its original complete bytes')
-        suggestion = _correction_observation(state, request, final, include_preview=full_preview)
-        return {**final, 'stop_request': stop_request, **active_notice,
-                **({'correction_suggestion': suggestion} if suggestion is not None else {})}, True
+        return {**final, 'stop_request': stop_request, **active_notice}, True
     observed = dict(document, status='unknown', execution_stopped=False, stop_request=stop_request)
     try:
         owner = agent_sources.packet(folder / 'owner')
@@ -91,52 +87,7 @@ def _session_outcome(state, document, *, full_preview=False, request=None):
             observed['owner'] = owner['identity']
     except (FileNotFoundError, ProcessLookupError, KeyError, TypeError, ValueError):
         pass
-    suggestion = _correction_observation(state, request, observed, include_preview=full_preview)
-    return {**observed, **active_notice, **({'correction_suggestion': suggestion} if suggestion is not None else {})}, False
-
-
-def _correction_observation(state, request, document, *, include_preview=False):
-    """Only project already-issued learning material; reads never complete it."""
-    reference = request.get('correction_suggestion')
-    if reference is None:
-        try:
-            policy = _read_session_context(state, document).get('correction_suggestions')
-        except (OSError, ValueError, KeyError, TypeError):
-            return None
-        if policy is None:
-            return None
-        return {'enabled': policy['enabled'], 'available': False, 'status': 'unavailable', 'preview': None,
-                'can_apply': False, 'proposal_id': None,
-                'reason': 'Complete correction material could not fit this original turn; manual workflow remains available'}
-    base = {**reference, 'preview': None, 'can_apply': False}
-    if not reference.get('available') or not reference.get('proposal_id'):
-        return {**base, 'status': 'unavailable'}
-    if document.get('status') != 'succeeded' or document.get('execution_stopped') is not True:
-        return {**base, 'available': False, 'status': 'unknown',
-                'reason': 'Observe the original native outcome and cleanup; no learning work is redispatched'}
-    try:
-        observed = document_corrections.inspect_proposal(state, request['project'], reference['proposal_id'], include_preview=include_preview)
-        return {**base, **observed,
-                'available': observed['status'] not in ('unavailable', 'unknown', 'prepared')}
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        return {**base, 'available': False, 'status': 'unavailable', 'reason': str(error)}
-
-
-def _correction_policy(project, binding, template):
-    if 'correction_suggestions_enabled' not in project:
-        return None
-    enabled = projects.correction_suggestions_enabled(project)
-    policy = {'enabled': enabled, 'available': enabled, 'reason': None, 'target': 'AGENTS.md'}
-    if not enabled:
-        policy.update(available=False, reason='Default project correction suggestions are disabled')
-    elif template is not None:
-        policy.update(available=False, reason='Structured template results retain their original contract; use the manual document workflow')
-    else:
-        try:
-            components.validate_agent_minimum(binding, {'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'})
-        except ValueError as error:
-            policy.update(available=False, reason='Document-proposal model minimum is unavailable: ' + str(error))
-    return policy
+    return {**observed, **active_notice}, False
 
 
 def _read_session_context(state, root):

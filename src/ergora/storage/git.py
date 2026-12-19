@@ -300,7 +300,7 @@ def classify_change_path(path: str) -> str:
     parts = path.lower().split("/")
     name = parts[-1]
     if ("generated" in parts or ".generated." in name or name.endswith((".lock", ".min.js", ".min.css", "_pb2.py"))
-            or name in {"package-lock.json", "pnpm-lock.yaml", "go.sum", "npm-shrinkwrap.json", "code_map.md"}):
+            or name in {"package-lock.json", "pnpm-lock.yaml", "go.sum", "npm-shrinkwrap.json"}):
         return "generated_or_lock"
     if ({"tests", "test", "__tests__"}.intersection(parts) or name == "conftest.py" or name.startswith("test_")
             or name == "tests.rs" or name.endswith("_tests.rs")

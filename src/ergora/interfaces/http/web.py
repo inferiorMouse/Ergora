@@ -17,7 +17,6 @@ import ergora.configuration.projects as projects
 import ergora.configuration.registrations as registrations
 import ergora.definitions.skills as skill_assets
 import ergora.improvement.evaluation as evaluation
-import ergora.improvement.kernel as kernel
 import ergora.improvement.memory as memory
 import ergora.improvement.research as research
 import ergora.issues.application as issues
@@ -54,11 +53,6 @@ class ProjectPayload(Payload):
 
 class BindingPayload(RevisionPayload):
     binding: dict
-
-
-class CorrectionSuggestionsPayload(Payload):
-    enabled: bool = Field(strict=True)
-    revision: int = Field(strict=True, ge=1)
 
 
 class DoctorPayload(Payload):
@@ -272,16 +266,11 @@ def create_app(home: Path | None = None, *, auth_token: str | None = None,
             "agent_runs": run_inspection.runs(state, project_id), "memories": memory.records(state, project_id),
             "skills": skill_assets.versions(state, project_id), "evaluations": evaluation.listing(state, project_id),
             "research": research.listing(state, project_id),
-            "kernel_runs": kernel.listing(state, project_id),
         })
 
     @application.get("/api/projects/{project_id}/configuration")
     def project_configuration(project_id: str):
         return projects.project_output(projects.effective_configuration(state.project(project_id)))
-
-    @application.put("/api/projects/{project_id}/correction-suggestions")
-    def set_correction_suggestions(project_id: str, body: CorrectionSuggestionsPayload):
-        return projects.project_output(projects.set_correction_suggestions(state, project_id, body.enabled, body.revision))
 
     @application.post("/api/projects/{project_id}/doctor")
     def probe_tools(project_id: str, body: DoctorPayload):

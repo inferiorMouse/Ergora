@@ -273,7 +273,7 @@ Choose the next guide based on your target workflow.
 | Goal | Reference guide |
 |---|---|
 | Install offline wheels or run on native Windows | [Linux/WSL2 install](install/linux.md) · [Windows install](install/windows.md) |
-| Authenticate Codex, Claude Code, or DeepSeek Harness backends | [Configure and authenticate Agents](agents/configuration.md) · [Single-leaf calls](definitions/workflows/leaf-calls.md) |
+| Authenticate Codex, Claude Code, or Antigravity CLI backends | [Configure and authenticate Agents](agents/configuration.md) · [Single-leaf calls](definitions/workflows/leaf-calls.md) |
 | Register a real repository with trusted checks | [Register a project](projects/registration.md) |
 | Measure a specialist proposal | [Specialist selection](training/specialists.md) · [Bounded rounds](training/controllers.md) |
 | Collect PR/MR review evidence or run retrospectives | [Review materials](review/materials.md) · [Improvement workflow](improvement/workflow.md) |

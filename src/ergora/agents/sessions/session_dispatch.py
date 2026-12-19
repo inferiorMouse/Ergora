@@ -18,7 +18,6 @@ import ergora.agents.backend_adapters.registry as agent_backends
 import ergora.configuration.catalog as components
 import ergora.configuration.projects as projects
 import ergora.evidence.agent_sources as agent_sources
-import ergora.improvement.document_corrections as document_corrections
 from ergora._paths import IMPORT_ROOT
 from ergora.agents.attempts import run_admission, run_records
 from ergora.agents.sessions import continuations, session_records
@@ -80,21 +79,8 @@ def _start_session(state, project_id, role, prompt, timeout, skill_names, recall
                            repo=project['repo'], repo_identity=agent_sources.directory_identity(Path(project['repo'])),
                            native_home=str(home), native_home_identity=agent_sources.directory_identity(home), grant=None,
                            sandbox=inference['sandbox'], authority_revision=projects.native_authority_revision(project, role))
-            policy = session_records._correction_policy(project, inference['binding'], template)
-            if policy is not None:
-                context['correction_suggestions'] = policy
             context_file = staged / 'context.json'
-            try:
-                context_file.write_bytes(agent_sources.encode(context))
-                inventory_tree(staged)
-            except ValueError:
-                if 'correction_suggestions' not in context:
-                    raise
-                # Optional policy must not reduce the original native material
-                # range. Absence is observed as unavailable, never backfilled.
-                context.pop('correction_suggestions')
-                context_file.write_bytes(agent_sources.encode(context))
-                inventory_tree(staged)
+            context_file.write_bytes(agent_sources.encode(context))
             # Verify the whole frozen package before publishing any context.
             digest = inventory_tree(staged)[0]
             for path in staged.rglob('*'):
@@ -217,13 +203,6 @@ def _reserve_session_turn(state, project, root, parent, ident, ordinal, prompt, 
     if len(full_prompt.encode('utf-8')) > 10_000_000:
         raise ValueError('Complete session prompt exceeds 10 MB; it was not truncated')
     session = {'id': root, 'parent_run': parent['id'] if parent else None, 'ordinal': ordinal}
-    original_prompt = full_prompt
-    policy = context.get('correction_suggestions')
-    if policy and policy['available'] and not projects.correction_suggestions_enabled(selected):
-        policy = None
-    correction = None
-    task = None
-    admitted = False
 
     def require_time():
         if (check_admission_deadline or recalled) and budget_clock.remaining(clock, timeout) <= 0:
@@ -232,10 +211,6 @@ def _reserve_session_turn(state, project, root, parent, ident, ordinal, prompt, 
             raise session_records.SessionRejected('Original turn expired before memory admission', submitted['intent_id'])
 
     def admit():
-        nonlocal admitted
-        # A correction's frozen source can be the first durable write for this intent.
-        if admitted:
-            return
         require_time()
         if recalled:
             try:
@@ -246,40 +221,12 @@ def _reserve_session_turn(state, project, root, parent, ident, ordinal, prompt, 
                 raise session_records.SessionRejected('Originally selected memory changed before continuation admission',
                                       submitted['intent_id'])
             require_time()
-        admitted = True
 
-    if policy is not None:
-        correction = {**policy, 'proposal_id': None}
-        if policy['available']:
-            try:
-                task = document_corrections.prepare_native(state, project, ident, session, submitted,
-                    selected['revision'], clock, path=policy['target'],
-                    before_publish=admit if check_admission_deadline or recalled else None)
-                proposed_prompt = full_prompt + '\n\n' + document_corrections.native_prompt(task)
-                if len(proposed_prompt.encode('utf-8')) > 10_000_000:
-                    raise ValueError('Complete suggestion material cannot fit the original native prompt allowance')
-                full_prompt = proposed_prompt
-                correction.update(proposal_id=task['proposal_id'], request_sha256=task['request_sha256'])
-            except (continuations._SessionSlotTimeout, session_records.SessionRejected, document_corrections.NativePreparationConflict):
-                raise
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                correction.update(available=False, reason=str(error))
-                task = None
     request = {'run_id': ident, 'project': project, 'session': session, 'submitted': submitted,
                'context_digest': digest, 'prompt': full_prompt, 'schema': context['schema'],
                'clock': clock, 'timeout': timeout, 'native_id': parent['native_session']['id'] if parent else None}
-    if correction is not None:
-        request['correction_suggestion'] = correction
     try:
-        try:
-            encoded_request = agent_sources.encode(request)
-        except ValueError:
-            if correction is None:
-                raise
-            request.pop('correction_suggestion')
-            request['prompt'] = full_prompt = original_prompt
-            task = None
-            encoded_request = agent_sources.encode(request)
+        encoded_request = agent_sources.encode(request)
     except ValueError as error:
         raise session_records.SessionRejected(str(error), submitted['intent_id']) from error
     folder = agent_sources.turn_folder(state, ident)
@@ -294,8 +241,6 @@ def _reserve_session_turn(state, project, root, parent, ident, ordinal, prompt, 
                 'started': now(), 'status': 'reserved', 'formal_execution_authorized': False}
     run_records._store(state, document)
     try:
-        if task is not None:
-            document_corrections.bind_native(state, project, task['proposal_id'], ident)
         if budget_clock.remaining(clock, timeout) <= 0:
             return session_records._observe_session_run(state, document)
         run_records._publish_session_packet(folder / 'attempt', {'record.json': agent_sources.encode({'request_sha256': document['request_sha256']})})
@@ -331,7 +276,7 @@ def _reserve_session_turn(state, project, root, parent, ident, ordinal, prompt, 
                     pass
         except KeyboardInterrupt:
             stop_session(state, project, root, ident, intent_id='caller-interrupted')
-    return session_records._observe_session_run(state, document, full_preview=True)
+    return session_records._observe_session_run(state, document)
 
 
 def stop_session(state: State, project_id: str, session_id: str, run_id: str, *, intent_id: str) -> dict:

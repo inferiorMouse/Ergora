@@ -12,13 +12,11 @@
 - 将操作性知识保存在标准 Skill 目录中。导入候选后，须在固定的 `train / validation / holdout` 切分上评估正确性、报告成本与泛化边界，再显式采用。这只优化文本资产，不更新模型权重。
 - 可为明确的官方文档或论文来源配置有界 URL 观察；内容变化会生成待审阅提案。
 
-JSON 输入输出与采用流程见[Skill 评价](../improvement/skills-and-evaluation.md)、[记忆与 ReMe](../improvement/memory.md)以及[来源调研](../improvement/research.md)。基础[安装](../install/linux.md)、[控制台操作](../operations/console.md)与[备份恢复](../operations/backup-recovery.md)由各自独立指南负责。
+JSON 输入输出与采用流程见[Skill 评价](../improvement/skills-and-evaluation.md)、[记忆](../improvement/memory.md)以及[来源调研](../improvement/research.md)。基础[安装](../install/linux.md)、[控制台操作](../operations/console.md)与[备份恢复](../operations/backup-recovery.md)由各自独立指南负责。
 
 ## 集成专长 Agent
 
 模板在 `agent-contract.json` 中声明 `experiment-planner`、`performance-analyst` 与 `kernel-tuner` 的能力与产物；由项目角色绑定选择实际 Agent。项目 runner 可将参数搜索对接到 Optuna 等既有工具。可信实验执行以及数值/质量/性能复验始终保留在生成器之外。
-
-使用 CLI 准备或运行原生 ForgeKernel 候选，在项目工具页查看其记录。[ForgeKernel](../agents/forgekernel.md)
 
 将生成器报告随候选保存，并在选定负载上核验正确性与性能。[后端指南](../agents/backends.md)
 

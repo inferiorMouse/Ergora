@@ -63,7 +63,7 @@ ergora workflow plumbing prepare-from-manifest "$MANIFEST_PATH" root/map \
 
 ### 切换 Ergora 版本后出现数据库结构版本不兼容
 
-- **现象**：Ergora 报错 `Unsupported database schema ...; this Ergora supports consolidated schema 2`。
+- **现象**：Ergora 报错 `Unsupported database schema ...; this Ergora supports consolidated schema 3`。
 - **原因**：旧基线数据库与更高版本的数据库都会在不改写原文件和 WAL 旁挂文件的前提下被直接拒收。
 - **修复**：切勿用不兼容的程序直接打开原有数据库。请保留或备份现有主目录并为当前版本初始化新的主目录，或按 [状态库迁移](../architecture/state-migrations.md) 与 [备份与恢复](../operations/backup-recovery.md) 同时恢复匹配的应用版本与对应离线备份。
 

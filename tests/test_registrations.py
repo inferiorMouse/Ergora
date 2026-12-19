@@ -553,6 +553,20 @@ def test_invalid_registration_has_no_control_project_or_published_files(registra
     assert not (Path(definition["execution"]["config_directory"]) / "projects/demo.json").exists()
 
 
+def test_registration_uses_current_layers_and_still_validates_explicit_bindings(registration):
+    state, definition = registration
+    stored = projects.create(state, "demo", Path(definition["repo"]))
+    stored["bindings"]["obsolete"] = {"tool": "manual"}
+    with state.transaction() as db:
+        db.execute("UPDATE projects SET document=? WHERE id=?", (json.dumps(stored), "demo"))
+    with pytest.raises(ValueError, match="Unsupported layer/tool: obsolete"):
+        registrations.register(state, {**definition, "bindings": {"obsolete": {"tool": "manual"}}}, 1)
+    assert state.project("demo") == stored
+    registered = registrations.register(state, definition, 1)
+    assert "obsolete" not in registered["bindings"]
+    assert registered["bindings"]["memory"] == stored["bindings"]["memory"]
+
+
 def test_existing_project_keeps_bindings_and_rejects_stale_or_different_root(registration):
     state, definition = registration
     project = projects.create(state, "demo", Path(definition["repo"]))

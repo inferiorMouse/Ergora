@@ -244,7 +244,7 @@ def test_cli_serve_wires_loopback_auth_token(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize("mode", ["explicit", "env"])
-def test_doctor_probes_proxy_without_claiming_search_or_memory_availability(state_project, monkeypatch, mode):
+def test_doctor_probes_proxy_without_claiming_search_availability(state_project, monkeypatch, mode):
     import socket
 
     state, _ = state_project
@@ -270,12 +270,10 @@ def test_doctor_probes_proxy_without_claiming_search_or_memory_availability(stat
         refused = tools.doctor(state, project, probe=True)
         blocked = next(row for row in refused["checks"] if row["layer"] == "research")
         assert blocked["connectivity"] == "invalid_endpoint" and blocked["task_availability"] == "blocked"
-        project["bindings"]["memory"] = {"tool": "reme", **route}
         project["bindings"]["research"]["allow_private"] = True
         result = tools.doctor(state, project, probe=True)
-        for layer in ("research", "memory"):
-            row = next(item for item in result["checks"] if item["layer"] == layer)
-            assert row["probe_status"] == "succeeded" and row["connectivity"] == "tcp_reachable"
-            assert row["task_availability"] == "not_checked"
-            with listener.accept()[0] as connection:
-                assert connection.recv(1) == b""
+        row = next(item for item in result["checks"] if item["layer"] == "research")
+        assert row["probe_status"] == "succeeded" and row["connectivity"] == "tcp_reachable"
+        assert row["task_availability"] == "not_checked"
+        with listener.accept()[0] as connection:
+            assert connection.recv(1) == b""

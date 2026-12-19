@@ -4,7 +4,7 @@
 
 ## 运行边界上的本地经验
 
-启动时，自动驾驶按所选项目、提交和适用工作流检索本地有效的经验版本。系统冻结最多三个匹配句柄、整包摘要以及带有 `historical-advisory` 标题的文本。4,096 字节上限仅计入渲染文本的 UTF-8 字节。每个叶节点接收工作流通用卡片和匹配其准入后端的卡片。编译后的提示空间不足时可省略这些建议。无匹配时不向提示添加文字。检索不进行远端同步，重新打开运行时使用冻结的选择。
+启动时，自动驾驶按所选项目、提交和适用工作流检索本地有效的经验版本。系统冻结最多三个匹配句柄、整包摘要以及带有 `historical-advisory` 标题的文本。4,096 字节上限仅计入渲染文本的 UTF-8 字节。每个叶节点接收工作流通用卡片和匹配其准入后端的卡片。编译后的提示空间不足时可省略这些建议。无匹配时不向提示添加文字。重新打开运行时使用冻结的选择。
 
 在配置中设置 `distill_lessons: true`，系统会在完成或失败状态提交并释放运行锁后检查证据。对已有运行，可执行 `ergora run distill RUN_ID` 请求检查。经验证的约束反例、严格验证的最优候选改进，以及与原始尝试匹配的失败可生成一张本地经验卡。证据不合格或重复时返回 `no-new-lesson`，不调用模型或新增卡片。对含义不明确的进程退出，须通过命令行 `--backend` 或 SDK 显式启用综合判断。SDK 调用方可同时提供计量回调与所有者剩余的观察预算，请求综合判断。共享经验卡仍须单独决定是否发布。
 
@@ -65,50 +65,6 @@ ergora workflow plumbing retrospective ablate --suite suite.json --archive trial
 ```
 
 比较完整但未通过晋升时，仍可读取报告。摘要不符、回执缺失或采集不完整时，命令返回非零退出状态。
-
-## 为单个项目文档提出更正提案
-
-当一次行为纠正应当沉淀为持久的项目规则或经验教训时，使用此显式路径。在已登记项目仓库中选择一个现有 Markdown 文件（例如 `AGENTS.md`）。已经由开发任务授权的常规文档修改沿用该任务合同；导入的聊天文本仅作报告来源材料。符合条件的普通[项目原生会话](../reference/cli.md#项目原生会话)也可在其当前轮次内建议具体改动（项目可选择退出），但后续仍须经过相同的精确操作员应用门禁。
-
-冻结自定义只读作者的完整清单。示例使用 `root/propose`，请按实际清单选择实例。作者须按 `prepare-document` 提供的响应合同返回 JSON。
-
-```bash
-ergora workflow plumbing retrospective prepare-document my-project --document AGENTS.md --correction ./correction.txt --source "Explicit operator correction" --revision PROJECT_REVISION --manifest ./correction-manifest --instance root/propose --directory ./correction-input --max-prompt-bytes 500000
-ergora workflow plumbing run-input my-project ./correction-input --mode text-only --timeout 240
-```
-
-`correction.txt` 包含完整的 UTF-8 更正说明。准备阶段冻结其原始字节、当前文档全文及上位治理规则、仓库/HEAD、项目修订与原控制权威；未提交的文档内容作为变更前镜像保留。`--max-material-bytes` 约束更正、文档、规则字节与替换全文，完整 prompt 另受单独上限约束。超限、非文本、符号链接或项目外目标均直接失败而不截断。模型调用由独立的 `run-input` 显式发起，后端不支持时显式失败。一次性或缺少依据的更正可返回 `candidate: null` 而不修改文档。
-
-使用原输入摘要与调用回执中的结果路径/SHA 生成完整的宿主机预览：
-
-```bash
-ergora workflow plumbing retrospective preview-document my-project ./correction-input ORIGINAL_RESULT --revision PROJECT_REVISION --input-digest INPUT_DIGEST --result-sha256 RESULT_SHA > ./document-preview.json
-```
-
-阅读 `change.before`、`change.after`、`change.diff` 以及经验教训、适用性与 `scope`，其中包含完整原文/替换文与精确文件身份（含原始换行符、BOM、尾换行状态与文件权限模式）。`check-document INPUT RESULT --input-digest DIGEST --result-sha256 SHA` 可离线执行相同检查，但仅在原控制目录执行的 `preview-document` 才封存可执行候选。两个命令均不修改项目文档，也不构成同意；候选或来源文本中声称用户已同意并不构成同意。
-
-已完成且符合条件的原生会话响应会直接以 `correction_suggestion.preview` 提供该完整对象，无需第二次模型调用或单独生成确认；使用下方命令时请保存该 preview 对象本身而非整条 Agent 记录。其原生请求/结果身份仍作为真实原生来源保留，并非组合结果或交接包。普通状态读取仅携带不可变候选引用，控制台按所选候选单次拉取渲染完整正文，并独立刷新当前动作状态。缺失、不受支持或格式错误的建议不会触发任何自动后续调用。
-
-审阅精确预览后，使用其 `candidate_digest`、`change.before.sha256` 与 `scope_sha256` 提交单独的显式决定：
-
-```bash
-ergora workflow plumbing retrospective apply-document my-project ./document-preview.json --revision PROJECT_REVISION --candidate-digest CANDIDATE_DIGEST --base-sha256 BASE_SHA --scope-sha256 SCOPE_SHA --confirm
-ergora workflow plumbing retrospective document-status my-project ./document-preview.json
-```
-
-应用操作支持本地 Linux/WSL 上具备同步与替换支持的普通文件；预览与状态会报告实际可用性。这是显式的同用户操作员边界，既不是受保护人类身份认证，也不是操作系统隔离。协作中的 Ergora 写者共享仓库互斥锁；忽略该锁的外部编辑器可能与文件系统替换产生竞态，应用期间应暂停外部编辑。
-
-宿主机在替换前即刻复核原输入/结果字节、项目修订、仓库/HEAD、上位规则、路径/inode/mode 及变更前字节。任何漂移都会拒绝旧候选：须基于当前内容重新准备、审阅完整新 diff 并确认新身份。拒绝或撤回尚未尝试的候选：
-
-```bash
-ergora workflow plumbing retrospective withdraw-document my-project ./document-preview.json --reason "不沉淀此条经验"
-```
-
-如需编辑或取代既有提案，使用 `--parent-preview ./document-preview.json` 重新准备、保留其原结果与权威引用，再获取并审阅完整新替换内容。最终应用时会在锁内再次核验直接父提案的原结果与历史；父提案变更须重新准备、预览并确认，显式呈现为未决的父提案保持未知。旧候选的接受决定永不复制。保存记忆、采用活动 Skill 与代码变更仍为彼此独立的动作。
-
-请保留完整原输入目录、结果、预览与控制目录。预览绑定宿主机签发的原槽位以及控制根/数据库身份：其他 `--home`、复制/缺失槽位或恢复后的替代权威均无法消费它。备份与历史检查保留既有行为，不支持迁移旧预览消费；请在原控制目录下重新查询状态。状态将原回执与当前文件观察分开报告。缺少充分回执的已消费或中断尝试保持 `unknown`，查询状态或重复 apply 均不会重发；应保留其原记录与已捕获的暂存文件证据，新取代提案须展示该未决历史并取得自身精确决定。
-
-原槽位在发出决定前保存持久的消费记录。丢失签发记录会得到未知/不可用历史，而非恢复就绪；不能从已保存预览重建缺失的消费记录。在同一权威下手工用早期快照替换全部日志文件超出协作边界，不受支持；须遵循完整备份与恢复合同，恢复后的身份不能消费旧预览。
 
 ## 完整选择离线证据用于复盘
 
@@ -233,11 +189,11 @@ ergora workflow plumbing run-input my-project ./memory-review-input --codex-conf
 ergora workflow plumbing retrospective export-memory ./memory-author-input AUTHOR_RESULT ./candidates/project-memory --result-sha256 AUTHOR_RESULT_SHA --candidate-digest CANDIDATE_DIGEST
 ```
 
-新目录包含完整 UTF-8 原字节 `memory.txt` 与 `receipt.json`（命令同步输出回执）。将回执中的 `save.source.uri`、`save.source.revision`、`save.memory_id` 与 `save.expected_revision` 填入下方原保存命令，项目须与 `receipt.project` 一致。`memory save --text` 保留原始换行与全部 Unicode 字符（含开头 U+FEFF），手工输入也不会自动剥离该字符。目录发布拒绝已存在目标或冻结输入内部位置，不自动保存，不改原记忆或 ReMe 投影。回复丢失时先核对原目录/回执与文本 SHA，切勿覆盖或重复导出。
+新目录包含完整 UTF-8 原字节 `memory.txt` 与 `receipt.json`（命令同步输出回执）。将回执中的 `save.source.uri`、`save.source.revision`、`save.memory_id` 与 `save.expected_revision` 填入下方原保存命令，项目须与 `receipt.project` 一致。`memory save --text` 保留原始换行与全部 Unicode 字符（含开头 U+FEFF），手工输入也不会自动剥离该字符。目录发布拒绝已存在目标或冻结输入内部位置，不自动保存，不改原记忆。回复丢失时先核对原目录/回执与文本 SHA，切勿覆盖或重复导出。
 
 也可在控制台为同一项目打开“长期记忆”：新建候选点“新增记忆”，更正候选先核对回执中的原 ID/修订再在对应记录上点“更正”。在“正文 UTF-8 文件”中选择导出的 `memory.txt`（优先于文本框并保留完整 BOM 与换行），按回执填写来源 URI 与来源版本，显式核对到期时间后保存。非法 UTF-8 保持表单打开并报错；手工编辑文本框采用浏览器换行，未编辑的现有正文保留原字符串。
 
-保存后窗口展示本次提交与原返回记录，点击右上角“刷新”读取最新状态。历史记录展示完整正文、来源与期限，可选中一条原修订显式恢复（追加新修订并保留该历史条目的到期时间）。遇更正冲突或异常回复时，先刷新核对原目录、ID 与修订号再决定是否重开表单：请求可能已执行，页面不会自动重发。删除不可逆清空全部历史正文与来源；投影同步与重建须在独立表单显式提交，远端可见性仍由所配后端决定。
+保存后窗口展示本次提交与原返回记录，点击右上角“刷新”读取最新状态。历史记录展示完整正文、来源与期限，可选中一条原修订显式恢复（追加新修订并保留该历史条目的到期时间）。遇更正冲突或异常回复时，先刷新核对原目录、ID 与修订号再决定是否重开表单：请求可能已执行，页面不会自动重发。删除不可逆清空全部历史正文与来源。
 
 ```bash
 ergora project memory save my-project --text ./candidates/project-memory/memory.txt --source SOURCE_URI --source-revision SOURCE_REVISION --id MEMORY_ID --revision MEMORY_REVISION

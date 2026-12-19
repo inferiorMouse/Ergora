@@ -1,8 +1,6 @@
 import hashlib
 import json
 import os
-import re
-import shutil
 import subprocess
 import sys
 import time
@@ -16,14 +14,10 @@ import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 import ergora.configuration.role_contracts as native_resources
 import ergora.definitions.agents as agent_definitions
-import ergora.improvement.kernel as kernel
-import ergora.operations.tools as tools
-from ergora._paths import DATA_ROOT
 from ergora.agents import run_inspection
 from ergora.agents.attempts import run_admission, run_delivery, run_records
 from ergora.agents.sessions import continuations, session_dispatch, session_records
 from ergora.evidence import agent_sources
-from ergora.improvement import document_corrections
 from ergora.runtime import budget_clock
 from ergora.runtime.process import processes
 from ergora.storage.state import State
@@ -114,13 +108,13 @@ def test_template_roles_switch_actual_processes_without_template_edits(tmp_path,
         assert other["status"] == "succeeded"
         assert json.loads(Path(other["result"]).read_text())["summary"] == "second"
     assert json.dumps(native_resources.agent_contract(kind), sort_keys=True) == before
-    assert not any(name in before.lower() for name in ("codex", "claude", "forgekernel", "/home/"))
+    assert not any(name in before.lower() for name in ("codex", "claude", "/home/"))
 
 
 def test_missing_capability_and_malformed_stage_result_are_visible(tmp_path):
     state, repo = project(tmp_path)
     with pytest.raises(ValueError, match="Unsupported|does not support"):
-        projects.bind(state, "demo", "reviewer", {"tool": "mini-swe-agent", "model": "provider/model"}, 1)
+        projects.bind(state, "demo", "reviewer", {"tool": "sqlite"}, 1)
     with pytest.raises(ValueError, match="lacks capabilities"):
         projects.bind(state, "demo", "planner", {**binding(), "capabilities": []}, 1)
     bad = {**binding(), "argv": [sys.executable, "-c", "print('{}')"]}
@@ -165,22 +159,13 @@ def test_native_structured_output_normalization_uses_actual_process(tmp_path, mo
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native CLI adapters require Linux")
-@pytest.mark.parametrize("tool, terminal_case, schema_case", [
-    (tool, case, structured)
-    for tool, backend_cases in {
-        "antigravity-cli": ["extra_user_turn"],
-        "deepseek-cli": [
-            "multiple_internal_turns", "fatal_error", "failed_last_turn",
-            "turn_before_session", "session_inside_turn", "duplicate_turn",
-        ],
-    }.items()
-    for case, structured in [
-        ("success", False), ("success", True), ("error", False), ("wrong_identity", True),
-        ("missing_terminal", True), ("invalid_result", True), ("wrong_cwd", False), ("wrong_cwd", True),
-        *((case, structured) for case in backend_cases for structured in (False, True)),
-    ]
+@pytest.mark.parametrize("terminal_case, schema_case", [
+    ("success", False), ("success", True), ("error", False), ("wrong_identity", True),
+    ("missing_terminal", True), ("invalid_result", True), ("wrong_cwd", False), ("wrong_cwd", True),
+    ("extra_user_turn", False), ("extra_user_turn", True),
 ])
-def test_headless_implementer_requires_original_terminal(tmp_path, tool, terminal_case, schema_case):
+def test_headless_implementer_requires_original_terminal(tmp_path, terminal_case, schema_case):
+    tool = "antigravity-cli"
     worktree = tmp_path / "worktree"
     worktree.mkdir()
     cli = tmp_path / "native-cli"
@@ -189,7 +174,6 @@ import json
 from pathlib import Path
 import sys
 
-tool = {tool!r}
 case = {terminal_case!r}
 structured = {schema_case!r}
 args = sys.argv[1:]
@@ -200,68 +184,21 @@ if case == "invalid_result":
 text = json.dumps(result) if structured else "Completed a source change."
 identity = "different" if case == "wrong_identity" else "original"
 cwd = str(Path.cwd().parent if case == "wrong_cwd" else Path.cwd())
-steps = []
-following = []
-
-if tool == "antigravity-cli":
-    assert "--sandbox" in args
-    assert args[:4] == ["--input-format", "stream-json", "--output-format", "stream-json"]
-    message = json.loads(stdin)
-    assert message == {{"event": "user", "message": {{"content": "Implement this change."}}}}
-    assert ("--json-schema" in args) == structured
-    opening = {{"event": "init", "conversation_id": "original", "init": {{"cwd": cwd}}}}
-    terminal = {{"event": "result", "result": {{"conversation_id": identity,
-        "status": "ERROR" if case == "error" else "SUCCESS", "response": text,
-        "num_turns": 2 if case == "extra_user_turn" else 1}}}}
-    if structured:
-        terminal["result"]["structured_output"] = result
-else:
-    assert args[:3] == ["--profile", "headless", "--patch"]
-    overlay = Path(args[3])
-    assert overlay.is_absolute()
-    assert overlay.read_text().splitlines() == [
-        "- id: headless-runner", "  inject: [headlessStartup]", "  config:",
-        "    task: !!js ctx.headlessStartup.task",
-        "    sessionId: !!js ctx.headlessStartup.sessionId",
-        "    json: !!js ctx.headlessStartup.json",
-    ]
-    assert args[4:] == ["--permission-mode", "workspace-write", "--json", "-"]
-    assert stdin.startswith("Implement this change.")
-    if structured:
-        schema = json.loads(stdin.split("JSON Schema:\\n", 1)[1])
-        assert schema["properties"]["artifacts"]["required"] == ["check"]
-    opening = {{"type": "session", "sessionId": "original", "cwd": cwd}}
-    terminal = {{"type": "final", "sessionId": identity,
-        "reason": {{"kind": "error" if case == "error" else "completed"}}, "text": text}}
-    if case in ("multiple_internal_turns", "duplicate_turn"):
-        steps.extend([
-            {{"type": "status", "phase": "turn_start", "turn": 1}},
-            {{"type": "status", "phase": "step_start", "turn": 1, "step": 1}},
-            {{"type": "text", "text": "Intermediate response"}},
-            {{"type": "status", "phase": "step_end", "turn": 1, "step": 1}},
-            {{"type": "status", "phase": "turn_end", "turn": 1, "reason": {{"kind": "completed"}}}},
-        ])
-    turn = 2 if case == "multiple_internal_turns" else 1
-    reason = {{"kind": "error"}} if case == "failed_last_turn" else terminal["reason"]
-    steps.extend([
-        {{"type": "status", "phase": "turn_start", "turn": turn}},
-        {{"type": "status", "phase": "turn_end", "turn": turn, "reason": reason}},
-    ])
-    if case == "fatal_error":
-        following.append({{"type": "error", "message": "native driver failure"}})
-
-events = [opening, *steps]
-if case == "turn_before_session":
-    events = [*steps, opening]
-elif case == "session_inside_turn":
-    events = [steps[0], opening, *steps[1:]]
-for event in events:
-    print(json.dumps(event))
+assert "--sandbox" in args
+assert args[:4] == ["--input-format", "stream-json", "--output-format", "stream-json"]
+message = json.loads(stdin)
+assert message == {{"event": "user", "message": {{"content": "Implement this change."}}}}
+assert ("--json-schema" in args) == structured
+opening = {{"event": "init", "conversation_id": "original", "init": {{"cwd": cwd}}}}
+terminal = {{"event": "result", "result": {{"conversation_id": identity,
+    "status": "ERROR" if case == "error" else "SUCCESS", "response": text,
+    "num_turns": 2 if case == "extra_user_turn" else 1}}}}
+if structured:
+    terminal["result"]["structured_output"] = result
+print(json.dumps(opening))
 if case != "missing_terminal":
     print(json.dumps(terminal))
-for event in following:
-    print(json.dumps(event))
-if case in ("success", "multiple_internal_turns"):
+if case == "success":
     Path("changed.txt").write_text("changed", encoding="utf-8")
 """, encoding="utf-8")
     cli.chmod(0o700)
@@ -269,7 +206,7 @@ if case in ("success", "multiple_internal_turns"):
     report = agents.invoke({"tool": tool, "executable": str(cli)}, "implementer",
                            "Implement this change.", worktree, tmp_path / "output", 5, schema)
     assert report["returncode"] == 0
-    if terminal_case in ("success", "multiple_internal_turns"):
+    if terminal_case == "success":
         assert report["status"] == "succeeded" and (worktree / "changed.txt").read_text() == "changed"
         if schema_case:
             assert json.loads(Path(report["result"]).read_text())["artifacts"] == {"check": "passed"}
@@ -459,210 +396,6 @@ def test_claude_exit_zero_is_insufficient_for_structured_acceptance(tmp_path, mo
                            tmp_path / "output", 5, agent_definitions.result_schema(["review-report"], True))
     assert result["status"] == "failed" and "Invalid structured agent result" in result["error"]
     assert not (tmp_path / "output/result.json").exists()
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="mini-swe-agent driver requires Linux/bash")
-def test_mini_invocation_keeps_selected_interpreter_and_request(tmp_path, monkeypatch):
-    selected = {"tool": "mini-swe-agent", "model": "fixture/model", "python": "selected-python",
-                "step_limit": 4, "cost_limit": 1}
-
-    def run(argv, cwd, output, timeout, stdin, env, **kwargs):
-        assert argv[0] == "selected-python" and Path(argv[1]).name == "mini.py" and stdin == ""
-        request = json.loads(Path(argv[2]).read_text())
-        assert request["binding"] == selected and request["cwd"] == str(tmp_path)
-        assert request["timeout"] == timeout == 7 and request["prompt"] == "Implement"
-        assert Path(request["trajectory"]).parent == Path(argv[2]).parent
-        output.mkdir()
-        (output / "stdout.txt").write_text('{"summary":"candidate","artifacts":{"change-summary":"evidence"}}')
-        return {"status": "succeeded", "returncode": 0}
-
-    monkeypatch.setattr(processes, "run", run)
-    result = agents.invoke(selected, "implementer", "Implement", tmp_path, tmp_path / "output", 7,
-                           agent_definitions.result_schema(["change-summary"]))
-    assert result["status"] == "succeeded"
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="ForgeKernel requires Linux or WSL2")
-@pytest.mark.parametrize(
-    ("output", "error_text"),
-    [(b"[]", "must be a JSON object"), (b" " * 80, "byte")],
-    ids=["non-object", "over-limit"],
-)
-def test_forge_invalid_native_response_retains_original_operation(tmp_path, monkeypatch, output, error_text):
-    state, _ = project(tmp_path)
-    checkout = tmp_path / "forge"
-    config = checkout / "global_config"
-    config.mkdir(parents=True)
-    for name in ("models.toml", "loop.toml", "backends.toml"):
-        (config / name).write_text("fixture = true", encoding="utf-8")
-    projects.bind(
-        state, "demo", "kernel",
-        {"tool": "forgekernel", "checkout": str(checkout), "python": sys.executable, "task": str(checkout / "task")},
-        state.project("demo")["revision"],
-    )
-    monkeypatch.setattr(kernel, "_source_identity", lambda *_args: (kernel.FORGE_COMMIT, True))
-    monkeypatch.setattr(kernel, "_NATIVE_RESULT_LIMIT", 64, raising=False)
-
-    def run_driver(_argv, _cwd, directory, _timeout, **_options):
-        directory.mkdir()
-        (directory / "stdout.txt").write_bytes(output)
-        (directory / "stderr.txt").write_text("", encoding="utf-8")
-        return {"status": "succeeded", "returncode": 0, "output": str(directory)}
-
-    monkeypatch.setattr(processes, "run", run_driver)
-    result = kernel.create(state, "demo", "prepare")
-    assert result["status"] == "outcome_unknown"
-    assert error_text in result["error"]
-    assert result["requires_reconciliation"] is True
-    operation, = result["operations"]
-    assert operation["operation_id"] == result["last_operation_id"]
-    assert operation["native_status"] == "outcome_unknown"
-    assert kernel.get(State(state.root), "demo", result["id"]) == result
-
-
-def test_forge_native_cpu_campaign_and_scope(tmp_path):
-    checkout = os.environ.get("ERGORA_FORGE_TEST_CHECKOUT")
-    python = os.environ.get("ERGORA_FORGE_TEST_PYTHON")
-    if not checkout or not python:
-        pytest.skip("Explicit fixed ForgeKernel checkout and Python required; no GPU/model calls")
-    state, _ = project(tmp_path)
-    forge = {"tool": "forgekernel", "checkout": checkout, "python": python,
-             "task": str(Path(checkout) / "tasks/rmsnorm")}
-    projects.bind(state, "demo", "kernel", forge, 1)
-    plan = kernel.create(state, "demo", "plan")
-    assert plan["status"] == "observed", plan
-    assert "budget:" in plan["native"]["plan"]
-    prepared = kernel.create(state, "demo", "prepare")
-    assert prepared["status"] == "prepared", prepared
-    assert prepared["native"]["native_record"]["status"] == "created"
-    projects.bind(state, "demo", "kernel", {"tool": "manual"}, 2)
-    observed = kernel.operate(State(state.root), "demo", prepared["id"], "status")
-    assert observed["campaign"] == prepared["campaign"]
-    assert observed["binding"] == forge
-    assert observed["native"]["native_record"]["snapshot_sha256"] == prepared["native"]["native_record"]["snapshot_sha256"]
-    projects.create(state, "other", Path(state.project("demo")["repo"]))
-    with pytest.raises(ValueError, match="Unknown kernel"):
-        kernel.operate(state, "other", prepared["id"], "status")
-    # Find the actual snapshotted description independently of the upstream directory name.
-    description = next(Path(prepared["campaign"]).glob("*/description.md"))
-    description.write_text(description.read_text() + "\nchanged")
-    failed = kernel.operate(state, "demo", prepared["id"], "status")
-    assert failed["status"] == "failed"
-
-
-@pytest.mark.parametrize("action", ["complete", "timeout", "empty"])
-def test_real_mini_sdk_driver_and_action_cancellation(tmp_path, action):
-    python = os.environ.get("ERGORA_MINI_TEST_PYTHON")
-    if not python:
-        pytest.skip("Explicit installed mini-swe-agent Python required; deterministic SDK fixture only")
-    from ergora.runtime.process import processes
-    driver = DATA_ROOT / "drivers/mini.py"
-    request = tmp_path / "request.json"
-    request.write_text(json.dumps({"binding": {"model": "openai/gpt-4o-mini", "cost_limit": 3, "step_limit": 3},
-        "prompt": "Exercise the real SDK without a remote model", "cwd": str(tmp_path),
-        "timeout": 30, "trajectory": str(tmp_path / "trajectory.json")}))
-    fixture = Path(__file__).parent / "fixtures/mini_acceptance.py"
-    result = processes.run([python, str(fixture), str(driver), str(request), action], tmp_path,
-                           tmp_path / "output", 8 if action == "timeout" else 15)
-    if action == "complete":
-        assert result["status"] == "succeeded", (tmp_path / "output/stderr.txt").read_text()
-        agent_definitions.validate_result(json.loads((tmp_path / "output/stdout.txt").read_text()), agent_definitions.result_schema(["change-summary"]))
-        assert (tmp_path / "candidate.txt").read_text() == "fixture candidate"
-        trajectory = json.loads((tmp_path / "trajectory.json").read_text())
-        assert trajectory["info"]["exit_status"] == "Submitted"
-        assert trajectory["info"]["model_stats"]["api_calls"] == 2
-        assert trajectory["info"]["config"]["model_type"].endswith("LitellmModel")
-    elif action == "timeout":
-        assert result["status"] == "timed_out"
-        pid = int((tmp_path / "action-ready").read_text())
-        time.sleep(0.1)
-        stat = Path(f"/proc/{pid}/stat")
-        assert not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z"
-        assert not (tmp_path / "late.txt").exists()
-    else:
-        assert result["status"] == "failed"
-        assert not (tmp_path / "output/stdout.txt").read_text().strip()
-
-
-def test_forge_failed_observation_preserves_crash_reconciliation(tmp_path, monkeypatch):
-    checkout, python = os.environ.get("ERGORA_FORGE_TEST_CHECKOUT"), os.environ.get("ERGORA_FORGE_TEST_PYTHON")
-    if not checkout or not python:
-        pytest.skip("Explicit pinned Forge installation required; CPU only")
-    state, _ = project(tmp_path)
-    projects.bind(state, "demo", "kernel", {"tool": "forgekernel", "checkout": checkout, "python": python,
-        "task": str(Path(checkout) / "tasks/rmsnorm")}, 1)
-    prepared = kernel.create(state, "demo", "prepare")
-    assert prepared["status"] == "prepared"
-    prepared.update(status="running", last_action="run")
-    kernel._store(state, "demo", prepared)
-    monkeypatch.setenv("FK_DELIVERY", "invalid-for-probe")
-    failed = kernel.operate(state, "demo", prepared["id"], "status")
-    assert failed["status"] == "failed"
-    assert failed["requires_reconciliation"] is True
-    monkeypatch.delenv("FK_DELIVERY")
-    with pytest.raises(ValueError, match="reconcile reason"):
-        kernel.operate(State(state.root), "demo", prepared["id"], "run")
-
-
-@pytest.mark.parametrize("relative", ["scripts/timeout-run.py", "src/forgekernel/ergora_untracked.py"])
-def test_forge_runtime_source_drift_blocks_doctor_and_prepare(tmp_path, monkeypatch, relative):
-    source, python = os.environ.get("ERGORA_FORGE_TEST_CHECKOUT"), os.environ.get("ERGORA_FORGE_TEST_PYTHON")
-    if not source or not python:
-        pytest.skip("Explicit pinned Forge installation required; CPU only")
-    checkout = tmp_path / "forge-source"
-    subprocess.run(["git", "clone", "--shared", source, str(checkout)], check=True, capture_output=True)
-    monkeypatch.setenv("PYTHONPATH", str(checkout / "src"))
-    state, _ = project(tmp_path)
-    binding = {"tool": "forgekernel", "checkout": str(checkout), "python": python,
-               "task": str(checkout / "tasks/rmsnorm")}
-    projects.bind(state, "demo", "kernel", binding, 1)
-    assert kernel.available(binding)["version"] == "pinned"
-    path = checkout / relative
-    with path.open("a") as stream:
-        stream.write("\n# source identity regression; never executed\n")
-    check = next(item for item in tools.doctor(state, "demo")["checks"] if item["layer"] == "kernel")
-    assert check["version"] == "unsupported" and check["task_availability"] == "blocked"
-    assert check["installed"] and not check["source_clean"]
-    refused = kernel.create(state, "demo", "prepare")
-    assert refused["status"] == "failed" and "execution scripts" in refused["error"]
-    assert "operations" not in refused and "campaign" not in refused
-    assert not (state.root / "kernel" / refused["id"] / "native").exists()
-
-
-def test_forge_config_drift_and_cuda_candidate_identity(tmp_path, monkeypatch):
-    source, python = os.environ.get("ERGORA_FORGE_TEST_CHECKOUT"), os.environ.get("ERGORA_FORGE_TEST_PYTHON")
-    if not source or not python:
-        pytest.skip("Explicit pinned Forge installation required; CPU only")
-    checkout = tmp_path / "forge-source"
-    subprocess.run(["git", "clone", "--shared", source, str(checkout)], check=True, capture_output=True)
-    monkeypatch.setenv("PYTHONPATH", str(checkout / "src"))
-    state, _ = project(tmp_path)
-    task = tmp_path / "cuda-task"
-    shutil.copytree(checkout / "tasks/rmsnorm", task)
-    config = task / "task.toml"
-    config.write_text(config.read_text().replace('language = "cutedsl"', 'language = "cuda"'))
-    projects.bind(state, "demo", "kernel", {"tool": "forgekernel", "checkout": str(checkout), "python": python, "task": str(task)}, 1)
-    prepared = kernel.create(state, "demo", "prepare")
-    assert prepared["status"] == "prepared", prepared
-    campaign = Path(prepared["campaign"])
-    best = campaign / "best/kernel.cu"
-    best.parent.mkdir()
-    best.write_text("// CPU identity fixture, never compiled or executed\n")
-    (campaign / "report.md").write_text("CPU candidate fixture only\n")
-    observed = kernel.operate(state, "demo", prepared["id"], "status")
-    assert observed["status"] == "observed", observed
-    assert observed["native"]["artifacts"]["best/kernel.cu"]["sha256"] == hashlib.sha256(best.read_bytes()).hexdigest()
-    for name in ("models.toml", "loop.toml"):
-        defaults = checkout / "global_config" / name
-        original = defaults.read_text()
-        changed = original.replace("claude-opus-5-5", "changed-model-id") if name == "models.toml" else re.sub(r"(?m)^(hours\s*=\s*)[0-9.]+", r"\g<1>40", original)
-        assert changed != original
-        defaults.write_text(changed)
-        refused = kernel.operate(state, "demo", prepared["id"], "status")
-        assert refused["status"] == "failed"
-        assert "frozen campaign identity" in refused["operations"][-1]["stderr_preview"]
-        defaults.write_text(original)
-        assert kernel.operate(state, "demo", prepared["id"], "status")["status"] == "observed"
 
 
 def test_native_development_session_restores_exact_uuid_across_application_processes(native_session_case):
@@ -1781,27 +1514,13 @@ def test_frozen_context_encoded_and_aggregate_capacity_are_checked_before_public
     assert not (repo / 'native-calls.jsonl').exists()
 
 
-def native_document_request(repo, ordinal=0):
-    calls = [json.loads(line) for line in (repo / 'native-calls.jsonl').read_text().splitlines()]
-    prompt = calls[ordinal]['prompt']
-    body = prompt.split('ERGORA_DOCUMENT_REQUEST\n', 1)[1]
-    task, end = json.JSONDecoder().raw_decode(body)
-    assert body[end:].lstrip().startswith('END_ERGORA_DOCUMENT_REQUEST')
-    return task
-
-
-def native_document_history(state):
-    directory = state.root / 'retrospectives' / 'documents'
-    return {path.relative_to(directory).as_posix(): path.read_bytes() for path in directory.rglob('*') if path.is_file()}
-
-
-def test_continuation_receipt_preserves_partial_request_before_reservation(native_correction_case, monkeypatch):
-    state, repo, config, runs, _ = native_correction_case
+def test_continuation_receipt_preserves_partial_request_before_reservation(native_session_case, monkeypatch):
+    state, repo, config, runs = native_session_case
     projects.create(state, 'other', repo)
     revision = state.project('demo')['revision']
     first = runs.run_agent(state, 'demo', 'implementer', 'first', timeout=10,
                           session_intent='partial-parent', expected_revision=revision, codex_config=config)
-    assert first['status'] == 'succeeded' and first['correction_suggestion']['available'] is True
+    assert first['status'] == 'succeeded'
     parent = first['id']
     intent = 'partial-successor'
     selection = (state, 'demo', parent, parent)
@@ -1822,9 +1541,6 @@ def test_continuation_receipt_preserves_partial_request_before_reservation(nativ
                                   intent_id=intent, timeout=10)
 
     original = request.read_bytes(), request.stat().st_ino
-    original_input = json.loads(original[0])
-    assert original_input['correction_suggestion']['proposal_id'] is not None
-    documents = native_document_history(state)
     control = State(state.root, read_only=True)
     receipt = continuations.continuation_receipt(control, 'demo', parent, parent, intent)
     assert receipt == dict(absent, dispatch='incomplete',
@@ -1839,7 +1555,6 @@ def test_continuation_receipt_preserves_partial_request_before_reservation(nativ
         pytest.fail('An unverified reservation can only be observed')
 
     with monkeypatch.context() as patch:
-        patch.setattr(document_corrections, 'prepare_native', unexpected_effect)
         patch.setattr(run_records, '_publish_session_packet', unexpected_effect)
         patch.setattr(run_records, '_store', unexpected_effect)
         patch.setattr(subprocess, 'Popen', unexpected_effect)
@@ -1852,41 +1567,29 @@ def test_continuation_receipt_preserves_partial_request_before_reservation(nativ
     assert (request.read_bytes(), request.stat().st_ino) == original
     assert list(turn.iterdir()) == [request]
     assert agent_sources.find_run(control, 'demo', ident) is None
-    assert native_document_history(state) == documents
     assert len((repo / 'native-calls.jsonl').read_text().splitlines()) == 1
 
 
-@pytest.mark.parametrize('expire_during', ['authority', 'correction'])
-def test_slot_wait_expires_before_first_durable_admission(native_correction_case, monkeypatch, expire_during):
-    state, repo, config, runs, _ = native_correction_case
+def test_slot_wait_expires_before_first_durable_admission(native_session_case, monkeypatch):
+    state, repo, config, runs = native_session_case
     revision = state.project('demo')['revision']
     first = runs.run_agent(state, 'demo', 'implementer', 'first', timeout=10,
                           session_intent='slot-admission-parent', expected_revision=revision, codex_config=config)
     assert first['status'] == 'succeeded'
-    initial_history = native_document_history(state)
     expired = False
     checks = 0
     remaining = budget_clock.remaining
     validate = session_records._validate_session_authority
-    snapshot = document_corrections._snapshot
 
     def late_authority(context_state, context):
         nonlocal checks, expired
         result = validate(context_state, context)
         checks += 1
-        if expire_during == 'authority' and checks == 2:
-            expired = True
-        return result
-
-    def late_snapshot(*args, **kwargs):
-        nonlocal expired
-        result = snapshot(*args, **kwargs)
-        if expire_during == 'correction':
+        if checks == 2:
             expired = True
         return result
 
     monkeypatch.setattr(session_records, '_validate_session_authority', late_authority)
-    monkeypatch.setattr(document_corrections, '_snapshot', late_snapshot)
     monkeypatch.setattr(budget_clock, 'remaining',
                         lambda *args, **kwargs: 0 if expired else remaining(*args, **kwargs))
 
@@ -1896,15 +1599,14 @@ def test_slot_wait_expires_before_first_durable_admission(native_correction_case
         session_dispatch.continue_session(*selection, 'keep checking the contract', expected_revision=revision,
                               intent_id=intent, timeout=10, wait_for_slot=True)
     assert continuations.continuation_receipt(*selection, intent)['dispatch'] == 'unrecorded'
-    assert native_document_history(state) == initial_history
     assert len((repo / 'native-calls.jsonl').read_text().splitlines()) == 1
 
 
-def test_changed_native_recall_rejects_before_first_correction_write(native_correction_case, monkeypatch):
-    from ergora.improvement import document_corrections, memory
+def test_changed_native_recall_rejects_before_turn_publication(native_session_case, monkeypatch):
+    from ergora.improvement import memory
     from ergora.storage.assets import inventory_tree
 
-    state, repo, config, runs, before = native_correction_case
+    state, repo, config, runs = native_session_case
     observed = '2026-11-26T04:00:00+00:00'
     expiry = '2026-11-26T04:05:00+00:00'
     monkeypatch.setattr(memory, 'now', lambda: observed)
@@ -1914,15 +1616,14 @@ def test_changed_native_recall_rejects_before_first_correction_write(native_corr
     retained = memory.save(state, 'demo', 'ingress current evidence', source)
     revision = state.project('demo')['revision']
     first = runs.run_agent(state, 'demo', 'implementer', 'first', timeout=10, recall='ingress',
-                           session_intent='recall-correction-birth', expected_revision=revision, codex_config=config)
-    assert first['status'] == 'succeeded' and first['correction_suggestion']['can_apply'] is True
+                           session_intent='recall-birth', expected_revision=revision, codex_config=config)
+    assert first['status'] == 'succeeded'
     root = first['id']
     frozen_request = agent_sources.request(state, 'demo', root)
     context_path = agent_sources.session_folder(state, root) / 'context'
     frozen_context = inventory_tree(context_path)
-    corrections = native_document_history(state)
-    intent = 'recall-correction-next'
-    snapshot = document_corrections._snapshot
+    intent = 'recall-next'
+    snapshot = session_dispatch._continuation_suffix
 
     def late_snapshot(*args, **kwargs):
         nonlocal observed
@@ -1932,15 +1633,14 @@ def test_changed_native_recall_rejects_before_first_correction_write(native_corr
         return material
 
     with monkeypatch.context() as injected:
-        injected.setattr(document_corrections, '_snapshot', late_snapshot)
+        injected.setattr(session_dispatch, '_continuation_suffix', late_snapshot)
         with pytest.raises(session_records.SessionRejected, match='selected memory changed') as rejected:
             session_dispatch.continue_session(state, 'demo', root, root, 'next', expected_revision=revision, intent_id=intent, timeout=10)
     assert rejected.value.intent_id == intent
     receipt = continuations.continuation_receipt(state, 'demo', root, root, intent)
     assert receipt['dispatch'] == 'unrecorded' and receipt['run'] is None
     assert not agent_sources.turn_folder(state, receipt['run_id']).exists()
-    assert native_document_history(state) == corrections
-    assert inventory_tree(context_path) == frozen_context and (repo / 'AGENTS.md').read_bytes() == before
+    assert inventory_tree(context_path) == frozen_context
     assert agent_sources.request(state, 'demo', root) == frozen_request
     assert len((repo / 'native-calls.jsonl').read_text().splitlines()) == 1
 
@@ -1949,7 +1649,7 @@ def test_changed_native_recall_rejects_before_first_correction_write(native_corr
     assert second['native_session']['id'] == first['native_session']['id']
     saved = agent_sources.request(state, 'demo', second['id'])
     prompt = saved['request']['prompt']
-    assert retained['text'] in prompt and 'ERGORA_DOCUMENT_REQUEST' in prompt
+    assert retained['text'] in prompt
     assert all(record['text'] not in prompt for record in (expiring, changed))
     assert 'ingress replacement evidence' not in prompt
     retry = session_dispatch.continue_session(state, 'demo', root, root, 'next', expected_revision=revision, intent_id=intent, timeout=10)
@@ -1990,598 +1690,6 @@ def test_default_native_recall_cutoff_leaves_original_intent_unrecorded(native_s
     assert receipt['dispatch'] == 'unrecorded' and receipt['run'] is None
     assert not agent_sources.turn_folder(state, receipt['run_id']).exists()
     assert agent_sources.request(state, 'demo', root) == saved
-    assert len((repo / 'native-calls.jsonl').read_text().splitlines()) == 1
-
-
-def test_native_correction_original_source_preview_continuation_and_exact_apply(native_correction_case):
-    from fixtures.document_corrections_support import consent
-
-    from ergora.improvement import document_corrections as documents
-
-    state, repo, config, runs, before = native_correction_case
-    revision = state.project('demo')['revision']
-    raw = 'Correction: preserve café and 中文.\r\nUse the actual contract, not an assumption.\r\n'
-    first = runs.run_agent(state, 'demo', 'implementer', raw, timeout=10,
-                           session_intent='correction-original', expected_revision=revision, codex_config=config)
-    assert first['status'] == 'succeeded' and first['execution_stopped'] is True, first
-    assert first['submitted']['prompt'] == raw
-    suggestion = first['correction_suggestion']
-    assert suggestion['enabled'] is True and suggestion['available'] is True and suggestion['can_apply'] is True
-    preview = suggestion['preview']
-    task = native_document_request(repo)
-    request_path = state.root / 'runs' / (first['id'] + '.session-turn') / 'request.json'
-    request_bytes = request_path.read_bytes()
-    request = json.loads(request_bytes)
-    assert request['schema'] is None and request['submitted']['prompt'] == raw
-    assert request['prompt'].startswith(raw)
-    assert task == preview['request'] and task['correction']['text'] == raw
-    assert task['correction']['sha256'] == hashlib.sha256(raw.encode('utf-8')).hexdigest()
-    source = task['correction']['native']
-    assert {name: source[name] for name in ('session_id', 'run_id', 'parent_run_id', 'ordinal', 'intent_id', 'project_revision')} == {
-        'session_id': first['id'], 'run_id': first['id'], 'parent_run_id': None, 'ordinal': 0,
-        'intent_id': 'correction-original', 'project_revision': revision}
-    assert source['raw_prompt_sha256'] == hashlib.sha256(raw.encode('utf-8')).hexdigest()
-    submitted_bytes = json.dumps(first['submitted'], ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False).encode('utf-8')
-    assert source['submitted_sha256'] == hashlib.sha256(submitted_bytes).hexdigest()
-    assert source['clock'] == request['clock']
-    result_bytes = Path(first['result']).read_bytes()
-    assert result_bytes == (repo / 'native-reply-1.txt').read_bytes()
-    assert result_bytes.startswith(b'fixture-original turn 1\nERGORA_DOCUMENT_PROPOSAL ')
-    assert hashlib.sha256(result_bytes).hexdigest() == first['result_sha256']
-    assert preview['source']['native_request_sha256'] == first['request_sha256'] == hashlib.sha256(request_bytes).hexdigest()
-    assert preview['source']['native_prompt_sha256'] == first['prompt_sha256'] == hashlib.sha256(request['prompt'].encode('utf-8')).hexdigest()
-    assert preview['source']['native_result_sha256'] == first['result_sha256']
-    assert preview['source']['document_request_sha256'] == task['request_sha256']
-    proposal_bytes = result_bytes.split(('ERGORA_DOCUMENT_PROPOSAL ' + task['request_sha256'] + '\n').encode('utf-8'), 1)[1]
-    proposal_bytes = proposal_bytes.split(('\nEND_ERGORA_DOCUMENT_PROPOSAL ' + task['request_sha256']).encode('utf-8'), 1)[0]
-    assert preview['source']['proposal_span_sha256'] == hashlib.sha256(proposal_bytes).hexdigest()
-    eligibility_slot = state.root / 'retrospectives/documents/demo' / suggestion['proposal_id']
-    eligibility = documents._record(eligibility_slot / 'native-eligibility')
-    assert eligibility['candidate_digest'] == preview['candidate_digest']
-    assert eligibility['document_request_sha256'] == task['request_sha256']
-    assert eligibility['native_request_sha256'] == first['request_sha256']
-    assert eligibility['native_prompt_sha256'] == first['prompt_sha256']
-    assert eligibility['native_result_sha256'] == first['result_sha256']
-    assert eligibility['remaining_seconds'] > 0
-    assert preview['change']['path'] == 'AGENTS.md' and preview['change']['before']['text'].encode('utf-8') == before
-    assert preview['change']['before']['mode'] == preview['change']['after']['mode'] == 0o754
-    assert preview['change']['after']['text'] and preview['change']['diff'] and preview['lesson'] and preview['applicability']
-    assert preview['scope']['project'] == 'demo' and preview['scope']['proposal_id'] == suggestion['proposal_id']
-    assert (repo / 'AGENTS.md').read_bytes() == before
-    frozen = native_document_history(state)
-    for _ in range(2):
-        light = documents.inspect_proposal(state, 'demo', suggestion['proposal_id'])
-        assert light['preview'] is None and light['candidate_digest'] == preview['candidate_digest']
-        assert documents.get_preview(state, 'demo', suggestion['proposal_id']) == preview
-        observed = session_records.inspect_session(state, 'demo', first['id'])['turns'][0]['correction_suggestion']
-        assert observed['preview'] is None and observed['candidate_digest'] == preview['candidate_digest']
-        assert run_inspection.output(state, 'demo', first['id'])['result']['sha256'] == first['result_sha256']
-        completed = documents.complete_native(state, 'demo', suggestion['proposal_id'], first['id'], remaining=lambda: 0)
-        assert completed['preview'] is None and completed['candidate_digest'] == preview['candidate_digest']
-    assert native_document_history(state) == frozen
-    current = projects.bind(state, 'demo', 'reviewer', {'tool': 'codex', 'model': 'gpt-6.2-sol'}, revision)
-    second_raw = 'Next correction: scope the rule to this project.\r\nDo not infer approval.\r\n'
-    second = session_dispatch.continue_session(state, 'demo', first['id'], first['id'], second_raw,
-                                  expected_revision=current['revision'], intent_id='correction-next', timeout=10)
-    assert second['status'] == 'succeeded' and second['submitted']['prompt'] == second_raw, second
-    second_suggestion = second['correction_suggestion']
-    assert second_suggestion['can_apply'] is True and second_suggestion['proposal_id'] != suggestion['proposal_id']
-    second_task = native_document_request(repo, 1)
-    assert second_task['correction']['text'] == second_raw
-    assert second_task['parent']['proposal_id'] == suggestion['proposal_id']
-    assert second_task['parent']['outcome'] == 'ready' and second_task['parent']['observation_sha256']
-    assert second_task['correction']['native']['parent_run_id'] == first['id']
-    assert second_task['correction']['native']['run_id'] == second['id']
-    assert second_task['correction']['native']['ordinal'] == 1
-    assert second_task['correction']['native']['project_revision'] == second['project_revision'] == current['revision']
-    assert runs.run_agent(state, 'demo', 'implementer', raw, timeout=10,
-                          session_intent='correction-original', expected_revision=revision, codex_config=config)['id'] == first['id']
-    assert session_dispatch.continue_session(state, 'demo', first['id'], first['id'], second_raw,
-                                 expected_revision=current['revision'], intent_id='correction-next', timeout=10)['id'] == second['id']
-    assert len((repo / 'native-calls.jsonl').read_text().splitlines()) == 2
-    assert len(list((state.root / 'retrospectives/documents/demo').glob('*/record.json'))) == 2
-    second_preview = documents.get_preview(state, 'demo', second_suggestion['proposal_id'])
-    applied = documents.apply(state, 'demo', second_preview, **consent(second_preview))
-    assert applied['status'] == 'applied'
-    assert (repo / 'AGENTS.md').read_bytes() == second_preview['change']['after']['text'].encode('utf-8')
-    assert (repo / 'AGENTS.md').stat().st_mode & 0o777 == 0o754
-    assert (repo / 'guide.md').read_bytes() == b'# Ordinary project guide\nKeep this file intact.\n'
-    assert Path(first['result']).read_bytes() == result_bytes
-    assert documents.inspect_proposal(state, 'demo', second_suggestion['proposal_id'])['can_apply'] is False
-
-
-@pytest.mark.parametrize('mode', ['null', 'absent', 'malformed', 'duplicate', 'foreign-digest', 'foreign-request', 'model-consent'])
-def test_native_correction_optional_segments_never_create_consent_or_rewrite_result(native_correction_case, mode):
-    from ergora.improvement import document_corrections as documents
-
-    state, repo, config, runs, before = native_correction_case
-    (repo / 'correction-response-mode').write_text(mode)
-    result = runs.run_agent(state, 'demo', 'implementer', 'This correction is only a controlled parser input.', timeout=10,
-                            session_intent='segment-' + mode, expected_revision=state.project('demo')['revision'], codex_config=config)
-    assert result['status'] == 'succeeded' and result['execution_stopped'] is True, result
-    suggestion = result['correction_suggestion']
-    assert suggestion['preview'] is None and suggestion['can_apply'] is False
-    if mode not in ('null', 'absent'):
-        assert suggestion['available'] is False and suggestion['reason']
-    assert Path(result['result']).read_bytes() == (repo / 'native-reply-1.txt').read_bytes()
-    assert hashlib.sha256(Path(result['result']).read_bytes()).hexdigest() == result['result_sha256']
-    assert (repo / 'AGENTS.md').read_bytes() == before
-    if suggestion.get('proposal_id'):
-        original = native_document_history(state)
-        observed = documents.inspect_proposal(state, 'demo', suggestion['proposal_id'])
-        assert observed['preview'] is None and observed['can_apply'] is False
-        assert native_document_history(state) == original
-    assert len((repo / 'native-calls.jsonl').read_text().splitlines()) == 1
-
-
-def test_native_correction_optout_preserves_revision_admission_and_starts_without_preparation(native_correction_case):
-    from ergora.improvement import document_corrections as documents
-
-    state, repo, config, runs, before = native_correction_case
-    revision = state.project('demo')['revision']
-    first = runs.run_agent(state, 'demo', 'implementer', 'Default suggestion.', timeout=10,
-                           session_intent='before-optout', expected_revision=revision, codex_config=config)
-    assert first['correction_suggestion']['can_apply'] is True
-    frozen = native_document_history(state)
-    updated = projects.set_correction_suggestions(state, 'demo', False, revision)
-    assert updated['revision'] == revision + 1
-    with pytest.raises(ValueError, match='revision'):
-        session_dispatch.continue_session(state, 'demo', first['id'], first['id'], 'Do not bypass the old revision.',
-                              expected_revision=revision, intent_id='old-after-optout', timeout=10)
-    assert session_records.inspect_session(state, 'demo', first['id'])['can_continue'] is False
-    second = runs.run_agent(state, 'demo', 'implementer', 'Ordinary development still works.', timeout=10,
-                            session_intent='opted-out', expected_revision=updated['revision'], codex_config=config)
-    assert second['status'] == 'succeeded' and second['correction_suggestion']['enabled'] is False, second
-    assert second['correction_suggestion']['preview'] is None and second['correction_suggestion']['can_apply'] is False
-    calls = [json.loads(line) for line in (repo / 'native-calls.jsonl').read_text().splitlines()]
-    assert len(calls) == 2 and 'ERGORA_DOCUMENT_REQUEST\n' not in calls[1]['prompt']
-    assert native_document_history(state) == frozen
-    assert documents.inspect_proposal(state, 'demo', first['correction_suggestion']['proposal_id'])['can_apply'] is False
-    assert (repo / 'AGENTS.md').read_bytes() == before
-
-
-@pytest.mark.parametrize('unsupported', ['template', 'minimum', 'missing-target'])
-def test_native_correction_unsupported_modes_preserve_original_native_contract(native_correction_case, unsupported):
-    state, repo, config, runs, before = native_correction_case
-    options = {}
-    if unsupported == 'template':
-        options['template'] = 'repository-governance'
-    elif unsupported == 'minimum':
-        projects.bind(state, 'demo', 'implementer', {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'low'},
-                      state.project('demo')['revision'])
-    else:
-        (repo / 'AGENTS.md').unlink()
-    result = runs.run_agent(state, 'demo', 'implementer', 'Ordinary authorized native work.', timeout=10,
-                            session_intent='unsupported-' + unsupported, expected_revision=state.project('demo')['revision'],
-                            codex_config=config, **options)
-    assert result['status'] == 'succeeded' and result['execution_stopped'] is True, result
-    suggestion = result['correction_suggestion']
-    assert suggestion['enabled'] is True and suggestion['available'] is False and suggestion['reason']
-    assert suggestion['preview'] is None and suggestion['can_apply'] is False
-    calls = [json.loads(line) for line in (repo / 'native-calls.jsonl').read_text().splitlines()]
-    assert len(calls) == 1 and 'ERGORA_DOCUMENT_REQUEST\n' not in calls[0]['prompt']
-    raw = Path(result['result']).read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == result['result_sha256']
-    if unsupported == 'template':
-        value = json.loads(raw)
-        contract = native_resources.agent_contract('repository-governance')['agents']['implementer']
-        assert value['summary'] == 'fixture-original' and set(value['artifacts']) == set(contract['artifacts'])
-        assert '--output-schema' in calls[0]['argv']
-    else:
-        assert raw == b'fixture-original turn 1'
-        assert '--output-schema' not in calls[0]['argv']
-    if unsupported != 'missing-target':
-        assert (repo / 'AGENTS.md').read_bytes() == before
-    assert native_document_history(state) == {}
-
-
-def test_native_correction_older_frozen_sessions_are_not_backfilled(native_correction_case, monkeypatch):
-    state, repo, config, runs, before = native_correction_case
-    policy = session_records._correction_policy
-    monkeypatch.setattr(session_records, '_correction_policy', lambda project, binding, template: None)
-    first = runs.run_agent(state, 'demo', 'implementer', 'Original session without a learning policy.', timeout=10,
-                           session_intent='older-frozen', expected_revision=state.project('demo')['revision'], codex_config=config)
-    assert first['status'] == 'succeeded', first
-    monkeypatch.setattr(session_records, '_correction_policy', policy)
-    second = session_dispatch.continue_session(state, 'demo', first['id'], first['id'], 'No historical learning backfill.',
-                                  expected_revision=state.project('demo')['revision'], intent_id='older-next', timeout=10)
-    assert second['status'] == 'succeeded', second
-    assert first.get('correction_suggestion') is None and second.get('correction_suggestion') is None
-    calls = [json.loads(line) for line in (repo / 'native-calls.jsonl').read_text().splitlines()]
-    assert len(calls) == 2 and all('ERGORA_DOCUMENT_REQUEST\n' not in call['prompt'] for call in calls)
-    assert native_document_history(state) == {} and (repo / 'AGENTS.md').read_bytes() == before
-
-
-def test_native_correction_preference_drift_suppresses_original_inflight_preview(native_correction_case):
-    from concurrent.futures import ThreadPoolExecutor
-
-    state, repo, config, runs, before = native_correction_case
-    revision = state.project('demo')['revision']
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(runs.run_agent, state, 'demo', 'implementer', 'PAUSE this original correction.', 10,
-                             session_intent='inflight-optout', expected_revision=revision, codex_config=config)
-        limit = time.monotonic() + 10
-        while not (repo / 'native-calls.jsonl').exists() and not future.done() and time.monotonic() < limit:
-            time.sleep(.01)
-        assert (repo / 'native-calls.jsonl').exists() and not future.done()
-        projects.set_correction_suggestions(State(state.root), 'demo', False, revision)
-        result = future.result(timeout=15)
-    assert result['status'] == 'succeeded' and result['execution_stopped'] is True, result
-    suggestion = result['correction_suggestion']
-    assert suggestion['preview'] is None and suggestion['can_apply'] is False and suggestion['reason']
-    assert (repo / 'AGENTS.md').read_bytes() == before
-    assert Path(result['result']).read_bytes() == (repo / 'native-reply-1.txt').read_bytes()
-    assert len((repo / 'native-calls.jsonl').read_text().splitlines()) == 1
-
-
-@pytest.mark.parametrize('allowances', [[0], [1, 0]])
-def test_native_correction_completion_uses_original_remaining_allowance_without_late_retry(native_correction_case, monkeypatch, allowances):
-    from ergora.improvement import document_corrections as documents
-
-    state, repo, config, runs, before = native_correction_case
-    original_popen = subprocess.Popen
-    worker = '''from ergora.agents.sessions import session_worker
-from ergora.improvement import document_corrections as documents
-original = documents.complete_native
-allowances = iter(__ALLOWANCES__)
-def remaining():
-    return next(allowances, 0)
-def bounded(*args, **kwargs):
-    kwargs['remaining'] = remaining
-    return original(*args, **kwargs)
-documents.complete_native = bounded
-session_worker.session_main()
-'''.replace('__ALLOWANCES__', repr(allowances))
-    def inject(argv, *args, **kwargs):
-        if len(argv) > 2 and argv[1] == '-c' and 'session_main' in argv[2]:
-            argv = [*argv[:2], worker, *argv[3:]]
-        return original_popen(argv, *args, **kwargs)
-    monkeypatch.setattr(subprocess, 'Popen', inject)
-    result = runs.run_agent(state, 'demo', 'implementer', 'Finish ordinary work before learning allowance expires.', timeout=10,
-                            session_intent='remaining-' + str(len(allowances)), expected_revision=state.project('demo')['revision'], codex_config=config)
-    assert result['status'] == 'succeeded' and result['execution_stopped'] is True, result
-    suggestion = result['correction_suggestion']
-    assert suggestion['preview'] is None and suggestion['can_apply'] is False and suggestion['reason']
-    frozen = native_document_history(state)
-    if suggestion.get('proposal_id'):
-        again = documents.complete_native(state, 'demo', suggestion['proposal_id'], result['id'], remaining=lambda: 10)
-        assert again['preview'] is None and again['can_apply'] is False
-        assert native_document_history(state) == frozen
-    assert (repo / 'AGENTS.md').read_bytes() == before
-    assert len((repo / 'native-calls.jsonl').read_text().splitlines()) == 1
-    assert Path(result['result']).read_bytes() == (repo / 'native-reply-1.txt').read_bytes()
-
-
-def test_native_correction_missing_original_final_remains_unknown_and_cannot_apply(native_correction_case):
-    from fixtures.document_corrections_support import consent
-
-    from ergora.improvement import document_corrections as documents
-
-    state, repo, config, runs, before = native_correction_case
-    revision = state.project('demo')['revision']
-    first = runs.run_agent(state, 'demo', 'implementer', 'Keep the original final as evidence.', timeout=10,
-                           session_intent='missing-correction-final', expected_revision=revision, codex_config=config)
-    preview = first['correction_suggestion']['preview']
-    assert preview is not None and first['correction_suggestion']['can_apply'] is True
-    final = state.root / 'runs' / (first['id'] + '.session-turn') / 'final'
-    final.rename(final.with_name('saved-final'))
-    observed = session_records.inspect_session(state, 'demo', first['id'])
-    assert observed['status'] == 'unknown' and observed['can_continue'] is False
-    assert observed['turns'][0]['correction_suggestion']['can_apply'] is False
-    again = runs.run_agent(state, 'demo', 'implementer', 'Keep the original final as evidence.', timeout=10,
-                           session_intent='missing-correction-final', expected_revision=revision, codex_config=config)
-    assert again['status'] == 'unknown' and again['correction_suggestion']['can_apply'] is False
-    with pytest.raises((OSError, ValueError)):
-        documents.apply(state, 'demo', preview, **consent(preview))
-    assert (repo / 'AGENTS.md').read_bytes() == before
-    assert len((repo / 'native-calls.jsonl').read_text().splitlines()) == 1
-    assert len(list((state.root / 'retrospectives/documents/demo').glob('*/record.json'))) == 1
-
-
-def test_native_correction_stopped_original_turn_never_publishes_actionable_learning(native_correction_case):
-
-    state, repo, config, runs, before = native_correction_case
-    result = runs.run_agent(state, 'demo', 'implementer', 'SLEEP this original correction until its original deadline.', 1,
-                            session_intent='stopped-correction', expected_revision=state.project('demo')['revision'], codex_config=config)
-    original = agent_sources.packet(agent_sources.turn_folder(state, result['id']) / 'final')
-    # Caller notification can reach the original owner before its deadline poll.
-    assert result['status'] == original['status'] in ('timed_out', 'cancelled'), result
-    assert result['execution_stopped'] is original['execution_stopped'] is True
-    suggestion = result['correction_suggestion']
-    assert suggestion['preview'] is None and suggestion['can_apply'] is False and suggestion['reason']
-    assert (repo / 'AGENTS.md').read_bytes() == before
-    assert len((repo / 'native-calls.jsonl').read_text().splitlines()) == 1
-    escaped = int((repo / 'escape-pid').read_text())
-    assert not Path('/proc', str(escaped)).exists()
-
-
-def test_native_correction_light_observers_read_no_preview_body_or_git(native_correction_case, monkeypatch):
-    from ergora.improvement import document_corrections as documents
-
-    state, repo, config, runs, before = native_correction_case
-    first = runs.run_agent(state, 'demo', 'implementer', 'One concrete first preview.', timeout=10,
-                           session_intent='light-observation', expected_revision=state.project('demo')['revision'],
-                           codex_config=config)
-    suggestion = first['correction_suggestion']
-    preview = suggestion['preview']
-    assert preview and preview['change']['diff']
-    slot = state.root / 'retrospectives/documents/demo' / suggestion['proposal_id']
-    original_record = documents._record
-    original_authority = documents._authority
-    authority_reads = []
-
-    def small_records_only(directory, *, confirm_durable=False):
-        assert directory not in (slot, slot / 'candidate'), 'ordinary polling must not reload full request/preview'
-        return original_record(directory, confirm_durable=confirm_durable)
-
-    def live_authority(root):
-        authority_reads.append(root)
-        return original_authority(root)
-
-    def no_generation(*args, **kwargs):
-        pytest.fail('ordinary observation cannot generate, compute or fetch a full proposal')
-
-    frozen = native_document_history(state)
-    monkeypatch.setattr(documents, '_record', small_records_only)
-    monkeypatch.setattr(documents, '_authority', live_authority)
-    monkeypatch.setattr(documents, 'get_preview', no_generation)
-    monkeypatch.setattr(documents, '_snapshot', no_generation)
-    monkeypatch.setattr(documents, 'check_native', no_generation)
-    monkeypatch.setattr(documents, '_publish', no_generation)
-    for _ in range(3):
-        light = documents.inspect_proposal(state, 'demo', suggestion['proposal_id'])
-        assert light['preview'] is None and light['candidate_digest'] == preview['candidate_digest']
-        turn = session_records.inspect_session(state, 'demo', first['id'])['turns'][0]
-        assert turn['correction_suggestion']['preview'] is None
-        assert turn['correction_suggestion']['candidate_digest'] == preview['candidate_digest']
-    assert len(authority_reads) >= 6, 'live authority checks cannot be replaced by a cross-call cache'
-    assert native_document_history(state) == frozen
-    assert len((repo / 'native-calls.jsonl').read_text().splitlines()) == 1
-    assert (repo / 'AGENTS.md').read_bytes() == before
-
-
-@pytest.mark.parametrize('failure', ['once', 'persistent', 'other'])
-def test_native_correction_durable_sync_retries_only_same_open_fd(native_session_case, monkeypatch, failure):
-    state, repo, config, runs = native_session_case
-    marker = repo.parent / ('sync-' + failure + '.json')
-    worker = '''import errno,json,os
-from pathlib import Path
-from ergora.agents.sessions import session_worker
-original = os.fsync
-seen = []
-def controlled(descriptor):
-    name = Path(os.readlink('/proc/self/fd/' + str(descriptor)))
-    if name.name == 'result.txt' and name.parent.parent.name == 'runs' and not name.parent.name.endswith('.protocol'):
-        details = os.fstat(descriptor)
-        seen.append({'fd':descriptor,'device':details.st_dev,'inode':details.st_ino})
-        Path(__MARKER__).write_text(json.dumps(seen))
-        if __FAILURE__ == 'other':
-            raise OSError(errno.EIO, 'controlled durable read error')
-        if __FAILURE__ == 'persistent' or len(seen) == 1:
-            raise InterruptedError(errno.EINTR, 'controlled interrupted sync')
-    return original(descriptor)
-os.fsync = controlled
-session_worker.session_main()
-'''.replace('__MARKER__', repr(str(marker))).replace('__FAILURE__', repr(failure))
-    original_popen = subprocess.Popen
-
-    def substitute(argv, *args, **kwargs):
-        if len(argv) > 2 and argv[1] == '-c' and 'session_main' in argv[2]:
-            argv = [*argv[:2], worker, *argv[3:]]
-        return original_popen(argv, *args, **kwargs)
-
-    monkeypatch.setattr(subprocess, 'Popen', substitute)
-    first = runs.run_agent(state, 'demo', 'implementer', 'Original native effect, no retry.', timeout=10,
-                           session_intent='sync-' + failure, expected_revision=state.project('demo')['revision'],
-                           codex_config=config)
-    witnessed = json.loads(marker.read_text())
-    assert len(witnessed) == (1 if failure == 'other' else 2)
-    assert all(item == witnessed[0] for item in witnessed), 'only the same already-open object may be retried'
-    assert first['execution_stopped'] is True
-    if failure == 'once':
-        assert first['status'] == 'succeeded', first
-    else:
-        assert first['status'] == 'unknown', first
-        assert first['error'].startswith('Native artifacts lack durable confirmation:')
-        assert session_records.inspect_session(state, 'demo', first['id'])['can_continue'] is False
-    again = runs.run_agent(state, 'demo', 'implementer', 'Original native effect, no retry.', timeout=10,
-                           session_intent='sync-' + failure, expected_revision=state.project('demo')['revision'],
-                           codex_config=config)
-    assert again['id'] == first['id'] and again['status'] == first['status']
-    assert len((repo / 'native-calls.jsonl').read_text().splitlines()) == 1
-
-def test_native_correction_new_turn_surfaces_original_unknown_parent(native_correction_case, monkeypatch):
-    from fixtures.document_corrections_support import consent
-
-    from ergora.improvement import document_corrections as documents
-
-    state, repo, config, runs, before = native_correction_case
-    revision = state.project('demo')['revision']
-    first = runs.run_agent(state, 'demo', 'implementer', 'First project correction.', timeout=10,
-                           session_intent='parent-correction', expected_revision=revision, codex_config=config)
-    parent = first['correction_suggestion']['preview']
-    original_publish = documents._publish
-
-    def interrupt_after_attempt(path, value):
-        original_publish(path, value)
-        if path.name == 'attempt':
-            raise OSError('controlled parent interruption after original attempt')
-
-    monkeypatch.setattr(documents, '_publish', interrupt_after_attempt)
-    with pytest.raises(OSError, match='controlled parent interruption'):
-        documents.apply(state, 'demo', parent, **consent(parent))
-    monkeypatch.setattr(documents, '_publish', original_publish)
-    assert documents.status(state, 'demo', parent)['status'] == 'unknown'
-    assert (repo / 'AGENTS.md').read_bytes() == before
-    second = session_dispatch.continue_session(state, 'demo', first['id'], first['id'], 'Explicit new correction after that original outcome.',
-        expected_revision=revision, intent_id='new-parent-aware-correction', timeout=10)
-    child = second['correction_suggestion']['preview']
-    assert child['request']['parent']['proposal_id'] == parent['request']['proposal_id']
-    assert child['request']['parent']['outcome'] == 'unknown'
-    assert child['request']['parent']['observation_sha256']
-    assert documents.apply(state, 'demo', child, **consent(child))['status'] == 'applied'
-    assert documents.status(state, 'demo', parent)['status'] == 'unknown'
-    assert (repo / 'AGENTS.md').read_bytes() == child['change']['after']['text'].encode('utf-8')
-    assert len((repo / 'native-calls.jsonl').read_text().splitlines()) == 2
-
-@pytest.mark.parametrize('fault', ['deadline-after-outcome', 'eligibility-publication-fails', 'crash-after-outcome'])
-def test_native_correction_provisional_outcome_never_grants_eligibility(native_correction_case, monkeypatch, fault):
-    from fixtures.document_corrections_support import consent
-
-    from ergora.improvement import document_corrections as documents
-
-    state, repo, config, runs, before = native_correction_case
-    original_popen = subprocess.Popen
-    worker = '''from ergora.agents.sessions import session_worker
-from ergora.improvement import document_corrections as documents
-original_publish = documents._publish
-original_complete = documents.complete_native
-ready_outcome = False
-fault = __FAULT__
-def publish(path, value):
-    global ready_outcome
-    if path.name == 'native-eligibility' and fault == 'eligibility-publication-fails':
-        raise OSError('controlled final positive witness publication failure')
-    if path.name == 'native-expired':
-        raise OSError('negative expiry publication cannot be a safety barrier')
-    original_publish(path, value)
-    if path.name == 'native-outcome' and value['status'] == 'ready':
-        ready_outcome = True
-        if fault == 'crash-after-outcome':
-            raise SystemExit(73)
-def complete(*args, **kwargs):
-    kwargs['remaining'] = lambda: 0 if ready_outcome and fault == 'deadline-after-outcome' else 10
-    return original_complete(*args, **kwargs)
-documents._publish = publish
-documents.complete_native = complete
-session_worker.session_main()
-'''.replace('__FAULT__', repr(fault))
-
-    def substitute(argv, *args, **kwargs):
-        if len(argv) > 2 and argv[1] == '-c' and 'session_main' in argv[2]:
-            argv = [*argv[:2], worker, *argv[3:]]
-        return original_popen(argv, *args, **kwargs)
-
-    monkeypatch.setattr(subprocess, 'Popen', substitute)
-    result = runs.run_agent(state, 'demo', 'implementer', 'One original native turn with finalization fault.', timeout=10,
-        session_intent='terminal-' + fault, expected_revision=state.project('demo')['revision'], codex_config=config)
-    assert result['status'] == 'succeeded' and result['execution_stopped'] is True
-    suggestion = result['correction_suggestion']
-    assert suggestion['status'] == 'unknown' and suggestion['preview'] is None and suggestion['can_apply'] is False
-    slot = state.root / 'retrospectives/documents/demo' / suggestion['proposal_id']
-    assert documents._record(slot / 'native-outcome')['status'] == 'ready', 'the old provisional state must be reached'
-    assert not (slot / 'native-eligibility').exists()
-    provisional = documents._record(slot / 'candidate')
-    with pytest.raises((OSError, ValueError)):
-        documents.get_preview(state, 'demo', suggestion['proposal_id'])
-    with pytest.raises((OSError, ValueError)):
-        documents.apply(state, 'demo', provisional, **consent(provisional))
-    frozen = native_document_history(state)
-    again = documents.complete_native(state, 'demo', suggestion['proposal_id'], result['id'], remaining=lambda: 10)
-    assert again['status'] == 'unknown' and again['can_apply'] is False
-    assert documents.inspect_proposal(state, 'demo', suggestion['proposal_id'])['can_apply'] is False
-    assert native_document_history(state) == frozen
-    assert (repo / 'AGENTS.md').read_bytes() == before
-    assert len((repo / 'native-calls.jsonl').read_text().splitlines()) == 1
-    assert Path(result['result']).read_bytes() == (repo / 'native-reply-1.txt').read_bytes()
-
-
-def test_native_correction_published_eligibility_requires_durable_confirmation(native_correction_case, monkeypatch):
-    from fixtures.document_corrections_support import consent
-
-    from ergora.improvement import document_corrections as documents
-
-    state, repo, config, runs, before = native_correction_case
-    original_popen = subprocess.Popen
-    marker = repo / 'eligibility-sync-failure'
-    worker = '''from pathlib import Path
-from ergora.agents.sessions import session_worker
-from ergora.evidence import agent_sources
-from ergora.improvement import document_corrections as documents
-original_sync = documents._sync_directory
-original_chain = agent_sources.sync_directory_chain
-def sync(directory):
-    if (directory / 'native-eligibility').is_dir():
-        Path(__MARKER__).write_text('positive witness published before parent sync failure')
-        raise OSError('controlled post-rename eligibility sync failure')
-    return original_sync(directory)
-def chain(directory):
-    if directory.name == 'native-eligibility':
-        raise OSError('controlled persistent eligibility durable-confirmation failure')
-    return original_chain(directory)
-documents._sync_directory = sync
-agent_sources.sync_directory_chain = chain
-session_worker.session_main()
-'''.replace('__MARKER__', repr(str(marker)))
-
-    def substitute(argv, *args, **kwargs):
-        if len(argv) > 2 and argv[1] == '-c' and 'session_main' in argv[2]:
-            argv = [*argv[:2], worker, *argv[3:]]
-        return original_popen(argv, *args, **kwargs)
-
-    original_chain = agent_sources.sync_directory_chain
-    observed = []
-
-    def unavailable(directory):
-        if directory.name == 'native-eligibility':
-            observed.append(directory)
-            raise OSError('controlled persistent eligibility durable-confirmation failure')
-        return original_chain(directory)
-
-    monkeypatch.setattr(subprocess, 'Popen', substitute)
-    monkeypatch.setattr(agent_sources, 'sync_directory_chain', unavailable)
-    result = runs.run_agent(state, 'demo', 'implementer', 'One native turn with interrupted eligibility sync.', timeout=10,
-        session_intent='published-eligibility', expected_revision=state.project('demo')['revision'], codex_config=config)
-    assert result['status'] == 'succeeded' and result['execution_stopped'] is True
-    suggestion = result['correction_suggestion']
-    assert suggestion['status'] == 'unknown' and suggestion['preview'] is None and suggestion['can_apply'] is False
-    slot = state.root / 'retrospectives/documents/demo' / suggestion['proposal_id']
-    positive = (slot / 'native-eligibility/record.json').read_bytes()
-    assert marker.read_text() == 'positive witness published before parent sync failure'
-    assert documents._record(slot / 'native-outcome')['status'] == 'ready'
-    provisional = documents._record(slot / 'candidate')
-    with pytest.raises(OSError, match='persistent eligibility'):
-        documents.get_preview(state, 'demo', suggestion['proposal_id'])
-    with pytest.raises(OSError, match='persistent eligibility'):
-        documents.apply(state, 'demo', provisional, **consent(provisional))
-    frozen = native_document_history(state)
-    assert documents.complete_native(state, 'demo', suggestion['proposal_id'], result['id'],
-        remaining=lambda: pytest.fail('Issued eligibility must not repeat final admission'))['can_apply'] is False
-    assert observed and native_document_history(state) == frozen
-    assert (repo / 'AGENTS.md').read_bytes() == before
-    monkeypatch.setattr(agent_sources, 'sync_directory_chain', original_chain)
-    recovered = documents.get_preview(state, 'demo', suggestion['proposal_id'])
-    assert recovered == provisional
-    assert documents.inspect_proposal(state, 'demo', suggestion['proposal_id'])['can_apply'] is True
-    assert native_document_history(state) == frozen
-    assert (slot / 'native-eligibility/record.json').read_bytes() == positive
-    assert documents.apply(state, 'demo', recovered, **consent(recovered))['status'] == 'applied'
-    assert (repo / 'AGENTS.md').read_bytes() == recovered['change']['after']['text'].encode('utf-8')
-    assert len((repo / 'native-calls.jsonl').read_text().splitlines()) == 1
-    assert Path(result['result']).read_bytes() == (repo / 'native-reply-1.txt').read_bytes()
-
-
-def test_native_correction_missing_final_eligibility_is_not_recreated(native_correction_case):
-    from fixtures.document_corrections_support import consent
-
-    from ergora.improvement import document_corrections as documents
-
-    state, repo, config, runs, before = native_correction_case
-    result = runs.run_agent(state, 'demo', 'implementer', 'Keep the original eligibility proof.', timeout=10,
-        session_intent='lost-final-eligibility', expected_revision=state.project('demo')['revision'], codex_config=config)
-    suggestion = result['correction_suggestion']
-    preview = suggestion['preview']
-    assert preview is not None and suggestion['can_apply'] is True
-    slot = state.root / 'retrospectives/documents/demo' / suggestion['proposal_id']
-    eligibility = slot / 'native-eligibility'
-    eligibility.rename(eligibility.with_name('preserved-native-eligibility'))
-    frozen = native_document_history(state)
-    assert documents.inspect_proposal(state, 'demo', suggestion['proposal_id'])['status'] == 'unknown'
-    with pytest.raises((OSError, ValueError)):
-        documents.apply(state, 'demo', preview, **consent(preview))
-    assert documents.complete_native(state, 'demo', suggestion['proposal_id'], result['id'], remaining=lambda: 10)['can_apply'] is False
-    assert native_document_history(state) == frozen and not eligibility.exists()
-    assert (repo / 'AGENTS.md').read_bytes() == before
     assert len((repo / 'native-calls.jsonl').read_text().splitlines()) == 1
 
 
@@ -3252,13 +2360,13 @@ def test_uninlined_skill_attachments_and_remediation_matrix(tmp_path, monkeypatc
     # Backend x OS remediation matrix: never suggest task-mcp or readonly-tools where unsupported.
     for platform_name in ("win32", "darwin"):
         monkeypatch.setattr(mcp_scope, "sys", SimpleNamespace(platform=platform_name))
-        for tool in ("codex", "claude-code", "deepseek-harness", "antigravity-cli"):
+        for tool in ("codex", "claude-code", "pi", "antigravity-cli"):
             non_linux_rem = mcp_scope.text_only_skill_attachment_remediation(tool)
             assert "task-mcp" not in non_linux_rem
             assert "readonly-tools" not in non_linux_rem
             assert "SKILL.md" in non_linux_rem
             assert "Linux/WSL2" in non_linux_rem
-        for tool in ("deepseek-cli", "command", "mini-swe-agent"):
+        for tool in ("command",):
             non_linux_no_mcp = mcp_scope.text_only_skill_attachment_remediation(tool)
             assert "task-mcp" not in non_linux_no_mcp
             assert "readonly-tools" not in non_linux_no_mcp
@@ -3268,13 +2376,13 @@ def test_uninlined_skill_attachments_and_remediation_matrix(tmp_path, monkeypatc
             assert f"{tool} does not expose fixed Skill attachments" in non_linux_no_mcp
 
     monkeypatch.setattr(mcp_scope, "sys", SimpleNamespace(platform="linux"))
-    for tool in ("codex", "claude-code", "deepseek-harness", "antigravity-cli"):
+    for tool in ("codex", "claude-code", "pi", "antigravity-cli"):
         linux_mcp_rem = mcp_scope.text_only_skill_attachment_remediation(tool)
         assert "task-mcp" in linux_mcp_rem
         assert "readonly-tools" not in linux_mcp_rem
         assert "SKILL.md" in linux_mcp_rem
 
-    for tool in ("deepseek-cli", "command", "mini-swe-agent"):
+    for tool in ("command",):
         linux_no_mcp_rem = mcp_scope.text_only_skill_attachment_remediation(tool)
         assert "task-mcp" not in linux_no_mcp_rem
         assert "readonly-tools" not in linux_no_mcp_rem
@@ -3970,18 +3078,3 @@ def test_one_shot_and_saved_reviewer_do_not_inherit_persistent(native_session_ca
     assert runs.run_agent(state, "demo", "reviewer", "review", effort="high")["effective_effort"] == "high"
     raw.unlink()
     assert runs.run_agent(state, "demo", "reviewer", "review")["status"] == "succeeded"
-
-
-def test_native_corrections_require_explicit_project_opt_in(native_session_case):
-    state, repo, config, runs = native_session_case
-    (repo / "AGENTS.md").write_text("Private project guidance.\n")
-    revision = state.project("demo")["revision"]
-    first = runs.run_agent(state, "demo", "implementer", "Check this project.", timeout=10,
-                           session_intent="ordinary-session", expected_revision=revision, codex_config=config)
-    second = session_dispatch.continue_session(state, "demo", first["id"], first["id"], "Continue.",
-                                                expected_revision=revision, intent_id="ordinary-next", timeout=10)
-    for turn in first, second:
-        assert turn["status"] == "succeeded"
-        request = agent_sources.request(state, "demo", turn["id"])["request"]
-        assert "correction_suggestion" not in request and "ERGORA_DOCUMENT_REQUEST" not in request["prompt"]
-    assert native_document_history(state) == {}

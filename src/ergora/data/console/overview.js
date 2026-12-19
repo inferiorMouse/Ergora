@@ -83,7 +83,7 @@ export function overview(data, base, { refresh, render }) {
             "div",
             {},
             node("strong", {}, "记忆有来源与修订"),
-            node("p", {}, "更正保留历史；删除与远端同步分别确认。"),
+            node("p", {}, "更正保留历史，删除前需确认。"),
           ),
         ),
         node(
@@ -129,7 +129,7 @@ export function overview(data, base, { refresh, render }) {
                 app.project === data.project.id && app.bootstrap.state_directory === control;
               try {
                 const output = await api(`${base}/agent-runs/${encodeURIComponent(item.id)}/output`);
-                if (current()) view.replaceChildren(pre(item), ...outputPanels(output, base, current));
+                if (current()) view.replaceChildren(pre(item), ...outputPanels(output));
               } catch (error) {
                 if (current()) view.replaceChildren(pre(item), node("p", {}, error.message));
               }

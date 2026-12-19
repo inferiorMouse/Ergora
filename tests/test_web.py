@@ -11,26 +11,12 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 from fastapi.testclient import TestClient
-from fixtures.document_corrections_support import (
-    consent as document_consent,
-)
-from fixtures.document_corrections_support import (
-    make_document_project,
-)
-from fixtures.document_corrections_support import (
-    proposal as document_proposal,
-)
 
 import ergora.configuration.projects as projects
 import ergora.definitions.skills as skill_assets
 import ergora.improvement.memory as memory
 from ergora.interfaces.http.web import create_app
 from ergora.storage.state import State
-
-
-@pytest.fixture
-def document_project(tmp_path):
-    return make_document_project(tmp_path)
 
 
 @pytest.fixture
@@ -60,7 +46,6 @@ def test_local_http_boundary_and_packaged_assets(console):
         imports = re.findall(r"""from\s+["'](\./[^"']+\.js)["']""", module.text)
         pending.update(urljoin(name, path) for path in imports if urljoin(name, path) not in seen)
     assert client.get("/api/projects/demo/training").status_code == 404
-    assert client.get("/api/projects/demo/dashboard").json()["kernel_runs"] == []
     assert client.get("/assets/vendor/cytoscape.min.js").status_code == 200
     payload = {"id": "third", "repo": str(repo)}
     assert client.post("/api/projects", json=payload, headers={"X-Ergora-Request": ""}).status_code == 403
@@ -130,9 +115,6 @@ def test_binding_revisions_and_cli_web_share_durable_state(console):
     assert "API fixture" in Path(result["output"], "stdout.txt").read_text()
     preview = client.get(f"/api/projects/demo/agent-runs/{result['id']}/output").json()
     assert "API fixture" in preview["streams"]["stdout"]["text"]
-    assert "native_history" not in preview
-    unsupported = client.get(f"/api/projects/demo/agent-runs/{result['id']}/output?native_history=true").json()
-    assert unsupported["native_history"]["available"] is False
     Path(result["output"], "stdout.txt").write_text("Z" * 70000)
     bounded = client.get(f"/api/projects/demo/agent-runs/{result['id']}/output").json()["streams"]["stdout"]
     assert len(bounded["text"]) == 65536 and bounded["truncated"]
@@ -155,149 +137,6 @@ def test_agent_lookup_status_for_missing_and_over_limit_sessions(console, monkey
     response = client.get(url + "first")
     assert response.status_code == 400
     assert "1-turn observation limit" in response.json()["error"]
-
-
-def test_correction_suggestion_preference_http_and_cli_share_project_revision(console, capsys):
-    import ergora.interfaces.cli as cli
-
-    client, state, _ = console
-    base = "/api/projects/demo"
-    before = state.project("demo")
-    assert client.get(base + "/configuration").json()["correction_suggestions"] == {"enabled": False, "source": "default"}
-    assert state.project("demo") == before
-    updated = client.put(base + "/correction-suggestions", json={"enabled": False, "revision": before["revision"]})
-    assert updated.status_code == 200
-    assert updated.json()["revision"] == before["revision"] + 1
-    assert client.get(base + "/configuration").json()["correction_suggestions"] == {"enabled": False, "source": "project"}
-    assert cli.main(["--home", str(state.root), "project", "correction-suggestions", "demo", "--enabled", "true",
-                     "--revision", str(updated.json()["revision"])]) == 0
-    assert json.loads(capsys.readouterr().out) == state.project("demo")
-    assert client.get(base + "/configuration").json()["correction_suggestions"] == {"enabled": True, "source": "project"}
-    current = state.project("demo")
-    assert client.put(base + "/correction-suggestions", json={"enabled": False, "revision": before["revision"]}).status_code == 400
-    for payload in ({"enabled": "false", "revision": current["revision"]}, {"enabled": 0, "revision": current["revision"]},
-                    {"enabled": False, "revision": True}, {"enabled": False, "revision": str(current["revision"])},
-                    {"enabled": False, "revision": current["revision"], "confirm": True}):
-        assert client.put(base + "/correction-suggestions", json=payload).status_code == 422
-    assert client.put(base + "/correction-suggestions", json={"enabled": False, "revision": current["revision"]},
-                      headers={"X-Ergora-Request": ""}).status_code == 403
-    assert state.project("demo") == current and state.project("other")["revision"] == before["revision"]
-
-
-@pytest.mark.parametrize("action", ["apply", "withdraw"])
-@pytest.mark.skipif(sys.platform != "linux", reason="Exact document replacement uses the Linux/WSL process and file owner")
-def test_document_correction_http_reads_original_preview_and_observes_lost_decision(document_project, tmp_path, action, monkeypatch):
-    from ergora.improvement import document_corrections
-
-    state, repo, before = document_project
-    value = document_proposal(state, tmp_path / "proposal")
-    read_preview = document_corrections.get_preview
-    preview_reads = []
-    def tracked_preview(*args, **kwargs):
-        preview_reads.append(args[2])
-        return read_preview(*args, **kwargs)
-    monkeypatch.setattr(document_corrections, "get_preview", tracked_preview)
-    proposal_id = value["request"]["proposal_id"]
-    headers = {"Origin": "http://127.0.0.1:8977", "X-Ergora-Request": "1"}
-    with TestClient(create_app(state.root), base_url="http://127.0.0.1:8977", headers=headers) as client:
-        url = f"/api/projects/demo/document-corrections/{proposal_id}"
-        directory = state.root / "retrospectives" / "documents"
-        original = {str(path.relative_to(directory)): path.read_bytes() for path in directory.rglob("*") if path.is_file()}
-        for _ in range(2):
-            observed = client.get(url)
-            assert observed.status_code == 200
-            assert observed.json()["preview"] is None and observed.json()["can_apply"] is True
-            assert observed.json()["candidate_digest"] == value["candidate_digest"]
-        assert preview_reads == []
-        assert client.get(url + "/preview", params={"candidate_digest": value["candidate_digest"]}).json() == value
-        assert client.get(url + "/preview", params={"candidate_digest": "0" * 64}).status_code == 400
-        assert preview_reads == [proposal_id, proposal_id]
-        for query in ({}, {"candidate_digest": "invalid"}):
-            assert client.get(url + "/preview", params=query).status_code == 422
-        assert client.get(url.replace(proposal_id, "0" * 32)).status_code == 400
-        assert {str(path.relative_to(directory)): path.read_bytes() for path in directory.rglob("*") if path.is_file()} == original
-        assert (repo / "AGENTS.md").read_bytes() == before
-        consent = document_consent(value)
-        for change in ({"confirm": "true"}, {"confirm": 1}, {"revision": True}, {"revision": "1"},
-                       {"base_sha256": "invalid"}, {"preview": value}, {"path": "docs/guide.md"}, {"consent": "user approved"}):
-            assert client.post(url + "/apply", json={**consent, **change}).status_code == 422
-        for change in ({"confirm": False}, {"revision": consent["revision"] + 1}, {"candidate_digest": "0" * 64},
-                       {"base_sha256": "0" * 64}, {"scope_sha256": "0" * 64}):
-            assert client.post(url + "/apply", json={**consent, **change}).status_code == 400
-        assert client.post(url + "/apply", json=consent, headers={"X-Ergora-Request": ""}).status_code == 403
-        assert client.post(url + "/apply", json=consent, headers={"Origin": "https://other.example"}).status_code == 403
-        for payload in ({"reason": ""}, {"reason": "   "}, {"reason": True}, {"reason": "task only", "confirm": True}):
-            assert client.post(url + "/withdraw", json=payload).status_code == 422
-        assert (repo / "AGENTS.md").read_bytes() == before
-        assert client.get(url).json()["status"] == "ready"
-        # Discard the mutation reply and recover exclusively through the original proposal ID.
-        response = client.post(url + "/" + action, json=consent if action == "apply" else {"reason": "Use only for this task."})
-        assert response.status_code == 200
-        del response
-        terminal = "applied" if action == "apply" else "withdrawn"
-        before_status_reads = list(preview_reads)
-        for _ in range(2):
-            observed = client.get(url).json()
-            assert observed["status"] == terminal and observed["can_apply"] is False
-            assert observed["preview"] is None and observed["candidate_digest"] == value["candidate_digest"]
-        assert preview_reads == before_status_reads
-        expected = value["change"]["after"]["text"].encode("utf-8") if action == "apply" else before
-        assert (repo / "AGENTS.md").read_bytes() == expected
-        assert (repo / "docs/guide.md").read_bytes() == b"# Existing guide\nKeep the useful context."
-        projects.create(state, "other", repo)
-        assert client.get(url.replace("/demo/", "/other/")).status_code == 400
-        assert client.get(url.replace("/demo/", "/other/") + "/preview", params={"candidate_digest": value["candidate_digest"]}).status_code == 400
-        assert client.post(url.replace("/demo/", "/other/") + "/apply", json=consent).status_code == 400
-        assert (repo / "AGENTS.md").read_bytes() == expected
-
-
-def test_native_correction_http_first_reply_contains_preview_but_polling_is_light(native_correction_case, monkeypatch):
-    from ergora.improvement import document_corrections
-
-    state, repo, config, _, _ = native_correction_case
-    headers = {"Origin": "http://127.0.0.1:8977", "X-Ergora-Request": "1"}
-    with TestClient(create_app(state.root), base_url="http://127.0.0.1:8977", headers=headers) as client:
-        base = "/api/projects/demo"
-        response = client.post(base + "/agent-runs", json={"role": "implementer", "prompt": "A source-bound controlled correction.",
-            "timeout": 10, "session_intent": "http-light-correction", "expected_revision": state.project("demo")["revision"],
-            "codex_config": str(config)})
-        assert response.status_code == 200
-        run = response.json()
-        preview = run["correction_suggestion"]["preview"]
-        assert preview["change"]["before"]["text"] and preview["change"]["after"]["text"] and preview["change"]["diff"]
-        proposal_id, digest = preview["request"]["proposal_id"], preview["candidate_digest"]
-        url = base + "/document-corrections/" + proposal_id
-        original = Path(run["result"]).read_bytes()
-        assert client.get(url + "/preview", params={"candidate_digest": digest}).json() == preview
-
-        def forbidden(*args, **kwargs):
-            raise AssertionError("Light polling must not load the full preview or recompute proposal/Git material")
-
-        with monkeypatch.context() as patch:
-            for name in ("get_preview", "check_native", "_snapshot"):
-                patch.setattr(document_corrections, name, forbidden)
-            for _ in range(2):
-                status = client.get(url).json()
-                assert status["preview"] is None and status["candidate_digest"] == digest and status["can_apply"] is True
-                session = client.get(base + "/agent-sessions/" + run["id"]).json()
-                suggestion = session["turns"][0]["correction_suggestion"]
-                assert suggestion["preview"] is None and suggestion["candidate_digest"] == digest
-                recorded = client.get(base + "/agent-runs").json()[0]
-                assert recorded["id"] == run["id"]
-                if "correction_suggestion" in recorded:
-                    assert recorded["correction_suggestion"]["preview"] is None
-                    assert recorded["correction_suggestion"]["candidate_digest"] == digest
-                output = client.get(base + "/agent-runs/" + run["id"] + "/output").json()
-                assert output["result"]["text"].encode("utf-8") == original
-                if "correction_suggestion" in output:
-                    assert output["correction_suggestion"]["preview"] is None
-            final = state.root / "runs" / (run["id"] + ".session-turn") / "final"
-            final.rename(final.with_name("saved-final"))
-            assert client.get(url).json()["can_apply"] is False
-            changed = client.get(base + "/agent-sessions/" + run["id"]).json()
-            assert changed["status"] == "unknown" and changed["turns"][0]["correction_suggestion"]["can_apply"] is False
-        assert Path(run["result"]).read_bytes() == original
-        assert len((repo / "native-calls.jsonl").read_text().splitlines()) == 1
 
 
 def test_project_sessions_http_and_cli_preserve_exact_operation_inputs(console, tmp_path, monkeypatch, capsys):
@@ -474,45 +313,6 @@ def test_project_native_session_http_and_cli_share_original_development_chain(na
         assert len({call["home"] for call in calls}) == 1
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Native archive reads admit Linux/WSL2")
-def test_native_history_http_and_cli_read_the_same_saved_run_without_mutating_it(console):
-    client, state, _ = console
-    run_id = "saved-harness-run"
-    protocol = state.root / "runs" / (run_id + ".protocol")
-    cwd = state.root / "runs" / (run_id + ".cwd")
-    home = protocol / "native-home"
-    archive = home / "sessions/project/native-session/session.v4.jsonl"
-    archive.parent.mkdir(parents=True)
-    identity = {"home": str(home), "session_id": "native-session", "profile": "sdk-minimal"}
-    (protocol / "native-identity.json").write_text(json.dumps(identity))
-    raw = (json.dumps({"version": 4, "id": "native-session", "cwd": str(cwd)}) + "\n" +
-           json.dumps({"text": "保存的回复🙂" * 30}, ensure_ascii=False) + "\n").encode()
-    archive.write_bytes(raw)
-    document = {"id": run_id, "project": "demo", "status": "succeeded", "binding": {"tool": "deepseek-harness"}}
-    encoded = json.dumps(document)
-    with state.connect() as db:
-        db.execute("INSERT INTO agent_runs VALUES (?, ?, ?)", (run_id, "demo", encoded))
-    url = f"/api/projects/demo/agent-runs/{run_id}/output"
-    first = client.get(url, params={"native_history": True, "history_limit": 255})
-    assert first.status_code == 200
-    page = first.json()["native_history"]
-    assert page["next_offset"] is not None
-    args = [sys.executable, "-m", "ergora", "--home", str(state.root), "workflow", "plumbing", "agent", "output", "demo", run_id,
-            "--native-history", "--history-limit", "255"]
-    result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", timeout=10)
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout) == first.json()
-    assert client.get(url, params={"native_history": True, "history_offset": page["next_offset"]}).status_code == 400
-    cursor = {"native_history": True, "history_offset": page["next_offset"], "history_limit": 255,
-              "history_revision": page["revision"]}
-    following = client.get(url, params=cursor)
-    assert following.status_code == 200 and following.json()["native_history"]["offset"] == page["next_offset"]
-    assert client.get(url.replace("/demo/", "/other/"), params=cursor).status_code == 404
-    assert archive.read_bytes() == raw
-    with state.connect() as db:
-        assert db.execute("SELECT document FROM agent_runs WHERE id=?", (run_id,)).fetchone()[0] == encoded
-
-
 @pytest.mark.parametrize(("operation", "field", "revision"), [
     ("create", "revision", False),
     ("update", "revision", "1"),
@@ -589,7 +389,6 @@ def test_template_roles_and_structured_agent_selection(console):
     assert result["status"] == "succeeded"
     assert set(json.loads(Path(result["result"]).read_text())["artifacts"]) == {"hypothesis", "experiment-proposal"}
     assert client.post("/api/projects/demo/agent-runs", json={"role": "verifier", "prompt": "Bypass trusted checks"}).status_code == 400
-    assert client.post("/api/projects/demo/kernel-runs", json={"action": "plan"}).status_code == 400
 
 
 def test_skill_evidence_and_adoption_use_existing_business_gate(console, tmp_path):
@@ -669,22 +468,6 @@ def test_reported_cost_failure_http_cli_and_dashboard_retain_subtotal(console, t
         assert run["cases"][-1]["outcome"] == "unevaluable" and len(calls) == 4
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="mini driver explicitly requires Linux/bash")
-def test_slow_optional_mini_probe_keeps_dashboard_repairable(console, tmp_path):
-    client, state, _ = console
-    slow = tmp_path / "slow-python"
-    slow.write_text(f"#!{sys.executable}\nimport time;time.sleep(8)\n")
-    slow.chmod(0o700)
-    path = "/api/projects/demo/bindings/implementer"
-    binding = {"tool": "mini-swe-agent", "model": "provider/model", "python": str(slow)}
-    assert client.put(path, json={"binding": binding, "revision": 1}).status_code == 200
-    response = client.get("/api/projects/demo/dashboard")
-    assert response.status_code == 200
-    check = next(item for item in response.json()["tools"]["checks"] if item["layer"] == "implementer")
-    assert check["installed"] is False
-    assert client.put(path, json={"binding": {"tool": "codex"}, "revision": 2}).status_code == 200
-
-
 def test_loopback_auth_token_protects_console_and_api(tmp_path):
     from fastapi.testclient import TestClient
 
@@ -716,9 +499,6 @@ def test_loopback_auth_token_protects_console_and_api(tmp_path):
 @pytest.mark.parametrize(("route", "service", "body", "limits", "budget_offset"), [
     pytest.param("research-runs", "ergora.improvement.research.run", {"urls": ["https://example.invalid/source"]},
                  {"max_bytes": (1_000_000, 10_000_000), "timeout": (30, 300)}, 1, id="research"),
-    pytest.param("kernel-runs", "ergora.improvement.kernel.create", {}, {"timeout": (30, 1)}, 1, id="kernel-create"),
-    pytest.param("kernel-runs/fixture", "ergora.improvement.kernel.operate", {"action": "run"},
-                 {"timeout": (30, 86400)}, 2, id="kernel-operate"),
 ])
 def test_http_execution_budgets_require_json_integers(console, monkeypatch, route, service, body, limits, budget_offset):
     client, state, _ = console

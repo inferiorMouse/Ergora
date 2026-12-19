@@ -47,9 +47,9 @@ ergora --help
 
 ### 诊断与修复
 
-`ergora doctor --project PROJECT --json` 基于有效绑定展示安装、版本、认证、连通性、任务前置条件与修复指引，并附带项目修订与配置摘要。默认仅做本地安装检查，不连接外部服务也不调用模型。`ergora doctor --project PROJECT --probe --timeout 5` 主动探测原生 CLI 版本、Codex 凭据状态及 ReMe TCP 可达性；`--timeout` 为全部主动探测共享的 1–30 秒预算，本地安装检查与进程清理另计。工具绑定页面提供相同主动探测入口，API 为 `POST /api/projects/PROJECT/doctor`（请求体 `{"timeout":5}`，保留本地写请求头 `X-Ergora-Request: 1`）。
+`ergora doctor --project PROJECT --json` 基于有效绑定展示安装、版本、认证、连通性、任务前置条件与修复指引，并附带项目修订与配置摘要。默认仅做本地安装检查，不连接外部服务也不调用模型。`ergora doctor --project PROJECT --probe --timeout 5` 主动探测原生 CLI 版本、Codex 凭据状态及 搜索端点的 TCP 可达性；`--timeout` 为全部主动探测共享的 1–30 秒预算，本地安装检查与进程清理另计。工具绑定页面提供相同主动探测入口，API 为 `POST /api/projects/PROJECT/doctor`（请求体 `{"timeout":5}`，保留本地写请求头 `X-Ergora-Request: 1`）。
 
-`credentials_present` 仅表示 CLI/环境中存在凭据，不证明账号、额度或模型可用；`tcp_reachable` 仅证明传输可达，不证明服务协议、授权、命名空间或 Worker 就绪。`not_checked`、`not_confirmed`、超时与预算耗尽均不得视作通过。doctor 不会执行自定义命令；Claude/mini/Forge 的认证与真实任务仍需按修复指引显式验收，且 Forge 版本须匹配固定提交。`task_availability: available` 仅表示 SQLite/手动操作等本地前置条件可用，不等于正式六阶段验收。原始探测输出既不返回也不持久化，仅返回版本号或状态。
+`credentials_present` 仅表示 CLI/环境中存在凭据，不证明账号、额度或模型可用；`tcp_reachable` 仅证明传输可达，不证明服务协议、授权、命名空间或 Worker 就绪。`not_checked`、`not_confirmed`、超时与预算耗尽均不得视作通过。doctor 不会执行自定义命令；Claude 的认证与真实任务仍需按修复指引显式验收。`task_availability: available` 仅表示 SQLite/手动操作等本地前置条件可用，不等于正式六阶段验收。原始探测输出既不返回也不持久化，仅返回版本号或状态。
 
 ## 3. 交互界面、TUI 与主题
 
@@ -126,7 +126,6 @@ Autopilot 的 `start`、`advance`、`status` 与 `decide` 默认输出 JSON。�
 |---|---|---|
 | `ergora workflow plumbing candidate-check` | `authorize`, `status`, `stop`, `worker` | 授权已导出候选的固定检查、读取原始回执或停止原始作业。 |
 | `ergora workflow plumbing agent` | `run`、`sessions`、`session`、`continuation-receipt`、`continue`、`stop`、`runs`、`output` | 按项目绑定调用后端（`--prompt FILE`），查看 Agent 运行与会话 |
-| `ergora tools native forgekernel --help` | `plan`、`prepare`、`list`、`run`、`status` | 运行有界本地内核优化活动（`ForgeKernel`） |
 | `ergora ops gpu-pool` | `inspect`、`request`、`cancel`、`release`、`reconcile`、`close` | 管理带子进程收割保护的显式本地 GPU 租约 |
 
 [登记候选检查](../development/run-and-recover.md)
@@ -141,10 +140,10 @@ Autopilot 的 `start`、`advance`、`status` 与 `decide` 默认输出 JSON。�
 | `ergora review prepare PROJECT_DIR` | `--from-plan DIR --slice s0001 [--plan-sha256 SHA256] --requirements FILE --directory NEW_DIR` | 核对计划和本地提交，冻结指定分片并附上跨分片索引。 |
 | `ergora review bundle-slices` | `--plan DIR --slice-result FILE --output NEW_DIR` | 每个结果重复一次 `--slice-result`。查看缺失分片并交给 [`ergora-subsystem-audit`](../review/materials.md#跨分片审查) 独立复核。 |
 | `ergora workflow plumbing handoff` | `verify`、`read` | 按 SHA-256 校验并读取结构化交接包 |
-| `ergora workflow plumbing retrospective` | `prepare`、`prepare-memory`、`prepare-workflow`、`prepare-document`、`check*`、`export*`、`apply-document` | 将经核验的结论转化为来源绑定的 Skill、记忆、工作流或文档候选 |
+| `ergora workflow plumbing retrospective` | `prepare`、`prepare-memory`、`prepare-workflow`、`check*`、`export*` | 将经核验的结论转化为来源绑定的 Skill、记忆或工作流候选 |
 | `ergora workflow plumbing retrospective observe` | `PROJECT --run ID --snapshot DIGEST --suite FILE --endpoint URL --wall-share FRACTION --cost-share FRACTION` | 在指定预算内根据已完成的运行生成一项提案。 |
 | `ergora workflow plumbing retrospective verify` | `PROJECT --proposal DIGEST --suite FILE --expected-best DIGEST` | 回放两个不可变工作流并记录选择结果。[观察与回放](../improvement/retrospectives.md) |
-| `ergora project memory` | `list`、`catalog`、`search`、`save`、`history`、`delete`、`restore`、`sync`、`shared` | 在 SQLite 或可选 ReMe HTTP 中存取与检索项目记忆 |
+| `ergora project memory` | `list`、`catalog`、`search`、`save`、`history`、`delete`、`restore`、`shared` | 在 SQLite 中存取与检索项目记忆 |
 | `ergora project skill` | `import`、`list`、`export`、`adopt`、`rollback` | 管理版本化 Skill 并列出内置共享 Skill ID |
 | `ergora workflow plumbing evaluation` | `register`、`run`、`list`、`show`、`compare` | 运行配对评测套件并对比候选指标 |
 | `ergora project research` | `run`、`query`、`list`、`show`、`cancel`、`proposal`、`review` | 采集显式 URL 的有界资料快照并评审研究提案 |
@@ -203,7 +202,7 @@ ergora workflow plumbing agent stop my-project SESSION_ID --run EXACT_RUN_ID --i
 
 为每次显式操作选用稳定唯一的 intent。列表与详情分页支持 `--after` 与 `--limit`，须手动沿 `next_after` 翻页。回复丢失后保留原 intent，先核查精确原会话/轮次再提交新工作。`ergora workflow plumbing agent sessions --intent` 观察原出生 intent 而不调用 Agent。控制台将未决请求暂存于当前标签页会话存储并提供“检查原操作”，绝不自动重发。`stop_requested`、通知投递与已确认进程清理是独立事实。仅当领域层报告 `can_continue` 时才可续接，配置漂移或清理证据缺失会显式阻塞。常规源码与 HEAD 编辑属于正常开发行为。
 
-当所选父轮次仍占用会话槽位时，可用 `ergora workflow plumbing agent continue --wait-for-slot --timeout SECONDS` 在前台等待，等待与新轮次共享超时。命令在入口处及取得槽位后都会对账已预留的 intent。新轮次须提供当前项目修订。原会话在无关绑定更新时保持冻结上下文；若其角色绑定、项目登记或更正建议策略发生实质变化（即使随后改回），则必须新建会话。每个准入轮次都会记录所选项目修订。等待期间保持调用进程存活，并用精确续接回执对账中断调用或检查并发预留。
+当所选父轮次仍占用会话槽位时，可用 `ergora workflow plumbing agent continue --wait-for-slot --timeout SECONDS` 在前台等待，等待与新轮次共享超时。命令在入口处及取得槽位后都会对账已预留的 intent。新轮次须提供当前项目修订。原会话在无关绑定更新时保持冻结上下文；若其角色绑定或项目登记发生实质变化（即使随后改回），则必须新建会话。每个准入轮次都会记录所选项目修订。等待期间保持调用进程存活，并用精确续接回执对账中断调用或检查并发预留。
 
 对续接轮次，回执命令与控制台按 session、parent 与 intent 读取精确原轮次：`dispatch` 为 `unrecorded` 表示请求包与预留均不可见，`reserved` 表示存在原预留，`attempted` 表示存在原派发尝试，`accepted` 表示监督进程已接受请求（进程退出后仍可读）。缺失或损坏的派发证据报告 `incomplete` 并附原因；存在原请求包但无已核验预留时报告 `incomplete` 且 `run: null`，控制台保持该 intent 待决并在部分证据存在期间拒绝再次提交。已记录的 `run` 独立报告运行中/终态或未知结果。`unrecorded` 可能与原请求竞态，应保留原 intent 再次观察。只读接口为 `GET /api/projects/ID/agent-sessions/SESSION_ID/continuations/TURN_INTENT?parent_run_id=LATEST_RUN_ID`。
 
@@ -221,22 +220,5 @@ ergora workflow plumbing agent run PROJECT reviewer --prompt FILE --session-inte
 ```
 
 使用 `ergora workflow plumbing agent sessions PROJECT --intent INTENT` 定位原会话，用 `ergora workflow plumbing agent session PROJECT SESSION_ID` 读取原轮次的 `active_fixed_check`。`status: delivered` 伴随 `native_item_id` 会对照冻结线程、轮次、客户端 ID 与载荷核验原生条目；`rpc_acknowledged: true` 仍可能伴随 `status: unresolved`，遇未决通知应保留原 intent 并重读该轮次，二次提交无法重复发送同一尝试通知。在另一 shell 停止活跃轮次可使用 `ergora workflow plumbing agent stop PROJECT SESSION_ID --run EXACT_RUN_ID --intent STOP_INTENT`。
-
-新建且符合条件的纯文本原生会话默认开启可复用更正建议。控制台展示项目生效偏好（默认或显式设置）及每轮实际可用性或不支持原因。建议基于项目现有 `AGENTS.md` 与原模型轮次；模板与六阶段输出保留各自合同并走[手工文档更正流程](../improvement/retrospectives.md)。原生工作区权限依然适用，该特性不隔离任意文件写入，也不授予其他文档变更批准。
-
-如需为新会话关闭该功能，可在会话控制台保存偏好或运行：
-
-```bash
-ergora project show --effective my-project
-ergora project correction-suggestions my-project --enabled false --revision CURRENT_REVISION
-```
-
-修改偏好会递增项目修订并使原原生会话权威失效；重新载入项目并开启新会话后生效。`PUT /api/projects/ID/correction-suggestions` 仅接收 `enabled`（JSON 布尔值）与 `revision`（当前整数修订）；有效配置报告 `correction_suggestions.enabled` 与 `correction_suggestions.source`（`default` 或 `project`）。
-
-当原回复包含有效建议时，控制台立即展示项目、来源、目标、经验教训、适用性、完整变更前后正文、完整 diff 与精确范围。**应用精确项目变更**提交对该预览的一次显式确认；**仅本次任务使用 / 忽略**撤回建议而不改目标文件。模型的同意文本不能替代操作员决定。缺失、格式错误、陈旧或不支持的建议会展示实际原因且不发起任何后续模型调用。
-
-`GET /api/projects/ID/document-corrections/PROPOSAL_ID` 只读轻量原状态与候选摘要（不含预览正文）；`GET .../preview?candidate_digest=SHA256` 仅在摘要匹配时返回封存预览。已完成的原生 POST 响应已含完整预览；打开历史轮次会按项目、控制目录、选择代次与候选摘要自动拉取一次，后续状态读取复用不可变正文并独立刷新当前可用性与决定状态。正文缓存永不授予应用权。
-
-`POST .../apply` 仅接受 `revision`、`candidate_digest`、`base_sha256`、`scope_sha256` 与 JSON 布尔值 `confirm`，由宿主机解析并校验原预览；`POST .../withdraw` 仅接受非空 `reason`。决定回复丢失后保留提案 ID 并读取轻量原状态，控制台在当前标签页保留待决状态并禁用重发。GET、刷新与状态读取永不准备提案、调用模型、应用变更或修复未知结果。
 
 页面与 CLI 共用持久项目状态。修订冲突后先刷新，批准前核对原 Agent 运行与证据。

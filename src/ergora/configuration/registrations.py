@@ -213,6 +213,9 @@ def _prepare(state: State, definition: dict, before: dict | None) -> dict:
         if before.get("registration", {}).get("status") == "pending":
             raise ValueError("Project registration is pending; resume its existing operation")
     project = deepcopy(before) if before is not None else fresh
+    # Historical documents may include layers that no longer exist. Only
+    # carry active bindings into this revision, then validate all new inputs.
+    project["bindings"] = {layer: value for layer, value in project["bindings"].items() if layer in components.LAYERS}
     project["bindings"].update(deepcopy(definition.get("bindings", {})))
     for layer, binding in project["bindings"].items():
         validate_binding(layer, binding)

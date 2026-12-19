@@ -228,7 +228,7 @@ def test_advisory_budget_json_and_versioned_dismissal(lake, capsys, monkeypatch)
     key = host["cluster_key"]
     row = _cli(lake, capsys, "dismiss", "--project", _PROJECT, "--cluster", key, "--reason", "tracked")
     assert row == experience.dismiss_advisory(lake, project=_PROJECT, cluster_key=key, reason="tracked")
-    assert row["id"].startswith("rsi:dismiss:v1:") and SCHEMA_VERSION == 2
+    assert row["id"].startswith("rsi:dismiss:v1:") and SCHEMA_VERSION == 3
     assert experience.advisory_hint(lake, _HOST) is None
     assert row in experience.show_run(lake, _HOST)["decisions"]
     assert rsi_custody.is_advisory_dismissed(lake, _PROJECT, key)

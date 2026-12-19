@@ -30,7 +30,7 @@ claude --version
 claude
 ```
 
-在首次交互会话中完成 [Claude 认证](https://code.claude.com/docs/en/authentication)。上述独立安装器不要求 Node.js；若改用 npm 或其他安装方式，请遵循其官方依赖要求。确认命令在启动 Ergora 的同一 shell 中可用后，再执行 `ergora doctor --project PROJECT` 并运行一个明确的小任务。安装/版本检查不证明认证成功或模型任务验收；mini-swe-agent 与 ForgeKernel 的固定源码安装、模型与设备要求见[Agent 后端指南](backends.md)。
+在首次交互会话中完成 [Claude 认证](https://code.claude.com/docs/en/authentication)。上述独立安装器不要求 Node.js；若改用 npm 或其他安装方式，请遵循其官方依赖要求。确认命令在启动 Ergora 的同一 shell 中可用后，再执行 `ergora doctor --project PROJECT` 并运行一个明确的小任务。安装/版本检查不证明认证成功或模型任务验收。
 
 ## 配置正式参考执行
 
@@ -58,9 +58,8 @@ python3 "/PATH/TO/CURRENT_NATIVE/bootstrap/configure-model.py" \
 
 |层|可选实现|实际消费者|
 |---|---|---|
-|盘点 / 规划 / 实现 / 审查及训练提案角色|Codex、Claude Code、Antigravity CLI、[pi](backends.md#通过-pi-调用-gemini) 和自定义命令。运行 `ergora project role-bindings PROJECT_ID`，可在 `compatible_tools` 中查看各角色的可选后端，例如实现角色可用的 mini-swe-agent。|独立调用与可选六阶段桥接|
-|原生 Kernel 生成|手动、ForgeKernel|本地原生 campaign；独立可信复验另行进行|
-|记忆|SQLite、ReMe HTTP|保存、修订、检索、同步|
+|盘点 / 规划 / 实现 / 审查及训练提案角色|Codex、Claude Code、Antigravity CLI、[pi](backends.md#通过-pi-调用-gemini) 和自定义命令。运行 `ergora project role-bindings PROJECT_ID`，可在 `compatible_tools` 中查看各角色的可选后端。|独立调用与可选六阶段桥接|
+|记忆|SQLite|保存、修订、检索与恢复|
 |Skill 候选|手动导入|可信评价与显式采用|
 |资料来源|明确 URL|有界观察、快照与审阅|
 |项目工单|本地手动、GitHub、GitLab|通过 CLI/HTTP 读取来源、冻结快照、显式评论已导出候选；GitHub 可按原生 ID 追加一个已有候选标签|

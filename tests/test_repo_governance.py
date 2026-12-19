@@ -44,7 +44,6 @@ PYRIGHT_OPTIONAL_EXTRA_EXEMPTIONS: frozenset[str] = frozenset({
 PYRIGHT_CLEAN_TEST_TARGETS = (
     "tests/conftest.py",
     "tests/fixtures/agents_support.py",
-    "tests/fixtures/document_corrections_support.py",
     "tests/fixtures/gpu_support.py",
     "tests/fixtures/issues_support.py",
     "tests/fixtures/presets_support.py",
@@ -1322,18 +1321,10 @@ def _check_doc_links(
 
 def test_bilingual_documentation_parity_purity_and_links():
     docs_dir = ROOT / "docs"
-    en_docs = sorted(
-        p.relative_to(docs_dir).as_posix()
-        for p in docs_dir.rglob("*.md")
-        if not p.relative_to(docs_dir).as_posix().startswith(("zh-CN/", "coordination/"))
-        and p.relative_to(docs_dir).as_posix() != "README.zh-CN.md"
-    )
-    zh_docs = sorted(
-        p.relative_to(docs_dir).as_posix()
-        for p in docs_dir.rglob("*.md")
-        if p.relative_to(docs_dir).as_posix().startswith("zh-CN/")
-        or p.relative_to(docs_dir).as_posix() == "README.zh-CN.md"
-    )
+    pages = (page.relative_to(docs_dir).as_posix() for page in docs_dir.rglob("*.md"))
+    public = sorted(path for path in pages if not path.removeprefix("zh-CN/").startswith("coordination/"))
+    en_docs = [path for path in public if not path.startswith("zh-CN/") and path != "README.zh-CN.md"]
+    zh_docs = [path for path in public if path.startswith("zh-CN/") or path == "README.zh-CN.md"]
 
     missing_zh = [r for r in en_docs if ("README.zh-CN.md" if r == "README.md" else f"zh-CN/{r}") not in zh_docs]
     extra_zh = [r for r in zh_docs if ("README.md" if r == "README.zh-CN.md" else r.removeprefix("zh-CN/")) not in en_docs]
@@ -2349,21 +2340,6 @@ def test_zero_cross_package_private_imports():
         ):
             violations.append(f"{rel.as_posix()}:{lineno}: {detail}")
     assert not violations, f"Cross-package private import/boundary access forbidden: {violations}"
-
-
-def test_generated_code_map_is_up_to_date() -> None:
-    """AST-generated architecture CODE_MAP.md (EN + zh-CN) must match current src/ergora."""
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "dev" / "gen_code_map.py"), "--check"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, (
-        "Auto-generated CODE_MAP.md is out of date; run `python3 scripts/dev/gen_code_map.py`.\n"
-        f"stdout: {result.stdout}\nstderr: {result.stderr}"
-    )
 
 
 def test_every_bundled_skill_has_a_preset_or_discovery_route():

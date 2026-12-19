@@ -1283,11 +1283,6 @@ def _metered_synthesis_tokens(document: dict[str, Any]) -> int:
     telemetry = document.get("telemetry")
     if isinstance(telemetry, dict) and type(telemetry.get("total_tokens")) is int and telemetry["total_tokens"] > 0:
         return int(telemetry["total_tokens"])
-    native = document.get("native_usage")
-    if isinstance(native, dict) and native.get("available"):
-        sdk_tokens = native.get("sdk_tokens")
-        if isinstance(sdk_tokens, dict) and type(sdk_tokens.get("totalTokens")) is int and sdk_tokens["totalTokens"] > 0:
-            return int(sdk_tokens["totalTokens"])
     raise ValueError("Synthesis backend returned no positive metered token count")
 
 

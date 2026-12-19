@@ -383,7 +383,7 @@ def test_doctor_project_checks_and_explicit_probe(tmp_path, capsys, monkeypatch)
 def test_doctor_prints_binding_error_after_connectivity(tmp_path, capsys):
     state, _ = create_agent_project(tmp_path)
     with state.transaction() as db:
-        db.execute("UPDATE projects SET document=json_set(document, '$.bindings.reviewer.tool', 'mini-swe-agent')")
+        db.execute("UPDATE projects SET document=json_set(document, '$.bindings.reviewer.tool', 'unknown-backend')")
     command = ["--home", str(state.root), "doctor", "--project", "demo"]
     assert cli.main([*command, "--json"]) == 0
     reviewer = next(row for row in json.loads(capsys.readouterr().out)["checks"] if row["layer"] == "reviewer")

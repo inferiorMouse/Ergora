@@ -23,7 +23,6 @@ import ergora.definitions.packages as workflow_packages
 import ergora.definitions.skills as skill_assets
 import ergora.definitions.workflows as workflow_definitions
 import ergora.improvement.evaluation as evaluation
-import ergora.improvement.kernel as kernel
 import ergora.improvement.memory as memory
 import ergora.improvement.research as research
 import ergora.improvement.skill_adoption as skills
@@ -87,47 +86,6 @@ def _definition_revision_options(args) -> dict:
             "accepted_candidate": accepted}
 
 
-def _register_retrospective_document_parsers(operations) -> None:
-    document = operations.add_parser("prepare-document", help="Freeze an explicit correction and one existing project Markdown document")
-    document.add_argument("project")
-    document.add_argument("--document", required=True, help="Exact project-relative existing Markdown path")
-    document.add_argument("--correction", type=Path, required=True, help="Complete operator-submitted UTF-8 correction")
-    document.add_argument("--source", required=True, help="Source description; imported text is not authenticated human consent")
-    document.add_argument("--revision", type=int, required=True)
-    document.add_argument("--manifest", type=Path, required=True)
-    document.add_argument("--instance", required=True)
-    document.add_argument("--directory", type=Path, required=True)
-    document.add_argument("--max-prompt-bytes", type=int, required=True)
-    document.add_argument("--max-material-bytes", type=int, default=1_048_576)
-    document.add_argument("--parent-preview", type=Path, help="Original preview when editing or superseding a prior proposal")
-    for name in ("check-document", "preview-document"):
-        document = operations.add_parser(name, help="Inspect full document diff offline" if name == "check-document" else
-                                         "Seal one exact candidate at its original control authority; no document write")
-        if name == "preview-document":
-            document.add_argument("project")
-            document.add_argument("--revision", type=int, required=True)
-        document.add_argument("input", type=Path)
-        document.add_argument("result", type=Path)
-        document.add_argument("--input-digest", required=True)
-        document.add_argument("--result-sha256", required=True)
-    for name, description in (
-        ("apply-document", "Apply a confirmed correction to the exact original document"),
-        ("withdraw-document", "Withdraw a sealed correction and record the reason"),
-        ("document-status", "Read the current state of a sealed correction"),
-    ):
-        document = operations.add_parser(name, help=description)
-        document.add_argument("project")
-        document.add_argument("preview", type=Path, help="Saved complete sealed preview")
-        if name == "withdraw-document":
-            document.add_argument("--reason", required=True)
-        if name == "apply-document":
-            document.add_argument("--revision", type=int, required=True)
-            document.add_argument("--candidate-digest", required=True)
-            document.add_argument("--base-sha256", required=True)
-            document.add_argument("--scope-sha256", required=True)
-            document.add_argument("--confirm", action="store_true", help="Explicit decision for these exact bytes/scope; not general task agreement")
-
-
 def _register_handoff_parser(commands) -> None:
     handoff = commands.add_parser("handoff", help="Verify or read a portable Job handoff ZIP")
     handoff.set_defaults(command="handoff")
@@ -147,7 +105,6 @@ def _register_retrospective_parser(commands) -> None:
     retrospective = commands.add_parser("retrospective", help="Propose or apply project improvements")
     retrospective.set_defaults(command="retrospective")
     operations = retrospective.add_subparsers(dest="operation", required=True)
-    _register_retrospective_document_parsers(operations)
     observe = operations.add_parser("observe", help="Request one bounded post-run workflow hypothesis")
     observe.epilog = (
         "Supply a workflow-replay JSON suite with workflow, editable_text, optional_nodes, replay_endpoint, "
@@ -409,10 +366,6 @@ def _register_project_parser(commands) -> None:
     view = show.add_mutually_exclusive_group()
     view.add_argument("--raw", action="store_true", help="Only show the stored project document")
     view.add_argument("--effective", action="store_true", help="Only show resolved bindings, sources and revision")
-    suggestions = operations.add_parser("correction-suggestions", help="Set suggestions for new native sessions; changes the project revision")
-    suggestions.add_argument("id")
-    suggestions.add_argument("--enabled", choices=("true", "false"), required=True)
-    suggestions.add_argument("--revision", type=int, required=True)
     registration = operations.add_parser("register", help="Register a complete project and publish reference configuration")
     registration.add_argument("definition", type=Path)
     registration.add_argument("--revision", type=int, required=True, help="0 for a new project, otherwise its current revision")
@@ -524,12 +477,11 @@ def _register_issue_parser(commands) -> None:
 
 
 def _register_tools_parser(commands) -> None:
-    tool = commands.add_parser("tools", help="Discover tools and manage native runs")
+    tool = commands.add_parser("tools", help="Discover registered tools and installation profiles")
     tool.set_defaults(command="tools")
     operations = tool.add_subparsers(dest="operation", required=True, metavar="ACTION")
     show = operations.add_parser("show", help="Show a registered tool and its capabilities")
     show.add_argument("tool")
-    _register_tool_operations(operations)
     operations.add_parser("list", help="List registered tools")
     operations.add_parser("profiles", help="Describe SDK installation combinations and their external requirements")
 
@@ -643,35 +595,9 @@ def _register_agent_parser(commands) -> None:
     stop.add_argument("--intent", required=True)
     listing = operations.add_parser("runs", help="List recorded Agent runs for a project")
     listing.add_argument("project")
-    preview = operations.add_parser("output", help="Read saved output or native history for an Agent run")
+    preview = operations.add_parser("output", help="Read saved output for an Agent run")
     preview.add_argument("project")
     preview.add_argument("id")
-    preview.add_argument("--native-history", action="store_true", help="Read a page of saved native history without starting the backend")
-    preview.add_argument("--history-offset", type=int, default=0, help="Byte offset returned by the previous history page")
-    preview.add_argument("--history-limit", type=int, default=65536, help="UTF-8 byte window, 4–65536 bytes")
-    preview.add_argument("--history-revision", help="Observation revision required after the first history page")
-
-
-def _register_tool_operations(commands) -> None:
-    native = commands.add_parser("native", help="Manage native tool runs")
-    native.set_defaults(command="native-tool")
-    native.add_argument("tool", metavar="TOOL")
-    operations = native.add_subparsers(dest="operation", required=True, metavar="ACTION")
-    for name, description in (
-        ("plan", "Preview a native tool run"),
-        ("prepare", "Prepare a native tool run"),
-        ("list", "List recorded native tool runs"),
-        ("run", "Execute a prepared native tool run"),
-        ("status", "Inspect a native tool run by ID"),
-    ):
-        operation = operations.add_parser(name, help=description)
-        operation.add_argument("project")
-        if name in ("run", "status"):
-            operation.add_argument("id")
-        if name == "run":
-            operation.add_argument("--reconcile-reason", help="Required to continue an uncertain native outcome after checking old jobs have stopped")
-        if name != "list":
-            operation.add_argument("--timeout", type=int, default=30 if name != "run" else 3600)
 
 
 def _register_memory_parser(commands) -> None:
@@ -681,7 +607,6 @@ def _register_memory_parser(commands) -> None:
     for name, description in (
         ("list", "List currently valid project memories"),
         ("catalog", "Show the latest revision and validity of each memory"),
-        ("sync", "Synchronize project memory projections"),
         ("search", "Search project memories by query"),
         ("save", "Create or update a memory with its source"),
         ("history", "Show the revision history of a memory"),
@@ -695,8 +620,6 @@ def _register_memory_parser(commands) -> None:
         if name == "search":
             operation.add_argument("query")
             operation.add_argument("--limit", type=int, default=10)
-        if name == "sync":
-            operation.add_argument("--rebuild", action="store_true", help="Rewrite active projections after restoring a ReMe workspace")
         if name == "save":
             operation.add_argument("--text", type=Path, required=True)
             operation.add_argument("--source", required=True)
@@ -913,38 +836,6 @@ def _handle_handoff(args) -> int:
     return _emit({**output, "handoff_format": "job-zip"} if args.operation == "verify" else output)
 
 
-def _handle_retrospective_document(args) -> int:
-    import ergora.improvement.document_corrections as corrections
-
-    if args.operation == "prepare-document":
-        with args.correction.open("rb") as stream:
-            raw = stream.read(min(max(args.max_material_bytes, 0), corrections.MAX_MATERIAL_BYTES) + 1)
-        output = corrections.prepare(
-            State(args.home), args.project, args.document, raw,
-            source=args.source, revision=args.revision, manifest=args.manifest, instance=args.instance,
-            destination=args.directory, max_prompt_bytes=args.max_prompt_bytes,
-            max_material_bytes=args.max_material_bytes,
-            parent_preview=corrections.read_preview(args.parent_preview) if args.parent_preview else None)
-        return _emit(output)
-    if args.operation == "check-document":
-        return _emit(corrections.check(args.input, args.result, result_sha256=args.result_sha256,
-                                       input_digest=args.input_digest))
-    if args.operation == "preview-document":
-        return _emit(corrections.preview(State(args.home), args.project, args.input, args.result,
-                                         revision=args.revision, result_sha256=args.result_sha256,
-                                         input_digest=args.input_digest))
-    state, value = State(args.home), corrections.read_preview(args.preview)
-    operations = {
-        "apply-document": lambda: corrections.apply(
-            state, args.project, value, revision=args.revision,
-            candidate_digest=args.candidate_digest, base_sha256=args.base_sha256,
-            scope_sha256=args.scope_sha256, confirm=args.confirm),
-        "withdraw-document": lambda: corrections.withdraw(state, args.project, value, reason=args.reason),
-        "document-status": lambda: corrections.status(state, args.project, value),
-    }
-    return _emit(operations[args.operation]())
-
-
 def _handle_retrospective_prepare(args, retrospectives) -> int:
     with args.objective.open("rb") as stream:
         raw = stream.read(262145)
@@ -1057,12 +948,6 @@ def _handle_retrospective(args) -> int:
 
     if args.operation in {"observe", "verify", "ablate"}:
         return _handle_retrospective_trial(args)
-    document_ops = (
-        "prepare-document", "check-document", "preview-document",
-        "apply-document", "withdraw-document", "document-status",
-    )
-    if args.operation in document_ops:
-        return _handle_retrospective_document(args)
     check_ops = {
         "check": retrospectives.check,
         "check-memory": retrospectives.check_memory,
@@ -1129,8 +1014,6 @@ def _handle_project(args) -> int:
         "add": lambda: projects.create(state, args.id, args.repo),
         "list": lambda: projects.list_projects(state),
         "show": lambda: _project_view(state.project(args.id), args),
-        "correction-suggestions": lambda: projects.set_correction_suggestions(
-            state, args.id, args.enabled == "true", args.revision),
         "register": lambda: registrations.register(state, _read_utf8_json(args.definition), args.revision),
         "registration": lambda: registrations.status(state, args.id),
         "resume-registration": lambda: registrations.resume(state, args.id, args.revision),
@@ -1406,8 +1289,7 @@ def _handle_agent(args) -> int:
         "stop": lambda: session_dispatch.stop_session(state, args.project, args.id, args.run, intent_id=args.intent),
         "runs": lambda: run_inspection.runs(state, args.project),
         "output": lambda: run_inspection.output(
-            state, args.project, args.id, native_history=args.native_history,
-            offset=args.history_offset, limit=args.history_limit, revision=args.history_revision),
+            state, args.project, args.id),
         "run": lambda: agent_runs.run_agent(
             state, args.project, args.role, _read_cli_text_file(args.prompt, "--prompt"),
             args.timeout, args.skill, args.recall, args.template,
@@ -1417,23 +1299,6 @@ def _handle_agent(args) -> int:
     output = operations[args.operation]()
     code = 0 if args.operation not in ("run", "continue") or output["status"] == "succeeded" else 1
     return _emit(output, code)
-
-
-def _handle_native_tool(args) -> int:
-    if args.tool != "forgekernel":
-        raise ValueError(f"Native run management is unavailable for {args.tool!r}")
-    state = State(args.home)
-    if args.operation == "list":
-        output = kernel.listing(state, args.project)
-    elif args.operation in ("plan", "prepare"):
-        output = kernel.create(state, args.project, args.operation, args.timeout)
-    else:
-        output = kernel.operate(state, args.project, args.id, args.operation, args.timeout,
-                                getattr(args, "reconcile_reason", None))
-    failed = isinstance(output, dict) and output["status"] in (
-        "failed", "outcome_unknown", "timed_out", "cancelled", "native_failed",
-    )
-    return _emit(output, 1 if failed else 0)
 
 
 def _handle_memory_shared(args) -> int:
@@ -1457,7 +1322,6 @@ def _handle_memory(args) -> int:
         "list": lambda: memory.records(state, args.project),
         "catalog": lambda: memory.catalog(state, args.project),
         "search": lambda: memory.search(state, args.project, args.query, args.limit),
-        "sync": lambda: memory.sync(state, args.project, args.rebuild),
         "history": lambda: memory.history(state, args.project, args.id),
         "delete": lambda: memory.delete(state, args.project, args.id, args.revision),
         "restore": lambda: memory.restore(state, args.project, args.id, args.from_revision, args.revision),
@@ -1545,7 +1409,6 @@ _COMMAND_HANDLERS = {
     "graph": _handle_graph_history,
     "agent": _handle_agent,
     "agent-definitions": lambda args: _emit(_handle_agent_definition(args)),
-    "native-tool": _handle_native_tool,
     "memory": _handle_memory,
     "skill": _handle_skill,
     "evaluation": _handle_evaluation,

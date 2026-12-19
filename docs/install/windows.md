@@ -16,8 +16,7 @@ Ergora `0.2.0` provides a native Windows CLI and local graphical console using t
 |Standalone Codex / Claude Code role calls|Native `.exe`; each tool owns authentication|Linux CLI|
 |Custom Agents and evaluators|Native programs or explicit interpreters; argv and UTF-8 stdin|Linux programs|
 |SQLite memory, Skill versions, evaluation, adoption and rollback|Supported|Supported|
-|ReMe HTTP and bounded source observation|Optional integrations; configure remote services separately|Optional integrations|
-|mini-swe-agent Bash driver, native ForgeKernel campaigns|Use WSL2|Linux driver supported; prepare devices and models separately|
+|Bounded source observation|Optional integrations; configure remote services separately|Optional integrations|
 |Registered fixed checks|Use WSL2/Linux|Fixed checks require the trusted Linux container|
 
 Install the native control plane directly from this repository. Select WSL2 for Linux-specific operations.
@@ -140,7 +139,7 @@ Stop the console and in-flight tasks, select the desired published source commit
 
 After stopping writers, back up the complete `ERGORA_HOME` (the default data directory), business Git repositories and external tool configuration. Reinstall the application on the new machine, then check every project path and login. See [recovery and maintenance](../operations/backup-recovery.md) for restore and deletion semantics.
 
-Registering a new project at a new path, importing exact templates and choosing role backends is [rebuilding a new environment](upgrades.md#move-to-another-machine-or-rebuild-a-new-project). Continuing historical tasks requires the same platform, original absolute home and matching state. A control-plane backup does not include external execution CONFIG/STATE, business Git or authentication. The current database uses schema 2 with the `ERG2` application ID. Use a fresh control home when switching from a different SQLite baseline, and keep the source commit with each installation. Before rolling back, preserve the upgraded state, then restore the matching old application and old backup. Do not lower user_version or only switch Git code. Use the [coordinated recovery guide](../operations/backup-recovery.md) for a complete Linux/WSL2 stack. Windows application CI does not establish recovery of active workflows.
+Registering a new project at a new path, importing exact templates and choosing role backends is [rebuilding a new environment](upgrades.md#move-to-another-machine-or-rebuild-a-new-project). Continuing historical tasks requires the same platform, original absolute home and matching state. A control-plane backup does not include external execution CONFIG/STATE, business Git or authentication. The current database uses schema 3 with the `ERG3` application ID. Follow the [schema 2 upgrade procedure](../architecture/state-migrations.md) and keep the source commit with each installation. Before rolling back, preserve the upgraded state, then restore the matching old application and old backup. Do not lower user_version or only switch Git code. Use the [coordinated recovery guide](../operations/backup-recovery.md) for a complete Linux/WSL2 stack. Windows application CI does not establish recovery of active workflows.
 
 The control plane offers complete offline backups without administrator privileges. Stop the console, workers and other work, and reconcile external jobs first:
 

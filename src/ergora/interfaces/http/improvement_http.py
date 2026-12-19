@@ -3,12 +3,11 @@
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Body, Query
+from fastapi import APIRouter, Body
 from pydantic import Field
 
 import ergora.definitions.skills as skill_assets
 import ergora.evidence.handoff as handoff
-import ergora.improvement.document_corrections as document_corrections
 import ergora.improvement.evaluation as evaluation
 import ergora.improvement.memory as memory
 import ergora.improvement.research as research
@@ -86,18 +85,6 @@ class RetrospectiveExportPayload(RetrospectiveResultPayload):
         values = super().arguments()
         values['destination'] = Path(values['destination'])
         return values
-
-
-class DocumentCorrectionApplyPayload(Payload):
-    revision: int = Field(strict=True, ge=1)
-    candidate_digest: str = Field(strict=True, pattern=r"^[a-f0-9]{64}$")
-    base_sha256: str = Field(strict=True, pattern=r"^[a-f0-9]{64}$")
-    scope_sha256: str = Field(strict=True, pattern=r"^[a-f0-9]{64}$")
-    confirm: bool = Field(strict=True)
-
-
-class DocumentCorrectionWithdrawPayload(Payload):
-    reason: str = Field(strict=True, min_length=1, max_length=65536, pattern=r"\S")
 
 
 class MemoryPayload(RevisionPayload):
@@ -206,30 +193,6 @@ def _register_retrospective_results_routes(router: APIRouter, state: State) -> N
         return retrospectives.export_workflow(project_id=project_id, **body.arguments())
 
 
-def _register_document_correction_routes(router: APIRouter, state: State) -> None:
-    @router.get("/api/projects/{project_id}/document-corrections/{proposal_id}")
-    def inspect_document_correction(project_id: str, proposal_id: str):
-        return document_corrections.inspect_proposal(state, project_id, proposal_id)
-
-    @router.get("/api/projects/{project_id}/document-corrections/{proposal_id}/preview")
-    def document_correction_preview(project_id: str, proposal_id: str,
-                                    candidate_digest: Annotated[str, Query(pattern=r"^[a-f0-9]{64}$")]):
-        preview = document_corrections.get_preview(state, project_id, proposal_id)
-        if preview['candidate_digest'] != candidate_digest:
-            raise ValueError('Document preview differs from the selected candidate digest')
-        return preview
-
-    @router.post("/api/projects/{project_id}/document-corrections/{proposal_id}/apply")
-    def apply_document_correction(project_id: str, proposal_id: str, body: DocumentCorrectionApplyPayload):
-        preview = document_corrections.get_preview(state, project_id, proposal_id)
-        return document_corrections.apply(state, project_id, preview, **body.model_dump())
-
-    @router.post("/api/projects/{project_id}/document-corrections/{proposal_id}/withdraw")
-    def withdraw_document_correction(project_id: str, proposal_id: str, body: DocumentCorrectionWithdrawPayload):
-        preview = document_corrections.get_preview(state, project_id, proposal_id)
-        return document_corrections.withdraw(state, project_id, preview, reason=body.reason)
-
-
 def _register_memory_routes(router: APIRouter, state: State) -> None:
     @router.post("/api/projects/{project_id}/memories")
     def save_memory(project_id: str, body: MemoryPayload):
@@ -251,10 +214,6 @@ def _register_memory_routes(router: APIRouter, state: State) -> None:
     @router.post("/api/projects/{project_id}/memories/{memory_id}/restore")
     def restore_memory(project_id: str, memory_id: str, body: RestorePayload):
         return memory.restore(state, project_id, memory_id, body.from_revision, body.revision)
-
-    @router.post("/api/projects/{project_id}/memory-sync")
-    def sync_memory(project_id: str, rebuild: bool = False):
-        return memory.sync(state, project_id, rebuild)
 
     @router.get("/api/projects/{project_id}/memory-search")
     def search_memory(project_id: str, query: str):
@@ -351,7 +310,6 @@ def build_improvement_router(state: State, *, allow_private_research: bool) -> A
     router = APIRouter()
     _register_retrospective_inputs_routes(router, state)
     _register_retrospective_results_routes(router, state)
-    _register_document_correction_routes(router, state)
     _register_memory_routes(router, state)
     _register_skill_routes(router, state)
     _register_evaluation_routes(router, state)

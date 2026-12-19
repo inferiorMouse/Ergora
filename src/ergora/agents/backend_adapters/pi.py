@@ -291,11 +291,14 @@ class PiBackend(AgentBackend):
                        + json.dumps(request.schema, ensure_ascii=False))
         # pi includes its cwd and, by default, its installation path in the model prompt
         # and JSONL. Keep the restricted cwd, profile and system prompt outside run storage.
-        directory = tempfile.TemporaryDirectory(prefix="ergora-pi-", dir="/tmp" if os.name == "posix" else None)
+        directory = tempfile.TemporaryDirectory(prefix="ergora-pi-")
         self._directories[request.protocol] = directory
         root = Path(directory.name)
         profile = root / "agent"
         try:
+            scratch = root.resolve()
+            if scratch.is_relative_to(request.protocol.parent.resolve()) or scratch.is_relative_to(request.cwd.resolve()):
+                raise ValueError("pi scratch directory must be outside run storage and the workspace")
             write_atomic_bytes(root / "system.txt", system.encode(), exclusive=True)
             profile.mkdir(mode=0o700)
             _copy_profile(profile, self.options.get("env"))

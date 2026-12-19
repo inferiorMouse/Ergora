@@ -1,7 +1,7 @@
 import { api } from "./api.js";
 import {
   $, node, button, pre, heading, panel, select,
-  badge, notify, form, modal, table, empty,
+  badge, notify, form, modal,
 } from "./ui.js";
 import { app, bindingFor } from "./state.js";
 import { bindingFields } from "./binding-fields.js";
@@ -70,13 +70,6 @@ export function toolsView(data, base, { refresh, render }) {
         );
       }),
     ),
-    node(
-      "div",
-      { className: "info-bar" },
-      app.bootstrap.platform === "linux"
-        ? "独立调用使用当前项目绑定。"
-        : "当前系统不支持 mini-swe-agent 和 ForgeKernel；请在 WSL2/Linux 中安装运行。切换系统后重新注册项目与工具路径。",
-    ),
     panel("检查详情", "已安装、凭据存在、TCP 可达与任务验收分别记录。主动探测共用 5 秒预算，不调用模型。",
       button("主动探测版本、凭据与连接", async () => {
         const result = await api(`/api/projects/${encodeURIComponent(data.project.id)}/doctor`, { timeout: 5 });
@@ -86,9 +79,6 @@ export function toolsView(data, base, { refresh, render }) {
         notify("诊断完成；请查看分项状态与修复指引");
       }), diagnostics),
     panel(`有效绑定 · 修订 ${data.configuration.project.revision}`, "包含每层来源与校验结果；运行使用保存的快照。", pre(data.configuration)),
-    panel("Forge 候选来源", "原生 campaign 是候选材料；完成不代表实验通过或已经采用。使用下方 CLI 查看原始记录，通过原生工具命令准备和运行候选。",
-      pre(`ergora tools native forgekernel list ${data.project.id}`),
-      data.kernel_runs.length ? table(["原记录 ID", "记录状态"], data.kernel_runs.map((item) => [item.id, item.status])) : empty("尚无 Forge 候选记录。")),
     panel("冻结的只读叶", "使用已保存的完整 input 明确调用原 Agent；后端选择与模板实现分开。",
       button("调用冻结的只读叶", (event) => compositionDialog(data, base, event.currentTarget))),
   ];

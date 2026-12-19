@@ -78,8 +78,6 @@ Codex retains the original result schema for local validation. For a local bound
 
 Only explicit binding values and existing defaults are implemented. Unified fixed/preset/planner/automatic selection and its configuration/freeze contract remain future work. Existing workflow presets and native CLI profiles do not implement tuning presets or automatic selection. Model/effort fallback and larger budgets require their own explicit policy; do not silently change them. Claude text-only adds `--safe-mode`; the documented native behavior disables workflows, so an `ultracode` request does not establish an active ultracode workflow. Native precedence/caps and actual application remain separate. See the [backend guide](#set-reasoning-effort-for-each-agent).
 
-DeepSeek's current `context_window`/`max_tokens` populate SDK model-registry capacity descriptions; this is not a verified per-request hard token cap. Retain the original per-call wall-time, reported-cost and continuation semantics rather than treating different native controls as a common budget guarantee.
-
 Inspect the supported roles and modes for the selected backend before dispatch. Keep the original project revision with the run.
 
 ### Review a repository using Ergora
@@ -116,29 +114,9 @@ An ordinary `{"tool":"command","argv":["/path/to/program"]}` continues receiving
 
 stdin is `{schema_version, role, prompt, result_schema}`. stdout must contain only one JSON object matching result_schema; write diagnostics to stderr. The schema requires summary and required artifacts, plus explicit approve / request-changes for review. Declared capabilities must cover the role's requirements. They declare compatibility, without proving tool quality or isolation. Execute commands through argv; templates embed no commands.
 
-### mini-swe-agent
+### Antigravity CLI
 
-```bash
-bash scripts/install-agent.sh mini-swe-agent
-```
-
-Pinned source and its independent venv default to `~/.local/share/ergora-tools/mini-swe-agent/`. Put that Python's absolute path in the implementation-role binding:
-
-```json
-{
-  "tool": "mini-swe-agent",
-  "python": "/YOUR_HOME/.local/share/ergora-tools/mini-swe-agent/.venv/bin/python",
-  "model": "YOUR_PROVIDER/YOUR_MODEL",
-  "step_limit": 30,
-  "cost_limit": 3.0
-}
-```
-
-The provider's environment variables supply authentication. mini supports implementation, without serving as a read-only independent reviewer. Its driver uses native LiteLLM tool-call models and consistent Bash tool instructions, retaining the trajectory. On completion it writes final text to the submission file in the run archive, then uses the prompted command to submit the body to the same structural validation. Empty submission fails. Shell actions remain in the outer monitor's process group under the overall task timeout; one action can consume all remaining time. Costs use upstream reports. One API request may exceed the remaining budget; this is not a prepaid-spend ceiling. Installation and CPU SDK checks do not establish model quality.
-
-### Antigravity CLI and DeepSeek CLI
-
-On Linux/WSL2, install and configure [Antigravity CLI](https://antigravity.google/docs/cli/headless) or [DeepSeek Harness CLI](https://github.com/deepseek-ai/deepseek-harness/tree/master/apps/cli). Bind the implementer to `{"tool":"antigravity-cli"}` or `{"tool":"deepseek-cli"}`. Set `executable` to an absolute path if `agy` or `dsh` is outside the service's PATH.
+On Linux/WSL2, install [Antigravity CLI](https://antigravity.google/docs/cli/headless) and bind the implementer to `{"tool":"antigravity-cli"}`. Set `executable` to an absolute path if `agy` is outside the service PATH.
 
 ```bash
 ergora project bind PROJECT implementer --binding implementer.json --revision CURRENT_REVISION
@@ -152,13 +130,11 @@ For standalone calls, `text-only` installs an isolated `PreToolUse` deny hook an
 
 Antigravity CLI 1.5.22 truncates wrapped user text at 192,000 UTF-8 bytes. Ergora limits the compiled prompt to 190,000 bytes in `text-only` and `task-mcp`. It reports the actual size when the prompt exceeds the limit. Shorten optional context, spill large materials through `task-mcp` attachments or a frozen repository view, or explicitly select another approved backend. Because Antigravity CLI also truncates MCP tool outputs above 10 KiB (10,240 bytes) into unreadable scratch files, Ergora pins `max_response_bytes` to 9,216 serialized bytes on `antigravity-cli` `task-mcp` scopes and cross-checks intact native read output digests during receipt verification.
 
-DeepSeek uses the configured default model and the headless profile with the native `workspace-write` preset. Ergora supplies the task on stdin and uses a final CLI overlay to select a fresh session and JSON output. The shipped DeepSeek Harness CLI 0.2.2-rc.2 headless profile resolves API keys from the launch environment, the working directory's `.env`, then `DSH_HOME/.env`. Using GUI-managed keys or sign-ins requires explicitly enabling their providers in native configuration. [DeepSeek headless credentials](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.2/packages/bundle/headless/README.md#credentials)
-
-Both adapters run one native implementer request in a trusted workspace. Use a separate worktree for each concurrent implementation task. Ergora checks the working directory, native identity and successful completion, then validates the stage schema when present. The run retains raw stdout and stderr. `ergora doctor --project PROJECT --probe` can check the executable version and reports authentication as `not_checked`. The [DeepSeek Harness SDK adapter](deepseek-harness.md) remains available for restricted leaves.
+Antigravity runs one native implementer request in a trusted workspace. Use a separate worktree for each concurrent implementation task. Ergora checks the working directory, native identity and successful completion, then validates the stage schema when present. The run retains raw stdout and stderr. `ergora doctor --project PROJECT --probe` can check the executable version and reports authentication as `not_checked`.
 
 ## Maintain built-in component descriptions
 
-`src/ergora/data/components.json` supplies built-in roles/tool descriptions at catalog `schema_version: 1`. Roles save capability requirements, display information and recommended bindings for new projects. Components save implemented driver names, capabilities, operations, platforms, probe methods, configuration fields and installation sources. `ergora tools list` and Web bootstrap return these descriptions; binding forms are generated from their fields. ForgeKernel/mini installers also read pinned sources/commits from this file.
+`src/ergora/data/components.json` supplies built-in roles/tool descriptions at catalog `schema_version: 1`. Roles save capability requirements, display information and recommended bindings for new projects. Components save implemented driver names, capabilities, operations, platforms, probe methods, configuration fields and installation sources. `ergora tools list` and Web bootstrap return these descriptions; binding forms are generated from their fields.
 
 To reuse the existing `command` driver, add a packaged component with `implementation: "command"`, matching `tool.const` and existing configuration fields. Templates/pages need no vendor-specific branch. Rebuild/install to apply the change. The same implementation still checks ordinary commands, `stage-json`, role capabilities and trusted acceptance. Actual drivers, cleanup and new operation semantics require code adaptation/contract acceptance; adding a description does not support a new SDK automatically.
 

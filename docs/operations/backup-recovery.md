@@ -6,7 +6,7 @@ Complete task recovery requires the control home, execution configuration/state 
 
 ## Identify the scope and stop writers
 
-Set `CONTROL` below to the original data home's actual absolute path. Run `ergora --home "$CONTROL" project show PROJECT --raw` and record the project revision, repository, and `registration.definition.execution` fields `installation`, `config_directory` and `state_directory`. Include every project sharing that stack. Separately record the Ergora source/version, Python/dependency versions, tool versions and available authentication methods. Manage credentials privately; keep them out of Git and public reports.
+Set `CONTROL` below to the original data home's actual absolute path. Use the release matching the current database to run `ergora --home "$CONTROL" project show PROJECT --raw` and record the project revision, repository, and `registration.definition.execution` fields `installation`, `config_directory` and `state_directory`. Include every project sharing that stack. Separately record the Ergora source/version, Python/dependency versions, tool versions and available authentication methods. Manage credentials privately; keep them out of Git and public reports.
 
 Check original graph and Job receipts before stopping writers. Record unresolved operations. If older installations kept external training state, include those operator-owned directories in the same offline backup.
 
@@ -81,4 +81,4 @@ Run the comparison while writers are still stopped, with the task selector used 
 
 Inspect the original receipts before restarting workers. Reconcile uncertain submissions with their original operation IDs.
 
-Native Windows control homes can use the [Windows backup commands](../install/windows.md#upgrade-back-up-and-uninstall). The GNU tar full-stack recipe here is for Linux/WSL2. Remote ReMe, issue systems and path-changing migration require their own recovery procedures and separate acceptance. Explicitly rebuild ReMe's retrieval projection from the control database using the [daily-use guide](../install/upgrades.md#upgrades-and-persistent-data).
+Native Windows control homes can use the [Windows backup commands](../install/windows.md#upgrade-back-up-and-uninstall). The GNU tar full-stack recipe here is for Linux/WSL2. Issue systems and path-changing migration require their own recovery procedures and separate acceptance.

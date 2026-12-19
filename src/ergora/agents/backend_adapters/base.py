@@ -4,7 +4,7 @@ import hashlib
 import io
 import json
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
@@ -17,7 +17,7 @@ from ergora.runtime.budget_clock import LeafClock
 from ergora.runtime.process import processes
 from ergora.storage.assets import parse_json
 
-ProgressKind = Literal["stdout", "stderr", "provider_heartbeat", "provider_progress"]
+ProgressKind = Literal["stdout", "stderr", "provider_progress"]
 TerminationReason = Literal["completed", "timeout_wall", "timeout_inactivity", "cancelled", "failed", "policy_failed"]
 
 
@@ -293,7 +293,6 @@ class AgentBackend(ABC):
 
     telemetry_artifact: str | None = None
     telemetry_byte_limit = 8_388_608
-    telemetry_in_protocol = False
     stdout_events = staticmethod(provider_events)
 
     @staticmethod
@@ -312,9 +311,8 @@ class AgentBackend(ABC):
         digest = None
         state = "unsupported"
         if cls.telemetry_artifact:
-            directory = output.with_name(output.name + ".protocol") if cls.telemetry_in_protocol else output
             try:
-                raw = agent_sources.artifact(directory, cls.telemetry_artifact, cls.telemetry_byte_limit)
+                raw = agent_sources.artifact(output, cls.telemetry_artifact, cls.telemetry_byte_limit)
                 digest = hashlib.sha256(raw).hexdigest()
                 metrics = cls.provider_metrics(raw)
                 state = "observed"
@@ -331,19 +329,6 @@ class AgentBackend(ABC):
     def progress_kind(self, event: dict) -> ProgressKind | None:
         name = event.get(self.progress_event_key)
         return "provider_progress" if name in self.progress_events else None
-
-    def progress_reader(self, protocol: Path) -> Callable[[], ProgressKind | None] | None:
-        """Return a nonblocking poll of fresh out-of-band notifications for this invocation."""
-        return None
-
-    def native_usage(self, protocol: Path, mode: str, *, expected_sha256: str | None = None) -> dict | None:
-        """Observe supported usage from the original invocation artifacts."""
-        return None
-
-    def archived_history(self, protocol: Path, *, cwd: Path, offset: int,
-                         limit: int, revision: str | None) -> dict:
-        """Observe saved native bytes without starting an interpreter or SDK."""
-        return {"available": False, "reason": "This backend has no native archive reader"}
 
     def session_configuration(self, cwd: Path) -> dict:
         raise ValueError(f"{self.binding['tool']} does not support saved native sessions")

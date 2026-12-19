@@ -15,7 +15,7 @@
     "kernel-tuner": {
       "capabilities": ["kernel-generation"],
       "artifacts": ["candidate-summary", "validation-plan"],
-      "acceptance": "Generated kernels remain candidates until independent correctness and performance checks pass. Native candidate generation is selected through the project kernel layer."
+      "acceptance": "Generated kernels remain candidates until independent correctness and performance checks pass."
     }
   },
   "trusted_operations": ["benchmark Job execution", "correctness and quality checks", "paired performance comparison"],

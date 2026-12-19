@@ -35,7 +35,7 @@ flowchart TD
   Frozen --> Six["原始可信六阶段工作流"]
   Six --> Assign["冻结的成员分配"]
   Assign --> Adapter["共享 Agent 调用接口"]
-  Adapter --> Native["Codex / Claude Code / mini / command / 可选 SDK"]
+  Adapter --> Native["Codex / Claude Code / Antigravity CLI / pi / command"]
   Native --> Evidence["逐成员结果与原生回执"]
   Evidence --> Gate["可信集成 / 验证 / 审查汇总"]
   Gate --> Ready["REVIEW_READY / 失败 / 等待人工操作"]
@@ -51,7 +51,7 @@ flowchart TD
 | --- | --- | --- |
 | 仓库治理 | 仓库盘点执行者、文档/测试执行者、整体结构审查者、需求覆盖审查者 | 盘点/迁移材料、模块设计与旧行为覆盖各有归属；治理任务默认不调用 GPU 专家 |
 | 大型变更 | 按工作单元分配的执行者、API 兼容性审查者、架构审查者、可选进度监督者 | 按已批准范围与 DAG 分配工作并汇集兼容性与结构意见；监督者仅提供建议，不替代可信集成 |
-| 训练优化 | 优化执行者、Kernel/CUDA/Triton 专家、测量分析师、正确性与可复现性审查者 | 专家配置可选用经来源核验的 Skill（如 KDA/KernelWiki）；Forge 原生候选生成与可信运行器/对比/门禁仍分开执行 |
+| 训练优化 | 优化执行者、Kernel/CUDA/Triton 专家、测量分析师、正确性与可复现性审查者 | 专家配置可选用经来源核验的 Skill。候选生成与可信运行器/对比/门禁仍分开执行 |
 
 以上仅为目标组合示意，不代表已发布完整 Agent 库。应先交付具备真实消费方的少量定义并通过任务对比评测，切忌把所有已安装 Skill 统统塞给每个 Agent。父模板显式声明的 Skill 与上下文按 ADR 0005 由全部后代调用完整继承；按需检索不能替代用户要求的完整加载。
 

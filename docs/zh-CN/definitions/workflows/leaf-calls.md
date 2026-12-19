@@ -36,7 +36,7 @@ ergora workflow plumbing agent output my-project RUN_ID
 
 即使省略 `--timeout`，独立叶节点的总时限仍为 86,400 秒。固定推理强度下，若两个超时参数都省略，还会单独采用 1,200 秒的默认空闲时限。绑定到 `gpt-6.3-astra` 的 Codex 叶节点可用 `--effort persistent` 将默认空闲时限延长至本次调用的实际截止时间。显式指定的空闲时限仍然生效。是否保存原生会话可以单独选择。启动后，新的标准输出、标准错误输出以及受支持 SDK 的新进度事件或心跳均会重置计时。用 `--inactivity-timeout` 调整无活动时限。显式设置的 `--timeout` 从准入和准备开始前计算总耗时。两个参数同时设置时，先达到的时限结束调用。每个参数可设为 1–86,400 秒。无活动超时在原 Run 中记录为 `timeout_reason: "inactivity"`。
 
-也可以在精确叶定义中配置 [DeepSeek Harness 只读叶后端](../../agents/deepseek-harness.md#deepseek-harness-只读叶后端)，保留完整解释器、模型、API 服务与凭据变量引用，避免仅用不完整的 `--backend` 覆盖。它支持 `text-only` 和 `task-mcp`。原生工作区执行、正式任务恢复与持久会话仍不受该后端支持。持久项目会话遵循[项目原生开发会话合同](../../agents/deepseek-harness.md#项目原生开发会话)。
+在 Linux/WSL2 上继续使用 Codex 对话，参见[项目原生会话](../../reference/cli.md#项目原生会话)。
 
 省略 `--mode` 时，如果主机、SDK 和所选后端支持，则优先使用 `task-mcp`。回退到 `text-only` 时，准入报告会给出原因。必需的冻结资料和显式模式必须通过准入。独立图与盲提案仍使用 `text-only`。
 
@@ -66,7 +66,7 @@ ergora --home /path/to/control-directory workflow plumbing graph leaf my-project
 
 每项缺失、身份不匹配或超限均记录对应的 `error`，其他可核验材料与原运行状态保持可见。观察读取成功时命令返回 0；脚本必须检查各项 `available` 与 `run.status`，不能将退出码 0 当作审查完成。读取器既不重跑当前后端/schema 准入，也不把历史结果升格为正式批准；下游报告须按可信审查者合同解读意见。
 
-原调用 prompt 来自各后端共享存储的 `protocol/prompt.txt`。实际传输可能通过 stdin 或后端请求文件，因此该观察不能证明所有后端都经由 stdin 交付。读取原原生历史见[Agent 后端指南](../../agents/backends.md)。遇失败或未知结果应先保留并对账，切勿自动重发模型调用。
+原调用 prompt 来自各后端共享存储的 `protocol/prompt.txt`。实际传输可能通过 stdin 或后端请求文件，因此该观察不能证明所有后端都经由 stdin 交付。遇失败或未知结果应先保留并对账，切勿自动重发模型调用。
 
 ## 调用前查看能力与权限
 
@@ -143,4 +143,4 @@ SQLite 接受单条只读语句、按位置或名称绑定的参数，以及表�
 
 `structured_filter` 接受查询对象。`{"mode":"lines","start_line":20,"max_matches":5}` 从编号 20 的行起最多返回五行，行号从零开始。`regex` 接受最多 512 字节的 UTF-8 模式 `pattern`。`ndjson_filter` 支持形如 `{"key":"duration","op":"gte","value":10}` 的过滤条件，可用 `fields` 指定输出字段，用数值字段 `order_by` 降序选取匹配项。支持 `eq`、字符串 `contains`、`gt`、`gte`、`lt` 和 `lte` 比较。每行最多 64 KiB。扫描开始时验证分块摘要表，复用该表来校验每次读取，并在返回结果前再次核验原表。超过 64 KiB 的摘要表使用临时存储。`match_count` 表示实际交付的条数，`truncated` 表示还有匹配数据。
 
-任务 MCP 服务限制每次冻结调用的累计查询尝试次数（`23acff67` 版本为 32 次）。查询工作进程的默认上限为 200 行、65,536 字节规范化结果和十秒。结构化查询显式提供 `max_matches` 并省略 `max_rows` 时最多可选 1,000 行。工作进程上限为 1,000 行、65,536 字节和 30 秒。DeepSeek 的 SDK 工具请求在 15 秒后超时。查询和绑定参数的规范化 JSON 合计上限为 64 KiB。工作进程的完整响应也有 64 KiB 上限，收集行或匹配项前会先为 JSON 封装和回执预留空间。回执通过摘要绑定制品、所选目标、适配器、查询、参数和结果。可使用 `ergora.identity.canonical_sha256(result)` 复算输出摘要。审计记录保存查询回执以及每个实际交付分页的摘要。
+任务 MCP 服务限制每次冻结调用的累计查询尝试次数（`23acff67` 版本为 32 次）。查询工作进程的默认上限为 200 行、65,536 字节规范化结果和十秒。结构化查询显式提供 `max_matches` 并省略 `max_rows` 时最多可选 1,000 行。工作进程上限为 1,000 行、65,536 字节和 30 秒。查询和绑定参数的规范化 JSON 合计上限为 64 KiB。工作进程的完整响应也有 64 KiB 上限，收集行或匹配项前会先为 JSON 封装和回执预留空间。回执通过摘要绑定制品、所选目标、适配器、查询、参数和结果。可使用 `ergora.identity.canonical_sha256(result)` 复算输出摘要。审计记录保存查询回执以及每个实际交付分页的摘要。

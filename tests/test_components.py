@@ -35,6 +35,7 @@ def test_installation_profiles_are_discoverable_without_creating_state(tmp_path)
 
 def test_catalog_returns_isolated_descriptions():
     catalog = tools.catalog()
+    assert [(entry["tool"], entry["operations"]) for entry in catalog["memory"]] == [("sqlite", ["memory.save", "memory.search"])]
     expected = deepcopy(catalog)
     implementer = next(entry for entry in catalog["implementer"] if entry["tool"] == "codex")
     implementer["configuration"]["properties"]["model"]["title"] = "changed"
@@ -43,25 +44,17 @@ def test_catalog_returns_isolated_descriptions():
     assert tools.catalog() == expected
 
 def test_binding_matrix_preserves_acceptance_and_rejection():
-    fixture_root = Path(__file__).resolve().parent
     valid = {
         "codex": [{"tool": "codex"}, {"tool": "codex", "model": "provider/model", "sandbox": "current-container",
                                  "reasoning_effort": "high"}],
         "claude-code": [{"tool": "claude-code", "model": "provider/model", "effort": "low"}],
-        "mini-swe-agent": [{"tool": "mini-swe-agent", "model": "provider/model", "python": sys.executable, "step_limit": 1, "cost_limit": 0.1}],
         "antigravity-cli": [{"tool": "antigravity-cli"}, {"tool": "antigravity-cli", "executable": "/tools/agy",
                              "model": "gemini", "effort": "high"}],
         "pi": [{"tool": "pi", "model": "provider/model"}, {"tool": "pi", "model": "google-ai-ultra/gemini-4-neon",
                 "effort": "xhigh"}],
-        "deepseek-cli": [{"tool": "deepseek-cli"}, {"tool": "deepseek-cli", "executable": "/tools/dsh"}],
-        "deepseek-harness": [{"tool": "deepseek-harness", "model": "model", "python": sys.executable,
-                              "base_url": "https://example.invalid/v1", "api_key_env": "MODEL_KEY"}],
         "command": [{"tool": "command", "argv": [sys.executable, "-c", "print('ready')"]}],
         "sqlite": [{"tool": "sqlite"}], "manual": [{"tool": "manual"}], "urls": [{"tool": "urls"}],
         "search-endpoint": [{"tool": "search-endpoint", "endpoint": "https://search.example/query"}],
-        "reme": [{"tool": "reme", "endpoint": "https://example.org/memory", "token_env": "REME_TOKEN"}],
-        "forgekernel": [{"tool": "forgekernel", "checkout": str(fixture_root / "forge"),
-                          "python": sys.executable, "task": str(fixture_root / "forge/task")}],
         "github": [{"tool": "github", "project": "owner/repo"}],
         "gitlab": [{"tool": "gitlab", "project": "group/subgroup/repo"}],
     }
@@ -81,19 +74,12 @@ def test_binding_matrix_preserves_acceptance_and_rejection():
         ("reviewer", {"tool": "claude-code", "reasoning_effort": "high"}),
         ("reviewer", {"tool": "pi"}),
         ("reviewer", {"tool": "pi", "model": "provider/model", "reasoning_effort": "xhigh"}),
-        ("implementer", {"tool": "mini-swe-agent", "model": "p/m", "reasoning_effort": "high"}),
-        ("implementer", {"tool": "mini-swe-agent"}),
-        ("implementer", {"tool": "mini-swe-agent", "model": "p/m", "step_limit": True}),
-        ("implementer", {"tool": "mini-swe-agent", "model": "p/m", "cost_limit": 0}),
         ("reviewer", {"tool": "command", "argv": []}),
         ("reviewer", {"tool": "command", "argv": ["bad\0arg"]}),
         ("reviewer", {"tool": "command", "argv": ["tool"], "protocol": "unknown"}),
         ("reviewer", {"tool": "command", "argv": ["tool"], "protocol": "stage-json", "capabilities": []}),
-        ("memory", {"tool": "reme", "endpoint": "https://user:pass@example.org"}),
-        ("memory", {"tool": "reme", "endpoint": "https://example.org", "token_env": "bad-name"}),
         ("research", {"tool": "search-endpoint"}),
         ("research", {"tool": "search-endpoint", "endpoint": "https://user:pass@search.example/query"}),
-        ("kernel", {"tool": "forgekernel", "checkout": "/forge", "python": "/python"}),
         ("tracker", {"tool": "github", "project": "owner/repo\n"}),
         ("tracker", {"tool": "gitlab", "project": "group/repo", "api_url": "https://gitlab.example/api/v4\n"}),
         ("tracker", {"tool": "github", "project": "owner/repo", "token_env": "ISSUE_TOKEN\n"}),
@@ -111,7 +97,7 @@ def test_new_project_defaults_do_not_rewrite_existing_projects(tmp_path, monkeyp
     before = projects.create(state, "before", repo)
     expected = {**{role: {"tool": "codex"} for role in agents.ROLE_CAPABILITIES},
                 "memory": {"tool": "sqlite"}, "optimizer": {"tool": "manual"}, "research": {"tool": "urls"},
-                "scheduler": {"tool": "manual"}, "kernel": {"tool": "manual"}, "tracker": {"tool": "manual"}}
+                "scheduler": {"tool": "manual"}, "tracker": {"tool": "manual"}}
     assert before["bindings"] == expected
     before["bindings"]["reviewer"]["tool"] = "claude-code"
     assert projects.create(state, "second", repo)["bindings"] == expected
@@ -184,7 +170,7 @@ def test_cli_works_when_optional_sdks_are_unavailable(tmp_path):
 import importlib.abc, sys
 class AbsentSDKs(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in {'fastapi', 'minisweagent', 'deepseek_harness'}:
+        if fullname.split('.')[0] in {'fastapi', 'mcp'}:
             raise ImportError('optional SDK deliberately unavailable')
 sys.meta_path.insert(0, AbsentSDKs())
 from ergora.interfaces.cli import main

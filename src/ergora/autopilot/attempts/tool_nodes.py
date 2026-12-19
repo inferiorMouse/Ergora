@@ -40,12 +40,12 @@ class ToolEnded(ValueError):
         self.warning = warning
         self.timeout_source = timeout_source
         cancellation = "timed_out" if timeout_source == "deadline" else "cancelled"
-        self.status = {"native_failed": "failed", "not_dispatched": cancellation, "cancelled": cancellation}.get(status, status)
+        self.status = {"not_dispatched": cancellation, "cancelled": cancellation}.get(status, status)
         super().__init__(f"{capability} ended with {status}")
 
 
 def _require_result(status, record, receipt):
-    if status in {"failed", "timed_out", "cancelled", "native_failed", "not_dispatched"}:
+    if status in {"failed", "timed_out", "cancelled", "not_dispatched"}:
         warning = _isolation_hints.worker_warning(record, receipt.get("execution_controls", {}))
         raise ToolEnded(status, record["binding"]["capability"], receipt.get("timeout_source"), warning)
 

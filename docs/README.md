@@ -56,7 +56,6 @@ Prepare a [review packet](review/materials.md) for the exact commits. For an exi
 |Task|Guide|
 |---|---|
 |Select a backend and inspect actual role/mode support|[Backend selection](agents/backends.md)|
-|Use an optional native integration|[DeepSeek Harness](agents/deepseek-harness.md) · [ForgeKernel](agents/forgekernel.md)|
 |Create or derive immutable specialist definitions|[Agent definitions](definitions/agents.md)|
 |Revise/read complete resources and attachments|[Shared definition resources](definitions/resources.md)|
 |Import, compose, preview and freeze a workflow|[Composition](definitions/workflows/compose.md)|
@@ -79,7 +78,7 @@ Use [optimization specialists](training/specialists.md) to investigate the workl
 
 Use [experiment feedback and verification](reference/cli.md#9-experiment-feedback-and-verification) to record a regression and recover a signed receipt.
 
-The [improvement workflow](improvement/workflow.md) connects [source-bound retrospective candidates](improvement/retrospectives.md), [project memory and optional ReMe](improvement/memory.md), [trusted Skill evaluation/adoption](improvement/skills-and-evaluation.md), and [bounded source research](improvement/research.md). Generation, evaluation, adoption and a new task's frozen context are separate operations.
+The [improvement workflow](improvement/workflow.md) connects [source-bound retrospective candidates](improvement/retrospectives.md), [project memory](improvement/memory.md), [trusted Skill evaluation/adoption](improvement/skills-and-evaluation.md), and [bounded source research](improvement/research.md). Generation, evaluation, adoption and a new task's frozen context are separate operations.
 
 ## Understand and change the implementation
 

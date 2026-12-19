@@ -39,7 +39,7 @@ def test_empty_global_library_imports_all_presets_and_shares_exact_cli_versions(
     catalog = client.get('/api/bootstrap').json()['tools']
     capabilities = {node['capability'] for layer in catalog.values() for tool in layer
                     for node in tool.get('workflow_nodes', ())}
-    assert capabilities == {'job.local', 'job.k8s', 'kernel.generate', 'review.hotspots'}
+    assert capabilities == {'job.local', 'job.k8s', 'review.hotspots'}
     listed = client.get('/api/composition/presets').json()
     assert listed == workflows.presets()
     for preset in listed:
@@ -431,7 +431,7 @@ def test_console_research_forms_use_packaged_schema_and_typed_fields(library_con
     client, _ = library_console
     tools = client.get("/api/bootstrap").json()["tools"]
     manifest = json.loads((DATA_ROOT / "components.json").read_bytes())["components"]
-    for layer, tool in (("research", "urls"), ("research", "search-endpoint"), ("memory", "reme"),
+    for layer, tool in (("research", "urls"), ("research", "search-endpoint"),
                         ("tracker", "github"), ("tracker", "gitlab")):
         entry = next(item for item in tools[layer] if item["tool"] == tool)
         schema = entry["configuration"]

@@ -95,7 +95,7 @@ export function memoryView(data, base) {
                   () => modal("删除项目记忆", submissionForm(
                     [
                       pre(item),
-                      node("p", {}, "将清空此记忆的全部历史正文和来源。配置过 ReMe 时，随后执行同步确认远端删除。"),
+                      node("p", {}, "将清空此记忆的全部历史正文和来源。"),
                     ],
                     "确认删除",
                     `${base}/memories/${item.id}`,
@@ -138,31 +138,19 @@ export function memoryView(data, base) {
     node("button", { className: "secondary", type: "submit" }, "检索"),
     button("读取全部状态", () => read(`${base}/memory-catalog`, (result) => showCatalog(result, true))),
   );
-  const projectionDialog = (rebuild) => modal(rebuild ? "重建远端投影" : "同步记忆投影", submissionForm(
-    [pre({ project: data.project.id, rebuild }), node("p", {},
-      "仅同步原记忆的远端投影，不改变本地正文与有效期。配置与实际远端可用性由原记忆后端判定。")],
-    rebuild ? "确认重建投影" : "确认同步投影",
-    `${base}/memory-sync${rebuild ? "?rebuild=true" : ""}`,
-    () => ({}),
-    active,
-  ));
   const view = node("div", {},
     heading(
       "让项目经验持续积累",
-      "记录带来源与有效期的观察。默认检索排除已到期和已删除记录，使用当前绑定的记忆后端。",
+      "记录带来源与有效期的观察。默认检索排除已到期和已删除记录，使用本地 SQLite。",
       button("＋ 新增记忆", () => memoryDialog(data, base, active), "primary"),
     ),
     searchForm,
     observation,
     cards,
-    row(
-      button("同步记忆投影", () => projectionDialog(false)),
-      button("重建远端投影", () => projectionDialog(true)),
-    ),
     node(
       "p",
       { className: "form-note" },
-      "到期保留历史，恢复历史修订会保留其原有效期。同步会清理到期或已删除的远端投影，索引可见性由 ReMe 决定。删除不改写已归档的工具输入和独立备份。",
+      "到期保留历史，恢复历史修订会保留其原有效期。删除不改写已归档的工具输入和独立备份。",
     ),
   );
   return [view];

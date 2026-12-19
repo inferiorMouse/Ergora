@@ -22,7 +22,7 @@ Its original file inventory and source archive are recorded in revision
 ## Optional dependencies and tools
 
 FastAPI, Uvicorn, PyYAML, and other SDKs are installed from their
-own distributions. Codex, Claude Code, ReMe, and optional agent tools are not
+own distributions. Codex, Claude Code, and optional agent tools are not
 relicensed or bundled by naming an adapter. Consult each installed package or
 upstream repository for its license and notices. Authentication, model access,
 and any model or GPU charges are configured by the operator.

@@ -1,6 +1,5 @@
 """Original Agent artifacts and native source records, without invocation authority.
 
-The native runner and document-correction owner share these immutable readers.
 Serializers retain the original native packet identity; fsync confirms existing
 material and never publishes a record, starts a process or constructs State.
 """
@@ -207,36 +206,3 @@ def request(state, project_id: str, run_id: str) -> dict:
         raise ValueError('Native effective prompt differs from its original identity')
     return {'document': document, 'request': original, 'request_sha256': document['request_sha256'],
             'prompt_sha256': document['prompt_sha256']}
-
-
-def result(state, project_id: str, run_id: str) -> dict:
-    """Read a stopped successful plaintext result; no current admission or resend."""
-    source = request(state, project_id, run_id)
-    original = source['request']
-    final = packet(turn_folder(state, run_id) / 'final', confirm_durable=True)
-    if (final.get('id') != run_id or final.get('project') != project_id
-            or final.get('session') != original['session']
-            or final.get('request_sha256') != source['request_sha256']
-            or final.get('submitted') != original['submitted']):
-        raise ValueError('Native final differs from its original turn/submission')
-    if final.get('status') != 'succeeded' or final.get('execution_stopped') is not True:
-        raise ValueError('Native result is not a confirmed stopped success; observe the original turn')
-    if original['schema'] is not None:
-        raise ValueError('Automatic correction suggestions require an ordinary plaintext native result')
-    raw = artifact(state.root / 'runs' / run_id, 'result.txt', 8_388_608, confirm_durable=True)
-    if sha256_bytes(raw) != final.get('result_sha256'):
-        raise ValueError('Native result differs from its original complete bytes')
-    raw.decode('utf-8')
-    return {**source, 'final': final, 'result': raw, 'result_sha256': final['result_sha256']}
-
-
-def records_present(state, run_id: str) -> bool:
-    """Cheap liveness of required evidence, never a cached validity/authority verdict."""
-    session_id(run_id, 'Run ID')
-    selected = (turn_folder(state, run_id) / 'request.json',
-                turn_folder(state, run_id) / 'final' / 'record.json',
-                state.root / 'runs' / run_id / 'result.txt')
-    try:
-        return all(not is_link(path) and stat.S_ISREG(path.stat().st_mode) for path in selected)
-    except OSError:
-        return False

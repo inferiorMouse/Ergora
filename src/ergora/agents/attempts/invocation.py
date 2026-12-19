@@ -56,7 +56,7 @@ _STAGE_TIMING_TOP_KEYS = frozenset({
     "terminal_stage", "terminal_error", "error_reference", "stages", "events",
 })
 _STAGE_TIMING_SOURCES = frozenset({"live_stream", "post_run_fallback", "pre_launch"})
-_PROTOCOL_BACKENDS = frozenset({"codex", "claude-code", "antigravity-cli", "deepseek-cli", "pi"})
+_PROTOCOL_BACKENDS = frozenset({"codex", "claude-code", "antigravity-cli", "pi"})
 _MAX_EVENT_LINE_BYTES = 1_048_576
 _MAX_TOKEN_CHARS = 128
 _MAX_TRACKED_READS = 1024
@@ -267,7 +267,6 @@ class _LiveProgress:
         self.backend = backend
         self.on_progress = on_progress
         self.counts = (0, 0, 0)
-        self.reader = backend.progress_reader(output.with_name(output.name + ".protocol"))
 
     def emit(self, kind: ProgressKind, timestamp: float) -> None:
         if self.on_progress is not None:
@@ -284,14 +283,6 @@ class _LiveProgress:
             if kind is not None or counts != self.counts:
                 self.counts = counts
                 self.emit(kind or "provider_progress", time.monotonic())
-
-    def poll(self) -> float | None:
-        kind = self.reader() if self.reader else None
-        if kind not in ("provider_progress", "provider_heartbeat"):
-            return None
-        timestamp = time.monotonic()
-        self.emit(kind, timestamp)
-        return timestamp
 
 
 class _StageTimingTracker:
@@ -497,8 +488,6 @@ class _StageTimingTracker:
             self._observe_claude_event(event, stamp)
         elif self.backend == "antigravity-cli":
             self._observe_antigravity_event(event, stamp)
-        elif self.backend == "deepseek-cli":
-            self._observe_deepseek_event(event, stamp)
         elif self.backend == "pi":
             self._observe_pi_event(event, stamp)
         if self.progress and stamp[1] is not None:
@@ -784,30 +773,6 @@ class _StageTimingTracker:
             self._list_floor = min(self._terminal_lists)
             self._terminal_lists.remove(self._list_floor)
         return True
-
-    def _observe_deepseek_event(self, event: dict[str, Any], stamp: _Stamp) -> None:
-        kind = _safe_token(event.get("type"))
-        if kind == "session":
-            self._record_first_model_event("session", stamp)
-        elif kind == "status" and _safe_token(event.get("phase")) == "turn_start":
-            self._record_first_model_event("status.turn_start", stamp, turn_started=True)
-        elif kind in ("text", "tool", "assistant"):
-            self.non_error_model_items += 1
-            self._record_first_model_event(kind, stamp)
-        elif kind == "error":
-            self.last_stream_error_event = "error"
-        elif kind == "final":
-            self.terminal_event = {
-                "type": "final",
-                "at": stamp[0],
-                "offset_seconds": stamp[1],
-                "sequence_index": self.event_sequence,
-            }
-            reason = event.get("reason")
-            if isinstance(reason, dict) and reason.get("kind") == "completed":
-                self.non_error_model_items += 1
-            elif isinstance(reason, dict):
-                self.terminal_error_event = "final"
 
     def _classify_terminal_stage(self, status: str) -> str:
         if status == "succeeded":
@@ -1125,7 +1090,6 @@ def _invoke_body(
     optional = {
         "deadline": deadline, "inactivity_timeout": inactivity_timeout, "on_start": on_start,
         "lock_fd": lock_fd,
-        "poll_progress": progress.poll if progress.reader is not None else None,
     }
     run_kwargs.update((key, value) for key, value in optional.items() if value is not None)
     if observe_direct_child_start:
@@ -1196,13 +1160,6 @@ def _invoke_body(
             document['native_observation_error'] = str(error)
             if document['status'] == 'succeeded':
                 document.update(status='failed', error=f'Invalid native session result: {error}')
-    if process_succeeded:
-        try:
-            usage = backend.native_usage(protocol, mode)
-        except (OSError, ValueError, RecursionError) as error:
-            usage = {"available": False, **agent_sources.observation_failure(error)}
-        if usage is not None:
-            document["native_usage"] = usage
     _apply_quota_classification(
         document, backend, output, request,
         eligible=not policy_stop and not schema_validation_failed[0],

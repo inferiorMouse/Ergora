@@ -64,8 +64,8 @@ def _launcher(tmp_path: Path, tools: tuple[str, ...] = ("list", "read")) -> dict
 
 def _request(tmp_path: Path, mode: str = "text-only", *, role: str = "inspector",
              tools: tuple[str, ...] = ("list", "read")) -> Invocation:
-    protocol, cwd = tmp_path / "protocol", tmp_path / "cwd"
-    protocol.mkdir(mode=0o700)
+    protocol, cwd = tmp_path / "runs" / "protocol", tmp_path / "cwd"
+    protocol.mkdir(mode=0o700, parents=True)
     cwd.mkdir()
     launcher = _launcher(tmp_path, tools) if mode == "task-mcp" else None
     return Invocation(role, "Inspect.", cwd, protocol, 10, SCHEMA, mode, launcher)
@@ -78,13 +78,18 @@ def _option(argv: list[str], flag: str) -> str:
 @pytest.mark.parametrize(("mode", "tools"), [
     ("text-only", ()), ("task-mcp", ("list", "read")), ("task-mcp", ("grep", "list", "outline", "query", "read")),
 ])
-def test_restricted_command_only_stages_allowed_resources(tmp_path, source, mode, tools):
+def test_restricted_command_only_stages_allowed_resources(tmp_path, source, mode, tools, monkeypatch):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    monkeypatch.setattr(tempfile, "tempdir", None)
     call = replace(_request(tmp_path, mode, tools=tools), prompt="x" * profiles.DEFAULT_MAX_PROMPT_BYTES)
     adapter = registry.for_binding(BINDING)
     assert isinstance(adapter, PiBackend)
     argv, prompt = adapter.command(call)
     directory = Path(_option(argv, "--agent-dir"))
     try:
+        assert directory.parent.parent == scratch
         assert argv[:5] == ["pi", "--print", "--mode", "json", "--no-session"]
         assert (_option(argv, "--provider"), _option(argv, "--model"), _option(argv, "--thinking")) == (
             "google-ai-ultra", "gemini-4-neon", "xhigh")
@@ -120,6 +125,18 @@ def test_restricted_command_only_stages_allowed_resources(tmp_path, source, mode
     finally:
         adapter.cleanup_invocation(call)
     assert not directory.parent.exists() and not cwd.exists() and (source / "auth.json").is_file()
+
+
+@pytest.mark.parametrize("location", ["runs", "runs/protocol", "cwd"])
+def test_reject_scratch_inside_run_storage_or_workspace(tmp_path, source, monkeypatch, location):
+    call = _request(tmp_path)
+    monkeypatch.setenv("TMPDIR", str(tmp_path / location))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    adapter = PiBackend(BINDING, {})
+    with pytest.raises(ValueError, match="outside run storage and the workspace"):
+        adapter.command(call)
+    assert not list(tmp_path.rglob("ergora-pi-*"))
+    assert list(tmp_path.rglob("auth.json")) == [source / "auth.json"]
 
 
 def test_home_fallback_and_no_stored_credentials(tmp_path, monkeypatch):

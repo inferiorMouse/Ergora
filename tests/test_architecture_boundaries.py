@@ -185,18 +185,14 @@ def test_application_modules_do_not_import_entry_points(local_dependencies):
             assert not dependencies & entry_points, (module, dependencies & entry_points)
 
 
-def test_application_imports_only_public_dependencies_and_packaged_drivers(module_imports):
+def test_application_imports_only_public_dependencies(module_imports):
     public = sys.stdlib_module_names | {
         "ergora", "jsonschema", "justhtml", "nh3", "referencing", "yaml",
         "anyio", "fastapi", "mcp", "prompt_toolkit", "pydantic", "pynvml", "rich", "starlette", "uvicorn",
     }
-    drivers = {"deepseek_harness", "forgekernel", "minisweagent"}
     for module, names in module_imports.items():
-        allowed = public | drivers if module.startswith("ergora.data.drivers.") else public
-        assert {name.partition(".")[0] for name in names} <= allowed, module
-        for name in names:
-            if name.startswith("ergora.data."):
-                assert name.split(".")[2] == "drivers", (module, name)
+        assert {name.partition(".")[0] for name in names} <= public, module
+        assert not any(name.startswith("ergora.data.") for name in names), module
 
 
 

@@ -253,7 +253,7 @@ def _tool_observations(state, project, receipt, nodes):
         original = tool.observe(state, identity, receipt['inputs'][port])
         result = original.pop('result', None)
         if result is not None and digest is not None:
-            original[tool.observation_field] = {'status': 'corroborated' if agent_sources.sha(result) == digest else 'mismatch'}
+            original['result_evidence'] = {'status': 'corroborated' if agent_sources.sha(result) == digest else 'mismatch'}
         if receipt['status'] == 'succeeded' and (not digest or original['native_status'] != status):
             raise ValueError('Successful workflow differs from the original terminal tool receipt')
         observed.append({**attempt, **original})

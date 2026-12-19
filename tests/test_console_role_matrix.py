@@ -77,7 +77,7 @@ function component(tool, fields = [], required = ['tool']) {
   const configuration = { required };
   if (fields.length) {
     configuration.properties = { tool: { const: tool } };
-    for (const field of fields) configuration.properties[field] = { type: 'string' };
+    for (const field of fields) configuration.properties[field] = { type: field === 'argv' ? 'array' : 'string' };
   }
   return { tool, configuration };
 }
@@ -104,9 +104,9 @@ function component(tool, fields = [], required = ['tool']) {
         id="clear-options",
     ),
     pytest.param(
-        {"tool": "deepseek-cli", "executable": "bin/dsh"},
-        {"nextTool": "deepseek-cli", "model": "should-be-omitted", "effort": "", "allowModel": False},
-        {"tool": "deepseek-cli", "executable": "bin/dsh"},
+        {"tool": "command", "argv": ["bin/run"]},
+        {"nextTool": "command", "model": "should-be-omitted", "effort": "", "allowModel": False},
+        {"tool": "command", "argv": ["bin/run"]},
         id="unsupported-model",
     ),
 ])
@@ -129,9 +129,9 @@ def test_role_matrix_model_schema_and_custom_datalist_entry():
     run_console(_TOOLS, """
     const { bindingFields } = await import('./binding-fields.js');
     const codex = component('codex', ['model']);
-    const tools = { implementer: [codex, component('deepseek-cli', ['executable'])] };
+    const tools = { implementer: [codex, component('command', ['argv'], ['tool', 'argv'])] };
     assert.equal(rm.supportsModelField(tools, 'implementer', 'codex', catalog), true);
-    assert.equal(rm.supportsModelField(tools, 'implementer', 'deepseek-cli', catalog), false);
+    assert.equal(rm.supportsModelField(tools, 'implementer', 'command', catalog), false);
 
     codex.configuration.properties.model.title = 'Model ID';
     const custom = { tool: 'codex', model: 'custom-model-v9' };
@@ -152,13 +152,12 @@ const project = { id: 'demo', repo: 'demo', revision: 4 };
 const data = { project, configuration: { project: { revision: 4 }, layers: {} } };
 const defaults = ['codex', 'claude-code', 'antigravity-cli'];
 const tools = {
-  inspector: [...defaults.map(tool => component(tool)), component('command', [], ['tool', 'argv'])],
+  inspector: [...defaults.map(tool => component(tool)), component('command', ['argv'], ['tool', 'argv'])],
   implementer: [
     component('codex', ['model', 'sandbox', 'reasoning_effort']),
     component('claude-code', ['model', 'effort']),
     component('antigravity-cli', ['model', 'effort']),
-    component('deepseek-cli', ['executable']),
-    component('mini-swe-agent', ['model'], ['tool', 'model']),
+    component('command', ['argv'], ['tool', 'argv']),
   ],
   'experiment-planner': defaults.map(tool => component(tool)),
 };
@@ -230,7 +229,7 @@ const sent = method => requests.filter(r => r.method === method);
 
 _MATRIX_EDITS = """
 async function switchImplementer() {
-  await edit(get('[data-role-tool="implementer"]'), 'deepseek-cli');
+  await edit(get('[data-role-tool="implementer"]'), 'claude-code');
 }
 
 async function applyAtStaleRevision() {
@@ -305,14 +304,13 @@ def test_role_matrix_renders_literal_titles_and_disables_tools_with_extra_requir
     """)
 
 
-def test_role_matrix_previews_only_changed_role_without_unsupported_model():
+def test_role_matrix_previews_only_changed_role_with_default_model():
     _run_matrix("""
     await switchImplementer();
-    assert.equal(get('[data-role-model="implementer"]'), null);
-    assert.ok(get('[data-role-model-unsupported="implementer"]'));
-    assert.equal(get('[data-batch-tool="deepseek-cli"]'), null);
+    assert.equal(get('[data-role-model="implementer"]').value, '');
+    assert.equal(get('[data-batch-tool="command"]'), null);
     await click('preview');
-    assert.deepEqual(sent('POST')[0].body.bindings, { implementer: { tool: 'deepseek-cli' } });
+    assert.deepEqual(sent('POST')[0].body.bindings, { implementer: { tool: 'claude-code' } });
     assert.equal(sent('PUT').length, 0);
     """)
 

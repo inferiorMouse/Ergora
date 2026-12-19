@@ -68,18 +68,6 @@ MODEL_CATALOG: dict[str, dict[str, Any]] = {
         supports_model=True,
         suggested_models=components.COMPONENTS["pi"]["configuration"]["properties"]["model"]["examples"],
     ),
-    "deepseek-cli": _model_catalog_entry(
-        "deepseek-cli",
-        provider_family="deepseek",
-        supports_model=False,
-        suggested_models=[],
-    ),
-    "deepseek-harness": _model_catalog_entry(
-        "deepseek-harness",
-        provider_family="deepseek",
-        supports_model=True,
-        suggested_models=["deepseek-reasoner", "deepseek-chat"],
-    ),
 }
 
 

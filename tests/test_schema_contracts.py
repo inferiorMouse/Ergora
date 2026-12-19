@@ -24,10 +24,10 @@ def test_shipped_schemas_are_valid_and_validation_does_not_supply_defaults():
         contracts.StrictValidator.check_schema(component["configuration"])
     for schema in (contracts.EVALUATION_MANIFEST, contracts.EVALUATION_RESULT, agent_definitions.result_schema(["review"], True)):
         contracts.StrictValidator.check_schema(schema)
-    binding = {"tool": "mini-swe-agent", "model": "provider/model"}
+    binding = {"tool": "codex", "model": "provider/model"}
     before = deepcopy(binding)
     bindings.validate_binding("implementer", binding)
-    assert binding == before and "step_limit" not in binding
+    assert binding == before and "reasoning_effort" not in binding
 
 
 @pytest.mark.parametrize(
@@ -218,23 +218,6 @@ def test_unevaluated_properties_uses_ecma_end_anchor_in_applicators(applicator: 
     assert error.validator == "unevaluatedProperties"
 
 
-@pytest.mark.parametrize("value,accepted", [(1, True), (1000, True), (1.0, False), (True, False), (0, False),
-                                          (1001, False), (10 ** 1000, False), (-10 ** 1000, False)])
-def test_binding_keeps_python_strict_integer_limits(value, accepted):
-    binding = {"tool": "mini-swe-agent", "model": "p/m", "step_limit": value}
-    if accepted:
-        bindings.validate_binding("implementer", binding)
-    else:
-        with pytest.raises(ValueError, match=r"/step_limit:"):
-            bindings.validate_binding("implementer", binding)
-
-
-@pytest.mark.parametrize("value", [True, "3", 0, -1, 100.01, float("nan"), float("inf"), -float("inf")])
-def test_binding_rejects_non_numeric_nonfinite_and_out_of_budget_values(value):
-    with pytest.raises(ValueError, match=r"/cost_limit:"):
-        bindings.validate_binding("implementer", {"tool": "mini-swe-agent", "model": "p/m", "cost_limit": value})
-
-
 def test_structured_results_keep_strict_fields_and_show_json_pointer():
     schema = agent_definitions.result_schema(["review/report~v1"], True)
     valid = {"summary": "审查结果", "artifacts": {"review/report~v1": "证据"}, "decision": "approve"}
@@ -338,8 +321,6 @@ def test_cli_and_web_share_binding_and_evaluation_decisions_with_utf8_bom(contra
             ({"tool": "codex", "model": " "}, False),
             ({"tool": "codex", "unknown": "field"}, False),
             ({"tool": "command", "argv": ["bad\0argument"]}, False),
-            ({"tool": "mini-swe-agent", "model": "p/m", "step_limit": 5.0}, False),
-            ({"tool": "mini-swe-agent", "model": "p/m", "step_limit": 5}, True),
         ]
         for binding, accepted in bindings:
             binding_path.write_text(json.dumps(binding, ensure_ascii=False), encoding="utf-8-sig")

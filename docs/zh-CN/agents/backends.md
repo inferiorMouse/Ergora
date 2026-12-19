@@ -78,8 +78,6 @@ Codex 保留原始结果 schema 用于本地校验。对于仅带 `minItems` 同
 
 目前仅实现显式 binding 值与既有默认设置；统一的 fixed/preset/planner/automatic 选择及其配置冻结合同仍是后续工作。现有工作流 preset 和原生 CLI profile 不实现调参 preset 或自动选择。模型/强度回退与扩大预算需要各自明确策略，不得暗中修改。Claude text-only 模式会添加 `--safe-mode`，按官方文档其原生行为会关闭 workflows，因此请求 `ultracode` 不能证明启用了 ultracode workflow。原生优先级/上限及实际应用分别核对，详见[为每个 Agent 设置思考强度](#为每个-agent-设置思考强度)。
 
-DeepSeek 当前的 `context_window`/`max_tokens` 填充 SDK 模型注册表的容量描述，并非经验证的单请求 token 硬上限；仍保留原单次 wall-time、报告成本和续接语义，不将不同原生控制视为统一预算保证。
-
 分派前检查所选后端支持的角色与模式，并随运行保留原项目修订。
 
 ### 用 Ergora 审查自己的仓库
@@ -116,29 +114,9 @@ ergora workflow plumbing agent output self-review RUN_ID
 
 stdin 为 `{schema_version, role, prompt, result_schema}`；stdout 必须仅包含一个符合 `result_schema` 的 JSON 对象，诊断信息写入 stderr。schema 要求提供 summary 和所需 artifacts，审查角色还要求明确的 approve / request-changes。声明的能力列表须覆盖角色要求；它是兼容性声明，不证明工具质量或隔离性。命令按 argv 执行，模板中不嵌入命令。
 
-### mini-swe-agent
+### Antigravity CLI
 
-```bash
-bash scripts/install-agent.sh mini-swe-agent
-```
-
-固定源码和独立 venv 默认保存在 `~/.local/share/ergora-tools/mini-swe-agent/`。将其 Python 绝对路径填入实现角色绑定：
-
-```json
-{
-  "tool": "mini-swe-agent",
-  "python": "/YOUR_HOME/.local/share/ergora-tools/mini-swe-agent/.venv/bin/python",
-  "model": "YOUR_PROVIDER/YOUR_MODEL",
-  "step_limit": 30,
-  "cost_limit": 3.0
-}
-```
-
-认证由对应 provider 的环境变量提供。mini 支持实现角色，不承担只读独立审查。其驱动使用原生 LiteLLM tool-call 模型与一致的 Bash 工具说明并保留 trajectory；完成时将最终文本写入运行归档中的提交文件，再按提示命令将正文提交到同一结构验证。空 submission 判为失败。shell 动作保留在外层监控的进程组中并受整体任务时限约束；单个动作可能耗尽全部剩余时间。成本沿用上游报告值，单次 API 请求可能超出剩余预算，并非预付费消费硬上限。安装和 CPU SDK 检查不证明模型质量。
-
-### Antigravity CLI 与 DeepSeek CLI
-
-在 Linux/WSL2 上按官方指南安装并配置 [Antigravity CLI](https://antigravity.google/docs/cli/headless) 或 [DeepSeek Harness CLI](https://github.com/deepseek-ai/deepseek-harness/tree/master/apps/cli)。实现角色可绑定 `{"tool":"antigravity-cli"}` 或 `{"tool":"deepseek-cli"}`。若服务的 PATH 中找不到 `agy` 或 `dsh`，可通过 `executable` 指定绝对路径。
+在 Linux/WSL2 上安装并配置 [Antigravity CLI](https://antigravity.google/docs/cli/headless)，将实现角色绑定到 `{"tool":"antigravity-cli"}`。若服务的 PATH 中找不到 `agy`，请将 `executable` 设为绝对路径。
 
 ```bash
 ergora project bind PROJECT implementer --binding implementer.json --revision CURRENT_REVISION
@@ -152,13 +130,11 @@ Antigravity 使用原生登录，可在绑定中设置可选的 `model` 和 `eff
 
 Antigravity CLI 1.5.22 会在封装后的用户正文达到 192,000 个 UTF-8 字节时截断。Ergora 在 `text-only` 和 `task-mcp` 中将编译后的提示词限制为 190,000 字节，超限时报告实际大小。可以缩减可选上下文、通过 `task-mcp` 附件或冻结仓库视图按需读取大材料，或显式选择其他已获准的后端。由于 Antigravity CLI 还会将超过 10 KiB（10,240 字节）的 MCP 工具输出截断到不可读的临时文件，Ergora 为 `antigravity-cli` 的 `task-mcp` 范围将 `max_response_bytes` 固定为 9,216 个序列化字节，并在回执核验时交叉验证完整的原生读取交付摘要。
 
-DeepSeek 使用原生配置的默认模型，通过 `headless` profile 和原生 `workspace-write` 预设运行。Ergora 从 stdin 提供任务，并用最终 CLI 叠加配置选择新会话与 JSON 输出。随附的 DeepSeek Harness CLI 0.2.2-rc.2 无头配置按启动环境变量、工作目录 `.env`、`DSH_HOME/.env` 的顺序解析 API key。使用 GUI 管理的密钥或登录状态需在原生配置中显式启用对应 provider。[DeepSeek 无头凭据](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.2/packages/bundle/headless/README.md#credentials)
-
-两个适配器均在受信任工作区中执行单次原生实现请求；并发实现任务请各自使用独立 worktree。Ergora 核对工作目录、原生标识与成功完成状态，并在存在阶段 schema 时校验结构化结果。运行记录保留原始 stdout 和 stderr。`ergora doctor --project PROJECT --probe` 可检查可执行文件版本，并将认证报告为 `not_checked`。受限只读叶继续支持 [DeepSeek Harness SDK 适配器](deepseek-harness.md)。
+Antigravity 在受信任工作区中执行单次原生实现请求；并发实现任务请各自使用独立 worktree。Ergora 核对工作目录、原生标识与成功完成状态，并在存在阶段 schema 时校验结构化结果。运行记录保留原始 stdout 和 stderr。`ergora doctor --project PROJECT --probe` 可检查可执行文件版本，并将认证报告为 `not_checked`。
 
 ## 维护内置组件描述
 
-源码中的 `src/ergora/data/components.json` 提供内置角色与工具描述，目录版本为 `schema_version: 1`。角色保存能力要求、显示信息和新建项目的推荐绑定；组件保存已实现的驱动名称、能力、操作、平台、探测方式、配置字段及安装来源。`ergora tools list` 和 Web bootstrap 返回这些描述，绑定表单按其字段生成。ForgeKernel 与 mini 安装器也从此文件读取固定源码与提交。
+源码中的 `src/ergora/data/components.json` 提供内置角色与工具描述，目录版本为 `schema_version: 1`。角色保存能力要求、显示信息和新建项目的推荐绑定；组件保存已实现的驱动名称、能力、操作、平台、探测方式、配置字段及安装来源。`ergora tools list` 和 Web bootstrap 返回这些描述，绑定表单按其字段生成。
 
 复用已有 `command` 驱动时，可在随包目录中新增组件，使用 `implementation: "command"`、匹配的 `tool.const` 及现有配置字段，模板与页面无需增加厂商分支。重新构建并安装后生效。普通命令、`stage-json`、角色能力及可信验收规则仍由同一实现检查。真实驱动、资源清理与新操作语义需要代码适配与合同验收；仅增加描述不会自动支持新 SDK。
 

@@ -203,7 +203,7 @@ def test_autopilot_start_rejects_project_change_during_manifest_freeze(tmp_path,
 
     def freeze_then_change_project(*args, **kwargs):
         manifest = prepare(*args, **kwargs)
-        projects.set_correction_suggestions(state, "demo-proj", enabled=True, expected_revision=1)
+        projects.bind(state, "demo-proj", "memory", {"tool": "sqlite"}, expected_revision=1)
         return manifest
 
     monkeypatch.setattr(engine.workflow_definitions, "prepare_manifest", freeze_then_change_project)

@@ -193,7 +193,7 @@ def test_shell_and_network_permissions_cannot_widen(
         workflows.preview(state.root, "scoped-work", "1.0.0", supplied)
 
 
-@pytest.mark.parametrize("capability", ["kernel.generate", "review.hotspots"])
+@pytest.mark.parametrize("capability", ["job.local", "review.hotspots"])
 def test_tool_route_blocks_unapproved_and_agent_origin_calls(base: tuple[State, dict, Path], capability: str) -> None:
     state, reviewer, _ = base
     tool = {
@@ -203,8 +203,12 @@ def test_tool_route_blocks_unapproved_and_agent_origin_calls(base: tuple[State, 
         "depends_on": ["agent"],
         "inputs": {"request": {"node": "agent", "output": "result"}},
     }
-    imported(base, definition("tool-review", [leaf("agent", reviewer), tool]))
-    composition = workflows.preview(state.root, "tool-review", "1.0.0", grant())
+    document = definition("tool-review", [leaf("agent", reviewer), tool])
+    supplied = grant()
+    if capability == "job.local":
+        document["permissions"]["shell"] = supplied["permissions"]["shell"] = True
+    imported(base, document)
+    composition = workflows.preview(state.root, "tool-review", "1.0.0", supplied)
     project = {"id": "demo", "revision": 1}
     with pytest.raises(RouteBlocked, match="Confirm tool execution with --allow-tool") as unapproved:
         workflow_tools.admit_tools(state, project, composition, {"task": "Review."}, set())

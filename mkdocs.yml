@@ -138,7 +138,7 @@ plugins:
             Improvement & Graphs: 持续改进与图执行
             Improvement Workflow: 改进工作流
             Project Memory: 项目记忆
-            Retrospectives: 复盘与文档修正
+            Retrospectives: 复盘
             Skills & Evaluation: Skill 评估与优化
             Source Research: 有界来源调研
             Console, TUI & Operations: 控制台、TUI 与运维
@@ -150,8 +150,6 @@ plugins:
             Project Issues: 项目工单集成
             Candidate Actions: 候选回写动作
             Agent Backends: Agent 后端适配
-            DeepSeek Harness: DeepSeek Harness 适配
-            ForgeKernel: ForgeKernel 内核生成
             Reference: 参考
             CLI Reference: CLI 命令参考
             Contracts & Receipts: 契约与回执格式
@@ -239,8 +237,6 @@ nav:
           - Project Issues: projects/issues.md
           - Candidate Actions: projects/candidate-actions.md
           - Agent Backends: agents/backends.md
-          - DeepSeek Harness: agents/deepseek-harness.md
-          - ForgeKernel: agents/forgekernel.md
   - Reference:
       - CLI Reference: reference/cli.md
       - Contracts & Receipts: reference/contracts.md
@@ -251,7 +247,6 @@ nav:
       - Framework Tour: architecture/framework-tour.md
       - Current Architecture: architecture/current.md
       - Module Map: architecture/module-map.md
-      - Auto-Generated Code Map: architecture/CODE_MAP.md
       - Interfaces: architecture/interfaces.md
       - Component Change Protocols: architecture/component-change-protocols.md
       - State Migrations: architecture/state-migrations.md

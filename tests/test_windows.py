@@ -16,7 +16,6 @@ import ergora.agents.checks.check_operations as development_native
 import ergora.agents.runs as agent_runs
 import ergora.configuration.projects as projects
 import ergora.improvement.evaluation as evaluation
-import ergora.improvement.kernel as kernel
 import ergora.operations.tools as tools
 import ergora.storage.assets as assets
 from ergora.storage.state import State
@@ -255,18 +254,13 @@ def test_linux_only_tools_and_reference_fail_with_wsl_guidance(tmp_path):
     subprocess.run(['git', 'init', str(repo)], check=True, capture_output=True)
     state = State(tmp_path / 'data')
     projects.create(state, 'demo', repo)
-    projects.bind(state, 'demo', 'implementer', {'tool': 'mini-swe-agent', 'python': sys.executable, 'model': 'provider/model'}, 1)
-    projects.bind(state, 'demo', 'kernel', {'tool': 'forgekernel', 'python': sys.executable, 'checkout': str(repo), 'task': str(repo)}, 2)
+    projects.bind(state, 'demo', 'implementer', {'tool': 'antigravity-cli'}, 1)
     checks = {item['layer']: item for item in tools.doctor(state, 'demo')['checks']}
     assert not checks['implementer']['installed'] and 'WSL2' in checks['implementer']['platform_note']
-    assert not checks['kernel']['installed'] and 'WSL2' in checks['kernel']['reason']
     run = agent_runs.run_agent(state, 'demo', 'implementer', 'fixture')
     assert run['status'] == 'failed' and 'WSL2' in run['error']
     with pytest.raises(ValueError, match='WSL2'):
-        kernel.create(state, 'demo')
-    with pytest.raises(ValueError, match='WSL2'):
         development_native.task_fixed_candidate_check({}, state.root, "status-fixed-check", {})
-    assert not kernel.listing(state, 'demo')
 
 
 @_NATIVE_WINDOWS

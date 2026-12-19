@@ -12,13 +12,11 @@ Preserve the frozen manifest, leaf inputs, original results and actual backend r
 - Save operational knowledge in standard Skill directories. Evaluate candidate Skills on fixed train / validation / holdout splits, checking correctness, reported costs and generalization limits before explicit adoption. This optimizes text assets, without updating model weights.
 - Configure bounded URL observations for explicit official documentation/paper sources. Changes generate proposals awaiting review.
 
-For JSON inputs/outputs and adoption, use [Skill evaluation](../improvement/skills-and-evaluation.md), [memory/ReMe](../improvement/memory.md) and [source research](../improvement/research.md). Base [installation](../install/linux.md), [console operation](../operations/console.md) and [backup](../operations/backup-recovery.md) have separate owners.
+For JSON inputs/outputs and adoption, use [Skill evaluation](../improvement/skills-and-evaluation.md), [memory](../improvement/memory.md) and [source research](../improvement/research.md). Base [installation](../install/linux.md), [console operation](../operations/console.md) and [backup](../operations/backup-recovery.md) have separate owners.
 
 ## Integrating specialized Agents
 
 Templates declare experiment-planner, performance-analyst and kernel-tuner capabilities/artifacts in `agent-contract.json`; project-role bindings select actual Agents. Project runners can connect parameter searches to existing tools such as Optuna. Trusted experiment execution and numerical/quality/performance revalidation stay outside the generator.
-
-Use the CLI to prepare or run a native ForgeKernel candidate. Inspect its record on the project tools page. [ForgeKernel](../agents/forgekernel.md)
 
 Keep generator reports with the candidate. Verify its correctness and performance on the selected workload. [Backend guide](../agents/backends.md)
 

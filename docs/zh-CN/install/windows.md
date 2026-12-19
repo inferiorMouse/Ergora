@@ -16,8 +16,7 @@ Ergora `0.2.0` 提供原生 Windows CLI 与本地图形控制台，与 Linux 共
 |独立 Codex / Claude Code 角色调用|原生 `.exe`，由各工具负责认证|Linux CLI|
 |自定义 Agent 与评价器|原生程序或显式解释器；使用 argv 与 UTF-8 stdin|Linux 程序|
 |SQLite 记忆、Skill 版本、评价、采用与回退|支持|支持|
-|ReMe HTTP 与有界来源观察|可选集成；远端服务另行配置|可选集成|
-|mini-swe-agent Bash 驱动、ForgeKernel 原生 campaign|使用 WSL2|支持 Linux 驱动；设备与模型另行准备|
+|有界来源观察|可选集成；远端服务另行配置|可选集成|
 |登记固定检查|使用 WSL2/Linux|固定检查需要受信任的 Linux 容器|
 
 从本仓库安装原生控制平面。Linux 专用操作请在 WSL2 中执行。
@@ -140,7 +139,7 @@ ergora workflow plumbing handoff verify .\task-handoff.zip --sha256 EXPECTED_PAC
 
 停止写入后备份完整 `ERGORA_HOME`（默认 data 目录）、业务 Git 仓库与外部工具配置。换机后重新安装应用并核对每个项目路径与登录状态。恢复与删除语义见[备份与恢复](../operations/backup-recovery.md)。
 
-在新路径登记新项目、导入精确模板并选择角色后端属于[换机与新项目重建](upgrades.md#换机与新项目重建)。续接历史任务要求同平台、原绝对数据目录与匹配状态；控制平面备份不包含外部执行 CONFIG/STATE、业务 Git 或认证信息。当前数据库使用 schema 2 和 `ERG2` 应用标识。从其他 SQLite 基线切换时使用全新控制目录，并为每份安装保留准确的源码提交。回退前先留存升级后的状态，再恢复匹配的旧应用与旧备份，切勿手动降低 `user_version` 或只切 Git 代码。完整 Linux/WSL2 栈请按[联合备份与恢复](../operations/backup-recovery.md)处理；Windows 应用 CI 通过不证明活动工作流恢复。
+在新路径登记新项目、导入精确模板并选择角色后端属于[换机与新项目重建](upgrades.md#换机与新项目重建)。续接历史任务要求同平台、原绝对数据目录与匹配状态；控制平面备份不包含外部执行 CONFIG/STATE、业务 Git 或认证信息。当前数据库使用 schema 3 和 `ERG3` 应用标识。请遵循 [schema 2 升级步骤](../architecture/state-migrations.md)，并为每份安装保留准确的源码提交。回退前先留存升级后的状态，再恢复匹配的旧应用与旧备份，切勿手动降低 `user_version` 或只切 Git 代码。完整 Linux/WSL2 栈请按[联合备份与恢复](../operations/backup-recovery.md)处理；Windows 应用 CI 通过不证明活动工作流恢复。
 
 控制平面无需管理员权限即可执行完整离线备份。先停止控制台、Worker 与其他工作，并对账外部作业：
 

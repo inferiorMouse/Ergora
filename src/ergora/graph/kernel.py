@@ -40,7 +40,6 @@ class WorkflowTool:
     observe: Callable[..., dict]
     terminal_statuses: tuple[str, ...]
     result_status: str
-    observation_field: str = "result_evidence"
     reconcile: Callable[..., dict] | None = None
     requires_shell: bool = False
 

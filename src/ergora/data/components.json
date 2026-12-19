@@ -139,17 +139,6 @@
         "tool": "manual"
       }
     },
-    "kernel": {
-      "kind": "support",
-      "title": "Kernel 生成工具",
-      "description": "原生候选生成；独立正确性与性能门禁仍由项目负责",
-      "icon": "⚙",
-      "display_order": 7,
-      "requires": [],
-      "default_binding": {
-        "tool": "manual"
-      }
-    },
     "tracker": {
       "kind": "support",
       "title": "项目工单",
@@ -375,81 +364,6 @@
         "url": "https://pi.dev/"
       }
     },
-    "mini-swe-agent": {
-      "kind": "agent",
-      "implementation": "mini-swe-agent",
-      "layers": [],
-      "capabilities": [
-        "scoped-code-write",
-        "test-execution"
-      ],
-      "operations": {
-        "*": [
-          "agent.run"
-        ]
-      },
-      "platforms": [
-        "linux"
-      ],
-      "probe": "python-module",
-      "configuration": {
-        "type": "object",
-        "properties": {
-          "tool": {
-            "const": "mini-swe-agent"
-          },
-          "model": {
-            "type": "string",
-            "title": "provider/model ID",
-            "minLength": 1,
-            "pattern": "\\S",
-            "not": {
-              "pattern": "\u0000"
-            }
-          },
-          "python": {
-            "type": "string",
-            "title": "独立环境 Python 路径（可选）",
-            "minLength": 1,
-            "pattern": "\\S",
-            "not": {
-              "pattern": "\u0000"
-            }
-          },
-          "step_limit": {
-            "type": "integer",
-            "title": "最大步数",
-            "minimum": 1,
-            "maximum": 1000,
-            "default": 30
-          },
-          "cost_limit": {
-            "type": "number",
-            "title": "报告成本预算（USD；单次调用可超过剩余值）",
-            "exclusiveMinimum": 0,
-            "maximum": 100,
-            "default": 3,
-            "x-ergora-ui": {
-              "min": 0.01,
-              "step": 0.01
-            }
-          }
-        },
-        "required": [
-          "tool",
-          "model"
-        ],
-        "additionalProperties": false
-      },
-      "note": "",
-      "installation": {
-        "kind": "git",
-        "repository": "https://github.com/SWE-agent/mini-swe-agent.git",
-        "commit": "04d809ceab9df28f9adaed044884180159172930"
-      },
-      "module": "minisweagent",
-      "platform_note": "Requires Linux; use WSL2"
-    },
     "command": {
       "kind": "agent",
       "implementation": "command",
@@ -540,8 +454,7 @@
       "operations": {
         "memory": [
           "memory.save",
-          "memory.search",
-          "memory.sync"
+          "memory.search"
         ]
       },
       "platforms": [],
@@ -561,80 +474,12 @@
       "note": "",
       "installation": null
     },
-    "reme": {
-      "kind": "support",
-      "implementation": "reme",
-      "layers": [
-        "memory"
-      ],
-      "capabilities": [],
-      "operations": {
-        "memory": [
-          "memory.save",
-          "memory.search",
-          "memory.sync"
-        ]
-      },
-      "platforms": [],
-      "probe": "remote",
-      "configuration": {
-        "type": "object",
-        "properties": {
-          "tool": {
-            "const": "reme"
-          },
-          "endpoint": {
-            "type": "string",
-            "title": "服务地址",
-            "default": "http://127.0.0.1:2333",
-            "format": "uri"
-          },
-          "token_env": {
-            "type": "string",
-            "title": "凭据环境变量名（可选）",
-            "minLength": 1
-          },
-          "proxy_mode": {
-            "type": "string",
-            "title": "代理模式",
-            "enum": [
-              "direct",
-              "env",
-              "explicit"
-            ],
-            "default": "direct"
-          },
-          "no_proxy": {
-            "type": "array",
-            "title": "不使用代理的主机",
-            "items": {
-              "type": "string",
-              "minLength": 1
-            }
-          },
-          "proxy_url": {
-            "type": "string",
-            "title": "HTTP 代理地址",
-            "format": "uri",
-            "minLength": 1
-          }
-        },
-        "required": [
-          "tool",
-          "endpoint"
-        ],
-        "additionalProperties": false
-      },
-      "note": "只填写变量名称。密钥由服务进程环境读取。切换前核对远端项目和删除传播。",
-      "installation": null
-    },
     "manual": {
       "kind": "support",
       "implementation": "manual",
       "layers": [
         "optimizer",
         "scheduler",
-        "kernel",
         "tracker"
       ],
       "capabilities": [],
@@ -645,7 +490,6 @@
         "scheduler": [
           "research.run"
         ],
-        "kernel": [],
         "tracker": []
       },
       "platforms": [],
@@ -825,86 +669,6 @@
       },
       "note": "",
       "installation": null
-    },
-    "forgekernel": {
-      "kind": "support",
-      "implementation": "forgekernel",
-      "workflow_nodes": [
-        {
-          "capability": "kernel.generate",
-          "label": "Generate kernel candidate",
-          "label_zh": "生成内核候选",
-          "input": "request",
-          "output": "result",
-          "authorization": "prepared_campaign",
-          "stop": "local_process_only"
-        }
-      ],
-      "layers": [
-        "kernel"
-      ],
-      "capabilities": [],
-      "operations": {
-        "kernel": [
-          "kernel.plan",
-          "kernel.prepare",
-          "kernel.run",
-          "kernel.status"
-        ]
-      },
-      "platforms": [
-        "linux"
-      ],
-      "probe": "campaign",
-      "configuration": {
-        "type": "object",
-        "properties": {
-          "tool": {
-            "const": "forgekernel"
-          },
-          "checkout": {
-            "type": "string",
-            "title": "固定版本源码目录",
-            "minLength": 1,
-            "pattern": "\\S",
-            "not": {
-              "pattern": "\u0000"
-            }
-          },
-          "python": {
-            "type": "string",
-            "title": "Forge 环境 Python 绝对路径",
-            "minLength": 1,
-            "pattern": "\\S",
-            "not": {
-              "pattern": "\u0000"
-            }
-          },
-          "task": {
-            "type": "string",
-            "title": "原生任务目录绝对路径",
-            "minLength": 1,
-            "pattern": "\\S",
-            "not": {
-              "pattern": "\u0000"
-            }
-          }
-        },
-        "required": [
-          "tool",
-          "checkout",
-          "python",
-          "task"
-        ],
-        "additionalProperties": false
-      },
-      "note": "使用独立安装器准备固定版本。当前适配仅支持 local delivery，执行需要 Claude 与 GPU；计划检查不运行它们。",
-      "installation": {
-        "kind": "git",
-        "repository": "https://github.com/OpenBMB/ForgeKernel.git",
-        "commit": "5030503d3ff71851aa34c14b9caf13ebfa9d9a78"
-      },
-      "platform_note": "Requires Linux; use WSL2"
     },
     "github": {
       "kind": "issue-tracker",
@@ -1171,147 +935,6 @@
         "url": "https://antigravity.google/docs/cli/headless"
       },
       "platform_note": "Requires Linux; use WSL2"
-    },
-    "deepseek-cli": {
-      "kind": "agent",
-      "implementation": "deepseek-cli",
-      "layers": [],
-      "capabilities": [
-        "scoped-code-write",
-        "test-execution"
-      ],
-      "operations": {
-        "*": [
-          "agent.run"
-        ]
-      },
-      "platforms": [
-        "linux"
-      ],
-      "probe": "agent",
-      "configuration": {
-        "type": "object",
-        "properties": {
-          "tool": {
-            "const": "deepseek-cli"
-          },
-          "executable": {
-            "type": "string",
-            "title": "CLI 可执行文件（留空从 PATH 查找）",
-            "minLength": 1,
-            "pattern": "\\S",
-            "not": {
-              "pattern": "\u0000"
-            }
-          }
-        },
-        "required": [
-          "tool"
-        ],
-        "additionalProperties": false
-      },
-      "note": "实现角色使用 dsh 的 headless profile、默认模型和原生 workspace-write 权限。",
-      "installation": {
-        "kind": "external",
-        "url": "https://github.com/deepseek-ai/deepseek-harness/tree/master/apps/cli"
-      },
-      "platform_note": "Requires Linux; use WSL2"
-    },
-    "deepseek-harness": {
-      "kind": "agent",
-      "implementation": "deepseek-harness",
-      "layers": [],
-      "capabilities": [
-        "independent-candidate-review",
-        "experiment-design",
-        "performance-analysis",
-        "kernel-generation"
-      ],
-      "operations": {
-        "*": [
-          "composition.run-input"
-        ]
-      },
-      "platforms": [
-        "linux"
-      ],
-      "probe": "binding",
-      "configuration": {
-        "type": "object",
-        "properties": {
-          "tool": {
-            "const": "deepseek-harness"
-          },
-          "python": {
-            "type": "string",
-            "title": "独立 SDK 环境 Python 路径",
-            "minLength": 1,
-            "pattern": "\\S",
-            "not": {
-              "pattern": "\u0000"
-            }
-          },
-          "model": {
-            "type": "string",
-            "title": "OpenAI-compatible 模型 ID",
-            "minLength": 1,
-            "pattern": "\\S",
-            "not": {
-              "pattern": "\u0000"
-            }
-          },
-          "base_url": {
-            "type": "string",
-            "title": "推理 API base URL（如 https://example.com/v1）",
-            "minLength": 1,
-            "pattern": "\\S",
-            "not": {
-              "pattern": "\u0000"
-            }
-          },
-          "api_key_env": {
-            "type": "string",
-            "title": "API key 环境变量名",
-            "pattern": "^[A-Za-z_][A-Za-z0-9_]*(?![\\s\\S])"
-          },
-          "api": {
-            "type": "string",
-            "title": "推理 API 协议",
-            "enum": [
-              "openai-completions",
-              "openai-responses"
-            ],
-            "default": "openai-completions"
-          },
-          "context_window": {
-            "type": "integer",
-            "title": "模型上下文窗口（token）",
-            "minimum": 1,
-            "default": 131072
-          },
-          "max_tokens": {
-            "type": "integer",
-            "title": "单次模型输出上限（token）",
-            "minimum": 1,
-            "default": 4096
-          }
-        },
-        "required": [
-          "tool",
-          "python",
-          "model",
-          "base_url",
-          "api_key_env"
-        ],
-        "additionalProperties": false
-      },
-      "note": "仅 composition text-only/task-mcp 只读叶；不支持 agent.run 原生调用、工作区写入或会话恢复。安装与认证不代表真实模型兼容。",
-      "installation": {
-        "kind": "external",
-        "url": "https://github.com/deepseek-ai/deepseek-harness",
-        "version": "0.2.2rc2"
-      },
-      "platform_note": "当前适配仅验 Linux；Windows 使用 WSL2，原生 Windows 未准入。"
     }
   },
   "installation_profiles": {
@@ -1347,7 +970,7 @@
         "description": "手动观察资料、评价 Skill 候选并显式采用。",
         "requirements": [
           "需单独提供可信评价器。",
-          "GPU、ForgeKernel及训练运行时按工作负载另行配置。"
+          "GPU 及训练运行时按工作负载另行配置。"
         ]
       }
     }

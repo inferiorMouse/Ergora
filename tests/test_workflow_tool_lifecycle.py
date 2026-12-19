@@ -15,14 +15,12 @@ from fixtures.review_support import make_packet_source, make_restricted_composit
 from fixtures.workflow_support import sha
 
 from ergora.agents.workflows import graph_execution
-from ergora.configuration import projects
 from ergora.definitions import workflows
-from ergora.improvement import kernel
 from ergora.interfaces import cli
 from ergora.review import packets
 from ergora.runtime.process import processes
 
-pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Native ForgeKernel and workflow STOP require Linux")
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Workflow STOP requires Linux")
 
 
 @dataclass(frozen=True)
@@ -41,51 +39,6 @@ class InterruptedGraph(BaseException):
 
 def _files(directory: Path) -> dict:
     return {path.relative_to(directory): path.read_bytes() for path in directory.rglob("*") if path.is_file()}
-
-
-def _forgekernel(state, tmp_path, monkeypatch, stop_in_source):
-    checkout = tmp_path / "tool"
-    config = checkout / "global_config"
-    config.mkdir(parents=True)
-    for name in ("models.toml", "loop.toml", "backends.toml"):
-        (config / name).touch()
-    projects.bind(state, "demo", "kernel", {
-        "tool": "forgekernel", "checkout": str(checkout), "python": sys.executable, "task": str(tmp_path),
-    }, state.project("demo")["revision"])
-    launches = []
-
-    def source(_checkout, deadline=None, stop_requested=None):
-        if stop_in_source and stop_requested is not None:
-            assert deadline is not None and not stop_requested()
-            os.kill(os.getpid(), signal.SIGTERM)
-            assert stop_requested()
-            raise KeyboardInterrupt
-        return kernel.FORGE_COMMIT, True
-
-    def driver(argv, _cwd, output, _timeout, **_options):
-        request = json.loads(Path(argv[-1]).read_bytes())
-        native = Path(request["native_root"]) / "campaign"
-        (native / "best").mkdir(parents=True, exist_ok=True)
-        result = {"campaign": str(native), "native_record": {"status": "created"}}
-        if request["action"] == "run":
-            launches.append(output.name)
-            candidate = native / "best/kernel.py"
-            candidate.write_bytes(b"# fixture candidate\n")
-            result["native_record"]["status"] = "done"
-            result["artifacts"] = {"best/kernel.py": {
-                "path": str(candidate), "sha256": hashlib.sha256(candidate.read_bytes()).hexdigest(),
-            }}
-        output.mkdir()
-        (output / "stdout.txt").write_text(json.dumps(result), encoding="utf-8")
-        (output / "stderr.txt").touch()
-        return {"status": "succeeded", "output": str(output)}
-
-    monkeypatch.setattr(kernel, "_source_identity", source)
-    monkeypatch.setattr(kernel.processes, "run", driver)
-    campaign = kernel.create(state, "demo", "prepare")["id"]
-    return SelectedTool("kernel.generate", {"campaign_id": campaign}, "native_finished", "candidate_evidence",
-                        launches, lambda: {"campaign": kernel.get(state, "demo", campaign),
-                                           "files": _files(state.root / "kernel" / campaign)})
 
 
 def _hotspots(state, tmp_path, monkeypatch, stop_in_source):
@@ -110,11 +63,6 @@ def _hotspots(state, tmp_path, monkeypatch, stop_in_source):
     return SelectedTool("review.hotspots", {"directory": str(directory), "packet_sha256": receipt["packet_sha256"]},
                         "succeeded", "result_evidence", launches,
                         lambda: _files(state.root / "review-hotspots"))
-
-
-@pytest.fixture(params=[_forgekernel, _hotspots], ids=["forgekernel", "review.hotspots"])
-def workflow_tool(request):
-    return request.param
 
 
 def _commands(state, tmp_path, tool, directory):
@@ -170,10 +118,10 @@ def _interrupt_graph_save(monkeypatch, directory, phase, tool):
     pytest.param(("matching", "succeeded", 1, "corroborated"), id="matching-digest"),
     pytest.param(("mismatching", "succeeded", 1, "mismatch"), id="mismatching-digest"),
 ])
-def test_public_workflow_tool_lifecycle(workflow_tool, tmp_path, monkeypatch, capsys, lifecycle):
+def test_public_workflow_tool_lifecycle(tmp_path, monkeypatch, capsys, lifecycle):
     phase, graph_status, launches, evidence = lifecycle
     state, _, _ = make_restricted_composition_prepared(tmp_path)()
-    tool = workflow_tool(state, tmp_path, monkeypatch, phase == "source-stop")
+    tool = _hotspots(state, tmp_path, monkeypatch, phase == "source-stop")
     directory = tmp_path / "graph-run"
     dispatch, inspect = _commands(state, tmp_path, tool, directory)
     before = tool.read_records()

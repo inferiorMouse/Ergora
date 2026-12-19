@@ -6,11 +6,9 @@ from pathlib import Path
 from typing import TypedDict, Unpack
 
 from ergora.agents.tools import job_tool
-from ergora.configuration import catalog
 from ergora.definitions.graph_contracts import RouteBlocked
 from ergora.evidence import agent_sources
 from ergora.graph.kernel import WorkflowTool, root_input_port
-from ergora.improvement import kernel
 from ergora.review import hotspot_tool
 
 
@@ -32,10 +30,6 @@ _TOOLS = _build_tool_registry(
     (
         job_tool.registration("local"),
         job_tool.registration("k8s"),
-        WorkflowTool("forgekernel", catalog.COMPONENTS["forgekernel"]["workflow_nodes"][0],
-                     kernel.candidate_request, kernel.run_candidate, kernel.candidate_output,
-                     kernel.observe_candidate, terminal_statuses=("native_finished", "native_failed", "outcome_unknown"),
-                     result_status="native_finished", observation_field="candidate_evidence"),
         WorkflowTool("review-hotspots", hotspot_tool.WORKFLOW_NODE, hotspot_tool.prepare,
                      hotspot_tool.run, hotspot_tool.result, hotspot_tool.observe,
                      terminal_statuses=hotspot_tool.TERMINAL_STATUSES, result_status="succeeded"),

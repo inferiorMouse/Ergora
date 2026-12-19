@@ -363,9 +363,6 @@ def _benchmark_signals(directory, run):
 
 
 def _require_intact_telemetry(observed: dict, attempt: str) -> dict:
-    native = observed.get("native_usage")
-    if isinstance(native, dict) and "error" in native:
-        raise ValueError("Native usage differs from original receipt")
     telemetry = observed.get("telemetry")
     if (not isinstance(telemetry, dict) or telemetry.get("attempt_id") != attempt
             or telemetry.get("source") != observed["run"]["binding"]["tool"] or "error" in telemetry):

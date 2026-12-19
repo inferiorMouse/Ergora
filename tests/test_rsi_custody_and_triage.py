@@ -1,4 +1,4 @@
-"""Offline ERG2 custody with synthetic attempt receipts and real child processes."""
+"""Offline ERG3 custody with synthetic attempt receipts and real child processes."""
 
 import json
 import os
@@ -301,7 +301,7 @@ def test_modified_verifier_and_negative_history(state, packet, replay, monkeypat
 
 @requires_landlock
 def test_reservation_seal_revision_and_crash_recovery(state, packet, replay):
-    assert SCHEMA_VERSION == 2
+    assert SCHEMA_VERSION == 3
     for bad in ({"execution_authorized": True}, {"incident_id": "0"*64}, {"packet_sha256": "0"*64}, {"project": "other"}):
         with pytest.raises(ValueError, match="incident"):
             rsi.reserve_triage(state, project="demo", packet={**packet, **bad})

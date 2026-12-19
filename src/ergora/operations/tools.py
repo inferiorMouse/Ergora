@@ -1,8 +1,6 @@
 """Tool catalog and project readiness; selection never changes the reference runtime."""
 
-import importlib.util
 import json
-import os
 import re
 import sqlite3
 import sys
@@ -15,7 +13,6 @@ from pathlib import Path
 import ergora.agents.attempts.invocation as agents
 import ergora.agents.backend_adapters.registry as agent_backends
 import ergora.configuration.projects as projects
-import ergora.improvement.kernel as kernel
 import ergora.issues.backends as issue_backends
 from ergora.agents.tools import workflow_tools
 from ergora.configuration import catalog as components
@@ -55,9 +52,7 @@ def catalog() -> dict:
                 installed = True
             elif probe == "agent":
                 installed = agents.available({"tool": tool}, Path.cwd())
-            elif probe == "python-module":
-                installed = importlib.util.find_spec(component["module"]) is not None
-            elif probe in ("binding", "remote", "campaign"):
+            elif probe in ("binding", "remote"):
                 installed = None
             else:
                 raise ValueError(f"Unsupported component probe: {probe}")
@@ -98,15 +93,9 @@ def _local_check(binding: dict, repo: Path) -> dict:
         check.update(agent_backends.for_binding(binding).diagnostics())
     elif component["kind"] == "issue-tracker":
         check.update(issue_backends.for_binding(binding).diagnostics())
-    elif tool == "forgekernel":
-        check.update(kernel.available(binding), runtime="native ForgeKernel campaign; candidate only")
-        check["remediation"].append("Use the pinned Forge installer, verify its task, Claude credentials and GPU, then evaluate the candidate independently.")
     elif tool == "search-endpoint":
         check.update(authentication="not_required", version="not_applicable")
         check["remediation"].append("Probe tests TCP to the next hop only. Run a research query to verify search results.")
-    elif tool == "reme":
-        check["authentication"] = ("credentials_present" if os.environ.get(binding["token_env"]) else "credentials_missing") if binding.get("token_env") else "external"
-        check["remediation"].append("Start the ReMe endpoint and set the named token environment variable if required; run memory sync to verify its protocol and authorization.")
     if not supported:
         check.update(installed=False, task_availability="unsupported")
         check["remediation"].append(check["platform_note"])
@@ -194,7 +183,7 @@ def _probe_value(dimension: str, output: Path) -> str:
 
 
 def _endpoint_probe_command(check: dict, binding: dict, deadline: float, *, allow_private_research: bool) -> list[tuple[str, list[str]]] | None:
-    require_public = binding["tool"] == "search-endpoint" and not (allow_private_research and binding.get("allow_private"))
+    require_public = not (allow_private_research and binding.get("allow_private"))
     if not require_public:
         try:
             return [_connectivity_probe(binding)]
@@ -225,7 +214,7 @@ def _probe_check(check: dict, binding: dict, repo: Path, deadline: float, *, all
         except (OSError, ValueError):
             check.update(installed=False, probe_status="failed", task_availability="blocked")
             return
-    elif tool in ("reme", "search-endpoint"):
+    elif tool == "search-endpoint":
         resolved = _endpoint_probe_command(check, binding, deadline, allow_private_research=allow_private_research)
         if resolved is None:
             return

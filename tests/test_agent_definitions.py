@@ -549,7 +549,7 @@ def test_invalid_definitions_are_rejected_before_publication(bundle, tmp_path, m
         elif mutation == "unknown-role":
             item["roles"] = ["nonexistent"]
         elif mutation == "incompatible-backend":
-            item["roles"], item["backend"] = ["reviewer"], {"tool": "mini-swe-agent", "model": "provider/model"}
+            item["roles"], item["backend"] = ["reviewer"], {"tool": "command", "argv": ["tool"], "protocol": "stage-json", "capabilities": ["plan-write"]}
         elif mutation == "unknown-backend-field":
             item["backend"]["not-supported"] = True
         elif mutation == "permission-field":

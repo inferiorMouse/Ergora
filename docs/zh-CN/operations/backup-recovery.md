@@ -6,7 +6,7 @@
 
 ## 确定范围并停止写入
 
-将下方 `CONTROL` 设为原数据主目录的实际绝对路径，运行 `ergora --home "$CONTROL" project show PROJECT --raw`，记录项目修订、仓库以及 `registration.definition.execution` 中的 `installation`、`config_directory` 与 `state_directory`。共享同一执行栈的所有项目必须一并纳入；另行记录 Ergora 源码/版本、Python/依赖版本、工具版本与可用认证方式。凭据须私密管理，切勿进入 Git 或公开报告。
+将下方 `CONTROL` 设为原数据主目录的实际绝对路径，用与当前数据库匹配的版本运行 `ergora --home "$CONTROL" project show PROJECT --raw`，记录项目修订、仓库以及 `registration.definition.execution` 中的 `installation`、`config_directory` 与 `state_directory`。共享同一执行栈的所有项目必须一并纳入；另行记录 Ergora 源码/版本、Python/依赖版本、工具版本与可用认证方式。凭据须私密管理，切勿进入 Git 或公开报告。
 
 停止写入前核对原始图与作业回执，记录待核对的操作。若旧安装保留了外部训练状态，请在同一次离线备份中纳入操作人持有的相应目录。
 
@@ -81,4 +81,4 @@ ergora --home "$CONTROL" ops state recovery-scope PROJECT --task ORIGINAL_TASK -
 
 重启工作进程前检查原始回执。对结果不确定的提交，使用原操作 ID 对账。
 
-原生 Windows 控制目录可使用[Windows 升级与备份命令](../install/windows.md#升级备份与卸载)。本页的 GNU tar 全栈配方适用于 Linux/WSL2；远端 ReMe、工单系统及变更路径的迁移各有独立恢复流程与验收要求。从控制库显式重建 ReMe 检索投影见[升级与持久数据](../install/upgrades.md#升级与持久数据)。
+原生 Windows 控制目录可使用[Windows 升级与备份命令](../install/windows.md#升级备份与卸载)。本页的 GNU tar 全栈配方适用于 Linux/WSL2；工单系统及变更路径的迁移各有独立恢复流程与验收要求。

@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from ergora.configuration import bindings, projects
-from ergora.improvement import memory, research, research_gate
+from ergora.improvement import research, research_gate
 from ergora.interfaces import cli
 from ergora.storage import urls
 from ergora.storage.state import State
@@ -68,7 +68,6 @@ def test_remote_bindings_reject_invalid_proxy_without_echo(proxy):
     for layer, binding in (
         ("research", {"tool": "urls"}),
         ("research", {"tool": "search-endpoint", "endpoint": "https://example.test"}),
-        ("memory", {"tool": "reme", "endpoint": "https://example.test"}),
         ("tracker", {"tool": "github", "project": "owner/repo"}),
         ("tracker", {"tool": "gitlab", "project": "group/repo"}),
     ):
@@ -201,8 +200,6 @@ def test_proxy_handles_dns_and_revalidates_hops_without_persisting_credentials(b
     assert calls == [target + path for path in ("/page", "/redirect", "/denied", "/other-host")]
     audit = json.dumps([result, research.listing(state, "demo")])
     assert base not in audit
-    assert memory._job({"tool": "reme", "endpoint": base, **policy}, "search", {})["success"]
-    assert calls[-1] == "/search"
 
 
 def test_audit_preserves_public_technical_keywords_and_binds_policy():
@@ -250,7 +247,6 @@ def test_loopback_bindings_and_routes_ignore_proxies(host):
     endpoint = f"http://{host}"
     parsed = urls.parse_http_url(endpoint)
     assert parsed.is_loopback and urls.is_loopback(parsed.hostname)
-    bindings.validate_binding("memory", {"tool": "reme", "endpoint": endpoint})
     bindings.validate_binding("tracker", {"tool": "github", "api_url": endpoint, "project": "team/repo"})
     assert urls.proxy_for(parsed, urls.ProxyPolicy("explicit", "http://proxy.invalid")) is None
     with pytest.raises(ValueError, match="Private"):

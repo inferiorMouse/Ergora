@@ -42,7 +42,7 @@ def test_effective_sources_keep_legacy_choices_without_writing_defaults(legacy_p
         assert resolved["binding"] == project["bindings"]["implementer"]
         assert resolved["source"] == {"kind": "project" if role == "implementer" else "inherited", "path": "bindings.implementer"}
         assert resolved["validation"] == {"valid": True}
-    expected = {"memory": "sqlite", "research": "urls", "scheduler": "manual", "optimizer": "manual", "kernel": "manual", "tracker": "manual"}
+    expected = {"memory": "sqlite", "research": "urls", "scheduler": "manual", "optimizer": "manual", "tracker": "manual"}
     for layer, tool in expected.items():
         assert configuration["layers"][layer] == {
             "binding": {"tool": tool},
@@ -74,7 +74,7 @@ def test_doctor_and_memory_use_the_same_missing_support_choices(legacy_project):
 
 def test_incompatible_inherited_role_is_visible_and_does_not_block_other_roles(legacy_project):
     state, project = legacy_project
-    projects.bind(state, "demo", "implementer", {"tool": "mini-swe-agent", "model": "provider/model"}, 1)
+    projects.bind(state, "demo", "implementer", {"tool": "command", "argv": [sys.executable], "protocol": "stage-json", "capabilities": ["scoped-code-write", "test-execution"]}, 1)
     configuration = projects.effective_configuration(state.project("demo"))
     assert configuration["layers"]["implementer"]["validation"]["valid"] is True
     review = configuration["layers"]["reviewer"]
@@ -83,7 +83,7 @@ def test_incompatible_inherited_role_is_visible_and_does_not_block_other_roles(l
     check = next(item for item in tools.doctor(state, "demo")["checks"] if item["layer"] == "reviewer")
     assert check["configuration_valid"] is False and check["installed"] is None
     assert "reviewer" in check["error"]
-    with pytest.raises(ValueError, match="Unsupported|does not support"):
+    with pytest.raises(ValueError, match="lacks capabilities"):
         agent_runs.run_agent(state, "demo", "reviewer", "incompatible review")
     assert run_inspection.runs(state, "demo") == []
     projects.bind(state, "demo", "reviewer", project["bindings"]["implementer"], 2)
@@ -120,48 +120,15 @@ def test_recall_keeps_initial_sqlite_choice_when_project_changes_before_search(l
     original_search = memory.search
 
     def search(*args, **kwargs):
-        projects.bind(state, "demo", "memory", {"tool": "reme", "endpoint": "http://127.0.0.1:1"}, 1)
+        projects.bind(state, "demo", "memory", {"tool": "sqlite"}, 1)
         return original_search(*args, **kwargs)
 
-    def unexpected_remote(*args, **kwargs):
-        pytest.fail("A SQLite recall must not contact a newly configured ReMe backend")
-
     monkeypatch.setattr(memory, "search", search)
-    monkeypatch.setattr(memory, "_job", unexpected_remote)
     run = agent_runs.run_agent(state, "demo", "reviewer", "recall a project observation", recall="SQLite")
     assert run["status"] == "succeeded"
     assert run["context"]["memories"] == [saved]
     assert run["configuration"] == configuration and run["project_revision"] == 1
     assert state.project("demo")["revision"] == 2
-    assert run_inspection.runs(State(state.root), "demo")[0] == run
-
-
-def test_recall_search_and_sync_keep_initial_reme_endpoint_when_project_changes(legacy_project, monkeypatch):
-    state, _ = legacy_project
-    original_binding = {"tool": "reme", "endpoint": "http://127.0.0.1:1"}
-    project = projects.bind(state, "demo", "memory", original_binding, 1)
-    configuration = projects.effective_configuration(project)
-    saved = memory.save(state, "demo", "Keep the selected ReMe endpoint", {"uri": "manual:fixture", "revision": "1"})
-    original_sync = memory.sync
-    remote_calls = []
-
-    def sync(*args, **kwargs):
-        projects.bind(state, "demo", "memory", {"tool": "reme", "endpoint": "http://127.0.0.1:2"}, 2)
-        return original_sync(*args, **kwargs)
-
-    def job(binding, operation, payload):
-        remote_calls.append((deepcopy(binding), operation))
-        results = [{"path": f"digest/ergora/demo/{saved['id']}.md"}] if operation == "search" else []
-        return {"success": True, "metadata": {"results": results}}
-
-    monkeypatch.setattr(memory, "sync", sync)
-    monkeypatch.setattr(memory, "_job", job)
-    run = agent_runs.run_agent(state, "demo", "reviewer", "recall a project observation", recall="endpoint")
-    assert run["status"] == "succeeded"
-    assert remote_calls == [(original_binding, "write"), (original_binding, "search")]
-    assert run["context"]["memories"] == [saved]
-    assert run["configuration"] == configuration and run["project_revision"] == 2
-    assert state.project("demo")["revision"] == 3
     assert run_inspection.runs(State(state.root), "demo")[0] == run
 
 
@@ -228,12 +195,10 @@ def test_proxy_inspection_parity_and_digest(legacy_project, capsys, proxy, expec
         assert client.get("/api/projects/demo/configuration").json() == config
         dashboard = client.get("/api/projects/demo/dashboard").json()
         assert dashboard["configuration"] == config and dashboard["project"] == shown
-        updated = client.put("/api/projects/demo/bindings/kernel", json={"binding": {"tool": "manual"}, "revision": 1})
+        updated = client.put("/api/projects/demo/bindings/scheduler", json={"binding": {"tool": "manual"}, "revision": 1})
         assert updated.json()["bindings"]["research"]["proxy_url"] == expected
-        settings = client.put("/api/projects/demo/correction-suggestions", json={"enabled": False, "revision": 2})
-        assert settings.json()["bindings"]["research"]["proxy_url"] == expected
         path = "/api/projects/demo/role-bindings"
-        payload = {"revision": 3, "bindings": {"reviewer": {"tool": "codex"}}}
+        payload = {"revision": 2, "bindings": {"reviewer": {"tool": "codex"}}}
         preview = client.post(path + "/preview", json=payload)
         assert preview.status_code == 200
         applied = client.put(path, json={**payload, "preview_sha256": preview.json()["preview_sha256"]})

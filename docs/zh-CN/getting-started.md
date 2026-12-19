@@ -273,7 +273,7 @@ flowchart LR
 | 目标 | 参考指南 |
 |---|---|
 | 准备离线 wheel 或在原生 Windows 上运行 | [Linux/WSL2 安装](install/linux.md) · [Windows 安装](install/windows.md) |
-| 认证 Codex、Claude Code 或 DeepSeek Harness 后端 | [配置并认证 Agent](agents/configuration.md) · [单叶调用手册](definitions/workflows/leaf-calls.md) |
+| 认证 Codex、Claude Code 或 Antigravity CLI 后端 | [配置并认证 Agent](agents/configuration.md) · [单叶调用手册](definitions/workflows/leaf-calls.md) |
 | 登记真实仓库与可信检查 | [登记项目](projects/registration.md) |
 | 测量专家提案 | [专家选择](training/specialists.md) · [有界轮次](training/controllers.md) |
 | 采集 PR/MR 审查证据或执行复盘改进 | [审查材料](review/materials.md) · [改进工作流](improvement/workflow.md) |

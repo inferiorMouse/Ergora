@@ -34,8 +34,8 @@ from ergora.storage.assets import (
 from ergora.storage.assets import is_link as _is_link
 from ergora.storage.blobs import verify_blobs
 from ergora.storage.state import (
-    APPLICATION_ID,
     SCHEMA_VERSION,
+    SUPPORTED_HEADERS,
     State,
     file_lock,
     inspect_schema,
@@ -421,13 +421,13 @@ def _database(path: Path, *, sealed: bool = False):
 def info(root: Path) -> dict:
     database = root / "ergora.sqlite3"
     header = peek_header_ids(database)
-    if header is not None and header[:2] not in ((0, 0), (SCHEMA_VERSION, APPLICATION_ID)):
+    if header is not None and header[:2] not in SUPPORTED_HEADERS:
         return {"home": str(root), "database_schema_version": header[0], "current_schema_version": SCHEMA_VERSION,
                 "supported": False, "upgrade_required": False}
     with _database(database) as db:
         status, version, _ = inspect_schema(db)
     return {"home": str(root), "database_schema_version": version, "current_schema_version": SCHEMA_VERSION,
-            "supported": status in ("current", "uninitialized"), "upgrade_required": status == "uninitialized"}
+            "supported": status in ("current", "upgradeable", "uninitialized"), "upgrade_required": status in ("upgradeable", "uninitialized")}
 
 
 @contextmanager
@@ -635,11 +635,11 @@ def _verify_staged_bundle(bundle: Path, encoded: bytes, manifest: dict, original
         raise ValueError("State backup directory inventory changed")
     with _database(data / "ergora.sqlite3", sealed=True) as db:
         status, version, _ = inspect_schema(db)
-        if version != manifest["database_schema_version"] or status not in ("current", "uninitialized"):
+        if version != manifest["database_schema_version"] or status not in ("current", "upgradeable", "uninitialized"):
             raise ValueError("State backup database version is mismatched or unsupported")
         if [row[0] for row in db.execute("PRAGMA integrity_check")] != ["ok"]:
             raise ValueError("State backup database integrity check failed")
-        if status == "current":
+        if status in ("current", "upgradeable"):
             if db.execute("PRAGMA foreign_key_check").fetchone():
                 raise ValueError("State backup foreign key check failed")
             verify_blobs(db, data)
@@ -719,7 +719,7 @@ def create(root: Path, destination: Path, *, offline: bool = False) -> dict:
         raise ValueError("Choose a backup directory outside the state home")
     database = root / "ergora.sqlite3"
     header = peek_header_ids(database)
-    if header is not None and header[:2] not in ((0, 0), (SCHEMA_VERSION, APPLICATION_ID)):
+    if header is not None and header[:2] not in SUPPORTED_HEADERS:
         raise ValueError(f"Unsupported state database schema {header[0]}")
     destination.parent.mkdir(parents=True, exist_ok=True)
     with _temp_staging_dir(prefix=".ergora-backup-", parent=destination.parent) as temporary:
@@ -730,7 +730,7 @@ def create(root: Path, destination: Path, *, offline: bool = False) -> dict:
         with file_lock(root / ".schema.lock"), _database(database) as db:
             version_before = db.execute("PRAGMA data_version").fetchone()[0]
             status, version, _ = inspect_schema(db)
-            if status not in ("current", "uninitialized"):
+            if status not in ("current", "upgradeable", "uninitialized"):
                 raise ValueError(f"Unsupported state database schema {version}")
             files, directories = _inventory(root, _SOURCE_EXCLUSIONS)
             with closing(open_database(data / "ergora.sqlite3", writable=True)) as snapshot:

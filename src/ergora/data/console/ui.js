@@ -112,7 +112,7 @@ export const badge = (label, color = "gray") =>
 export function status(value) {
   const color = ["succeeded", "reviewed"].includes(value)
     ? "green"
-    : ["failed", "native_failed", "timed_out", "budget_exhausted"].includes(
+    : ["failed", "timed_out", "budget_exhausted"].includes(
           value,
         )
       ? "red"

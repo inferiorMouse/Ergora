@@ -56,7 +56,6 @@
 |任务|指南|
 |---|---|
 |选择后端并检查实际角色/模式支持|[后端选择](zh-CN/agents/backends.md)|
-|使用可选原生集成|[DeepSeek Harness](zh-CN/agents/deepseek-harness.md) · [ForgeKernel](zh-CN/agents/forgekernel.md)|
 |创建或派生不可变专家定义|[Agent 定义](zh-CN/definitions/agents.md)|
 |修订/读取完整资源与附件|[共享定义资源](zh-CN/definitions/resources.md)|
 |导入、组合、预览和冻结工作流|[组合](zh-CN/definitions/workflows/compose.md)|
@@ -79,7 +78,7 @@
 
 通过[实验反馈与核验](zh-CN/reference/cli.md#9-实验反馈与核验)记录回归并恢复签名回执。
 
-[改进工作流](zh-CN/improvement/workflow.md)连接[来源绑定的复盘候选](zh-CN/improvement/retrospectives.md)、[项目记忆与可选 ReMe](zh-CN/improvement/memory.md)、[可信 Skill 评价/采用](zh-CN/improvement/skills-and-evaluation.md)及[有界来源调研](zh-CN/improvement/research.md)。生成、评价、采用和新任务冻结上下文是独立操作。
+[改进工作流](zh-CN/improvement/workflow.md)连接[来源绑定的复盘候选](zh-CN/improvement/retrospectives.md)、[项目记忆](zh-CN/improvement/memory.md)、[可信 Skill 评价/采用](zh-CN/improvement/skills-and-evaluation.md)及[有界来源调研](zh-CN/improvement/research.md)。生成、评价、采用和新任务冻结上下文是独立操作。
 
 ## 理解和修改实现
 

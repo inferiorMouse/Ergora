@@ -279,7 +279,7 @@ def on_files(files: Any, config: Any) -> Any:
         f
         for f in files
         if str(f.src_uri).replace("\\", "/") == "README.zh-CN.md"
-        or str(f.src_uri).replace("\\", "/").startswith("coordination/")
+        or str(f.src_uri).replace("\\", "/").startswith(("coordination/", "zh-CN/coordination/"))
     ]
     for item in to_remove:
         files.remove(item)

@@ -4,14 +4,12 @@ import hashlib
 import os
 import signal
 import sys
-from contextlib import suppress
 from pathlib import Path
 from threading import Thread
 from typing import cast
 
 import ergora.agents.attempts.invocation as agents
 import ergora.evidence.agent_sources as agent_sources
-import ergora.improvement.document_corrections as document_corrections
 from ergora.agents.attempts import run_records
 from ergora.agents.sessions import session_records
 from ergora.runtime import budget_clock
@@ -156,11 +154,3 @@ def session_main():
     run_records._store_session_final(state, folder, document, escaping)
     if escaping is not None:
         raise escaping
-    correction = request.get('correction_suggestion', {})
-    if (correction.get('available') and correction.get('proposal_id')
-            and document['status'] == 'succeeded' and document['execution_stopped'] is True):
-        # Original native final/result remain authoritative. A missing
-        # learning completion is only observed as unavailable/unknown.
-        with suppress(OSError, ValueError, KeyError, TypeError):
-            document_corrections.complete_native(state, document['project'], correction['proposal_id'], ident,
-                remaining=lambda: -1 if should_stop() else budget_clock.remaining(request['clock'], request['timeout']))

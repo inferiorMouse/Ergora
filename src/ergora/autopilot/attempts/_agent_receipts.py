@@ -770,7 +770,7 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, replaced_review: b
         receipt["trial"] = trial
     elif (slots := trial_slots(run)) and path == slots.writer:
         receipt.update(trial_observations(document))
-    observation = {k: observed[k] for k in ("run", "input", "telemetry", "native_usage") if k in observed}
+    observation = {k: observed[k] for k in ("run", "input", "telemetry") if k in observed}
     return VerifiedLeafReceipt(receipt, document, supplied, task, dispatch_round, observation)
 
 

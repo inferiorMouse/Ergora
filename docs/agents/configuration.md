@@ -30,7 +30,7 @@ claude --version
 claude
 ```
 
-Complete [Claude authentication](https://code.claude.com/docs/en/authentication) during the first interactive session. The standalone installers above do not require Node.js; if you use npm or another installation method, follow its official dependency requirements. Confirm that the commands are available in the same shell that starts Ergora, then run `ergora doctor --project PROJECT` and execute an explicit small task. Installation/version checks do not establish authentication or acceptance of a model task. See the [Agent guide](backends.md) for the pinned-source installation, model and device requirements of mini-swe-agent and ForgeKernel.
+Complete [Claude authentication](https://code.claude.com/docs/en/authentication) during the first interactive session. The standalone installers above do not require Node.js; if you use npm or another installation method, follow its official dependency requirements. Confirm that the commands are available in the same shell that starts Ergora, then run `ergora doctor --project PROJECT` and execute an explicit small task. Installation/version checks do not establish authentication or acceptance of a model task.
 
 ## Configure formal reference execution
 
@@ -58,9 +58,8 @@ python3 "/PATH/TO/CURRENT_NATIVE/bootstrap/configure-model.py" \
 
 |Layer|Available implementations|Actual consumers|
 |---|---|---|
-|Inventory / planning / implementation / review and training proposal roles|Codex, Claude Code, Antigravity CLI, [pi](backends.md#run-gemini-through-pi) and custom commands. See `compatible_tools` in `ergora project role-bindings PROJECT_ID` for role-specific options such as mini-swe-agent for implementation.|Standalone invocations and the optional six-stage bridge|
-|Native kernel generation|Manual, ForgeKernel|Local native campaigns; independent trusted revalidation is separate|
-|Memory|SQLite, ReMe HTTP|Save, revise, retrieve, synchronize|
+|Inventory / planning / implementation / review and training proposal roles|Codex, Claude Code, Antigravity CLI, [pi](backends.md#run-gemini-through-pi) and custom commands. See `compatible_tools` in `ergora project role-bindings PROJECT_ID` for role-specific options.|Standalone invocations and the optional six-stage bridge|
+|Memory|SQLite|Save, revise, retrieve and restore|
 |Skill candidates|Manual import|Trusted evaluation and explicit adoption|
 |Source material|Explicit URL|Bounded observation, snapshots and review|
 |Project issues|Local manual, GitHub, GitLab|Read sources through CLI/HTTP, freeze snapshots, explicitly comment on exported candidates; GitHub can add one existing candidate label by native ID|

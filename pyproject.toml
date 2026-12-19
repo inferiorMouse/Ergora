@@ -43,7 +43,6 @@ ergora = [
     "data/*.json",
     "data/console/**/*",
     "data/design-profiles/**/*",
-    "data/drivers/**/*",
     "data/presets/**/*", "data/presets/**/.*",
     "data/schemas/**/*",
 ]

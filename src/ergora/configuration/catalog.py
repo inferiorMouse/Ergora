@@ -22,7 +22,6 @@ DEFAULT_BINDINGS = {layer: definition["default_binding"] for layer, definition i
 _DEFAULT_SUPPORT_BINDINGS = {
     "memory": {"tool": "sqlite"}, "optimizer": {"tool": "manual"},
     "research": {"tool": "urls"}, "scheduler": {"tool": "manual"},
-    "kernel": {"tool": "manual"},
     "tracker": {"tool": "manual"},
 }
 

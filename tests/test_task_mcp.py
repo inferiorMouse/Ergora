@@ -2215,8 +2215,6 @@ def test_restricted_transcript_requires_granted_tools(scope, tmp_path, backend, 
 
 @mark.parametrize(("external", "repository"), [(False, False), (True, False), (False, True), (True, True)])
 def test_native_adapters_select_exact_frozen_operations(prepared, mounted_resources, tmp_path, monkeypatch, external, repository):
-    from ergora.data.drivers.deepseek import verify_mcp_tools
-
     repo, grants = mounted_resources
     scope = freeze_scope(prepared, "b" * 32, tmp_path / "tools.json",
                             external_artifacts=grants if external else None, repo_view=repo if repository else None)
@@ -2232,17 +2230,6 @@ def test_native_adapters_select_exact_frozen_operations(prepared, mounted_resour
     claude, _ = for_binding({"tool": "claude-code"}).command(invocation)
     assert claude[claude.index("--tools") + 1] == ""
     assert [name for name in claude if name.startswith("mcp__")] == ["mcp__ergora_task__" + t for t in expected]
-    deepseek, _ = for_binding({"tool": "deepseek-harness", "python": sys.executable}).command(invocation)
-    sdk = _read_json(deepseek[-1])
-    _assert_fields(sdk, task_tools=expected, task_mcp=launch)
-    for tool in ("list", "read", "query", "grep", "outline"):
-        events = [{"type": "tool/call", "data": {"name": "mcp__ergora_task__" + tool, "callId": "call-1"}},
-                  {"type": "tool/result", "data": {"message": {"toolCallId": "call-1"}}}]
-        if tool in expected:
-            verify_mcp_tools(events, sdk["task_tools"])
-        else:
-            with raises(ValueError, match="outside"):
-                verify_mcp_tools(events, sdk["task_tools"])
 
     if landlock.probe_landlock().supported:
         monkeypatch.setenv("HOME", str(tmp_path / "account"))

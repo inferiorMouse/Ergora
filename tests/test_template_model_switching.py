@@ -90,8 +90,6 @@ def test_antigravity_supports_all_specialist_roles_and_text_only_composition():
         "gemini-2.5-pro",
         "gemini-2.5-flash",
     ]
-    assert model_routing.MODEL_CATALOG["deepseek-cli"]["supports_model"] is False
-    assert model_routing.MODEL_CATALOG["deepseek-cli"]["suggested_models"] == []
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native CLI adapters require Linux")
@@ -352,7 +350,6 @@ def test_validate_agent_minimum_preserves_codex_floor_and_enforces_switched_effo
         {"tool": "antigravity-cli", "model": "   ", "effort": "xhigh"},
         {"tool": "antigravity-cli", "model": "bad\x00model", "effort": "xhigh"},
         {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh", "extra": 1},
-        {"tool": "deepseek-cli", "model": "deepseek-chat", "effort": "high"},
         {"tool": "unknown-tool", "model": "m", "effort": "high"},
         {"model": "gemini-4-neon-xhigh", "effort": "xhigh"},
     ):
@@ -547,7 +544,7 @@ def test_parse_role_spec_and_tool_overrides():
     with pytest.raises(ValueError, match="Unknown agent role"):
         model_routing.parse_role_spec("unknown=codex")
     with pytest.raises(ValueError, match="does not accept a reasoning effort"):
-        model_routing.parse_role_spec("implementer=deepseek-cli:deepseek-chat:high")
+        model_routing.parse_role_spec("implementer=command::high")
 
 
 def test_independent_leaf_cli_capability_default_and_frozen_scope(tmp_path, monkeypatch, capsys):
@@ -1722,9 +1719,8 @@ def test_fixed_effort_antigravity_model_infers_tier_when_effort_omitted():
     ("openai/gpt-6.3-astra", None, "gpt"), ("o1", None, "gpt"), ("o3-mini", None, "gpt"),
     ("o4", None, "gpt"), ("google/gemini-pro", None, "gemini"), ("claude", None, "claude"),
     ("anthropic/claude-opus", None, "claude"), ("deepseek/deepseek-chat", None, "deepseek"),
-    (None, "deepseek-cli", "deepseek"), ("", "deepseek-cli", "deepseek"),
-    ("unknown", "deepseek-cli", None), (None, "codex", None), (None, "deepseek-harness", None),
-    ("gptish", "codex", None), ("o10", None, None), (14, "deepseek-cli", None),
+    ("unknown", "pi", None), (None, "codex", None), (None, "command", None),
+    ("gptish", "codex", None), ("o10", None, None), (14, "pi", None),
 ])
 def test_observed_model_family(model, tool, expected):
     from ergora.configuration.routing import model_family

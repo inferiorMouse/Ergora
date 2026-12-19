@@ -44,7 +44,6 @@ from ergora.autopilot.workspace.receipts import report as ws_report
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.configuration import projects
 from ergora.evidence import agent_sources, handoff
-from ergora.improvement import document_corrections
 from ergora.operations import backups
 from ergora.runtime import landlock
 from ergora.storage import assets
@@ -219,7 +218,7 @@ def _check_atomic_publish_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 def test_sync_directory_chains_tolerate_execute_only_ancestors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """0o111 (search-only) ancestor directories must not break sync_directory_chain or _sync_directory."""
+    """0o111 (search-only) ancestor directories must not break sync_directory_chain."""
     ancestor = tmp_path / "restricted-root"
     child = ancestor / "state" / "runs"
     child.mkdir(parents=True)
@@ -228,7 +227,6 @@ def test_sync_directory_chains_tolerate_execute_only_ancestors(
     ancestor.chmod(0o111)
     try:
         agent_sources.sync_directory_chain(child)
-        document_corrections._sync_directory(child)
     finally:
         ancestor.chmod(0o700)
 
@@ -252,9 +250,6 @@ def test_sync_directory_chains_tolerate_execute_only_ancestors(
         mp.setattr(os, "open", deny_ancestor_open)
         agent_sources.sync_directory_chain(child)
         assert tmp_path in opened_paths, "sync_directory_chain must continue past inaccessible ancestor"
-        opened_paths.clear()
-        document_corrections._sync_directory(child)
-        assert tmp_path in opened_paths, "_sync_directory must continue past inaccessible ancestor"
 
     # Real fsync failure on an opened ancestor descriptor MUST propagate (never silently swallowed).
     def fail_fsync_on_parent(fd: int) -> None:
@@ -267,7 +262,7 @@ def test_sync_directory_chains_tolerate_execute_only_ancestors(
         mp.setattr(os, "open", deny_ancestor_open)
         mp.setattr(os, "fsync", fail_fsync_on_parent)
         with pytest.raises(OSError):
-            document_corrections._sync_directory(child)
+            agent_sources.sync_directory_chain(child)
 
     # Opening the target directory itself MUST still fail closed on EACCES.
     def deny_target_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
@@ -279,8 +274,6 @@ def test_sync_directory_chains_tolerate_execute_only_ancestors(
         mp.setattr(os, "open", deny_target_open)
         with pytest.raises(PermissionError):
             agent_sources.sync_directory_chain(child)
-        with pytest.raises(PermissionError):
-            document_corrections._sync_directory(child)
 
 
 init_app = partial(init_git_repo, files={"app.py": "VALUE = 1\n"}, message="initial", branch="main")

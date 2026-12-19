@@ -1,6 +1,6 @@
 # Working on Ergora
 
-[Current work](docs/PLAN.md) · [Source owners](docs/architecture/module-map.md) · [Symbol index](docs/architecture/CODE_MAP.md) · [Component contracts](docs/architecture/component-change-protocols.md)
+[Current work](docs/PLAN.md) · [Source owners](docs/architecture/module-map.md) · [Component contracts](docs/architecture/component-change-protocols.md)
 
 - Preserve the six-stage execution contract, exact candidate and workload identity, trusted checks and independent review. Historical evidence retains its original scope. Performance claims need comparable measurements and verified quality.
 - Preserve permissions, blind isolation, original operation identities, durable attempts before external sends, reconciliation after uncertain effects, nonrenewable budgets, STOP and owned-process cleanup.

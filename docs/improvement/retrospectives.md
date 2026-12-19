@@ -4,7 +4,7 @@ English · [简体中文](../zh-CN/improvement/retrospectives.md) · [Documentat
 
 ## Local lessons at run boundaries
 
-At start, Autopilot queries local active lesson revisions for the selected project, commit and applicable workflow. It freezes up to three matching handles and the bundle digest alongside the rendered `historical-advisory` text. The 4,096-byte limit measures only that UTF-8 text. Each leaf receives workflow-wide cards and cards matching its admitted backend. Optional advice can be omitted to fit the compiled prompt. Empty recall adds no prompt text. Retrieval performs no remote sync. Reopening the run uses the frozen selection.
+At start, Autopilot queries local active lesson revisions for the selected project, commit and applicable workflow. It freezes up to three matching handles and the bundle digest alongside the rendered `historical-advisory` text. The 4,096-byte limit measures only that UTF-8 text. Each leaf receives workflow-wide cards and cards matching its admitted backend. Optional advice can be omitted to fit the compiled prompt. Empty recall adds no prompt text. Reopening the run uses the frozen selection.
 
 Set `distill_lessons: true` in the profile to inspect a committed completion or failure after the run lock is released. To request inspection for an existing run, use `ergora run distill RUN_ID`. Verified contradictions, strict incumbent improvements and failures matched to original attempts can produce one local card. Ineligible or duplicate evidence returns `no-new-lesson` without a model call or a new card. For ambiguous process exits, synthesis requires explicit opt-in with CLI `--backend` or the SDK. An SDK caller can request synthesis by supplying a metered callback and the owner’s remaining observer allowance. Sharing a card remains a separate publication decision.
 
@@ -65,50 +65,6 @@ ergora workflow plumbing retrospective ablate --suite suite.json --archive trial
 ```
 
 A complete unfavorable comparison is a readable report. An invalid pin, missing receipt or incomplete capture returns a nonzero exit status.
-
-## Propose a correction to one project document
-
-Use this explicit path when a behavioral correction should become a persistent project rule or lesson. Select one existing Markdown file in the registered project's repository, such as its `AGENTS.md`. Ordinary documentation edits already authorized by a development task keep that task's contract. Imported chat text is reported source material. Eligible ordinary [project-native sessions](../reference/cli.md#project-native-sessions) can also suggest a concrete change during their existing turn, with a project opt-out; the same exact operator application gate follows.
-
-Freeze a complete custom read-only author manifest. The commands use `root/propose`; select the actual author instance in your manifest. Its prompt must return the JSON response contract supplied by `prepare-document`.
-
-```bash
-ergora workflow plumbing retrospective prepare-document my-project --document AGENTS.md --correction ./correction.txt --source "Explicit operator correction" --revision PROJECT_REVISION --manifest ./correction-manifest --instance root/propose --directory ./correction-input --max-prompt-bytes 500000
-ergora workflow plumbing run-input my-project ./correction-input --mode text-only --timeout 240
-```
-
-`correction.txt` contains the complete UTF-8 correction. Preparation freezes its original bytes, the full current document and governing ancestor rules, repository/HEAD, project revision and original control authority. Uncommitted document content is retained as the before image. `--max-material-bytes` bounds complete correction/document/rule bytes and the replacement; the complete prompt has the separately supplied limit. Oversized, nontext, linked or outside-project targets fail without truncation. Model invocation is the separate explicit `run-input`; missing backend support fails visibly. A one-off or unsupported correction can yield `candidate:null` without a document write.
-
-Use the original input digest and invocation receipt's result path/SHA to create a complete host-computed preview:
-
-```bash
-ergora workflow plumbing retrospective preview-document my-project ./correction-input ORIGINAL_RESULT --revision PROJECT_REVISION --input-digest INPUT_DIGEST --result-sha256 RESULT_SHA > ./document-preview.json
-```
-
-Read `change.before`, `change.after` and `change.diff`, together with the lesson, applicability and `scope`. They contain the full original/replacement text and exact file identities, including original line endings, BOM, final-newline state and mode. `check-document INPUT RESULT --input-digest DIGEST --result-sha256 SHA` computes the same inspection offline; only `preview-document` at the original control home seals an actionable candidate. Neither operation changes the project document or grants consent. Candidate/source text saying that a user agrees is not consent.
-
-A completed eligible native response supplies this complete object as `correction_suggestion.preview`, without a second model call or a separate generation confirmation. Save that preview object rather than the entire Agent record when using the commands below. Its native request/result identities remain genuine native sources; it is not a composition result or a handoff. Ordinary status reads carry only an immutable candidate reference. The console fetches/renders the full body once per selected candidate and refreshes current action status independently. Missing, unsupported or malformed suggestions create no automatic follow-up call.
-
-After reviewing that exact preview, submit a separate explicit decision using its `candidate_digest`, `change.before.sha256` and `scope_sha256`:
-
-```bash
-ergora workflow plumbing retrospective apply-document my-project ./document-preview.json --revision PROJECT_REVISION --candidate-digest CANDIDATE_DIGEST --base-sha256 BASE_SHA --scope-sha256 SCOPE_SHA --confirm
-ergora workflow plumbing retrospective document-status my-project ./document-preview.json
-```
-
-Apply supports local Linux/WSL regular files with synchronization/replacement support; preview/status report actual apply availability. This is an explicit same-user operator boundary, not protected-human authentication or OS isolation. Cooperating Ergora writers share the repository mutex. External editors ignoring that mutex can race filesystem replacement; pause such editing during application.
-
-The host rechecks original input/result bytes, project revision, repository/HEAD, governing rules, path/inode/mode and before bytes immediately before replacement. Drift refuses the old candidate: prepare again from current content, inspect the new full diff and confirm that new identity. To decline or withdraw an unattempted candidate:
-
-```bash
-ergora workflow plumbing retrospective withdraw-document my-project ./document-preview.json --reason "Do not persist this lesson"
-```
-
-To edit or supersede a proposal, prepare a fresh one with `--parent-preview ./document-preview.json`, retain its original outcome/authority reference, then obtain and inspect a complete new replacement. The direct parent's original outcome/history is checked again under its lock at final application. A changed parent requires fresh preparation, preview and consent; an explicitly shown unresolved parent remains unknown. Acceptance of the old candidate is never copied. Memory saving, active Skill adoption and code changes remain separate actions.
-
-Keep the complete original input directory, result, preview and control home. A preview belongs to its host-issued original slot and control-root/database identities: another `--home`, a copied/missing slot or a restored replacement authority cannot consume it. Backup/history inspection retains its existing behavior; migrating old preview consumption is unsupported. Reopen status under the original home. Status reports the original receipt separately from current file observations. A consumed/interrupted attempt without sufficient receipt remains `unknown`; neither status nor repeating apply resends it. Preserve its original records and any captured staged-file evidence. A new superseding proposal must show that unresolved history and requires its own exact decision.
-
-The original slot retains a durable record of consumption before issuing a decision. Lost issued records produce unknown/unavailable history rather than renewed readiness; a missing consumption record cannot be rebuilt from a saved preview. Manually replacing every journal file with a mutually consistent earlier snapshot under the same authority is outside this cooperative boundary and is unsupported. Use the complete backup/restore contract; restored identities cannot consume old previews.
 
 ## Select complete offline evidence for a retrospective
 
@@ -233,11 +189,11 @@ After reviewing a nonnull candidate's original evidence and validation plan, exp
 ergora workflow plumbing retrospective export-memory ./memory-author-input AUTHOR_RESULT ./candidates/project-memory --result-sha256 AUTHOR_RESULT_SHA --candidate-digest CANDIDATE_DIGEST
 ```
 
-The new directory contains complete original UTF-8 `memory.txt` bytes and `receipt.json`; the command also returns the receipt. Use its `save.source.uri`, `save.source.revision`, `save.memory_id` and `save.expected_revision` in the original save command below. The project must equal receipt.project. `memory save --text` preserves original newlines and all Unicode characters, including an initial U+FEFF; manually written input does not automatically lose that character either. Directory publication refuses existing targets or locations inside frozen input. It does not automatically save, change original memory or update the ReMe projection. On a lost reply, check the original directory/receipt and text SHA before proceeding, without overwriting or exporting again.
+The new directory contains complete original UTF-8 `memory.txt` bytes and `receipt.json`; the command also returns the receipt. Use its `save.source.uri`, `save.source.revision`, `save.memory_id` and `save.expected_revision` in the original save command below. The project must equal receipt.project. `memory save --text` preserves original newlines and all Unicode characters, including an initial U+FEFF; manually written input does not automatically lose that character either. Directory publication refuses existing targets or locations inside frozen input. It does not automatically save or change the original memory. On a lost reply, check the original directory/receipt and text SHA before proceeding, without overwriting or exporting again.
 
 Alternatively, choose “Long-term memory” for the same project in the console. For new candidates use “Add memory”. For corrections, first check the original ID/revision in the receipt, then choose “Correct” on that record. Select exported `memory.txt` in “Body UTF-8 file”: it takes precedence over the text box and preserves the complete BOM and newlines. Fill the source URI and revision from the receipt, explicitly check expiry, then save. Invalid UTF-8 leaves the form open with an error. Manual text-box edits use browser newlines; an unedited existing body retains its original string.
 
-After saving, the window shows this submission and original returned record. Explicitly use “Refresh” at the upper right to read new state. History displays complete bodies/provenance and expiry. Select one original revision to restore explicitly; restoration appends a revision and retains that history entry's expiry. On a correction conflict or abnormal reply, refresh and check the original directory, ID and revision before deciding to reopen the form. The request may already have executed; the page does not resend automatically. Deletion clears all historical bodies/provenance irreversibly. Projection synchronization and rebuilding require explicit submission in separate forms; configured backend ownership still determines remote visibility.
+After saving, the window shows this submission and original returned record. Explicitly use “Refresh” at the upper right to read new state. History displays complete bodies/provenance and expiry. Select one original revision to restore explicitly; restoration appends a revision and retains that history entry's expiry. On a correction conflict or abnormal reply, refresh and check the original directory, ID and revision before deciding to reopen the form. The request may already have executed; the page does not resend automatically. Deletion clears all historical bodies/provenance irreversibly.
 
 ```bash
 ergora project memory save my-project --text ./candidates/project-memory/memory.txt --source SOURCE_URI --source-revision SOURCE_REVISION --id MEMORY_ID --revision MEMORY_REVISION
@@ -276,4 +232,4 @@ ergora workflow import ./candidates/workflow-root
 
 The export directory must be new and preserves the complete root bundle and reference identities. Save the stdout receipt separately; no extra receipt is inserted into the directory to contaminate package identity. Another machine must first have the same subdefinitions; original import checks dependencies and ID/version conflicts. After importing, prepare a manifest for the new version through the original steps and explicitly select it. For rollback, select the original root/manifest again; old runs always retain old snapshots. Export, model approval and graph admission do not establish quality/performance evaluation or authorize adoption. Effect comparisons still require the same trusted workload and independent validation.
 
-Continue: [Evaluate and adopt Skill candidates](skills-and-evaluation.md) · [Manage project memory and optional ReMe](memory.md) · [Revise and share exact workflow versions](../definitions/workflows/revisions.md).
+Continue: [Evaluate and adopt Skill candidates](skills-and-evaluation.md) · [Manage project memory and shared cases](memory.md) · [Revise and share exact workflow versions](../definitions/workflows/revisions.md).

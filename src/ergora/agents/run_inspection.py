@@ -221,7 +221,7 @@ def inspect_run(state: State, project_id: str, run_id: str, *, max_result_bytes:
         raise ValueError("Select an original composition agent run")
     storage = state.root / "runs"
     run = {name: value for name, value in document.items()
-           if name not in _PROCESS_START_FIELDS and name not in ("native_usage", "telemetry", "telemetry_sha256")}
+           if name not in _PROCESS_START_FIELDS and name not in ("telemetry", "telemetry_sha256")}
     observed = {"schema_version": 1, "kind": "composition-run-observation", "run": run,
                 "formal_execution_authorized": False}
     request = document.get("input_request")
@@ -284,27 +284,10 @@ def inspect_run(state: State, project_id: str, run_id: str, *, max_result_bytes:
         observed["telemetry"] = telemetry
         if "attempt_id" in telemetry:
             run.update(telemetry=document["telemetry"], telemetry_sha256=document["telemetry_sha256"])
-    if "native_usage" in document:
-        usage = document["native_usage"]
-        try:
-            if not isinstance(usage, dict) or type(usage.get("available")) is not bool:
-                raise ValueError("Invalid original native usage observation")
-            if "source_sha256" in usage:
-                adapter = agent_backends.for_binding(document["binding"])
-                current = adapter.native_usage(storage / (run_id + ".protocol"), document["policy"]["mode"],
-                                               expected_sha256=usage["source_sha256"])
-                if agent_sources.encode(current) != agent_sources.encode(usage):
-                    raise agent_sources.ArtifactIdentityError("Native usage differs from the original recorded observation")
-            elif usage["available"] or "sdk_tokens" in usage:
-                raise ValueError("Original native usage has no source identity")
-        except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
-            usage = {"available": False, **agent_sources.observation_failure(error)}
-        observed["native_usage"] = usage
     return observed
 
 
-def output(state: State, project_id: str, run_id: str, *, native_history: bool = False,
-           offset: int = 0, limit: int = 65_536, revision: str | None = None) -> dict:
+def output(state: State, project_id: str, run_id: str) -> dict:
     document = agent_sources.record(state, project_id, run_id)
     if document.get('kind') == 'native-agent-run':
         document = session_records._observe_session_run(state, document)
@@ -331,31 +314,4 @@ def output(state: State, project_id: str, run_id: str, *, native_history: bool =
                                     'sha256': document['result_sha256']}
             except (OSError, ValueError) as error:
                 result['result']['reason'] = str(error)
-    if native_history:
-        contracts.validate(offset, {"type": "integer", "minimum": 0, "maximum": 2**63 - 1}, "History byte offset")
-        contracts.validate(limit, {"type": "integer", "minimum": 4, "maximum": 65_536}, "History byte limit")
-        contracts.validate(revision, {"type": ["null", "string"], "pattern": "^[0-9a-f]{64}$"}, "History revision")
-        if offset and revision is None:
-            raise ValueError("History pages after offset 0 require the observed revision")
-        native_owner = document
-        continuation = document.get("continuation", {})
-        if continuation.get("kind") == "resume":
-            source_id = continuation["source_run"]
-            with state.connect() as db:
-                row = db.execute("SELECT document FROM agent_runs WHERE project=? AND id=?", (project_id, source_id)).fetchone()
-            if row is None:
-                raise ValueError("Continuation archive source is missing from this project")
-            native_owner = json.loads(row[0])
-            if (native_owner["id"] != source_id or native_owner.get("continuation", {}).get("kind") != "source"
-                    or native_owner["continuation"].get("native") != continuation["source"]
-                    or native_owner["binding"] != document["binding"]):
-                raise ValueError("Continuation archive lineage differs from its original source")
-            result["continuation"] = {"source_run": source_id, "state": continuation["state"],
-                                      "native": continuation.get("native")}
-        owner_id = native_owner["id"]
-        adapter = agent_backends.for_binding(native_owner["binding"], {})
-        result["native_history"] = adapter.archived_history(state.root / "runs" / (owner_id + ".protocol"),
-            cwd=state.root / "runs" / (owner_id + ".cwd"), offset=offset, limit=limit, revision=revision)
-        if continuation.get("kind") == "resume":
-            result["native_history"]["source_run"] = owner_id
     return result

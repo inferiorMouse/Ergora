@@ -1,7 +1,6 @@
 """Validate project layer bindings using their component and domain contracts."""
 
 import re
-from pathlib import Path
 
 from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
@@ -14,26 +13,11 @@ _TRACKER_APIS = {
 }
 
 
-def _check_http_url(url_text: str, *, error_message: str, loopback_http_only: bool = False) -> None:
-    try:
-        url = parse_http_url(url_text)
-    except ValueError:
-        raise ValueError(error_message) from None
-    if loopback_http_only and url.scheme == "http" and not url.is_loopback:
-        raise ValueError(error_message)
-
-
 def validate_agent_binding(role: str, binding: dict, *, formal: bool = False) -> None:
     """Validate an agent role binding without importing backend runtime adapters."""
     tool = binding.get("tool")
     if role not in components.CHOICES or tool not in components.CHOICES[role]:
         raise ValueError(f"Agent {tool!r} does not support role {role}; choices: {components.CHOICES.get(role, ())}")
-    # Validate secret-bearing URL input before schema diagnostics can quote it.
-    if tool == "deepseek-harness" and "base_url" in binding:
-        _check_http_url(
-            binding["base_url"],
-            error_message="DeepSeek base_url requires HTTP(S), without credentials, query or fragment",
-        )
     contracts.validate(binding, components.COMPONENTS[tool]["configuration"], f"{role} binding")
     components.validate_effort_mode(binding)
     if tool == "antigravity-cli":
@@ -45,30 +29,20 @@ def validate_agent_binding(role: str, binding: dict, *, formal: bool = False) ->
             raise ValueError("Formal stages require command protocol stage-json and capabilities")
 
 
-def validate_kernel_binding(binding: dict) -> None:
-    """Validate a kernel layer binding without importing kernel runtime helpers."""
-    tool = binding.get("tool")
-    if tool not in CATALOG["kernel"]:
-        raise ValueError("Kernel tool must be manual or forgekernel")
-    contracts.validate(binding, components.COMPONENTS[tool]["configuration"], "kernel binding")
-    if tool == "manual":
-        return
-    for name in ("checkout", "python", "task"):
-        if not Path(binding[name]).expanduser().is_absolute():
-            raise ValueError(f"ForgeKernel {name} must be an absolute path")
-
-
 def validate_tracker_binding(binding: dict) -> None:
     """Validate a GitHub or GitLab issue-tracker binding without constructing an HTTP client."""
     tool = binding.get("tool")
     if tool not in _TRACKER_APIS:
         raise ValueError("Select a GitHub or GitLab tracker binding to read issues")
     api = binding.get("api_url", _TRACKER_APIS[tool])
-    _check_http_url(
-        api,
-        error_message="Tracker API requires HTTPS (HTTP only on loopback), without credentials, query or fragment",
-        loopback_http_only=True,
-    )
+    # Reject credential-bearing URLs before schema diagnostics can echo them.
+    error = "Tracker API requires HTTPS (HTTP only on loopback), without credentials, query or fragment"
+    try:
+        url = parse_http_url(api)
+    except ValueError:
+        raise ValueError(error) from None
+    if url.scheme == "http" and not url.is_loopback:
+        raise ValueError(error)
     parse_proxy_policy(binding)
     contracts.validate(binding, components.COMPONENTS[tool]["configuration"], "tracker binding")
     project = binding.get("project")
@@ -118,20 +92,9 @@ def validate_binding(layer: str, binding: dict) -> None:
     if layer in components.ROLE_CAPABILITIES:
         validate_agent_binding(layer, binding)
         return
-    if layer == "kernel":
-        validate_kernel_binding(binding)
-        return
     if components.COMPONENTS[tool]["kind"] == "issue-tracker":
         validate_tracker_binding(binding)
         return
-    if layer in ("research", "memory"):
+    if layer == "research":
         _validate_transport(binding)
-    if tool == "reme" and "endpoint" in binding:
-        _check_http_url(
-            binding["endpoint"],
-            error_message="ReMe endpoint requires HTTPS (HTTP only on loopback), without credentials, query or fragment",
-            loopback_http_only=True,
-        )
     contracts.validate(binding, components.COMPONENTS[tool]["configuration"], f"{layer} binding")
-    if tool == "reme" and "token_env" in binding and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", binding["token_env"]):
-        raise ValueError("token_env must name an environment variable")

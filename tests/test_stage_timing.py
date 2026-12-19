@@ -691,19 +691,6 @@ def test_stage_timing_tracker_handles_claude_antigravity_and_malformed_chunks():
     assert cs_timing["stages"]["first_model_event"]["event_type"] == "result"
     assert cs_timing["events"]["non_error_model_items"] == 1
 
-    # DeepSeek CLI tracks text output so post-model failure is not misclassified as startup_failed.
-    dsh = agents._StageTimingTracker("deepseek-cli", "native")
-    d0 = dsh.mono_start
-    dsh.on_launch(d0 + 0.01)
-    dsh.on_output("stdout", (json.dumps({"type": "session"}) + "\n").encode(), d0 + 0.02)
-    dsh.on_output("stdout", (json.dumps({"type": "status", "phase": "turn_start"}) + "\n").encode(), d0 + 0.03)
-    dsh.on_output("stdout", (json.dumps({"type": "text", "text": "thinking"}) + "\n").encode(), d0 + 0.05)
-    dsh.on_output("stdout", (json.dumps({"type": "final", "reason": {"kind": "error"}}) + "\n").encode(), d0 + 0.08)
-    dsh.on_exit(d0 + 0.10)
-    dsh_timing = dsh.finalize({"status": "failed", "returncode": 1})
-    assert dsh_timing["terminal_stage"] == "failed_after_model_event"
-    assert dsh_timing["terminal_error"] == "failed_after_model_event: event final (see stdout.txt)"
-
     # Non-protocol command backend business JSON is not misinterpreted as Codex/Antigravity events.
     cmd = agents._StageTimingTracker("command", "native")
     m0 = cmd.mono_start

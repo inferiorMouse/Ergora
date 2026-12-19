@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import sys
 import threading
 import time
 from pathlib import Path
@@ -57,7 +56,6 @@ def _classify_for(
     document: dict[str, Any],
     stdout_text: str = "",
     stderr_text: str = "",
-    protocol_files: dict[str, str] | None = None,
     mode: str = "task-mcp",
     policy_stop: bool = False,
     schema_validation_failed: bool = False,
@@ -67,8 +65,6 @@ def _classify_for(
         (output / "stdout.txt").write_text(stdout_text, encoding="utf-8")
     if stderr_text:
         (output / "stderr.txt").write_text(stderr_text, encoding="utf-8")
-    for rel, content in (protocol_files or {}).items():
-        (protocol / rel).write_text(content, encoding="utf-8")
     backend = agent_backends.for_binding(binding)
     request = Invocation("reviewer", "Check the diff", cwd, protocol, 60.0, {"type": "object"}, mode=mode)
     return classify_provider_quota_failure(
@@ -151,23 +147,6 @@ class TestNarrowProviderQuotaClassification:
         assert diag is not None
         assert diag["kind"] == PROVIDER_QUOTA_EXHAUSTED
         assert diag["backend"] == "antigravity-cli"
-        assert diag["source"] == "protocol"
-
-    def test_deepseek_cli_error_event_insufficient_quota_classified(self, tmp_path: Path) -> None:
-        stdout = json.dumps({
-            "type": "error",
-            "error": {"status": 429, "code": "insufficient_quota", "message": "Quota exceeded"},
-        }) + "\n"
-        diag = _classify_for(
-            tmp_path,
-            binding={"tool": "deepseek-cli"},
-            document={"status": "failed", "returncode": 1},
-            stdout_text=stdout,
-            mode="native",
-        )
-        assert diag is not None
-        assert diag["kind"] == PROVIDER_QUOTA_EXHAUSTED
-        assert diag["backend"] == "deepseek-cli"
         assert diag["source"] == "protocol"
 
     def test_generic_nonzero_exit_not_misclassified(self, tmp_path: Path) -> None:
@@ -680,13 +659,13 @@ class TestQuotaPauseAndFallbackDecisions:
                 "retry",
                 DecisionOptions(expected_decision_id=decision_id, fallback_backend="nonexistent-cli"),
             )
-        # Mode-incompatible backend (deepseek-cli does not support text-only) rejected.
+        # Mode-incompatible backend (command does not support text-only) rejected.
         with pytest.raises(ValueError, match="does not support text-only"):
             engine.decide_run(
                 state,
                 paused["run_id"],
                 "retry",
-                DecisionOptions(expected_decision_id=decision_id, fallback_backend="deepseek-cli"),
+                DecisionOptions(expected_decision_id=decision_id, fallback_backend="command"),
             )
         # Below-floor fixed Antigravity model slug rejected on xhigh minimum (strict match on both platforms).
         with pytest.raises(ValueError, match="requires effort at least xhigh"):
@@ -1123,7 +1102,7 @@ class TestQuotaDecisionCliAndHttp:
             json={
                 "action": "retry",
                 "decision_id": decision_id,
-                "fallback_backend": "deepseek-cli",
+                "fallback_backend": "command",
                 "advance": False,
             },
         )
@@ -1648,20 +1627,6 @@ class TestAdversarialReviewRegressions:
             stderr_text="429 Too Many Requests",
         ) is None
 
-        # DeepSeek CLI: transient error event followed by terminal non-quota final reason.
-        dsh_stdout = "\n".join([
-            json.dumps({"type": "error", "message": "HTTP 429 rate limit exceeded, retrying"}),
-            json.dumps({"type": "final", "reason": {"kind": "error", "message": "Context length exceeded"}}),
-        ]) + "\n"
-        assert _classify_for(
-            tmp_path / "dsh",
-            binding={"tool": "deepseek-cli", "model": "deepseek-reasoner"},
-            document={"status": "failed", "returncode": 1},
-            stdout_text=dsh_stdout,
-            stderr_text="HTTP 429 Too Many Requests",
-            mode="native",
-        ) is None
-
     def test_p1_large_single_json_completed_turn_over_256kib_not_classified(self, tmp_path: Path) -> None:
         padding = "a" * 300_000
         claude_stdout = json.dumps({
@@ -1675,19 +1640,6 @@ class TestAdversarialReviewRegressions:
             document={"status": "failed", "returncode": 1},
             stdout_text=claude_stdout,
             stderr_text="You've hit your usage limit",
-            mode="text-only",
-        ) is None
-
-        dsh_native = json.dumps({
-            "finish_reason": "completed",
-            "final_text": padding,
-        })
-        assert _classify_for(
-            tmp_path / "dsh-large",
-            binding={"tool": "deepseek-harness", "model": "deepseek-reasoner"},
-            document={"status": "failed", "returncode": 1},
-            stderr_text="insufficient_quota",
-            protocol_files={"native-result.json": dsh_native},
             mode="text-only",
         ) is None
 
@@ -1985,92 +1937,6 @@ class TestAdversarialReviewRegressions:
         persistence.mutate_run(state, completed["run_id"], inject_forged_decision)
         with pytest.raises(ValueError, match="absent from or contradicts the event log"):
             handoff.export_execution_handoff(state, completed["run_id"], kind="development-work")
-
-    def test_r2_p1_3_deepseek_harness_finish_reason_error_quota_classification(self, tmp_path: Path) -> None:
-        binding = {
-            "tool": "deepseek-harness",
-            "python": sys.executable,
-            "base_url": "https://api.example.com/v1",
-            "model": "deepseek-reasoner",
-            "api_key_env": "DEEPSEEK_API_KEY",
-        }
-        # Realistic driver native-result.json with finish_reason="error" and no error payload falls through to stderr.
-        bare_native = json.dumps({
-            "session_id": "ergora-1",
-            "finish_reason": "error",
-            "final_response": "",
-            "events": [],
-        })
-        diag_stderr = _classify_for(
-            tmp_path / "dsh-stderr",
-            binding=binding,
-            document={"status": "failed", "returncode": 1},
-            stderr_text="HTTP 429 Too Many Requests: insufficient_quota",
-            protocol_files={"native-result.json": bare_native},
-            mode="text-only",
-        )
-        assert diag_stderr is not None
-        assert diag_stderr["kind"] == PROVIDER_QUOTA_EXHAUSTED
-        assert diag_stderr["source"] == "stderr"
-
-        # Quota error inside explicit error event in native-result.json classifies from protocol.
-        event_quota_native = json.dumps({
-            "session_id": "ergora-2",
-            "finish_reason": "error",
-            "final_response": "",
-            "events": [
-                {
-                    "type": "llm/error",
-                    "data": {"code": "insufficient_quota", "message": "You exceeded your current quota"},
-                }
-            ],
-        })
-        diag_proto = _classify_for(
-            tmp_path / "dsh-proto",
-            binding=binding,
-            document={"status": "failed", "returncode": 1},
-            protocol_files={"native-result.json": event_quota_native},
-            mode="text-only",
-        )
-        assert diag_proto is not None
-        assert diag_proto["kind"] == PROVIDER_QUOTA_EXHAUSTED
-        assert diag_proto["source"] == "protocol"
-
-        # Non-quota terminal error event suppresses quota even if stderr mentions 429 retry warning.
-        event_non_quota = json.dumps({
-            "session_id": "ergora-3",
-            "finish_reason": "error",
-            "final_response": "",
-            "events": [
-                {"type": "session/error", "data": {"message": "Context length exceeded"}},
-            ],
-        })
-        assert _classify_for(
-            tmp_path / "dsh-non-quota",
-            binding=binding,
-            document={"status": "failed", "returncode": 1},
-            stderr_text="Warning: HTTP 429 Too Many Requests retrying",
-            protocol_files={"native-result.json": event_non_quota},
-            mode="text-only",
-        ) is None
-
-        # Model prose inside assistant/message is NEVER classified as a protocol quota error.
-        prose_native = json.dumps({
-            "session_id": "ergora-4",
-            "finish_reason": "error",
-            "final_response": "You've hit your usage limit",
-            "events": [
-                {"type": "assistant/message", "data": {"message": {"content": "You've hit your usage limit"}}},
-            ],
-        })
-        assert _classify_for(
-            tmp_path / "dsh-prose",
-            binding=binding,
-            document={"status": "failed", "returncode": 1},
-            stderr_text="",
-            protocol_files={"native-result.json": prose_native},
-            mode="text-only",
-        ) is None
 
     def test_r2_p1_4_auth_error_envelope_with_nested_quota_text_not_classified(self, tmp_path: Path) -> None:
         for payload in (
@@ -2500,35 +2366,6 @@ class TestAdversarialReviewRegressions:
                 "retry",
                 DecisionOptions(expected_decision_id=dec2, note="Same-backend retry", auto_advance=False),
             )
-
-    def test_r3_p2_1_deepseek_harness_auth_error_event_with_nested_data_not_classified(self, tmp_path: Path) -> None:
-        binding = {
-            "tool": "deepseek-harness",
-            "python": sys.executable,
-            "base_url": "https://api.example.com/v1",
-            "model": "deepseek-reasoner",
-            "api_key_env": "DEEPSEEK_API_KEY",
-        }
-        auth_native = json.dumps({
-            "session_id": "ergora-auth",
-            "finish_reason": "error",
-            "final_response": "",
-            "events": [
-                {
-                    "type": "api/error",
-                    "status": 401,
-                    "error_code": "authentication_error",
-                    "data": {"message": "Invalid credentials; check your quota exceeded docs"},
-                }
-            ],
-        })
-        assert _classify_for(
-            tmp_path / "dsh-auth-nested",
-            binding=binding,
-            document={"status": "failed", "returncode": 1},
-            protocol_files={"native-result.json": auth_native},
-            mode="text-only",
-        ) is None
 
     def test_r3_p2_2_multiline_provider_sdk_tracebacks_and_corrupt_overrides_key(
         self,
@@ -3007,49 +2844,7 @@ class TestEventLogAuthorityAndAuthSuppression:
                 ctx, tampered_run, tampered_run["leaves"], preverified_captures=preverified,
             )
 
-    def test_payload_auth_inverse_nested_and_bare_terminal_envelopes(self, tmp_path: Path) -> None:
-        dsh_binding = {
-            "tool": "deepseek-harness",
-            "python": sys.executable,
-            "base_url": "https://api.example.com/v1",
-            "model": "deepseek-reasoner",
-            "api_key_env": "DEEPSEEK_API_KEY",
-        }
-        # 1. Nested "payload" quota signal classifies cleanly.
-        payload_quota = json.dumps({
-            "session_id": "ergora-p1",
-            "finish_reason": "error",
-            "final_response": "",
-            "events": [
-                {"type": "llm/error", "payload": {"code": "insufficient_quota", "message": "Quota exceeded"}},
-            ],
-        })
-        diag_payload = _classify_for(
-            tmp_path / "payload-quota",
-            binding=dsh_binding,
-            document={"status": "failed", "returncode": 1},
-            protocol_files={"native-result.json": payload_quota},
-            mode="text-only",
-        )
-        assert diag_payload is not None and diag_payload["kind"] == PROVIDER_QUOTA_EXHAUSTED
-
-        # 2. Nested "payload" with status=403 (no auth error_code) is suppressed.
-        payload_403 = json.dumps({
-            "session_id": "ergora-p2",
-            "finish_reason": "error",
-            "final_response": "",
-            "events": [
-                {"type": "api/error", "status": 403, "payload": {"message": "Account forbidden; quota exceeded"}},
-            ],
-        })
-        assert _classify_for(
-            tmp_path / "payload-403",
-            binding=dsh_binding,
-            document={"status": "failed", "returncode": 1},
-            protocol_files={"native-result.json": payload_403},
-            mode="text-only",
-        ) is None
-
+    def test_inverse_nested_auth_and_bare_terminal_envelopes(self, tmp_path: Path) -> None:
         # 3. Inverse-nested auth (top-level message mentions quota, nested data carries status=401) is suppressed.
         inverse_auth = json.dumps({
             "type": "turn.failed",
@@ -3065,22 +2860,6 @@ class TestEventLogAuthorityAndAuthSuppression:
             stdout_text=inverse_auth,
         ) is None
 
-        # 4. Top-level status=401 in DeepSeek native-result.json is preserved and suppresses quota.
-        top_401 = json.dumps({
-            "session_id": "ergora-p3",
-            "finish_reason": "error",
-            "status": 401,
-            "message": "You exceeded your current quota",
-            "events": [],
-        })
-        assert _classify_for(
-            tmp_path / "dsh-top-401",
-            binding=dsh_binding,
-            document={"status": "failed", "returncode": 1},
-            protocol_files={"native-result.json": top_401},
-            mode="text-only",
-        ) is None
-
         # 5. Independent HTTP 403, permission denied, and underscored status_code/error_code auth suppress quota.
         for slug, text in (
             ("stderr-403", "HTTP 403: access rejected while checking quota exceeded state"),
@@ -3094,59 +2873,6 @@ class TestEventLogAuthorityAndAuthSuppression:
                 binding={"tool": "codex", "model": "gpt-5.4"},
                 document={"status": "failed", "returncode": 1},
                 stderr_text=text,
-            ) is None
-
-        # 5b. Cross-record DeepSeekHarness 401/403 suppression in BOTH directions + sibling/nested text auth.
-        for slug, native_doc in (
-            (
-                "dsh-cross-top401",
-                {
-                    "session_id": "ergora-x1",
-                    "finish_reason": "error",
-                    "status": 401,
-                    "events": [{"type": "llm/error", "data": {"code": "insufficient_quota"}}],
-                },
-            ),
-            (
-                "dsh-cross-ev403",
-                {
-                    "session_id": "ergora-x2",
-                    "finish_reason": "error",
-                    "message": "You exceeded your current quota",
-                    "events": [{"type": "api/error", "status": 403, "message": "Forbidden"}],
-                },
-            ),
-            (
-                "dsh-sibling-text-auth",
-                {
-                    "session_id": "ergora-x3",
-                    "finish_reason": "error",
-                    "message": "You exceeded your current quota",
-                    "detail": "HTTP 401 Unauthorized",
-                    "events": [],
-                },
-            ),
-            (
-                "dsh-nested-text-auth",
-                {
-                    "session_id": "ergora-x4",
-                    "finish_reason": "error",
-                    "events": [
-                        {
-                            "type": "llm/error",
-                            "message": "You exceeded your current quota",
-                            "data": {"message": "HTTP 403 Forbidden"},
-                        }
-                    ],
-                },
-            ),
-        ):
-            assert _classify_for(
-                tmp_path / slug,
-                binding=dsh_binding,
-                document={"status": "failed", "returncode": 1},
-                protocol_files={"native-result.json": json.dumps(native_doc)},
-                mode="text-only",
             ) is None
 
         # 6. Bare non-SUCCESS terminal envelopes (and whitespace-only message / bare status="error") fall through,
@@ -3185,33 +2911,6 @@ class TestEventLogAuthorityAndAuthSuppression:
                 stdout_text=json.dumps({"event": "result", "result": result_payload}) + "\n",
             )
             assert diag_proto is not None and diag_proto["source"] == "protocol"
-
-        dsh_bare_status = json.dumps({
-            "session_id": "ergora-bare-status",
-            "finish_reason": "error",
-            "status": "error",
-            "events": [],
-        })
-        diag_dsh_bare = _classify_for(
-            tmp_path / "dsh-bare-status",
-            binding=dsh_binding,
-            document={"status": "failed", "returncode": 1},
-            stderr_text="HTTP 429 Too Many Requests: insufficient_quota",
-            protocol_files={"native-result.json": dsh_bare_status},
-            mode="text-only",
-        )
-        assert diag_dsh_bare is not None and diag_dsh_bare["source"] == "stderr"
-
-        dsh_cli_bare = json.dumps({"type": "final", "reason": {"kind": "error"}}) + "\n"
-        diag_dsh = _classify_for(
-            tmp_path / "dsh-cli-bare",
-            binding={"tool": "deepseek-cli", "model": "deepseek-reasoner"},
-            document={"status": "failed", "returncode": 1},
-            stdout_text=dsh_cli_bare,
-            stderr_text="HTTP 429 Too Many Requests: insufficient_quota",
-            mode="native",
-        )
-        assert diag_dsh is not None and diag_dsh["kind"] == PROVIDER_QUOTA_EXHAUSTED
 
     def test_parallel_cancelled_sibling_reopened_and_observer_verified(
         self,

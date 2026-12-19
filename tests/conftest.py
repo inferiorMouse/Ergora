@@ -12,7 +12,6 @@ from types import SimpleNamespace
 
 import pytest
 from fixtures.agents_support import (
-    make_native_correction_case,
     make_native_session_case,
 )
 from fixtures.issues_support import candidate_for, make_issue_source, make_remote_candidate, writer_for
@@ -94,11 +93,6 @@ def remote(candidate, monkeypatch):
 @pytest.fixture
 def native_session_case(tmp_path: Path, monkeypatch):
     return make_native_session_case(tmp_path, monkeypatch)
-
-
-@pytest.fixture
-def native_correction_case(native_session_case):
-    return make_native_correction_case(native_session_case)
 
 
 @pytest.fixture
