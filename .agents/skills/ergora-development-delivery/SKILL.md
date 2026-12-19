@@ -14,6 +14,7 @@ If real use is blocked, record the concrete dependency, who owns it, and the obs
 ## Integrate and qualify coherent changes
 
 - Review one coherent behavior with its actual failure and recovery cases. Follow the existing [review scope and granularity](../../../docs/review/invoke-and-aggregate.md#choose-review-scope-and-granularity). Keep the independent check that can catch a real contract failure. Group related source changes and associated guide or diagram refreshes when they serve the same delivery.
+- When changing `autopilot/`, `definitions/`, or external plugin/CLI loader seams, run `tests/test_architecture_boundaries.py` and verify consumer plugin loading against a built wheel with an empty plugin `PYTHONPATH`.
 - Track development integration, release qualification, and daily activation separately. Reuse an already verified wheel or check when the covered bytes, dependencies, test inputs and behavior match. Rerun checks affected by later changes or required by the selected release policy. Bind CI evidence to the exact head and attempt, and live postflight to the actual activation.
 - For CI and other long waits, assign one observer to the original run or owner. Prefer notifications or a bounded deterministic watcher that reports a terminal result, changed blocker, or timeout. Advance independent work while waiting. When a later push would cancel a required check in the same concurrency group, schedule it so the chosen release still gets its required evidence.
 

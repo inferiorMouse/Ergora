@@ -17,9 +17,11 @@ optional_references:
 
 On the limiting rank, trace active callers through forward, backward, replay
 and waits. Use ergora-training-flow-map for uncertain execution edges or tensor
-lifetimes. Check fallback warnings and whether the diagnostic device runs the
-target backend. Estimate recoverable step time from measured exposed cost and
-calls per step. Could spare memory at peak remove repeated work?
+lifetimes. Check measurement summaries when available (SM clocks, per-phase
+allocated vs reserved memory, kernel dispatch hits, fallback warnings, and
+cross-round deltas) and whether the diagnostic device runs the target backend.
+Estimate recoverable step time from measured exposed cost and calls per step.
+Could spare memory at peak remove repeated work?
 
 Choose the cheapest observation that separates competing explanations. Change
 the implicated mechanism, including coupled pieces. Pivot on contradictory
