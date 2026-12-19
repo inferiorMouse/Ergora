@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`320` 个文件（`124,640` 行）
+- **追踪 Python 模块**：`320` 个文件（`124,650` 行）
 - **子包列表**：`(root)`, `agents`, `agents/attempts`, `agents/backend_adapters`, `agents/checks`, `agents/mcp`, `agents/repository`, `agents/sessions`, `agents/tools`, `agents/workflows`, `autopilot`, `autopilot/attempts`, `autopilot/coordination`, `autopilot/dispatch`, `autopilot/exports`, `autopilot/inputs`, `autopilot/policy`, `autopilot/prompts`, `autopilot/settlement`, `autopilot/state`, `autopilot/workspace/execution`, `autopilot/workspace/git`, `autopilot/workspace/receipts`, `configuration`, `data/drivers`, `definitions`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `interfaces/http`, `interfaces/presentation`, `interfaces/terminal`, `interfaces/tui`, `issues`, `operations`, `review`, `runtime`, `runtime/gpu`, `runtime/jobs`, `runtime/process`, `storage`
 
 ## `(root)`（5 个文件，90 行）
@@ -78,7 +78,7 @@
 - **`src/ergora/agents/checks/check_operations.py`**（253 行）
   - 公开符号：`task_fixed_candidate_check()` (L37), `task_fixed_check_proof()` (L49), `register_action_observers()` (L159), `authorize_candidate_check()` (L187), `candidate_check_status()` (L205), `stop_candidate_check()` (L214)，…（另 3 项）
 
-## `agents/mcp`（10 个文件，3,550 行）
+## `agents/mcp`（10 个文件，3,560 行）
 
 - **`src/ergora/agents/mcp/artifact_query.py`**（81 行）
   - 公开符号：`class QueryOptions` (L18), `query_artifact()` (L42)
@@ -86,7 +86,7 @@
   - 公开符号：`read_audit()` (L19), `verify_native()` (L35), `same_receipt()` (L46), `verify_preflight()` (L54), `native_receipt()` (L69), `validated_read_range()` (L104)，…（另 6 项）
 - **`src/ergora/agents/mcp/paging.py`**（357 行）
   - 公开符号：`class ReadOptions` (L17), `evidence_labels()` (L23), `merge_byte_spans()` (L33), `uncovered_spans()` (L57), `bounded_unread()` (L73)
-- **`src/ergora/agents/mcp/resources.py`**（526 行）
+- **`src/ergora/agents/mcp/resources.py`**（536 行）
   - 公开符号：`is_inlined_in_prompt()` (L29), `is_optional_reference()` (L35), `is_required_attachment()` (L54), `exhaustive_uris()` (L59), `packet_resource()` (L115), `repo_resource()` (L152)，…（另 9 项）
 - **`src/ergora/agents/mcp/scope.py`**（267 行）
   - 公开符号：`check_available()` (L24), `uninlined_skill_attachments()` (L44), `text_only_skill_attachment_remediation()` (L74), `text_only_skill_attachment_diagnostic()` (L115), `scope_resources()` (L142), `scope_tools()` (L178)，…（另 3 项）

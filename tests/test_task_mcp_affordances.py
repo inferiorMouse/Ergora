@@ -650,3 +650,41 @@ def test_outline_ast_grep_failure_is_bounded_and_lexical(tmp_path, monkeypatch, 
         assert marker.exists()
         assert page["parser"] == "lexical"
         assert page["symbols"] == [{"name": "work", "kind": "fn", "start_line": 1, "end_line": 1}]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses a local executable fixture")
+def test_outline_ast_grep_flattens_deep_nested_members_and_null_members(tmp_path, monkeypatch):
+    raw = b"namespace ns {\nclass Box {\n  void run() {}\n};\n}\n"
+    ns_s, ns_e = 0, len(raw)
+    box_s, box_e = raw.index(b"class Box"), raw.index(b"};") + 2
+    run_s, run_e = raw.index(b"void run"), raw.index(b"{}") + 2
+    payload = {
+        "path": "STDIN",
+        "language": "Cpp",
+        "items": [{
+            "name": "ns",
+            "symbolType": "namespace",
+            "range": {"byteOffset": {"start": ns_s, "end": ns_e}},
+            "members": [{
+                "name": "Box",
+                "symbolType": "class",
+                "range": {"byteOffset": {"start": box_s, "end": box_e}},
+                "members": [{
+                    "name": "run",
+                    "symbolType": "function",
+                    "range": {"byteOffset": {"start": run_s, "end": run_e}},
+                    "members": None,
+                }],
+            }],
+        }],
+    }
+    tool = tmp_path / "ast-grep"
+    tool.write_text(f"#!{sys.executable}\nimport json\nprint(json.dumps({payload!r}))\n")
+    tool.chmod(0o700)
+    doc = seal_repo_view(tmp_path, "view", {"a.cu": raw})
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with ResourceView(doc) as view:
+        page = view.outline("repo/a.cu")
+        assert page["parser"] == "ast-grep"
+        assert [row["name"] for row in page["symbols"]] == ["ns", "ns.Box", "ns.Box.run"]
+        assert view.read("repo/a.cu", symbol="ns.Box.run")["content"] == "  void run() {}\n"

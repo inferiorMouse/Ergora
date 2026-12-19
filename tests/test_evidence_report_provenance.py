@@ -472,3 +472,15 @@ def test_report_distinguishes_excerpt_from_whole_file_and_declared_aliases(tmp_p
     mutate_run(state, run["run_id"], lambda doc: doc["initial_context"]["source_excerpts"][0].update(text=contents))
     with pytest.raises(ValueError):
         engine.inspect_run(state, run["run_id"])
+
+
+def test_invalid_html_fragment_reason_triggers_evidence_report_retry():
+    leaf = {"path": "root/author", "readonly_safe": True, "permissions": {"read": [], "write": [], "shell": False, "network": []},
+            "outputs": ["response"], "response_contract": evidence_report.EVIDENCE_REPORT_CONTRACT}
+    with pytest.raises(evidence_report.InvalidEvidenceReportError) as caught:
+        evidence_report.validate_evidence_report_document({"artifacts": {"response": json.dumps({
+            "markdown": "ok", "html": None, "sources": [], "limitations": [],
+        })}})
+    failure = {"failure_kind": evidence_report.INVALID_EVIDENCE_REPORT, "failure_diagnostic": caught.value.diagnostic()}
+    assert caught.value.reason == "expected_fragment_or_empty_string"
+    assert _agent_receipts.retryable_response({}, leaf, failure) is True

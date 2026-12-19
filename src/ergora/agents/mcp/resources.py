@@ -468,10 +468,20 @@ def _ast_grep_declarations(raw: bytes, language: str, executable: str) -> list[d
         rows.append({"name": prefix + name, "kind": kind, "start_line": 1 + bisect_right(breaks, start),
                      "end_line": 1 + bisect_right(breaks, end - 1)})
 
-    for item in document["items"]:
-        append(item)
-        for member in item.get("members", ()):
-            append(member, item["name"] + ".")
+    pending: list[tuple[object, str]] = [(item, "") for item in reversed(document["items"])]
+    while pending:
+        item, prefix = pending.pop()
+        if not isinstance(item, dict):
+            raise ValueError("Invalid outline declaration")
+        append(item, prefix)
+        if len(rows) > _MAX_SYMBOLS:
+            return rows
+        members = item.get("members")
+        if members is not None:
+            if not isinstance(members, list):
+                raise ValueError("Invalid outline members")
+            child_prefix = f"{prefix}{item['name']}."
+            pending.extend((member, child_prefix) for member in reversed(members))
     return rows
 
 
