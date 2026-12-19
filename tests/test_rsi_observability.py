@@ -87,6 +87,26 @@ def test_wall_time_excludes_unfinished_execution_budget(tmp_path):
     assert trajectory_view(state)["trajectories"][0]["wall_s"] is None
 
 
+@pytest.mark.parametrize("fields", [
+    {"acceptance_report": "invalid"},
+    {"node_states": {_WRITER: {"workspace_receipt": "invalid"}}},
+    {"node_states": {_WRITER: {"workspace_receipt": {"round_diff_stat": True}}}},
+])
+def test_invalid_inline_receipt_does_not_credit_writes_or_abort_window(tmp_path, fields):
+    state = State(tmp_path / "state")
+    leaves = [{"path": _WRITER, "permissions": {"write": ["workspace"]}}]
+    peer = _seed(state, 1, leaves=leaves)
+    rid = _seed(state, 2, leaves=leaves, **fields)
+    rows = trajectory_view(state)["trajectories"]
+    assert [(row["run_id"], row["incomplete_attempts"]) for row in rows] == [(rid, 1), (peer, 0)]
+    bucket, = bucketed_telemetry(state)["buckets"]
+    assert (bucket["total"], bucket["incomplete_attempts"]) == (2, 1)
+    audit = passive_affordance_audit(state)
+    assert [item["run_id"] for item in audit["incomplete_receipts"]] == [rid]
+    grant, = audit["unobserved_in_window"]
+    assert (grant["grant"], grant["observed_runs"]) == ("write:workspace", 0)
+
+
 @pytest.mark.parametrize("view", [trajectory_view, passive_affordance_audit, bucketed_telemetry])
 @pytest.mark.parametrize("bad", [0, -1, 1001, True])
 def test_window_bound(tmp_path, view, bad):

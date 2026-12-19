@@ -284,13 +284,31 @@ def _run_document(state, snap):
             or run["workflow"]["id"] != snap["workflow_id"]):
         raise ValueError("Mismatched run identity")
     # Archived workspace captures and review ledgers are stored by digest outside the projection.
-    if (run.get("round_history") or (run.get("acceptance_report") or {}).get("review_ledger")
+    report = run.get("acceptance_report")
+    if report is not None and not isinstance(report, dict):
+        return run, False
+    if (run.get("round_history") or (report and report.get("review_ledger"))
             or (run.get("initial_context") or {}).get("evidence_blob_sha256")):
         try:
-            run = engine.inspect_run(state, snap["run_id"])
+            return engine.inspect_run(state, snap["run_id"]), True
         except _RECEIPT_ERRORS:
             return run, False
     return run, True
+
+
+def _workspace_write(receipt) -> bool | None:
+    """Distinguish malformed write evidence from an absent capture."""
+    if receipt is None:
+        return False
+    if not isinstance(receipt, dict):
+        return None
+    stat = receipt.get("round_diff_stat", "")
+    status, paths = receipt.get("git_status_short", []), receipt.get("evidence_paths", [])
+    if not isinstance(stat, str) or not all(
+        isinstance(items, list) and all(isinstance(item, str) for item in items) for items in (status, paths)
+    ):
+        return None
+    return bool(stat or status or paths)
 
 
 def _window(state, project, window_runs, workflow, *, include_success=True, audit_only=False):
@@ -304,9 +322,15 @@ def _window(state, project, window_runs, workflow, *, include_success=True, audi
         counts = _events(state, snap, leaves, signals)
         history = run.get("round_history", ()) if complete else ()
         for entry in (*history, run):
-            for path, node in entry.get("node_states", {}).items():
-                receipt = node.get("workspace_receipt") or {}
-                if receipt.get("round_diff_stat") or receipt.get("git_status_short") or receipt.get("evidence_paths"):
+            nodes = entry.get("node_states", {})
+            if not isinstance(nodes, dict):
+                complete = False
+                continue
+            for path, node in nodes.items():
+                wrote = _workspace_write(node.get("workspace_receipt")) if isinstance(node, dict) else None
+                if wrote is None:
+                    complete = False
+                elif wrote:
                     signals[path].used.add("write:workspace")
         feedback = Counter()
         if not audit_only:
