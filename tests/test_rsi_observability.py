@@ -2,6 +2,7 @@
 
 import json
 import os
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -10,6 +11,7 @@ from fixtures import workflow_support as wf
 from fixtures.git_support import commit_files, init_git_repo
 
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+from ergora.agents.backend_adapters.claude import ClaudeCodeBackend
 from ergora.autopilot.coordination import engine
 from ergora.autopilot.prompts import _task_context
 from ergora.autopilot.prompts._patch_history import patch_history_notice
@@ -172,6 +174,20 @@ def _finish(state, run):
     return run["run_id"]
 
 
+def test_missing_operator_evidence_does_not_count_partial_inputs(base, review):
+    state, _, folder = base
+    evidence = folder / "evidence.txt"
+    evidence.write_bytes(b"x" * (engine.MAX_TOTAL_CONTEXT_BYTES + 1))
+    options = engine.StartOptions(auto_advance=False, evidence_files=(evidence,), context_files=("model.py",))
+    run = engine.start_run(state, raw_config={**review, "mode": "task-mcp"}, options=options)
+    intact, = trajectory_view(state)["trajectories"]
+    assert (intact["scale_bucket"], intact["incomplete_attempts"]) == ("small", 0)
+    (state.root / "autopilot" / "runs" / run["run_id"] / "operator-evidence.json").unlink()
+    partial, = trajectory_view(state)["trajectories"]
+    assert (partial["scale_bucket"], partial["incomplete_attempts"]) == ("unclassified", 1)
+    assert partial["wall_s"] is None and partial["mcp_read_bytes"] is None
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Executable POSIX provider fixture")
 def test_original_tokens_feedback_and_separate_evaluation_populations(base, review, monkeypatch):
     state, reviewer, folder = base
@@ -194,8 +210,8 @@ pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(jso
                       "reason": "Independent reproduction"}, evidence=b"Independent regression")
     witness = folder / "regression.txt"
     witness.write_text("Assertion failed")
-    experience.record_feedback(state, project="demo", run_id=rid, leaf=_REVIEW, kind="false_approval",
-                               defect_class="regression", summary="Observed regression", evidence_file=witness)
+    feedback = experience.record_feedback(state, project="demo", run_id=rid, leaf=_REVIEW, kind="false_approval",
+                                          defect_class="regression", summary="Observed regression", evidence_file=witness)
     failed = engine.start_run(state, raw_config={**review, "goal": "Invalid reply"})
     assert failed["status"] == "failed"
     before = _files(state.root)
@@ -209,6 +225,58 @@ pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(jso
     assert rows[failed["run_id"]]["quality_escapes"] == 0
     assert rows[rid]["summary"]["manifest_digest"] and rows[rid]["summary"]["latest_seq"] > 0
     assert before == _files(state.root)
+
+    with state.transaction() as db:
+        db.execute("UPDATE artifact_blobs SET inline_blob=zeroblob(size) WHERE sha256 IN (?,?)",
+                   (feedback["evidence"]["blob"], cohort["cohort_digest"]))
+    damaged = {row["run_id"]: row for row in trajectory_view(state)["trajectories"]}
+    assert damaged[failed["run_id"]] == rows[failed["run_id"]]
+    assert damaged[rid]["incomplete_attempts"] == rows[rid]["incomplete_attempts"] + 1
+    assert damaged[rid]["quality_escapes"] is None and damaged[rid]["feedback"] is None
+    partial, = bucketed_telemetry(state)["buckets"]
+    assert partial["tokens"] == bucket["tokens"]
+    link, = partial["full_evaluation_cohorts"]
+    assert link["cohort_digest"] == cohort["cohort_digest"] and link["incomplete"]
+    assert all(link[d] == {"k": None, "n": None} for d in ("d1", "d2", "d3", "d4"))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executable POSIX provider fixture")
+def test_pretty_claude_result_keeps_attempt_complete(base, review, monkeypatch):
+    state, _, folder = base
+    support.write_stub_cli(folder, "claude", """
+import json, sys
+sys.stdin.read()
+reply = {"summary": "Checked", "decision": "approve", "artifacts": {"response": "Evidence"}}
+print(json.dumps({"type": "result", "structured_output": reply, "usage": {"input_tokens": 21, "output_tokens": 0}}, indent=2))
+""")
+    monkeypatch.setenv("PATH", str(folder) + os.pathsep + os.environ["PATH"])
+    routing = {"backend": "claude-code", "model": "claude-opus-4-6", "effort": "max",
+               "allow_provider_switch": True, "backend_reason": "Exercise Claude Code result telemetry"}
+    _finish(state, engine.start_run(state, raw_config={**review, "routing": routing}))
+    row, = trajectory_view(state)["trajectories"]
+    assert row["tokens"] == {"input_tokens": 21, "output_tokens": 0}
+    assert row["incomplete_attempts"] == 0
+    assert passive_affordance_audit(state)["incomplete_receipts"] == []
+
+
+def test_claude_tool_results_survive_non_tool_messages(tmp_path):
+    state = State(tmp_path / "state")
+    folder = state.root / "runs" / ("c" * 32)
+    folder.mkdir(parents=True)
+    events = [
+        {"type": "assistant", "message": {"model": "served"}},
+        {"type": "assistant", "message": {"content": [None, {}, {"type": "tool_use", "id": "a", "name": "Read"}]}},
+        {"type": "user", "message": {"content": "Permission denied"}},
+        {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "a", "is_error": True, "content": "EACCES"}]}},
+        {"type": "result", "usage": {"output_tokens": 2}},
+    ]
+    (folder / "stdout.txt").write_bytes(b"".join(json.dumps(event).encode() + b"\n" for event in events))
+    telemetry = ClaudeCodeBackend.telemetry(folder, "completed", 1, source="claude-code")
+    assert telemetry.evidence_state == "observed"
+    signals = rsi_observability._Leaf()
+    assert rsi_observability._native_tools(state, asdict(telemetry), signals) == {"read": 1}
+    assert signals.denials == 1
 
 
 def test_native_mcp_server_and_audit_digest(base, review, monkeypatch, source_task_mcp):
@@ -331,6 +399,15 @@ def test_notice_excludes_writer_prose_and_stale_reviewer_feedback():
     assert patch_history_notice([_round(1), recent], _WRITER, 3)
 
 
+def test_notice_excludes_writer_advisory_handoffs():
+    recent = _round(2, note="other.py")
+    handoff = {"round": 2, "source": "current_round", "producer_leaf": _WRITER, "blocker": "src/core.py:31"}
+    recent["advisory_blocker_handoffs"] = [handoff]
+    assert patch_history_notice([_round(1), recent], _WRITER, 3) is None
+    handoff["producer_leaf"] = _REVIEW
+    assert patch_history_notice([_round(1), recent], _WRITER, 3)
+
+
 def test_notice_streaks_archived_blockers_and_partial_revisions():
     recent = _round(3, "src/core.py | 4 +++-\n a.py | 2 ++", "a.py:5")
     recent["advisory_blocker_handoffs"] = [{"round": 3, "source": "current_round", "blocker": "src/core.py:31"}]
@@ -347,7 +424,8 @@ def test_notice_streaks_archived_blockers_and_partial_revisions():
     assert patch_history_notice(history, _WRITER, 4) is None
 
 
-def test_archived_writer_notice_cold_replay(tmp_path):
+@pytest.fixture
+def archived_writer_run(tmp_path):
     state, repo = support.make_project(tmp_path)
     init_git_repo(repo)
     tasks = {}
@@ -366,6 +444,42 @@ def test_archived_writer_notice_cold_replay(tmp_path):
               "goal": "Exercise archived review feedback", "auto_accept": True}
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
     assert run["status"] == "completed" and run["round"] == 4, run.get("stop_reason")
+    return state, repo, run, tasks
+
+
+@pytest.mark.parametrize("damage", ["missing", "corrupt"])
+def test_damaged_round_only_marks_its_own_run_incomplete(archived_writer_run, damage):
+    state, _, run, _ = archived_writer_run
+    rid = run["run_id"]
+    peer = _seed(state, 1, project=run["project"])
+    original = {row["run_id"]: row for row in trajectory_view(state)["trajectories"]}
+    assert original[rid]["incomplete_attempts"] == original[peer]["incomplete_attempts"] == 0
+    directory = state.root / "autopilot" / "runs" / rid
+    blob = directory / support.document(directory)["round_history"][0]["blob_relpath"]
+    if damage == "missing":
+        blob.unlink()
+    else:
+        blob.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="round blob"):
+        engine.inspect_run(state, rid)
+    before = _files(state.root)
+    rows = {row["run_id"]: row for row in trajectory_view(state)["trajectories"]}
+    assert rows[peer] == original[peer]
+    row = rows[rid]
+    assert (row["rounds"], row["review_requests"], row["incomplete_attempts"]) == (4, 3, 1)
+    assert row["review_blockers"] is None and row["summary"]["review_outcome"] is None
+    assert row["tokens"] == {"input_tokens": None, "output_tokens": None} and row["mcp_read_bytes"] is None
+    buckets = {b["workflow_id"]: b for b in bucketed_telemetry(state)["buckets"]}
+    assert buckets["test-loop"]["incomplete_attempts"] == 0
+    bucket = buckets[run["workflow"]["id"]]
+    assert bucket["incomplete_attempts"] == 1 and bucket["review_blockers"] is None
+    incomplete, = passive_affordance_audit(state)["incomplete_receipts"]
+    assert (incomplete["run_id"], incomplete["attempts"]) == (rid, 1)
+    assert before == _files(state.root)
+
+
+def test_archived_writer_notice_cold_replay(tmp_path, archived_writer_run):
+    state, repo, run, tasks = archived_writer_run
     writer = "root/develop"
     for (number, path), task in tasks.items():
         assert task.count("Patch history") == int(number >= 3 and path == writer)

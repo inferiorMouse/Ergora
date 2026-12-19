@@ -5,7 +5,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 > **Do not edit manually.** Generated deterministically from `src/ergora/**/*.py` by `scripts/dev/gen_code_map.py` and verified by `tests/test_repo_governance.py`.
 > Check this map before proposing new helpers, resolvers, CLI commands, or subsystems to avoid re-implementing existing capabilities.
 
-- **Tracked Python modules**: `323` files (`125,283` lines)
+- **Tracked Python modules**: `323` files (`125,315` lines)
 - **Packages**: `(root)`, `agents`, `agents/attempts`, `agents/backend_adapters`, `agents/checks`, `agents/mcp`, `agents/repository`, `agents/sessions`, `agents/tools`, `agents/workflows`, `autopilot`, `autopilot/attempts`, `autopilot/coordination`, `autopilot/dispatch`, `autopilot/exports`, `autopilot/inputs`, `autopilot/policy`, `autopilot/prompts`, `autopilot/settlement`, `autopilot/state`, `autopilot/workspace/execution`, `autopilot/workspace/git`, `autopilot/workspace/receipts`, `configuration`, `data/drivers`, `definitions`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `interfaces/http`, `interfaces/presentation`, `interfaces/terminal`, `interfaces/tui`, `issues`, `operations`, `review`, `runtime`, `runtime/gpu`, `runtime/jobs`, `runtime/process`, `storage`
 
 ## `(root)` (5 files, 90 lines)
@@ -42,14 +42,14 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/agents/attempts/run_records.py`** (157 lines) — Publish native attempt artifacts, durable session packets and interrupted outcomes.
   - Public: `attempt_artifact_paths()` (L34), `record_interrupted_attempt()` (L120)
 
-## `agents/backend_adapters` (12 files, 4,909 lines)
+## `agents/backend_adapters` (12 files, 4,916 lines)
 
 - **`src/ergora/agents/backend_adapters/antigravity.py`** (1644 lines) — Antigravity CLI and restricted invocation policy.
   - Public: `cleanup_workspace_scratch_dir()` (L657), `class ReadonlyToolAudit` (L1008), `class AntigravityBackend` (L1067)
-- **`src/ergora/agents/backend_adapters/base.py`** (371 lines) — Shared native Agent backend invocation contract.
+- **`src/ergora/agents/backend_adapters/base.py`** (372 lines) — Shared native Agent backend invocation contract.
   - Public: `class MalformedResultJSON` (L24), `parse_result_json()` (L28), `class ProgressEvent` (L35), `class TokenUsage` (L46), `class ProviderMetrics` (L62), `class AdapterTelemetry` (L103), ... (+8 more)
-- **`src/ergora/agents/backend_adapters/claude.py`** (168 lines) — Claude Code commands and structured result decoding.
-  - Public: `class ClaudeCodeBackend` (L42)
+- **`src/ergora/agents/backend_adapters/claude.py`** (174 lines) — Claude Code commands and structured result decoding.
+  - Public: `class ClaudeCodeBackend` (L43)
 - **`src/ergora/agents/backend_adapters/codex.py`** (800 lines) — Codex invocation and original native session evidence.
   - Public: `class CodexBackend` (L312)
 - **`src/ergora/agents/backend_adapters/command.py`** (29 lines) — Configured command and stage protocol execution.
@@ -614,7 +614,7 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
 - **`src/ergora/issues/writebacks.py`** (447 lines) — Explicit candidate writebacks; native observations never replace a send receipt.
   - Public: `prepare()` (L259), `prepare_label()` (L263), `status()` (L327), `send()` (L345), `observe()` (L401), `validate_storage()` (L433)
 
-## `operations` (6 files, 3,127 lines)
+## `operations` (6 files, 3,152 lines)
 
 - **`src/ergora/operations/backups.py`** (842 lines) — Offline state snapshots; canonical records and their absolute paths stay intact.
   - Public: `info()` (L421), `recovery_scope()` (L523), `verify()` (L714), `create()` (L740), `restore()` (L810)
@@ -622,8 +622,8 @@ English · [简体中文](../zh-CN/architecture/CODE_MAP.md) · [Module Map](mod
   - Public: `aggregate_evidence()` (L277)
 - **`src/ergora/operations/experience.py`** (882 lines) — Bounded read-only experiment evidence and zero-token incident collection.
   - Public: `class Inventory` (L36), `list_runs()` (L59), `cluster_failures()` (L181), `find_observed_cluster()` (L197), `dismiss_advisory()` (L215), `advisory_hint()` (L231), ... (+17 more)
-- **`src/ergora/operations/rsi_observability.py`** (431 lines) — Bounded passive observations of original Autopilot runs, including successes.
-  - Public: `bucketed_telemetry()` (L370), `trajectory_view()` (L390), `passive_affordance_audit()` (L397)
+- **`src/ergora/operations/rsi_observability.py`** (456 lines) — Bounded passive observations of original Autopilot runs, including successes.
+  - Public: `bucketed_telemetry()` (L394), `trajectory_view()` (L415), `passive_affordance_audit()` (L422)
 - **`src/ergora/operations/services.py`** (377 lines) — Explicit local service operations; Supervisor owns process lifetime and logs.
   - Public: `status()` (L94), `local_temporal_recovery()` (L102), `control()` (L182), `logs()` (L321)
 - **`src/ergora/operations/tools.py`** (302 lines) — Tool catalog and project readiness; selection never changes the reference runtime.

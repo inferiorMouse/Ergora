@@ -17,7 +17,6 @@ from statistics import median
 from ergora.agents import run_inspection
 from ergora.agents.attempts import run_delivery
 from ergora.agents.backend_adapters import registry
-from ergora.agents.backend_adapters.base import provider_events
 from ergora.agents.mcp import audit
 from ergora.agents.tools import workflow_tools
 from ergora.autopilot.coordination import engine
@@ -34,7 +33,7 @@ _DENIED = re.compile(
     r"(?:permission|access|sandbox|isolation|policy)[ _-](?:denied|denial|blocked|violation|rejected))\b", re.I
 )
 _TOKENS = ("input_tokens", "output_tokens")
-_RECEIPT_ERRORS = (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError)
+_RECEIPT_ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError)
 
 
 def _scale(run):
@@ -43,6 +42,8 @@ def _scale(run):
     paths = packet.get("changed_paths")
     if isinstance(paths, list):
         count = len(paths)
+    elif "evidence_blob_sha256" in context and "evidence_files" not in context:
+        return "unclassified"
     else:
         fields = ("context_files", "source_excerpts", "evidence_files", "spilled_evidence")
         count = sum(len(context.get(k) or ()) for k in fields) + int(bool(context.get("task_file")))
@@ -109,10 +110,15 @@ def _provider_tools(events):
         elif kind == "tool_execution_end":
             yield event["toolName"].removeprefix("mcp__ergora_task__"), event.get("isError"), event.get("result")
         elif kind in ("assistant", "user"):
-            for block in event["message"]["content"]:
-                if block["type"] == "tool_use":
+            content = (event.get("message") or {}).get("content")
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "tool_use":
                     names[block["id"]] = block["name"].removeprefix("mcp__ergora_task__")
-                elif block["type"] == "tool_result" and block["tool_use_id"] in names:
+                elif block.get("type") == "tool_result" and block["tool_use_id"] in names:
                     yield names.pop(block["tool_use_id"]), block.get("is_error"), block.get("content")
 
 
@@ -124,7 +130,7 @@ def _native_tools(state, telemetry, leaf):
     raw = agent_sources.artifact(state.root / "runs" / telemetry["attempt_id"], "stdout.txt", adapter.telemetry_byte_limit)
     if sha256_bytes(raw) != telemetry["source_sha256"]:
         raise ValueError("Tool events differ from the original provider receipt")
-    for name, failed, diagnostic in _provider_tools(provider_events(raw)):
+    for name, failed, diagnostic in _provider_tools(adapter.stdout_events(raw)):
         denied = bool(failed and _DENIED.search(str(diagnostic)))
         leaf.denials += int(denied)
         if name in ("command_execution", "run_command", "Bash", "bash"):
@@ -280,8 +286,11 @@ def _run_document(state, snap):
     # Archived workspace captures and review ledgers are stored by digest outside the projection.
     if (run.get("round_history") or (run.get("acceptance_report") or {}).get("review_ledger")
             or (run.get("initial_context") or {}).get("evidence_blob_sha256")):
-        return engine.inspect_run(state, snap["run_id"])
-    return run
+        try:
+            run = engine.inspect_run(state, snap["run_id"])
+        except _RECEIPT_ERRORS:
+            return run, False
+    return run, True
 
 
 def _window(state, project, window_runs, workflow, *, include_success=True, audit_only=False):
@@ -289,31 +298,39 @@ def _window(state, project, window_runs, workflow, *, include_success=True, audi
         snap = experience._run_fence(state, rid, project)
         if not include_success and snap["status"] == "completed":
             continue
-        run = _run_document(state, snap)
+        run, complete = _run_document(state, snap)
         leaves = {leaf["path"]: leaf for leaf in run.get("leaves", ())}
         signals = defaultdict(_Leaf)
         counts = _events(state, snap, leaves, signals)
-        for entry in (*run.get("round_history", ()), run):
+        history = run.get("round_history", ()) if complete else ()
+        for entry in (*history, run):
             for path, node in entry.get("node_states", {}).items():
                 receipt = node.get("workspace_receipt") or {}
                 if receipt.get("round_diff_stat") or receipt.get("git_status_short") or receipt.get("evidence_paths"):
                     signals[path].used.add("write:workspace")
         feedback = Counter()
         if not audit_only:
-            feedback.update(item["failure_kind"] for item in experience._quality_stream(state, rid, (), snap)
-                            if item["taxonomy"] == "quality_escape")
-        review = engine.summarize_review_outcome(run)
+            try:
+                feedback.update(item["failure_kind"] for item in experience._quality_stream(state, rid, (), snap)
+                                if item["taxonomy"] == "quality_escape")
+            except _RECEIPT_ERRORS:
+                # Feedback can reopen the same archive or a separate evidence run.
+                feedback = None
+        review = engine.summarize_review_outcome(run) if complete else {}
+        if not complete or feedback is None:
+            counts["incomplete"] += 1
         experience._recheck(state, snap)
         yield {
             "run_id": rid, "project": snap["project"], "workflow_id": snap["workflow_id"], "status": snap["status"],
             "scale_bucket": _scale(run), "rounds": run.get("round"), "wall_s": _wall_seconds(run),
             "tokens": {key: counts.get(key) for key in _TOKENS}, "retries": counts["retries"],
             "mcp_read_bytes": counts.get("mcp_read_bytes"), "mcp_errors": sum(s.mcp_errors for s in signals.values()),
-            "incomplete_attempts": counts["incomplete"], "quality_escapes": feedback.total(), "feedback": dict(feedback),
-            "review_blockers": review["unresolved_blockers"] if review["review_outcome"] else None,
+            "incomplete_attempts": counts["incomplete"], "quality_escapes": feedback.total() if feedback is not None else None,
+            "feedback": dict(feedback) if feedback is not None else None,
+            "review_blockers": review["unresolved_blockers"] if review.get("review_outcome") else None,
             "review_requests": counts["review_requests"],
             "summary": {"manifest_digest": snap["manifest_digest"], "latest_seq": snap["latest_seq"],
-                        "review_outcome": review["review_outcome"], "fencing_epoch": snap["fencing_epoch"]},
+                        "review_outcome": review.get("review_outcome"), "fencing_epoch": snap["fencing_epoch"]},
         }, leaves, signals
 
 
@@ -337,9 +354,15 @@ def _cohorts(state, groups):
         if owner != project:
             continue
         if (project, digest) not in summaries:
-            summary = experience.evaluation_summary(state, project=project, cohort_digest=digest)
-            summaries[project, digest] = {"project": project, "cohort_digest": digest, **{
-                d: {k: summary[d][k] for k in ("k", "n")} for d in ("d1", "d2", "d3", "d4")
+            scope = {"project": project, "cohort_digest": digest}
+            try:
+                summary = experience.evaluation_summary(state, **scope)
+            except _RECEIPT_ERRORS:
+                # Never substitute the local window for an unverifiable cohort or oracle.
+                scope["incomplete"] = True
+                summary = None
+            summaries[project, digest] = {**scope, **{
+                d: {k: summary[d][k] if summary is not None else None for k in ("k", "n")} for d in ("d1", "d2", "d3", "d4")
             }}
         if summaries[project, digest] not in links[key]:
             links[key].append(summaries[project, digest])
@@ -361,7 +384,8 @@ def _bucket(key, rows, cohorts):
         **{k: _total(row[k] for row in rows) for k in (
             "retries", "mcp_read_bytes", "mcp_errors", "quality_escapes", "review_requests", "review_blockers",
             "incomplete_attempts")},
-        "feedback": {kind: sum(row["feedback"].get(kind, 0) for row in rows) for kind in rsi_feedback.KINDS},
+        "feedback": {kind: _total(row["feedback"].get(kind, 0) for row in rows if row["feedback"] is not None)
+                     for kind in rsi_feedback.KINDS},
         "full_evaluation_cohorts": cohorts,
     }
 
@@ -374,6 +398,7 @@ def bucketed_telemetry(state: State, *, project=None, window_runs=50, workflow=N
     failure, STOP and abort as cancellation. P95 uses nearest rank. Input and
     output totals sum available provider counters with their native cache semantics.
     Review requests span all rounds. Unresolved blockers refer to the final report.
+    Incomplete attempts include one additional count per run with unverified run receipts.
     """
     reader = experience._reader(state)
     groups = defaultdict(list)

@@ -294,6 +294,7 @@ class AgentBackend(ABC):
     telemetry_artifact: str | None = None
     telemetry_byte_limit = 8_388_608
     telemetry_in_protocol = False
+    stdout_events = staticmethod(provider_events)
 
     @staticmethod
     def provider_metrics(raw: bytes) -> ProviderMetrics:

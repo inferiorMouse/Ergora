@@ -1,6 +1,7 @@
 """Claude Code commands and structured result decoding."""
 
 import json
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
 
@@ -48,14 +49,19 @@ class ClaudeCodeBackend(AgentBackend):
     progress_events = ("assistant", "stream_event", "result")
 
     @staticmethod
-    def provider_metrics(raw: bytes) -> ProviderMetrics:
+    def stdout_events(raw: bytes) -> Iterator[dict]:
         # Native/text-only may pretty-print a single result. Task MCP emits JSONL.
         try:
-            events = [fields(parse_json(raw.decode(), "Claude Code output", finite=True, bounded=True))]
+            event = fields(parse_json(raw.decode(), "Claude Code output", finite=True, bounded=True))
         except ValueError:
-            events = provider_events(raw)
+            yield from provider_events(raw)
+        else:
+            yield event
+
+    @staticmethod
+    def provider_metrics(raw: bytes) -> ProviderMetrics:
         models, results = [], []
-        for event in events:
+        for event in ClaudeCodeBackend.stdout_events(raw):
             if event.get("type") == "assistant":
                 models.append(fields(event.get("message")).get("model"))
             elif event.get("type") == "system" and event.get("subtype") == "init":

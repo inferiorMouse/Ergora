@@ -37,7 +37,7 @@ def _feedback(snapshot: dict, writer: str):
             yield node.get("summary")
             yield node.get("response_excerpt")
     for item in snapshot.get("advisory_blocker_handoffs", ()):
-        if item.get("source") == "current_round" and item.get("round") == number:
+        if item.get("source") == "current_round" and item.get("round") == number and item.get("producer_leaf") != writer:
             yield item.get("blocker")
             yield item.get("evidence_ref")
     feedback = snapshot.get("loop_feedback") or {}
