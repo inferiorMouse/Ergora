@@ -24,7 +24,6 @@ from ergora.autopilot.state import _events
 from ergora.configuration import projects
 from ergora.definitions import agents, workflows
 from ergora.definitions.graph_contracts import RouteBlocked
-from ergora.graph import task_acceptance
 from ergora.runtime import budget_clock
 from ergora.runtime.process import processes
 from ergora.storage.state import State
@@ -301,27 +300,6 @@ def test_auto_accept_requires_independent_review(
         persistence.mutate_run(state, run_id, lambda doc: doc["leaves"].reverse())
         with pytest.raises(ValueError, match="leaves do not match frozen manifest agent instance order"):
             handoff.export_execution_handoff(state, run_id, kind="development-work")
-
-
-def test_campaign_acceptance_requires_the_exact_human_approval() -> None:
-    path = (
-        Path(__file__).with_name("fixtures") / "task_acceptance_cases" / "delivery_human_approval_and_fixed_graph.json"
-    )
-    case = json.loads(path.read_bytes())["formal_delivery"]
-    contract = case["task_contract"]
-    initial = task_acceptance.initial_projection(contract)
-    waiting, _ = task_acceptance.apply_decision(contract, initial, case["valid_wait_for_human_approval"])
-    assert waiting["parent_outcome"] == "open_waiting"
-    for command, error in [
-        ("reviewer_cannot_approve_as_human", "cannot forge human_plan_approval"),
-        ("author_self_report_cannot_approve", "cannot forge human_plan_approval"),
-        ("wrong_candidate_human_approval", "requires authorized human approval"),
-    ]:
-        with pytest.raises(ValueError, match=error):
-            task_acceptance.apply_decision(contract, waiting, case[command])
-        assert waiting["parent_outcome"] == "open_waiting"
-    accepted, replayed = task_acceptance.apply_decision(contract, waiting, case["valid_human_approval"])
-    assert not replayed and accepted["parent_outcome"] == "accepted" and accepted["explicit_wait"] is None
 
 
 @pytest.mark.parametrize("stop_at", ["before-driver", "active-leaf"])

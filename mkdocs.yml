@@ -137,7 +137,6 @@ plugins:
             Single-Leaf Calls: 单叶调用与回查
             Improvement & Graphs: 持续改进与图执行
             Improvement Workflow: 改进工作流
-            Graph Decisions: 图决策
             Project Memory: 项目记忆
             Retrospectives: 复盘与文档修正
             Skills & Evaluation: Skill 评估与优化
@@ -147,7 +146,6 @@ plugins:
             Autopilot: 配置化 Autopilot
             Best practices: 最佳实践
             Local Web Console: 本地 Web 控制台
-            Services & Diagnostics: 服务管理与诊断
             Backup & Recovery: 备份与恢复
             Project Issues: 项目工单集成
             Candidate Actions: 候选回写动作
@@ -228,7 +226,6 @@ nav:
           - Single-Leaf Calls: definitions/workflows/leaf-calls.md
       - Improvement & Graphs:
           - Improvement Workflow: improvement/workflow.md
-          - Graph Decisions: improvement/campaigns.md
           - Project Memory: improvement/memory.md
           - Retrospectives: improvement/retrospectives.md
           - Skills & Evaluation: improvement/skills-and-evaluation.md
@@ -238,7 +235,6 @@ nav:
           - Autopilot: operations/autopilot.md
           - Best practices: operations/best-practices.md
           - Local Web Console: operations/console.md
-          - Services & Diagnostics: operations/services.md
           - Backup & Recovery: operations/backup-recovery.md
           - Project Issues: projects/issues.md
           - Candidate Actions: projects/candidate-actions.md

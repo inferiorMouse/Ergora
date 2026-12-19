@@ -23,7 +23,6 @@ from fixtures.registrations_support import (
 from fixtures.review_support import make_review_manifest
 from fixtures.workflow_support import (
     make_base,
-    make_converter,
     make_evidence,
 )
 
@@ -70,11 +69,6 @@ def base(tmp_path: Path):
 @pytest.fixture
 def evidence():
     return make_evidence()
-
-
-@pytest.fixture
-def converter(monkeypatch):
-    return make_converter(monkeypatch)
 
 
 @pytest.fixture

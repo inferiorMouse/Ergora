@@ -74,7 +74,7 @@ ergora project issue candidate-observe PROJECT TASK --revision REVISION --run-id
 
 输出分别列出原导出回执、当前本地引用/完整候选与基线提交，以及远端仓库原生 ID 与两条精确引用。`comparisons` 中的 `local_export_ref_matches_candidate`、`head_matches_candidate` 与 `base_matches_task_base` 对应三项比对。本地分支移动或远端 base 前进时，原回执与冻结基线不变，比对返回 false；本地分支已删时本地比对为 null；远端引用返回 404 时比对为 null 且 `resolution` 为 `not_found_or_not_visible`（404 无法区分不存在与无权限可见，不能据此自动创建）。
 
-本地 Git 读取使用原 Linux/WSL2 正式执行环境，要求 Git 2.43 及以上并强制 `GIT_NO_LAZY_FETCH=1` 与 `GIT_NO_REPLACE_OBJECTS=1`（未知或更旧版本显式拒绝）。原任务、提交、导出记录以及候选/基线提交对象必须依然存在，不能用 `refs/replace` 替换对象通过检查。读取不要求 Temporal 在线；缺失 promisor 对象直接失败，不隐式拉取对象、不更新引用也不释放 claim（原显式导出 fetch 不受这些只读选项影响）。GitHub 通过单数 `git/ref/heads/...` 读取仓库与精确引用；GitLab 先读项目原生 ID，再按数字 ID 读取两条分支（完整编码含斜杠的分支名）。三次平台请求均为 GET、无重定向或重试，单次响应上限 1 MiB、socket I/O 超时 20 秒，不保证总墙钟为 20 秒。原来源绑定变更会被拒绝，无关 Agent 设置可使用当前修订；读取期间项目修订变化会拒绝返回旧选择结果。观察不持久化。
+本地 Git 读取使用原 Linux/WSL2 正式执行环境，要求 Git 2.43 及以上并强制 `GIT_NO_LAZY_FETCH=1` 与 `GIT_NO_REPLACE_OBJECTS=1`（未知或更旧版本显式拒绝）。原任务、提交、导出记录以及候选/基线提交对象必须依然存在，不能用 `refs/replace` 替换对象通过检查。缺失 promisor 对象直接失败，不隐式拉取对象、不更新引用也不释放 claim（原显式导出 fetch 不受这些只读选项影响）。GitHub 通过单数 `git/ref/heads/...` 读取仓库与精确引用；GitLab 先读项目原生 ID，再按数字 ID 读取两条分支（完整编码含斜杠的分支名）。三次平台请求均为 GET、无重定向或重试，单次响应上限 1 MiB、socket I/O 超时 20 秒，不保证总墙钟为 20 秒。原来源绑定变更会被拒绝，无关 Agent 设置可使用当前修订；读取期间项目修订变化会拒绝返回旧选择结果。观察不持久化。
 
 这些是分别采集的当前事实，无法发现两次读取之间的 ABA，也不能证明谁推送、原 attempt 是否成功或执行瞬间 head/base 未变。仓库原生 ID 为当前在原来源命名空间下读到的身份，原工单快照创建时未冻结历史仓库原生 ID，不能排除命名空间删除重用等历史。不会根据本地 origin 或返回 URL 改换目标；仓库响应仅保留必要白名单字段，不返回临时克隆令牌。
 
@@ -83,7 +83,7 @@ ergora project issue candidate-observe PROJECT TASK --revision REVISION --run-id
 
 ## 关联已有 PR/MR 与候选
 
-在项目平台自行创建 PR/MR 后，可将其明确的仓库 PR number 或项目 MR iid 与原任务的完整已导出候选关联。首次关联要求原本地导出引用、远端 head 引用及审查 head 均仍指向该候选，head 名称为原导出分支，base 名称须显式指定。仅支持同一来源仓库/项目，不支持 fork、跨仓库、搜索猜测或任意 URL。沿用上节 Linux/WSL2 Git 检查，不要求 Temporal 在线。
+在项目平台自行创建 PR/MR 后，可将其明确的仓库 PR number 或项目 MR iid 与原任务的完整已导出候选关联。首次关联要求原本地导出引用、远端 head 引用及审查 head 均仍指向该候选，head 名称为原导出分支，base 名称须显式指定。仅支持同一来源仓库/项目，不支持 fork、跨仓库、搜索猜测或任意 URL。沿用上节 Linux/WSL2 Git 检查。
 
 ```bash
 ergora project issue review-link PROJECT TASK --revision REVISION --run-id RUN_ID --candidate-sha CANDIDATE_SHA --base-branch main --review-number 11 --reason '此资源用于审查原候选'

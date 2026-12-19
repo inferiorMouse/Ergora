@@ -497,34 +497,10 @@ def _recovery_directory(path: Path, name: str) -> Path:
     return path
 
 
-def _temporal_file(entry: Path, *, database: bool = False) -> dict:
-    target = entry
-    try:
-        link = os.readlink(entry) if entry.is_symlink() else None
-        if link is not None:
-            # Keep a direct symlink's exact text and every location tar must cover.
-            # A multi-hop link or noncanonical intermediate directory needs manual inventory.
-            target = Path(os.path.abspath(entry.parent / link))
-            if link != os.path.normpath(link) or entry.resolve(strict=True) != target:
-                raise ValueError(f"Recovery scope requires a direct Temporal SQLite link: {entry}")
-        with _recovery_file(target) as stream:
-            if database:
-                if stream.read(16) != b"SQLite format 3\0":
-                    raise ValueError(f"Original local Temporal database is not SQLite: {target}")
-                stream.seek(0)
-            size = os.fstat(stream.fileno()).st_size
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        return {"path": str(entry), "link": link, "payload_path": str(target),
-                "size": size, "sha256": digest}
-    except FileNotFoundError as error:
-        raise ValueError(f"Missing original local Temporal SQLite dependency: {target} (from {entry})") from error
-
-
 def recovery_scope(root: Path, project_id: str, *, task_id: str | None = None,
                    expected: Path | None = None) -> dict:
     """Observe one registered local stack while its execution writers are stopped."""
     from ergora.configuration import registrations
-    from ergora.operations import services
     from ergora.storage.candidate_exports import CandidateRecords
     from ergora.storage.git import GitMaterials
 
@@ -532,9 +508,9 @@ def recovery_scope(root: Path, project_id: str, *, task_id: str | None = None,
         raise ValueError("Registered local recovery scope requires Linux; use WSL2")
     control_home = resolve_home(root)
     with _offline_control_catalog(control_home) as catalog:
-        project, database = services.local_temporal_recovery(catalog, project_id)
+        project = catalog.project(project_id)
+        publication = registrations.publication_identity(control_home, project)
         observed = registrations.status(catalog, project_id)
-    publication = registrations.publication_identity(control_home, project)
     if (not observed["consistent"] or observed["sha256"] != publication["sha256"]
             or observed["revision"] != project["revision"]):
         raise ValueError("Original project registration differs from its local publication")
@@ -542,11 +518,6 @@ def recovery_scope(root: Path, project_id: str, *, task_id: str | None = None,
     directories = {"control_home": control_home, "repository": Path(project["repo"]),
                    **{name: Path(value) for name, value in execution.items()}}
     roots = {name: str(_recovery_directory(path, name)) for name, path in directories.items()}
-    temporal_database = _temporal_file(database, database=True)
-    locations = dict.fromkeys((database, Path(temporal_database["payload_path"])))
-    sidecars = [str(location) + suffix for location in locations for suffix in ("-journal", "-wal", "-shm")]
-    temporal = {"storage": "local-supervisor-sqlite", "database": temporal_database,
-                "sidecars": [_temporal_file(Path(path)) for path in sidecars if os.path.lexists(path)]}
 
     repository = directories["repository"]
     git = GitMaterials(repository)
@@ -591,7 +562,7 @@ def recovery_scope(root: Path, project_id: str, *, task_id: str | None = None,
         submission = CandidateRecords(project, control_home, task_id).submission_status()
     inventory = {"schema_version": 1, "scope": "registered-project-local-recovery",
                  "project": {"id": project_id, "revision": project["revision"], **publication},
-                 "roots": roots, "temporal": temporal, "git": git_paths, "submission": submission}
+                 "roots": roots, "git": git_paths, "submission": submission}
     if expected is None:
         return {"status": "observed", "inventory": inventory}
     with _recovery_file(expected) as stream:

@@ -27,7 +27,7 @@ Why draw such an unforgiving line?
 
 - **Zero circularity at the base**: Upper layers can compose freely on top of atomic writes, safe URL validation, and process supervision without ever creating import cycles.
 - **Isolated native execution (`python -P -S`)**: Several security-critical entrypoints (including native worker gates and sealed `GATE_SOURCES` modules) must remain importable with zero third-party packages installed. Keeping `storage/assets.py`, `storage/urls.py`, and `runtime/*` pure standard-library modules means core safety primitives never break because a web framework or schema library is absent.
-- **Independent testability**: Storage durability, symlink rejection, clock monotonicity, and GPU process cleanup can be stress-tested directly without booting FastAPI, Temporal, or an LLM backend.
+- **Independent testability**: Storage durability, symlink rejection, clock monotonicity, and GPU process cleanup can be stress-tested directly without booting FastAPI or an LLM backend.
 
 ## Content identity and atomic durability
 
@@ -61,7 +61,7 @@ Real hardware breaks assumptions that look harmless in unit tests: NTP jumps wal
 
 ### Monotonic + boot-ID clocks (`runtime/budget_clock.py`)
 
-Wall-clock timestamps (`time.time()`) can jump forward or backward when NTP adjusts or containers migrate. Ergora binds budgets and owner-receipt chains to **monotonic clock domains paired with the OS boot ID and time namespace**. Budgets are non-renewable at birth: restarting a worker or rolling over a campaign can never reset an expired wall-time or attempt limit.
+Wall-clock timestamps (`time.time()`) can jump forward or backward when NTP adjusts or containers migrate. Ergora binds budgets and owner-receipt chains to **monotonic clock domains paired with the OS boot ID and time namespace**. Budgets are non-renewable at birth: restarting a worker can never reset an expired wall-time or attempt limit.
 
 ### Cooperating GPU pool and subreaper guards (`runtime/gpu/gpu_pool.py`, `runtime/gpu/gpu_guard.py`)
 
@@ -76,7 +76,7 @@ One of the most important concurrency lessons in Ergora is that **not all file l
 
 | Lock class | Example | Correct lifetime | Why |
 |---|---|---|---|
-| **Short metadata lock** | SQLite run transactions and local intent or receipt locks around Temporal or HTTP calls | Acquire -> read/write local intent -> **release lock before any `await` or network RPC** -> re-acquire briefly to CAS-commit receipt | Holding a blocking lock across a 15-second HTTP or Temporal RPC starves concurrent `status` reads and blocks urgent operator `STOP` commands (`BlockingIOError`). |
+| **Short metadata lock** | SQLite run transactions and local intent or receipt locks around HTTP calls | Acquire -> read/write local intent -> **release lock before any `await` or network RPC** -> re-acquire briefly to CAS-commit receipt | Holding a blocking lock across a 15-second HTTP request starves concurrent `status` reads and blocks urgent operator `STOP` commands (`BlockingIOError`). |
 | **Process guard lock** | Inherited process-guard file descriptors in `improvement/kernel.py` | Held through native process ownership and cleanup |
 
 Distinguishing these two lock classes explicitly prevents both deadlocks from over-broad locking and race conditions from over-eager lock shrinking.

@@ -32,7 +32,7 @@ A self-built complete schema validator, private DSL, or placing all rules in tra
 
 ## State authority and migration
 
-Continue domain ownership of facts: control-plane projects/assets, Temporal history, reference job ledgers/evidence, Forge native state, and MLflow observations remain separate. Development Task queries are projections with provenance, not a second page state machine; command success, native_finished, and acceptance passing cannot map to the same success.
+Continue domain ownership of facts: control-plane projects/assets, reference job ledgers/evidence, and Forge native state remain separate. Development Task queries are projections with provenance, not a second page state machine; command success, native_finished, and acceptance passing cannot map to the same success.
 
 Storage initialization places control-plane DDL and ordered version migrations at the storage boundary, while business modules retain SQL transactions and specific queries; no ORM/universal repository is introduced. The legacy format is SQLite user_version=0, 16 tables, and JSON documents; synthetic fixtures cover these tables and file assets. Before schema changes, storage migration must also implement backups, transaction failure recovery, rejection of newer versions, and isolation of legacy unversioned clients from new databases. **Legacy unversioned binaries themselves have no schema version check; setting user_version alone cannot justify claiming they will reject writes.** This is an explicit migration acceptance item; the baseline audit did not implement migration.
 

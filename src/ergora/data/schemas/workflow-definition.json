@@ -604,10 +604,7 @@
               }
             },
             "operation": {
-              "enum": [
-                "verify-evidence",
-                "verify-fixed-check"
-              ]
+              "const": "verify-fixed-check"
             },
             "inputs": {
               "$ref": "#/$defs/bindings"

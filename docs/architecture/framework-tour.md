@@ -12,7 +12,7 @@ The standalone runner in `agents.workflows.graph_execution` and the Autopilot sc
 
 ## Decide the next round
 
-`graph.loop.LoopNode` checks STOP and enforces the original round cap. With a metric target, it checks a finite observation in the requested direction. Experiment cards and falsified constraints carry validated feedback. A Temporal caller can checkpoint, wait and continue under the original deadline. [Bounded rounds](../training/controllers.md)
+`graph.loop.LoopNode` checks STOP and enforces the original round cap. With a metric target, it checks a finite observation in the requested direction. Experiment cards and falsified constraints carry validated feedback. [Bounded rounds](../training/controllers.md)
 
 ## Observe the original Job
 

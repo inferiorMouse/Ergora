@@ -2,7 +2,7 @@
 
 English · [简体中文](../zh-CN/operations/backup-recovery.md) · [Documentation](../README.md)
 
-Complete task recovery requires the control home, execution configuration/state, Temporal database and business Git repositories from the same offline window. `ergora ops state backup` covers only the control home. It does not back up execution data registered elsewhere or stop services. This recipe combines the existing control backup commands with GNU tar on Linux.
+Complete task recovery requires the control home, execution configuration/state and business Git repositories from the same offline window. `ergora ops state backup` covers only the control home. It does not back up execution data registered elsewhere or stop services. This recipe combines the existing control backup commands with GNU tar on Linux.
 
 ## Identify the scope and stop writers
 
@@ -25,7 +25,7 @@ BACKUP="$HOME/ergora-backups/snapshot-001"
 |---|---|
 |Control home|Control SQLite, project registration/history, Skill/Agent/Workflow assets, source and invocation snapshots; `state backup` checks its manifest and domain identities|
 |`CONFIG`|Complete project, adapter, permission, backend and service configuration; preserve private configuration and authentication references|
-|`STATE`|`tasks/`, `ergora/task-*` intents/attempts/receipts/reconciliation, original request roots/receipts/artifacts/approvals/fences, all ledgers, Temporal database/sidecars, workspaces, mirrors, process records and logs|
+|`STATE`|`tasks/`, `ergora/task-*` intents/attempts/receipts/reconciliation, original request roots/receipts/artifacts/approvals/fences, all ledgers, workspaces, mirrors, process records and logs|
 |Business Git repository|Complete `.git` and working tree, including uncommitted files; a remote or `git bundle --all` alone cannot preserve all runtime workspaces|
 |Execution installation and dependencies|Compatible reference/Ergora, original interpreter/venv and tool binaries; symbolic links preserve the link, so save their targets separately or ensure restoration at the original paths|
 
@@ -50,7 +50,7 @@ tar --compare --file "$BACKUP/execution.tar" --directory /
 (cd "$BACKUP" && sha256sum execution.tar > execution.tar.sha256)
 ```
 
-For the registered local Supervisor stack, `recovery-scope` lists the original roots, canonical Git metadata directories and the SQLite file selected by the local Temporal service. Inspect the report before creating the tar archive. Include all external Git metadata directories, paths listed under `git.alternate_object_directories` and `git.alternate_file_targets`, and any `payload_path` for the database or a sidecar outside the archived directories. Preserve each symlink as well as its target, including links that resolve to the Git directories. For a repository that borrows Git objects, the command checks the reachable object history offline. The optional `--task` records one task's verified local creation and submission identities, including a saved run ID when available. Retain the discovery output privately as trusted evidence of the offline window.
+Before creating the archive, inspect `recovery-scope`. It verifies the published registration and lists the original directories, Git metadata paths and HEAD. Archive external Git directories, `git.alternate_object_directories` and `git.alternate_file_targets`. Preserve symlinks and their targets. For borrowed objects, the command checks reachable history offline. The optional `--task` records the original creation and submission identities, including a saved run ID when available. Keep this inventory private.
 
 The command reads the control catalog and any retained write-ahead log (WAL) in private temporary storage. If the original control database has a retained rollback journal, recover that offline state before capturing the report.
 
@@ -77,10 +77,8 @@ ergora --home "$CONTROL" ops state recovery-scope PROJECT --task ORIGINAL_TASK -
 
 Extract only a trusted archive you just verified, into paths writable by your current user. `--keep-old-files` fails on an existing file; a failed extraction may leave partial files. Keep services stopped, preserve that state and identify missing items before proceeding. The control-home interface stages, rechecks and publishes without overwriting; it does not make the external tar extraction transactional.
 
-Run the comparison while writers are still stopped, with the task selector used before backup. It refuses a missing or changed SQLite target even when tar preserved the symlink. Continue with the original task envelopes, creation/submission/cancellation/reconciliation records, request/receipt/artifact digests, original owner approvals and leases. Check original candidate SHAs, refs and uncommitted state in every business repository, mirror and worktree. Use the original database tools to check SQLite integrity. Logical data and task identities should remain intact; physical database pages or logs after startup may differ.
+Run the comparison while writers are still stopped, with the task selector used before backup. It rejects missing directories, changed publication identities and mismatched Git or submission records. Continue with the original task envelopes, creation/submission/cancellation/reconciliation records, request/receipt/artifact digests, original owner approvals and leases. Check original candidate SHAs, refs and uncommitted state in every business repository, mirror and worktree. Use the original database tools to check SQLite integrity. Logical data and task identities should remain intact; physical database pages or logs after startup may differ.
 
-Check the Temporal namespace retention before starting an older backup. Retention uses the timestamps in the restored database, so the server can remove closed histories on startup. Keep the offline backup and required History exports. Rehearse older History reads on an isolated copy with a compatible server and retention settings that preserve the selected runs before starting workers on the restored stack.
+Inspect the original receipts before restarting workers. Reconcile uncertain submissions with their original operation IDs.
 
-Restart only the registered services needed for the selected run. Inspect original receipts again before resuming work.
-
-Native Windows control homes can use the [Windows backup commands](../install/windows.md#upgrade-back-up-and-uninstall). The GNU tar/Supervisor full-stack recipe here is for Linux/WSL2. Remote Temporal, MLflow, ReMe, issue systems and path-changing migration require their own recovery procedures and separate acceptance. Explicitly rebuild ReMe's retrieval projection from the control database using the [daily-use guide](../install/upgrades.md#upgrades-and-persistent-data).
+Native Windows control homes can use the [Windows backup commands](../install/windows.md#upgrade-back-up-and-uninstall). The GNU tar full-stack recipe here is for Linux/WSL2. Remote ReMe, issue systems and path-changing migration require their own recovery procedures and separate acceptance. Explicitly rebuild ReMe's retrieval projection from the control database using the [daily-use guide](../install/upgrades.md#upgrades-and-persistent-data).

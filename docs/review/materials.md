@@ -2,7 +2,7 @@
 
 English · [简体中文](../zh-CN/review/materials.md) · [Documentation](../README.md)
 
-`ergora review` saves exact local Git changes as a complete, offline-readable packet. It can also read an explicit GitHub / GitLab PR / MR source and bind it to the same source packet. Material collection and review input preparation require no Agent login, project registration, database, or Temporal; actual model calls use the existing composition entry point. See [coverage, limitations, and further review](invoke-and-aggregate.md#coverage-limitations-and-further-review) for complete reports and the scope of remote comments.
+`ergora review` saves exact local Git changes as a complete, offline-readable packet. It can also read an explicit GitHub / GitLab PR / MR source and bind it to the same source packet. Material collection and review input preparation require no Agent login, project registration or database. Actual model calls use the existing composition entry point. See [coverage, limitations, and further review](invoke-and-aggregate.md#coverage-limitations-and-further-review) for complete reports and the scope of remote comments.
 
 ## Optional offline checks
 
@@ -54,7 +54,7 @@ The inventory covers every tracked path. Python analysis includes tests and read
 
 Runtime components include lazy imports and exclude only recognized positive `TYPE_CHECKING` branches. The edge table records both runtime and type-only imports. Static AST analysis checks lexical bindings. It recognizes canonical spellings and aliases imported unconditionally earlier in the module or an enclosing function body. A conflicting binding in any scope disqualifies the name throughout the file. Aliases subject to class name mangling, such as `__check`, also keep their runtime edges.
 
-The analyzer keeps all such edges in a file if it finds a wildcard import or a direct assignment to or deletion of a `TYPE_CHECKING` attribute. When a first-party `typing.py` or `typing/__init__.py` under the repository root or `src/` shadows the standard library, the entire revision retains these edges. Runtime reflection and monkeypatching via `setattr`, `vars`, `sys.modules` or `exec` are outside static AST analysis. [R6 source checks, 448 passed](../delivery/foundation-hardening.md#offline-review-plans)
+The analyzer keeps all such edges in a file if it finds a wildcard import or a direct assignment to or deletion of a `TYPE_CHECKING` attribute. When a first-party `typing.py` or `typing/__init__.py` under the repository root or `src/` shadows the standard library, the entire revision retains these edges. Runtime reflection and monkeypatching via `setattr`, `vars`, `sys.modules` or `exec` are outside static AST analysis.
 
 Directory projections separate `__main__.py` launchers. Fan counts use distinct runtime neighbors. Directory SLOC counts direct modules. Static resolution can miss dynamic imports and ambiguous names.
 

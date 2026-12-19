@@ -38,7 +38,6 @@ import ergora.interfaces.terminal.routing_cli as routing_cli
 import ergora.interfaces.tui.ui_cli as ui_cli
 import ergora.issues.application as issues
 import ergora.issues.writebacks as issue_writebacks
-import ergora.operations.services as services
 import ergora.operations.tools as tools
 from ergora import __version__
 from ergora.agents import run_inspection
@@ -299,15 +298,6 @@ def _register_graph_history_parser(commands) -> None:
     graph = commands.add_parser("graph", help="Inspect or recover a workflow run")
     graph.set_defaults(command="graph")
     operations = graph.add_subparsers(dest="operation", required=True, metavar="ACTION")
-    receipts = operations.add_parser("receipts", help="Inspect original task graph receipts and their pinned history")
-    receipts.add_argument("project")
-    receipts.add_argument("selection")
-    receipts.add_argument("--online", action="store_true", help="Authenticate the original Temporal execution and history")
-    notice = operations.add_parser("recheck-notice", help="Authenticate a signed hint and reread the selected original job")
-    notice.add_argument("project")
-    notice.add_argument("selection")
-    notice.add_argument("payload", type=Path)
-    notice.add_argument("--signature", required=True)
     resume = operations.add_parser("recover", help="Resume the original recoverable workflow run")
     resume.add_argument("project")
     resume.add_argument("directory", type=Path)
@@ -572,32 +562,6 @@ def _register_candidate_check_parser(commands) -> None:
     worker.add_argument("--request", type=Path)
 
 
-def _register_services_parser(commands) -> None:
-    service = commands.add_parser("services", help="Manage local services")
-    operations = service.add_subparsers(dest="operation", required=True)
-    status = operations.add_parser("status", help="Show local service status for a project")
-    status.add_argument("project")
-    for name, description in (
-        ("start", "Start selected project services"),
-        ("stop", "Stop selected project services"),
-        ("shutdown", "Shut down all local services for the project"),
-    ):
-        operation = operations.add_parser(name, help=description)
-        operation.add_argument("project")
-        if name != "shutdown":
-            operation.add_argument("names", nargs="+", choices=services.NAMES)
-        operation.add_argument("--revision", type=int, required=True)
-        operation.add_argument("--timeout", type=int, default=30)
-        if name != "start":
-            operation.add_argument("--confirm", action="store_true", required=True)
-    logs = operations.add_parser("logs", help="Read a page of service output")
-    logs.add_argument("project")
-    logs.add_argument("name", choices=services.NAMES)
-    logs.add_argument("--offset", type=int, default=0)
-    logs.add_argument("--bytes", type=int, default=8192)
-    logs.add_argument("--stderr", action="store_true")
-
-
 def _register_agent_definition_parsers(operations) -> None:
     definition = operations.add_parser("agents", help="Manage specialist definitions")
     definition.set_defaults(command="agent-definitions")
@@ -747,11 +711,6 @@ def _register_memory_parser(commands) -> None:
             operation.add_argument("--revision", type=int, default=0 if name == "save" else None, required=name != "save")
         if name == "restore":
             operation.add_argument("--from-revision", type=int, required=True)
-    importing = operations.add_parser("import-reference", help="Preview legacy adoption; applying requires the preview digest")
-    importing.add_argument("specification", type=Path)
-    importing.add_argument("--revision", type=int, required=True)
-    importing.add_argument("--apply", action="store_true")
-    importing.add_argument("--preview-sha256", help="Required with --apply; from the reviewed dry-run")
     shared = operations.add_parser("shared", help="Look up shared cases independently of project state")
     shared_operations = shared.add_subparsers(dest="shared_operation", required=True)
     search_cases = shared_operations.add_parser("search", help="Rank current shared cases by symptom or error")
@@ -919,8 +878,8 @@ def parser() -> argparse.ArgumentParser:
     _register_composition_parser(commands)
     _register_tools_parser(commands)
     _command_group(commands, "ui", "Open the console and manage its appearance", (_register_web_parser, ui_cli.register_ui_parsers))
-    _command_group(commands, "ops", "Manage services, state, and resources", (
-        _register_state_parser, _register_services_parser, cluster_cli.register_gpu_pool_parser,
+    _command_group(commands, "ops", "Manage state and resources", (
+        _register_state_parser, cluster_cli.register_gpu_pool_parser,
         cluster_cli.register_cluster_parser, cluster_cli.register_github_parser, _register_aggregate_evidence,
     ))
     exp_cli.register_exp_parser(commands)
@@ -1157,17 +1116,6 @@ def _handle_serve(args) -> int:
     return 0
 
 
-def _project_import_reference(state: State, args):
-    specification = _read_utf8_json(args.specification)
-    if args.apply:
-        if not args.preview_sha256:
-            raise ValueError("Applying a legacy import requires --preview-sha256 from a reviewed preview")
-        return registrations.apply_import(state, specification, args.revision, args.preview_sha256)
-    if args.preview_sha256:
-        raise ValueError("--preview-sha256 requires --apply")
-    return registrations.preview_import(state, specification, args.revision)
-
-
 def _project_view(project: dict, args) -> dict:
     if args.raw:
         return project
@@ -1255,25 +1203,6 @@ def _handle_candidate_check(args) -> int:
             state, args.project, args.operation_id, args.job_sha256, confirm=args.confirm),
     }
     return _emit(operations[args.operation]())
-
-
-def _handle_services(args) -> int:
-    state = State(args.home)
-
-    def _control():
-        return services.control(
-            state, args.project, args.operation, getattr(args, "names", []), args.revision,
-            confirm=getattr(args, "confirm", False), timeout=args.timeout)
-
-    operations = {
-        "status": lambda: services.status(state, args.project),
-        "logs": lambda: services.logs(state, args.project, args.name, offset=args.offset, limit=args.bytes, stderr=args.stderr),
-        "start": _control,
-        "stop": _control,
-        "shutdown": _control,
-    }
-    output = operations[args.operation]()
-    return _emit(output, 1 if output.get("outcome") in ("unconfirmed", "failed") else 0)
 
 
 def _handle_composition_graph(args) -> int:
@@ -1390,14 +1319,6 @@ def _handle_graph_history(args) -> int:
     if args.operation == "recover":
         return _handle_composition_graph(args)
     state = State(args.home, read_only=True)
-    if args.operation in {"receipts", "recheck-notice"}:
-        from ergora.graph import history
-        from ergora.graph.receipts import CampaignFiles
-
-        if args.operation == "receipts":
-            return _emit(history.inspect(state.root, args.project, args.selection, online=args.online))
-        return _emit(history.recheck_notice(state, CampaignFiles(state.root, args.project, args.selection),
-                                            args.payload, args.signature, check_operations.candidate_check_status))
     if args.operation == "inspect":
         from ergora.agents.workflows.graph_inspection import inspect_graph
 
@@ -1533,7 +1454,6 @@ def _handle_memory(args) -> int:
         return _handle_memory_shared(args)
     state = State(args.home)
     operations = {
-        "import-reference": lambda: projects.project_output(_project_import_reference(state, args)),
         "list": lambda: memory.records(state, args.project),
         "catalog": lambda: memory.catalog(state, args.project),
         "search": lambda: memory.search(state, args.project, args.query, args.limit),
@@ -1621,7 +1541,6 @@ _COMMAND_HANDLERS = {
     "issue": _handle_issue,
     "tools": _handle_tools,
     "candidate-check": _handle_candidate_check,
-    "services": _handle_services,
     "workflow": _handle_composition,
     "graph": _handle_graph_history,
     "agent": _handle_agent,

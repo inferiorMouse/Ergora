@@ -1336,7 +1336,7 @@
         "description": "本地控制面与开发项目配置。",
         "requirements": [
           "完整六阶段执行使用Linux/WSL2中的参考运行时。",
-          "Temporal服务、参考组件和所选Agent需单独安装配置。"
+          "参考组件和所选Agent需单独安装配置。"
         ]
       },
       "research": {

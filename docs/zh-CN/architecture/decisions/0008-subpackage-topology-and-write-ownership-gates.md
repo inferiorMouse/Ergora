@@ -14,12 +14,12 @@
 1. **严格守护基础层与传输层**：
    - `storage/` 与 `runtime/` 保持为无环基础层，对其他 Ergora 子包保持零出边依赖；`tests/test_architecture_boundaries.py` 列出的基础模块保持纯标准库实现。
    - `interfaces/` 保持为最顶层传输层；任何领域模块或应用模块均不得导入 `ergora.interfaces` 或 `ergora.__main__`。
-   - 参考平台内部模块（`agent_platform`、`dev_platform`、`perf_temporal`）仅允许在声明的 `native/` 与 `runtime/` 边界处导入。
+   - 一方模块不得导入参考平台内部模块。
 2. **强制执行单调收紧的包级环路与 SCC 棘轮**：
    - `tests/test_repo_governance.py` 构建顶层包依赖图并计算 Tarjan 强连通分量（SCC），严禁新增任何二元或三元及以上的包级环路，并随着反向依赖边被逐一切断而单调缩减 `ALLOWED_LEGACY_PACKAGE_CYCLE_PAIRS`（`15 → 10`）与 `ALLOWED_LEGACY_SCC_PACKAGES`（`10 → 9`，已将 `native/` 从 SCC 中解耦）。
    - 严禁通过动态调用 `importlib.import_module` 偷渡反向依赖以绕过静态边界检查。
 3. **通过 AST 门禁守护单一所有者的权威写入入口**：
-   - `tests/test_architecture_boundaries.py` 中的 `_AUTHORITATIVE_WRITE_GATES` 静态限定所有写操作网关（Campaign 工作流更新、工作区运行、原生登记/任务/训练 RPC、周期准入/停止见证、外部工单回写、离线备份、服务控制）只能由其唯一受权网关模块调用，全面拦截针对模块函数与类方法的直接导入、相对导入、别名导入、`getattr`、`importlib.import_module` 以及通配符 `*` 绕过。
+   - `tests/test_architecture_boundaries.py` 中的 `_AUTHORITATIVE_WRITE_GATES` 限制登记文件发布、候选检查授权与取消、工单回写和离线备份的调用方，检查直接、相对、别名、动态、`getattr` 和通配符访问。
 
 ## 影响
 

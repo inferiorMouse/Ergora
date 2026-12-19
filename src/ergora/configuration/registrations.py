@@ -21,18 +21,6 @@ from ergora.storage.git import offline_git_command
 from ergora.storage.state import State, file_lock
 
 _SCHEMA = json.loads((DATA_ROOT / "schemas/project-registration.json").read_text(encoding="utf-8"))
-_VERSION_ONE = {"type": "integer", "const": 1}
-_IMPORT_FIELDS = ("schema_version", "id", "repo", "templates", "execution", "bindings")
-_IMPORT_SCHEMA = {"type": "object", "additionalProperties": False,
-                  "required": list(_IMPORT_FIELDS[:-1]),
-                  "properties": {**{key: _SCHEMA["properties"][key] for key in _IMPORT_FIELDS},
-                                 "schema_version": _VERSION_ONE}}
-_LEGACY_FIELDS = ("schema_version", "repo", "tracker", "base_sha", "allowed_paths", "checks")
-_LEGACY_PROJECT_SCHEMA = {"type": "object", "additionalProperties": False,
-                          "required": ["name", *_LEGACY_FIELDS],
-                          "properties": {"name": _SCHEMA["properties"]["id"],
-                                         **{key: _SCHEMA["properties"][key] for key in _LEGACY_FIELDS},
-                                         "schema_version": _VERSION_ONE}}
 MAX_RECOVERY_BYTES = 32 * 1_048_576
 
 
@@ -166,7 +154,7 @@ def published_project(control_home: str | Path, project_id: str, operation_id: s
         digest = _sha({'id': project_id, 'repo': project['repo'], 'definition': definition})
         if (set(record) != {'schema_version', 'source', 'before', 'after'}
                 or type(record['schema_version']) is not int or record['schema_version'] != 1
-                or record['source']['kind'] not in ('registration', 'reference-import')
+                or record['source'] != {'kind': 'registration'}
                 or type(project['schema_version']) is not int or project['schema_version'] != 1
                 or project['id'] != project_id or type(project['revision']) is not int or project['revision'] < 1
                 or type(registration['schema_version']) is not int or registration['schema_version'] != 1
@@ -183,10 +171,7 @@ def published_project(control_home: str | Path, project_id: str, operation_id: s
             if not path.is_absolute() or path.resolve() != path or path.is_relative_to(project['repo']):
                 raise ValueError("Original execution must retain its registered canonical paths outside the repository")
         expected = publication_files(project, definition, root, digest)
-        policy_path = registration_files.registration_paths(project_id)[2]
-        policy = registration['files'][policy_path]
-        normalized = {**registration['files'], policy_path: {**policy, 'allowed_task_types': sorted(policy['allowed_task_types'])}}
-        if normalized != expected:
+        if registration['files'] != expected:
             raise ValueError("Original registration documents differ from their published definition or control directory")
     except (KeyError, TypeError) as error:
         raise ValueError("Original registration lacks its complete published project") from error
@@ -266,16 +251,10 @@ def _prepare(state: State, definition: dict, before: dict | None) -> dict:
         raise ValueError('Design policy or fixed verification requires a first unified registration without existing native projections; '
                          'native registration migration is not supported')
     digest = _sha({"id": project["id"], "repo": project["repo"], "definition": selected})
-    marker = registration_files.registration_paths(project["id"])[0]
     files = publication_files(project, selected, state.root, digest)
     if 'trusted_checks' in selected:
         for value in files.values():
             verification.capacity(value, 1_048_576, 'Native registration file')
-    if before and "registration" in before:
-        previous = before["registration"]
-        if previous["sha256"] == digest and previous["files"][marker] == files[marker]:
-            # An adopted execution allowlist may have a different, equivalent order.
-            files = deepcopy(previous["files"])
     project["revision"] = before["revision"] + 1 if before else 1
     project.pop("native_authority_revisions", None)
     project["registration"] = {"schema_version": definition['schema_version'], "definition": selected, "sha256": digest,
@@ -334,8 +313,8 @@ def _journal(state: State, project: dict) -> Path:
     return state.root / "registrations" / project["id"] / (project["registration"]["operation_id"] + ".json")
 
 
-def _intent(before: dict | None, project: dict, source: dict) -> tuple[dict, bytes]:
-    record = {"schema_version": 1, "source": source, "before": before, "after": project}
+def _intent(before: dict | None, project: dict) -> tuple[dict, bytes]:
+    record = {"schema_version": 1, "source": {"kind": "registration"}, "before": before, "after": project}
     encoded = _record_bytes(record)
     if len(encoded) > MAX_RECOVERY_BYTES:
         raise ValueError(f'Registration recovery record exceeds {MAX_RECOVERY_BYTES} bytes; nothing was written')
@@ -359,7 +338,8 @@ def _finish(state: State, project: dict) -> dict:
     registration = project["registration"]
     journal = _journal(state, project)
     record = _recovery_document(state.root, journal.relative_to(state.root), MAX_RECOVERY_BYTES)
-    if (record["after"]["registration"] != {**registration, "status": "pending"}
+    if (record.get("source") != {"kind": "registration"}
+            or record["after"]["registration"] != {**registration, "status": "pending"}
             or record["after"]["id"] != project["id"] or record["after"]["repo"] != project["repo"]):
         raise ValueError("Project does not match its saved recovery intent")
     execution = registration["definition"]["execution"]
@@ -367,10 +347,7 @@ def _finish(state: State, project: dict) -> dict:
     if 'trusted_checks' in registration['definition']:
         verification.validate_checks(registration['definition']['trusted_checks'],
             installation=Path(execution['installation']), live=True)
-    source_sha256 = {path: item["source_sha256"] for path, item in record["source"].get("files", {}).items()
-                     if item["operation"] == "adopt"}
-    registration_files.registration_io(execution, project["id"], files=registration["files"], publish=True,
-                              source_sha256=source_sha256)
+    registration_files.registration_io(execution, project["id"], files=registration["files"], publish=True)
     with state.transaction() as db:
         current = json.loads(db.execute("SELECT document FROM projects WHERE id=?", (project["id"],)).fetchone()[0])
         if current != project:
@@ -392,7 +369,7 @@ def register(state: State, definition: dict, expected_revision: int) -> dict:
         raise ValueError("Project revision changed; reload before registering")
     project = _prepare(state, definition, before)
     registration = project["registration"]
-    record, encoded = _intent(before, project, {"kind": "registration"})
+    record, encoded = _intent(before, project)
     with _publication_lock(state, registration["definition"]["execution"]):
         if _current(state, project["id"]) != before:
             raise ValueError("Project revision changed; reload before registering")
@@ -403,94 +380,7 @@ def register(state: State, definition: dict, expected_revision: int) -> dict:
         observed = registration_files.registration_io(registration["definition"]["execution"], project["id"], files=registration["files"])
         marker = registration_files.registration_paths(project["id"])[0]
         if observed["files"][marker] is None and any(value is not None for value in observed["files"].values()):
-            raise ValueError("Legacy reference registration detected; preview and explicitly import it")
-        _reserve(state, record, encoded)
-        return _finish(state, project)
-
-
-def _differences(before: dict, after: dict, prefix: str = "") -> list[dict]:
-    changes = []
-    for key in sorted(before.keys() | after.keys()):
-        pointer = prefix + "/" + key.replace("~", "~0").replace("/", "~1")
-        if key not in before:
-            changes.append({"path": pointer, "operation": "add", "after": after[key]})
-        elif key not in after:
-            changes.append({"path": pointer, "operation": "remove", "before": before[key]})
-        elif isinstance(before[key], dict) and isinstance(after[key], dict):
-            changes.extend(_differences(before[key], after[key], pointer))
-        elif _sha(before[key]) != _sha(after[key]):
-            changes.append({"path": pointer, "operation": "replace", "before": before[key], "after": after[key]})
-    return changes
-
-
-def _import_plan(state: State, specification: dict, expected_revision: int) -> tuple[dict, dict, dict | None]:
-    _revision(expected_revision)
-    contracts.validate(specification, _IMPORT_SCHEMA, "Reference import")
-    before = _current(state, specification["id"])
-    if (before["revision"] if before else 0) != expected_revision:
-        raise ValueError("Project revision changed; reload before importing")
-    if before and before.get("registration", {}).get("status") == "pending":
-        raise ValueError("Project registration is pending; resume its existing operation")
-    repo = Path(specification["repo"]).expanduser().resolve()
-    execution = _execution_directories(specification["execution"], repo)
-    observed = registration_files.registration_io(execution, specification["id"])
-    marker, scope_path, policy_path, project_path = registration_files.registration_paths(specification["id"])
-    if observed["files"][marker] is not None:
-        raise ValueError("Reference registration already has a control owner; use its status/resume instead of importing")
-    if observed["files"][project_path] is None or observed["files"][scope_path] is None:
-        raise ValueError("Legacy import requires both the project registration and scope policy")
-    legacy = observed["files"][project_path]["document"]
-    scope = observed["files"][scope_path]["document"]
-    contracts.validate(legacy, _LEGACY_PROJECT_SCHEMA, "Legacy project")
-    if legacy["name"] != specification["id"] or Path(legacy["repo"]).expanduser().resolve() != repo:
-        raise ValueError("Legacy and expected projects must use the same ID and Git repository")
-    definition = {**deepcopy(specification), **{key: legacy[key] for key in ("tracker", "base_sha", "allowed_paths", "checks")},
-                  "execution": execution, "scope_policy": scope}
-    contracts.validate(definition, _SCHEMA, "Imported project registration")
-    project = _prepare(state, definition, before)
-    registration = project["registration"]
-    existing_policy = observed["files"][policy_path]
-    if existing_policy is not None:
-        policy = existing_policy["document"]
-        contracts.validate(policy, {"type": "object", "additionalProperties": False, "required": ["allowed_task_types"],
-            "properties": {"allowed_task_types": {"type": "array", "uniqueItems": True,
-                "items": {"enum": [t for t in role_contracts.TEMPLATES if t != "training-optimization"]}}}}, "Legacy execution policy")
-        if set(policy["allowed_task_types"]) != set(registration["files"][policy_path]["allowed_task_types"]):
-            raise ValueError("Selected templates conflict with the legacy execution policy")
-        registration["files"][policy_path] = policy
-    registration_files.registration_io(execution, project["id"], files=registration["files"])
-    current = {key: before[key] for key in ("id", "repo", "bindings")} if before else {}
-    if before and "registration" in before:
-        current["definition"] = before["registration"]["definition"]
-    proposed = {key: project[key] for key in ("id", "repo", "bindings")}
-    proposed["definition"] = registration["definition"]
-    preview = {"schema_version": 1, "kind": "reference-import", "project": project["id"],
-               "control_home": str(state.root), "expected_revision": expected_revision, "definition": {
-                   "schema_version": 1, "id": project["id"], "repo": project["repo"],
-                   **deepcopy(registration["definition"]), "bindings": deepcopy(project["bindings"])},
-               "registration_sha256": registration["sha256"], "changes": _differences(current, proposed),
-               "files": {path: {"operation": "adopt" if value is not None else "create",
-                                "source_sha256": value["sha256"] if value is not None else None,
-                                "projected_sha256": _sha(registration["files"][path])}
-                         for path, value in observed["files"].items()}}
-    preview["preview_sha256"] = _sha(preview)
-    return preview, project, before
-
-
-def preview_import(state: State, specification: dict, expected_revision: int) -> dict:
-    """Read a legacy registration and describe adoption without writing project files."""
-    return _import_plan(state, specification, expected_revision)[0]
-
-
-def apply_import(state: State, specification: dict, expected_revision: int, preview_sha256: str) -> dict:
-    contracts.validate(specification, _IMPORT_SCHEMA, "Reference import")
-    execution = _execution_directories(specification["execution"], Path(specification["repo"]).expanduser().resolve())
-    with _publication_lock(state, execution):
-        preview, project, before = _import_plan(state, specification, expected_revision)
-        if preview_sha256 != preview["preview_sha256"]:
-            raise ValueError("Import preview changed; review a new preview before applying")
-        record, encoded = _intent(before, project, {"kind": "reference-import", "preview_sha256": preview_sha256,
-                                                  "files": preview["files"]})
+            raise ValueError("Existing files have no registration ownership marker. Select a clean execution config directory.")
         _reserve(state, record, encoded)
         return _finish(state, project)
 

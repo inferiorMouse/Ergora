@@ -2,7 +2,7 @@
 
 [English](../../review/materials.md) · 简体中文 · [文档索引](../../README.zh-CN.md)
 
-`ergora review` 会将精确的本地 Git 变更保存为完整、可离线读取的材料包（packet）。它还可以读取显式指定的 GitHub / GitLab PR / MR 来源，并将其绑定到同一个来源材料包中。材料采集和审查输入准备不需要 Agent 登录、项目登记、数据库或 Temporal；实际的模型调用通过现有的组合入口执行。有关完整报告以及远端评论的适用范围，请参阅[调用并汇总冻结的审查者](invoke-and-aggregate.md#覆盖范围限制与进一步审查)。
+`ergora review` 会将精确的本地 Git 变更保存为完整、可离线读取的材料包（packet）。它还可以读取显式指定的 GitHub / GitLab PR / MR 来源，并将其绑定到同一个来源材料包中。材料采集和审查输入准备不需要 Agent 登录、项目登记或数据库；实际的模型调用通过现有的组合入口执行。有关完整报告以及远端评论的适用范围，请参阅[调用并汇总冻结的审查者](invoke-and-aggregate.md#覆盖范围限制与进一步审查)。
 
 ## 可选离线检查
 
@@ -54,7 +54,7 @@ ergora review repo-health --repo PROJECT_DIR --rev HEAD --out audit --json
 
 运行时依赖图包含延迟导入，仅排除可确认的正向 `TYPE_CHECKING` 分支。边表保留运行时导入和仅用于类型检查的导入。静态 AST 分析检查词法绑定。除规范写法外，别名必须先在模块或当前及外层函数体中无条件导入。任一作用域的冲突绑定会使该名称在整个文件中失效。可能在类中改名的私有别名（如 `__check`）也不能用于排除分支。
 
-通配导入、直接写入或删除 `TYPE_CHECKING` 属性都会使整个文件保留这些运行时依赖。如果仓库根目录或 `src/` 下的 `typing.py` 或 `typing/__init__.py` 遮蔽标准库，整个提交都保留这些依赖。静态 AST 分析不追踪通过 `setattr`、`vars`、`sys.modules` 或 `exec` 进行的运行时反射和动态修改。参见[R6 源码验证，448 项通过](../delivery/foundation-hardening.md#离线审查计划)。
+通配导入、直接写入或删除 `TYPE_CHECKING` 属性都会使整个文件保留这些运行时依赖。如果仓库根目录或 `src/` 下的 `typing.py` 或 `typing/__init__.py` 遮蔽标准库，整个提交都保留这些依赖。静态 AST 分析不追踪通过 `setattr`、`vars`、`sys.modules` 或 `exec` 进行的运行时反射和动态修改。
 
 目录投影单独处理 `__main__.py` 入口。扇入和扇出统计去重的运行时邻居，目录源码行数仅统计直接模块。静态分析可能遗漏动态导入和名称歧义。
 

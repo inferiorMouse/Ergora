@@ -181,7 +181,7 @@ routing:
 
 对于可比的测量，台账记录配对样本中候选和基准的均值 `score` 与 `comparator_score`。`delta_score` 等于候选均值减去基准均值。当方向为 `at_most` 时，负值表示改善。
 
-检查回执中的 `requested_isolation` 和 `effective_isolation`。`pinned_offline_verifier` 仅读取已暂存的测量输入，无法访问候选工作树。[`read_only_detached` 打包脚本](../delivery/bundled-presets.md#模板工坊与宿主检查)可以检查独立快照。两种配置在 Linux 上都禁止套接字、写入和截断，包括使用 `landlock_v1_seccomp` 时。普通验收要求 Landlock ABI 4 或更高版本和 seccomp。
+检查回执中的 `requested_isolation` 和 `effective_isolation`。`pinned_offline_verifier` 仅读取已暂存的测量输入，无法访问候选工作树。[`read_only_detached` 打包脚本](#模板工坊与宿主检查)可以检查独立快照。两种配置在 Linux 上都禁止套接字、写入和截断，包括使用 `landlock_v1_seccomp` 时。普通验收要求 Landlock ABI 4 或更高版本和 seccomp。
 
 执行节点在 `artifacts.response` 字符串内交回 `{"measure_request":{"candidate_commit":"<完整提交 ID>","configuration_ref":"<配置名>","purpose":"trial"}}`。主机核验干净的提交，在 `refs/ergora/trials/<run_id>/r<round>/m<ordinal>` 固定它，并在发送前原子记录扣减、待处理测量与操作意图。效果不明时，按原操作核对，不能重发。`external_wait` 只记录已知句柄，无法证明测量结果。
 
@@ -192,6 +192,53 @@ routing:
 审查者在 `artifacts.response` 中提供 `candidate_disposition`、`measurement_ref`、`measured_delta_summary` 和 `falsified_constraints`。主机从已认证回执核对候选、比较基准、工作负载、质量、未插桩配对样本及清理结果，独立计算收益。已核验的收益可用 `advance_incumbent` 保留，未达标时可同时请求 `request-changes`。明确失败的候选可用 `discard_to_incumbent` 回退。提交未变时用 `diagnostic_only`，最终验收需要人工决定。没有测量且不推进时，引用可为空。未核验观察、超时、回执缺失或基础设施故障会保留候选以供核对，不能自动批准。
 
 可在 `amendable_rules` 中按规则 ID 预先声明 `kind`（`comparison_noise` 或 `parity_tolerance`）、`tolerance` 和 `replacement`。执行或审查节点可附上 `assumption_challenge` 和 `salvageable_candidate`。只有与同一候选、规则和合同绑定的已认证反例才能触发 `pending_decision.decision_card`，每轮最多一次。核对后执行 `ergora run decide RUN_ID amend_contract --decision-id ID`，或用 `reject_challenge` 保留原裁决。修订保留原始证据并生成新版本，随后重新评分，必要时用剩余次数重测。时间、次数及安全条件保持原约束。
+
+## 模板工坊与宿主检查
+
+安装 `template-forge`，向自动驾驶提供干净的 Git 工作区。离线作者 `root/author-and-pack` 可以证明原样复用、精简现有包或交付固定依赖闭包的产品。把设计理由放在证据目录的 `notes/` 下。独立离线审计者 `root/adversarial-stress-auditor` 首先只看到宿主观测和匿名提交清单，可按需申请查看指定原件。作者测试仅作探索。作者评论和审查批准都不能认证产品。
+
+1. 启动时配置可信的 `acceptance_command`，使用 `isolation: detached-worktree`，在作者的干净提交上核验实际包、依赖、锁定信息和有效权限。成功后向标准输出写入未截断的 JSON 对象，包含 `product_inventory`（已安装产品的固定版本与摘要映射）或其规范摘要 `product_inventory_sha256`。
+
+    仅检查数据时，可在 `acceptance_command` 内设置 `read_only_detached: true`。`argv` 依次使用宿主的 `sys.executable` 原路径、`-I`、`-B` 和工作区外 Python 脚本的绝对路径。准入时固定脚本摘要。所有路径均不可写，请预先备齐本地依赖库。Landlock ABI 1–3 依靠只读 seccomp 禁止联网，ABI 4 及以上同时启用 Landlock TCP 限制。普通验收仍要求 ABI 4 及以上。打包验收不能授权试验测量。
+
+2. 通过自动驾驶 `StartOptions` 或推进、决策、重试接口提供可信的 Python `counterfactual_provider(scope)`。宿主传入 `run_id`、`round`、写入叶 `leaf`、`attempt`、`head`、`workspace_sha256` 和 `product_inventory_sha256`。依据这些身份及独立暂存的各实验组、冻结用例、授权、运行配置、评分器和预算构造 [`ComparisonManifest`](../../../src/ergora/improvement/template_forge_eval.py)。返回 `HostComparison(manifest, stages, key, runner=runner)`，也可用 `archive=original_bytes` 提供对应执行的认证归档。密钥、隐藏对照和评分器始终留在 Agent 授权范围之外。[宿主测试夹具](../../../tests/fixtures/autopilot_support.py)用合成负载演示该接口。
+3. 调度器在预订审计票据和冻结审计输入之前核验独立工作树的证据与当前干净 HEAD，执行比较前先持久化请求并预留运行时间。命令行运行缺少宿主提供方和匹配的已封存检查时，会停在 `host_check_required`。通过宿主接口补充检查。比较失败后需要修订或中止，普通人工批准不能替代 `template-forge.counterfactual`。
+
+结算前请保留原评分器日志。恢复时仅扣除一次未结算的预留时间，并重新核验已封存的原归档。若无法确认评分器进程树已清理，即使收到 STOP，运行也会保持在 `needs_reconciliation`。恢复需要原始清理回执和比较证据。调度器不会重复派发已记录的比较请求。
+
+审计者核对包、复用证据、对照以及 `certifies_candidate=true` 的匹配 `host_verified` 回执。结算、冷读和交接均根据原始归档、比较清单、裁决、获胜实验组、产品清单及摘要，核对派发时和当前最新的回执。即使清单一致也不能更换归档，同一范围后续失败或同一 HEAD 的前次尝试都无法认证当前尝试。RSI 发布与重试必须绑定同一获胜产品。是否采纳仍由人另行决定。
+
+组合中的检查按冻结图解析唯一上游写入者。修订重跑受影响的写入者和必需审查。模板工坊回到 `root/author-and-pack` 并复用同一份设计档案，不重新调研。
+
+## 可选设计评议
+
+新建工作流、调整拓扑或重新设计权限、隔离、验证方式时，可以先用 `ergora-design-council` 收集独立提案。没有档案时，预览和 `run_started` 可在作者调用前给出建议，无需确认。将工坊和独立验收配置保存为 `forge.yaml`，按需选择以下启动方式。
+
+```bash
+ergora run start forge.yaml --preview
+ergora run start forge.yaml --with-design-council
+ergora run start forge.yaml --evidence-file ./design-dossier.json --no-advance
+```
+
+预览不调用 Agent，也不调研。组合启动先执行评议，再冻结工坊。若单独执行，配置 `workflow: ergora-design-council`，保留 `design_dossier.path` 指向的文件，并通过 `--evidence-file` 导入。即使改名，导入也会验证档案摘要、来源项目、回执和原始证据。带有写入者的运行和评议运行都拒绝通过任务、上下文、结转阻塞项或操作员反馈传入完整档案和不可信调研文档。缺少所需模型家族或评议失败时，组合停止。
+
+两名只读检查者使用不同模型家族。宿主在技能选择、过滤、溢出与提示词适配后，按实际简报、仓库提交、授权清单、权限和中性卡片摘要核对 `common_premise_digest`。检查者看不到对方的回答，默认不接收历史经验。`--council-neutral-lessons` 仅允许相同的事实卡片。自建基础设施前，先比较删除、复用仓库助手、已装工具与成熟软件包的可行性，记录官方来源与版本、适用性、维护成本、许可和离线可用性。
+
+有实质争议时，用 `--council-disputes disputes.json` 发起第二轮聚焦交流。可用 `--council-round-one FILE` 复用首轮档案。争议类别为 `authority`、`correctness`、`capability` 或 `cost`，引用已提交文件、调研快照引用或提案输出摘要。保留原始提案和未解决的异议。
+
+```json
+[{"category":"authority","claim":"核对哪一步需要写权限","references":["README.md#L1"]}]
+```
+
+`--council-url` 和 `--council-query` 可请求宿主调研公开资料。即使默认允许私有访问，仍执行出站过滤。有限摘录保留网址、快照引用和截断标记。外部资料保持 `untrusted_external_evidence` 和 `execution_authorized=false`。档案无权选择命令、评分器、权限、预算、目标地址、凭据、密钥、信任根或采纳对象。
+
+| 资料与写入者的有效隔离 | 交接行为 |
+|---|---|
+| 未使用网络资料 | 按原授权继续。 |
+| 使用网络资料且文件系统、凭据、出站访问均强制隔离 | 向写入者挂载封存档案。 |
+| 使用网络资料且隔离仅为建议，包括 `current-container` | 在写入前的 `node_checkpoint` 检查档案与策略，决策同时绑定二者。 |
+| 上述建议性隔离且显式传入 `--trust-advisory-writer-egress` | 记录剩余风险后继续。Shell 出站策略仍为建议性。 |
+
 
 ## 2. 默认全自动、受控并发、超时语义与可插拔检查点
 
@@ -347,7 +394,7 @@ CLI 使用以下 `ergora.autopilot.handoff` API。
 
 - **配置与指标零密钥**：严禁在配置文件、已保存配置档或挂载的实测指标中写入密钥字段（如 `api_key`、`token`、`secret`、`password`、`authorization`）；同时拒绝 YAML 锚点/别名、非 JSON 原生类型、`NaN` / `Infinity` 非有限数值与符号链接路径。
 - **上下文文件限仓内读取**：`inputs.task_file` 与 `inputs.context_files` 必须为仓库内普通相对路径，禁止 `..` 越界与中间符号链接。内联材料的上限为每文件 64 KiB、总计 256 KiB。获准读取的上下文超出内联限额时使用本次运行的制品句柄。
-- **绝不静默扩权**：默认情况下，Autopilot 在只读叶准入下执行 Agent（优先 `task-mcp`，不支持时显式回退至 `text-only`）。若工作流进入申请工作区 `write` 或 `shell` 权限的叶节点而调用方未通过 `--workspace-dir` 在已批准的干净 Git 工作树上显式授权，Autopilot 会自动 fail-closed（`workspace_handoff_required`）并给出中止操作；仅在显式传入 `--workspace-dir` 后，才对声明的工作区执行叶授予 `workspace-task-mcp` 权限，同时保持规划与审查叶仍为只读。搜索需要[单独授权](../definitions/workflows/permissions.md)和任务 MCP。审查与盲提案节点始终离线。获授权的作业工具可以执行冻结的请求。包含 `choose-agent`、`verify-evidence` 或 `verify-fixed-check` 节点的图会在启动前拒收，需改用 `ergora workflow plumbing run`。
+- **绝不静默扩权**：默认情况下，Autopilot 在只读叶准入下执行 Agent（优先 `task-mcp`，不支持时显式回退至 `text-only`）。若工作流进入申请工作区 `write` 或 `shell` 权限的叶节点而调用方未通过 `--workspace-dir` 在已批准的干净 Git 工作树上显式授权，Autopilot 会自动 fail-closed（`workspace_handoff_required`）并给出中止操作；仅在显式传入 `--workspace-dir` 后，才对声明的工作区执行叶授予 `workspace-task-mcp` 权限，同时保持规划与审查叶仍为只读。搜索需要[单独授权](../definitions/workflows/permissions.md)和任务 MCP。审查与盲提案节点始终离线。获授权的作业工具可以执行冻结的请求。包含 `choose-agent` 或 `verify-fixed-check` 节点的图会在启动前拒收，需改用 `ergora workflow plumbing run`。
 - **交接权限**。导出包记录 `execution_authorized: false`。接收项目依据自己的授权运行基准作业或候选检查。
 - Autopilot 与模板监管者执行冻结的逐叶超时、整图运行时间、并发、轮数和检查点有效期限制。
 - **运行中无阻塞控制与失联恢复**：`stop` 与 `checkpoint` 均在推进锁之外立即登记控制意图，不会被正在运行的叶进程阻塞；`stop` 通过 `stop_requested` 通知底层回收子进程（`stopping` → `stopped`）并永久禁止再次推进。每次派发后端前，Autopilot 会先持久化具体 `agent_run_id` 与 `input_digest`（`status: dispatched`）；若驱动进程异常失联，后续 `advance` 仅只读核验该原尝试，在状态未明时保留 `needs_reconciliation`，绝不盲目重复拉起第二个后端进程。

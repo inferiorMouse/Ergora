@@ -12,18 +12,18 @@
 |[definitions](../../../src/ergora/definitions/)|Agent 结果模式、版本化 Agent、工作流和 Skill，以及授权、清单与提示词渲染|
 |[evidence](../../../src/ergora/evidence/)|可移交证据校验、原始 Agent 与作业证据与 MCP 清理|
 |[execution](../../../src/ergora/execution/)|已登记候选固定检查及其执行器|
-|[graph](../../../src/ergora/graph/)|就绪节点窗口、工具生命周期、有界 LoopNode、STOP、原始决策与回执|
+|[graph](../../../src/ergora/graph/)|就绪节点调度、有界 LoopNode 与 STOP 围栏|
 |[improvement](../../../src/ergora/improvement/)|记忆、评估、复盘候选及研究|
 |[interfaces](../../../src/ergora/interfaces/)|CLI 解析、HTTP 路由、TUI 与传输层展示|
 |[issues](../../../src/ergora/issues/)|跟踪系统观测、工单快照与候选回写意图|
-|[operations](../../../src/ergora/operations/)|备份、服务控制与工具诊断|
+|[operations](../../../src/ergora/operations/)|备份、恢复与工具诊断|
 |[review](../../../src/ergora/review/)|审查材料、审查 DAG 与源码包|
 |[runtime](../../../src/ergora/runtime/)|进程监督、预算时钟、GPU 租约与 local/k8s 作业运行器|
 |[storage](../../../src/ergora/storage/)|原子文件与 SQLite 状态、锁与内容身份|
 
 ## 图执行
 
-`graph.kernel.RoundPlan` 校验冻结的依赖图，区分嵌套工作流的进入和完成，解析叶节点依赖、受阻输出与修订范围。`RoundFrame` 绑定端口并跟踪已完成、等待和运行中的节点。`run_round` 按清单顺序分配空闲并发名额，在两次提交之间检查 STOP，返回前等待两个工作线程池全部结束。
+`graph.kernel.RoundPlan` 校验冻结的依赖图，区分嵌套工作流的进入和完成，解析叶节点依赖、受阻输出与修订范围。`RoundFrame` 绑定端口并跟踪已完成、等待和运行中的节点。`run_round` 按清单顺序分配空闲并发名额，在两次提交之间检查 STOP，返回前等待工作线程池结束。
 
 独立工作流由 `agents.workflows.graphs` 启动和恢复。`agents.workflows.graph_bindings` 应用选定策略，`agents.workflows.graph_inputs` 重建叶输入，`agents.workflows.graph_execution` 预留并结算节点。`agents.workflows.graph_routes` 持久化操作员决策，`agents.workflows.graph_verification` 执行固定检查的原始截止时间。离线检查通过 `agents.workflows.graph_inspection`、`agents.workflows.graph_recovery` 和 `agents.workflows.graph_followup` 核验原始记录。Autopilot 向同一协调器提供自己的回调。
 
@@ -33,7 +33,6 @@
 - `agents.mcp.scope` 冻结读取授权。`agents.mcp.server` 中的标准输入输出服务打开 `agents.mcp.view.ResourceView`，由资源、分页和搜索模块限制字节数。`agents.mcp.audit` 核验实际投递的字节范围，`agents.attempts.run_delivery` 将其绑定到原始尝试和时限。
 - `agents.repository.repo_views` 发布描述符。`agents.repository.git_object_store` 经常驻工作进程读取 Git 树，`agents.repository.git_proxy` 验证套接字客户端。Git 配置与对象探测共用 `evidence.git_commands` 回收子进程，并使用 `storage.git` 的离线命令和流量限制。
 - `runtime.process.processes` 管理命令生命周期。`process_identity` 核验进程代次，`process_tree` 回收后代，`process_streams` 限制输出观测。Linux 通过 `subreaper` 与 `subreaper_child` 完成启动握手和清理回执。`detached_spawn` 保持启动线程存活。`windows_command` 将子进程加入 Job 后才发送输入。
-- `graph.history` 的可选在线回执读取器通过 `temporal_runs`、`temporal_tasks` 和 `temporal_activities` 核验原始服务记录。离线检查与本地执行不加载该 SDK。
 
 ## Autopilot 分派与证据
 

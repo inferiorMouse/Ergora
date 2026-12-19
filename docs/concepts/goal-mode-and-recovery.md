@@ -34,7 +34,7 @@ When a run times out, crashes, or returns an uncertain external status, Ergora p
 
 ## Offline stack backups
 
-Stop all writers first. Back up `$ERGORA_HOME` with `ergora ops state backup "$BACKUP/control" --offline` and inspect the backup with `ergora ops state verify-backup "$BACKUP/control"`. For full task recovery, archive external `STATE`, the Temporal database, and business Git repositories during the same offline window.
+Stop all writers first. Back up `$ERGORA_HOME` with `ergora ops state backup "$BACKUP/control" --offline` and inspect the backup with `ergora ops state verify-backup "$BACKUP/control"`. For [full task recovery](../operations/backup-recovery.md), archive the execution configuration (`CONFIG`), state (`STATE`), installation and business Git repositories in the same offline window.
 
 ## Next reading
 

@@ -102,25 +102,15 @@ def prepare_verification(run, path, source):
     return record, attempt
 
 
-def read_verification(run, kind, source, attempt):
-    from ergora.agents.checks.check_operations import read_candidate_verification, read_fixed_check_proof
+def read_verification(run, source, attempt):
+    from ergora.agents.checks.check_operations import read_fixed_check_proof
 
     options = {'expected_revision': run.project['revision'], 'deadline': run.deadline,
                'stop_requested': run.operation_stop}
     if attempt is not None:
         check_fixed_read_cutoff(run, attempt)
         options.update(deadline=attempt['deadline_monotonic_ns'] / 1_000_000_000, lock_fd=run.lock_fd)
-    if kind == 'verify-fixed-check':
-        return read_fixed_check_proof(run.state, run.project['id'], source, run.fixed_review, **options)
-    try:
-        evidence = read_candidate_verification(run.state, run.project['id'], source, **options)
-    except RuntimeError as error:
-        raise ValueError(f'Candidate verification evidence reader failed: {error}') from error
-    if run.should_stop():
-        raise KeyboardInterrupt
-    if time.monotonic() >= run.deadline:
-        raise TimeoutError('The original workflow deadline expired')
-    return evidence
+    return read_fixed_check_proof(run.state, run.project['id'], source, run.fixed_review, **options)
 
 
 def finish_verification(run, reservation, outcome):

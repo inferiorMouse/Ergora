@@ -14,7 +14,6 @@ import ergora.evidence.agent_sources as agent_sources
 import ergora.improvement.document_corrections as document_corrections
 from ergora.agents.attempts import run_records
 from ergora.agents.sessions import session_records
-from ergora.agents.sessions.recipient_gate import RecipientBlocked, RecipientGate
 from ergora.runtime import budget_clock
 from ergora.runtime.process import process_identity, processes
 from ergora.storage.assets import is_link
@@ -43,9 +42,6 @@ def session_main():
     owner = process_identity.identity(os.getpid())
     stopping = False
     expired = False
-    gate = None
-    campaign_blocker = None
-    observed_stop = False
     start_writer = None
     start_error = None
 
@@ -56,29 +52,11 @@ def session_main():
 
     def should_stop():
         nonlocal expired
-        nonlocal campaign_blocker
-        nonlocal observed_stop
-        if gate is not None:
-            if observed_stop:
-                return True
-            if (folder / 'stop').exists():
-                observed_stop = True
-                return True
-            try:
-                campaign_blocker = gate.blocker()
-            except (OSError, ValueError):
-                campaign_blocker = 'authority_unavailable'
-            if campaign_blocker is not None:
-                observed_stop = True
-                return True
         try:
             expired = budget_clock.remaining(request['clock'], request['timeout']) <= 0
         except ValueError:
             expired = True
-        requested = stopping or expired or (folder / 'stop').exists()
-        if gate is not None:
-            observed_stop = requested
-        return requested
+        return stopping or expired or (folder / 'stop').exists()
 
     def publish_native_start(process):
         nonlocal start_writer, start_error
@@ -110,19 +88,12 @@ def session_main():
         signal.signal(signal.SIGINT, cancel)
         context = session_records._read_session_context(state, document)
         session_records._validate_session_authority(state, context)
-        recipient = request['submitted'].get('campaign_recipient')
-        if recipient is not None:
-            gate = RecipientGate.load(state.root, document['project'], recipient)
-            gate.require_turn(state, ident, root, request['context_digest'], document['role'],
-                              request['native_id'], request['submitted'])
         if should_stop():
             document.update(status='cancelled', error='Turn stopped or expired before native effect')
         else:
             environment = dict(os.environ, CODEX_HOME=context['native_home'])
             native = {'configuration': context['inference'], 'native_id': request['native_id']}
             remaining = budget_clock.remaining(request['clock'], request['timeout'])
-            if gate is not None:
-                remaining = min(remaining, gate.remaining())
             invocation_entered = True
             if 'active_fixed_check' in request['submitted']:
                 from ergora.agents.checks import active_fixed_check as active
@@ -133,15 +104,10 @@ def session_main():
                 document.update(agents.invoke(context['binding'], context['role'], request['prompt'], Path(context['repo']),
                     state.root / 'runs' / ident, cast(int, max(.01, remaining)),
                     request['schema'], env=environment, supervised=True, lock_fd=fd, session=native, stop_requested=should_stop,
-                    **({'launch_prefix': gate.command_prefix(ident, fd), 'payload_executable': gate.payload_identity(),
-                        'record_lifecycle': True} if gate is not None else {}),
                     on_start=publish_native_start if request['session']['parent_run'] is not None else None))
-        if expired or campaign_blocker == 'expired':
+        if expired:
             document['status'] = 'timed_out'
         document['execution_stopped'] = True
-    except RecipientBlocked as error:
-        outcome = 'timed_out' if str(error) in ('expired', 'native_turn_expired') else 'cancelled'
-        document.update(status=outcome, error=str(error), execution_stopped=True)
     except (OSError, ValueError, TypeError, KeyError) as error:
         document.update(status='unknown' if invocation_entered else 'failed', error=str(error),
                         execution_stopped=not invocation_entered)
@@ -157,8 +123,6 @@ def session_main():
                 start_error = 'Original native start receipt publication remained pending at stop or deadline'
         if start_error is None and document.get('payload_exec', {}).get('status') == 'unverified':
             start_error = 'Selected native payload exec was not verified'
-        if campaign_blocker is not None:
-            document['campaign_recipient_blocker'] = campaign_blocker
         if start_error is not None:
             document['native_start_error'] = start_error
         if document['execution_stopped']:

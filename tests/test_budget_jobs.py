@@ -274,7 +274,6 @@ def test_original_process_monitor_preserves_started_without_terminal_as_unknown(
                                   'spawn-first', 'cross-boot', 'clock-discontinuity', 'rejected-pending-status'])
 def test_scoped_candidate_check_launch_and_terminal_boundaries(tmp_path, case):
     """Real scope gate and job owner with controlled order at the last effect."""
-    pytest.importorskip('temporalio')
     environment = dict(os.environ, AGENTFLOW_CONFIG_DIR=str(tmp_path / 'config'),
                        AGENTFLOW_STATE_DIR=str(tmp_path / 'runtime'),
                        PYTHONPATH=str(IMPORT_ROOT))

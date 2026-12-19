@@ -10,7 +10,7 @@ Every project uses three distinct storage locations.
 
 1. **Business Git repository**: Your code repository (such as `$WORK_DIR/demo-repo` for `demo-opt`). Ergora reads pinned commits and exports candidate branches without editing your active checkout.
 2. **Control home (`ERGORA_HOME`)**: Local SQLite state, project registrations, Agent and Workflow definitions, frozen manifests, and saved `runs/` receipts.
-3. **External execution state (`STATE`)** holds execution ledgers, worktrees, process logs and the Temporal database for the registered installation.
+3. **External execution state (`STATE`)** holds execution ledgers, worktrees, and process logs for the registered installation.
 
 ```mermaid
 flowchart LR
@@ -39,7 +39,7 @@ Every later receipt binds `project = "demo-opt"` and its revision number (`revis
 
 ## Candidate branches and backup boundaries
 
-Formal development tasks export reviewable changes to a separate local branch rather than pushing or merging upstream. Control-home backups (`ergora ops state backup --offline`) cover only `$ERGORA_HOME`. Complete disaster recovery requires backing up `$ERGORA_HOME`, external `STATE`, the Temporal database, and business Git repositories during the same offline window.
+Formal development tasks export reviewable changes to a separate local branch rather than pushing or merging upstream. Control-home backups (`ergora ops state backup --offline`) cover only `$ERGORA_HOME`. For [full task recovery](../operations/backup-recovery.md), archive the execution configuration (`CONFIG`), state (`STATE`), installation and business Git repositories in the same offline window.
 
 ## Next reading
 

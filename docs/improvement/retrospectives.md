@@ -29,7 +29,7 @@ Select a settled Autopilot run, its installed root workflow bundle digest and a 
 
 The observer verifies the telemetry sealed for each provider attempt, including retries. Missing or inconsistent receipts block observation. Unavailable token counts remain unknown. Verification requires an exact match with the recorded telemetry digest.
 
-The [Autopilot observer](../delivery/bundled-presets.md#forge-and-structural-replay-qualification) supplies the original run’s frozen `leaf_projections`. Observation verifies that policy before inference and preserves it for replay.
+The [Autopilot observer](../../src/ergora/autopilot/coordination/observer_input.py) supplies the original run’s frozen `leaf_projections`. Observation verifies that policy before inference and preserves it for replay.
 
 ```bash
 ergora workflow plumbing retrospective observe PROJECT --run RUN_ID --snapshot ROOT_DIGEST --suite suite.json --endpoint https://inference.example/observe --wall-share 0.1 --cost-share 0.1
@@ -68,7 +68,7 @@ A complete unfavorable comparison is a readable report. An invalid pin, missing 
 
 ## Propose a correction to one project document
 
-Use this explicit path when a behavioral correction should become a persistent project rule or lesson. Select one existing Markdown file in the registered project's repository, such as its `AGENTS.md`. Ordinary documentation edits already authorized by a development task keep that task's contract. Imported chat text is reported source material. Eligible ordinary [project-native sessions](../operations/services.md#project-native-sessions) can also suggest a concrete change during their existing turn, with a project opt-out; the same exact operator application gate follows.
+Use this explicit path when a behavioral correction should become a persistent project rule or lesson. Select one existing Markdown file in the registered project's repository, such as its `AGENTS.md`. Ordinary documentation edits already authorized by a development task keep that task's contract. Imported chat text is reported source material. Eligible ordinary [project-native sessions](../reference/cli.md#project-native-sessions) can also suggest a concrete change during their existing turn, with a project opt-out; the same exact operator application gate follows.
 
 Freeze a complete custom read-only author manifest. The commands use `root/propose`; select the actual author instance in your manifest. Its prompt must return the JSON response contract supplied by `prepare-document`.
 

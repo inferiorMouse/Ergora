@@ -86,7 +86,7 @@ ergora --home ROOT workflow plumbing graph inspect PROJECT DIRECTORY --manifest-
 
 读取器校验冻结 manifest，并按预留顺序报告根身份、已保存的 `run.json` 状态与摘要、记录的输出端口名以及 Agent 尝试。每条尝试包含预留输入身份以及对原 Agent 运行、输入、提示与结果的独立观察（例如已保存的 `attempted` 条目可能对应已观察到的 `succeeded` Agent 运行，而图回执仍为 `incomplete`）。对省略的可选输出，读取器对照冻结依赖图检查生产者与已记录失败，报告原尝试是否佐证原因。完整结果正文请按原 Agent run ID 读取；见[叶调用指南](leaf-calls.md#按精确-id-读取原组合运行)。
 
-在 `route_decisions` 中，`corroborated` 的自动选择匹配冻结分支列表与原分析器的经校验结果；经佐证的监督选择还会对照该建议与检查点核对原操作员决定。对 `verify-evidence`，报告展示图记录的定位器与证据状态，原原生回执标记为 `not_queried`。逐叶的 `original_run.process_start` 展示原 Agent 运行的历史直接子进程观察；图级 `process_start` 与 `stop_and_cleanup` 报告 `unknown`。检查仅用于观察；当更多证据可用时使用相同标识重复读取。
+在 `route_decisions` 中，`corroborated` 的自动选择匹配冻结分支列表与原分析器的经校验结果；经佐证的监督选择还会对照该建议与检查点核对原操作员决定。对 `verify-fixed-check`，报告展示图记录的定位器与证据状态，原原生回执标记为 `not_queried`。逐叶的 `original_run.process_start` 展示原 Agent 运行的历史直接子进程观察；图级 `process_start` 与 `stop_and_cleanup` 报告 `unknown`。检查仅用于观察；当更多证据可用时使用相同标识重复读取。
 
 对可恢复运行，`recovery.authorization.state: corroborated` 表示保存的授权与所选图、原目录、控制目录及锁文件身份一致。`recovery` 段还报告原/当前项目修订、时钟与停止观察，以及已保存的终态。无效时钟数据报告 `recovery.clock.state: invalid`，无法比较当前启动周期时报告 `unknown`。即使无法比较启动周期、已到期或已完成，有效的已保存证据仍可读取。
 
@@ -136,24 +136,6 @@ ergora workflow plumbing graph recover PROJECT ./original-graph-run --manifest-d
 结合 `--manifest-digest`、`--recoverable` 与指向原路由实例的 `--pause-before-route` 使用 `--packaging-consultation`。自定义只读图在根下选择请求方和接收方两个 reviewer 叶节点，以及单分支的 `choose-agent`。请求方直接读取根 `task`。路由读取请求方的原 `result`，接收方依赖请求方及路由，读取权限不得超出请求方。根任务以字符串提供原 `input_id`、`candidate_id`、`candidate_import` 与 `pyproject_excerpt`。接收方获得经授权的固定问题与有界证据。
 
 通过 `workflow plumbing graph recover` 批准原路由检查点。图对照冻结问题核验请求并确认原输入、提示与结果，再记录请求并预留专家；专家接收所选字段与稳定请求 ID。图确认匹配的原专家证据并记录决定后，才使依赖输出可用。在 `workflow plumbing graph inspect` 的 `packaging_consultation` 中可连同原叶回执一并读取发出的请求与已核验的答复决定。若已完成图的答复回执缺失，检查会将咨询报告为缺失，同时仍展示历史图与叶结果。原专家结果也可通过 `workflow plumbing graph leaf` 读取。原图截止时间与 STOP 覆盖请求、专家与依赖输出。
-
-### 读取原始固定验证证据
-
-对于包含 `verify-evidence` 节点的 Workflow 图，使用已登记项目运行同一命令，并通过声明的根输入提供原固定验证定位器，填入原 verify 作业的 Activity 调度事件 ID、候选 SHA 与回执 SHA256。下例假定图声明了 `source` 端口；见[读取原作业回执与文本证据](../../development/run-and-recover.md)。
-
-```json
-{
-  "source": {
-    "task_id": "TASK_ID",
-    "run_id": "RUN_ID",
-    "event_id": 42,
-    "candidate_sha": "CANDIDATE_SHA",
-    "receipt_sha256": "RECEIPT_SHA256"
-  }
-}
-```
-
-将占位符和示例事件 ID 替换为原运行的实际值。读取需要该项目的原 Linux/WSL2 参考安装、Temporal 历史与作业文件。一次候选证据读取可在原图截止时间内与依赖就绪的 Agent 调用并行等待。协调器先记录经核验的证据再将其输出到 `result` 端口；停止时会等待原读取器收尾再返回。图回执在 `verification_reads` 中记录每个原定位器及读取结果。正式验证、批准与候选发布继续由原所有者负责；节点与端口合同见[原始固定验证证据](contracts.md#原始固定验证证据)。
 
 ### 用已完成的固定检查门控建议性审查
 
@@ -225,7 +207,7 @@ ergora workflow plumbing graph recover PROJECT ./gated-review-run --manifest-dig
 
 未完成的等待可在 `workflow plumbing graph recover` 获取原锁后继续。原持久等待尝试必须匹配已保存的 `attempted` 进度，且目录中不得存在完成记录、已准备的依赖输入或预留。恢复在首次观察截止时间与原图截止时间约束下以只读方式观察同一已授权 Job，并在准备审查者前持久记录通过证明。缺失或不匹配的尝试、部分或不匹配的证明、停止或截止时间到期均会阻塞恢复。
 
-原执行器保留固定检查 Job 的执行、停止与清理权。正式 `verify-evidence` 使用普通独立执行。见[观察原图运行](#观察原图运行)。
+原执行器保留固定检查 Job 的执行、停止与清理权。见[观察原图运行](#观察原图运行)。
 
 ### 选择后续 Agent
 
@@ -289,7 +271,7 @@ ergora workflow plumbing run my-project ./conditional-review-manifest --manifest
 | `evidence-report` | `ergora-evidence-report` | 只读报告作者 |
 | `engineering-review` | `ergora-orthogonal-review` | 四维独立审查 |
 | `template-forge` | `ergora-template-forge` | 模板编写与审计 |
-| `ergora-design-council` | `ergora-design-council` | [独立设计提案](../../delivery/bundled-presets.md#可选设计评议) |
+| `ergora-design-council` | `ergora-design-council` | [独立设计提案](../../operations/autopilot.md#可选设计评议) |
 | `training-optimization-loop` | `ergora-training-optimization-loop` | 规划、实验与审查 |
 | `training-optimization-fork` | `ergora-training-optimization-fork` | 盲提案与校准 |
 | `dev-loop` | `ergora-dev-loop` | 开发闭环 |
@@ -310,7 +292,7 @@ ergora workflow agents show ergora-architecture-reviewer '<version>' --material
 
 ## 运行示例
 
-先按[Linux 安装指南](../../install/linux.md)安装基础 Ergora；以下命令不要求模型凭据、Web、工单或 Temporal 服务。示例文件位于仓库 [examples/composition](../../../../examples/composition/README.md)。在仓库根目录执行，先导入依赖再导入引用它的工作流：
+先按[Linux 安装指南](../../install/linux.md)安装基础 Ergora；以下命令不要求模型凭据、Web 或工单服务。示例文件位于仓库 [examples/composition](../../../../examples/composition/README.md)。在仓库根目录执行，先导入依赖再导入引用它的工作流：
 
 ```bash
 ergora workflow agents import examples/agents/kernel-implementer

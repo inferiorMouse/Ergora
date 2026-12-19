@@ -93,8 +93,6 @@ def test_binding_matrix_preserves_acceptance_and_rejection():
         ("memory", {"tool": "reme", "endpoint": "https://example.org", "token_env": "bad-name"}),
         ("research", {"tool": "search-endpoint"}),
         ("research", {"tool": "search-endpoint", "endpoint": "https://user:pass@search.example/query"}),
-        ("optimizer", {"tool": "gepa", "proposer_argv": ["bad\0arg"]}),
-        ("scheduler", {"tool": "temporal", "address": "localhost:7233", "namespace": "default"}),
         ("kernel", {"tool": "forgekernel", "checkout": "/forge", "python": "/python"}),
         ("tracker", {"tool": "github", "project": "owner/repo\n"}),
         ("tracker", {"tool": "gitlab", "project": "group/repo", "api_url": "https://gitlab.example/api/v4\n"}),
@@ -186,7 +184,7 @@ def test_cli_works_when_optional_sdks_are_unavailable(tmp_path):
 import importlib.abc, sys
 class AbsentSDKs(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in {'fastapi', 'temporalio', 'minisweagent', 'deepseek_harness'}:
+        if fullname.split('.')[0] in {'fastapi', 'minisweagent', 'deepseek_harness'}:
             raise ImportError('optional SDK deliberately unavailable')
 sys.meta_path.insert(0, AbsentSDKs())
 from ergora.interfaces.cli import main

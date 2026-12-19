@@ -32,12 +32,9 @@ Avoid bare ambiguous nouns when multiple domain meanings appear in the same spec
 - **GPU Lease**: Exclusive local GPU reservation granted to one authorized consumer inside a GPU Session and reclaimed on release or exit.
 - **GPU Guard**: Process-level subreaper and release monitor verifying child exit and GPU release before clearing a lease.
 - **Work Unit**: Disjoint implementation slice of a Development Task assigned to one writer with explicit dependencies and verification bounds.
-- **Task Contract**: Durable acceptance agreement separating execution status, acceptance decision, continuation, and resource release.
+- **Task Contract** covers the inputs, working agreements, project constraints and acceptance requirements frozen for a task.
 - **Acceptance Decision**: Authoritative verdict on a completed Work Unit or measured candidate, bound to verified evidence and distinct from execution completion.
-- **Successor Claim**: Exclusive atomic reservation of one named continuation task so concurrent executors never launch duplicate work.
 - **Fixed Check**: Operator-pinned read-only verification check bound to a specific candidate before review or promotion.
 - **Handoff Packet**: Immutable exported evidence archive carried between stages or sessions for offline inspection and replay.
 - **Writeback**: Idempotent external tracker mutation (comment or label) recorded before sending and reconciled by receipt.
-- **Rollover**: Verified handoff from one active Campaign worker instance to a successor while preserving observation lineage.
 - **Readback**: Re-observing persisted state after a lost acknowledgement rather than issuing a duplicate start or write.
-- **Recipient**: Authorized downstream target woken once an upstream observation or stop receipt settles.

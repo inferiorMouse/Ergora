@@ -31,7 +31,7 @@ ergora review --help
 ergora ui web
 ```
 
-Read the login token from the file shown by `ergora ui web`, then sign in to the console. The packaged console needs no Node build or runtime CDN. Registered candidate checks require Linux/WSL2 and an explicitly trusted container. [Console sign-in](docs/operations/services.md#sign-in-to-the-local-console) · [Windows installation](docs/install/windows.md)
+Read the login token from the file shown by `ergora ui web`, then sign in to the console. The packaged console needs no Node build or runtime CDN. Registered candidate checks require Linux/WSL2 and an explicitly trusted container. [Console sign-in](docs/operations/console.md#sign-in-to-the-local-console) · [Windows installation](docs/install/windows.md)
 
 The `control` (default), `development` and `research` profiles install the web control plane. [Installation](docs/install/linux.md) covers profiles and offline wheels. Profiles do not authenticate Agents, start services or run training. Pin a complete Git commit when reproducing an acceptance record; the package version alone does not identify equivalent source.
 
@@ -42,7 +42,7 @@ The `control` (default), `development` and `research` profiles install the web c
 |Define specialists or a nested workflow|[Agent definitions](docs/definitions/agents.md) and [workflow composition](docs/definitions/workflows/compose.md)|
 |Collect and review exact PR/MR material|[Review material](docs/review/materials.md), then [explicit reviewers and aggregation](docs/review/invoke-and-aggregate.md)|
 |Design and measure a training optimization|[Specialist proposals](docs/training/proposals.md) · [Benchmark Jobs](docs/operations/autopilot.md)|
-|Run bounded rounds or inspect a durable graph boundary|[Graph decisions and durable waits](docs/improvement/campaigns.md)|
+|Run bounded rounds and check the metric target|[Workflow controllers](docs/training/controllers.md)|
 |Write a report from original evidence|[Evidence reports](docs/review/evidence-reports.md)|
 |Use a retrospective in a later task|[Improvement workflow](docs/improvement/workflow.md)|
 |Move or recover the local task stack|[Joint backup and recovery](docs/operations/backup-recovery.md)|

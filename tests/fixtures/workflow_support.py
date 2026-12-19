@@ -1,4 +1,4 @@
-"""Shared workflow definition, handoff evidence, and payload converter test helpers."""
+"""Shared workflow definition and handoff evidence test helpers."""
 
 from __future__ import annotations
 
@@ -8,8 +8,6 @@ from collections.abc import Sequence
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
-
-import pytest
 
 import ergora.definitions.agents as agent_definitions
 import ergora.definitions.workflows as workflows
@@ -270,19 +268,3 @@ def text_evidence(evidence: tuple[dict, bytes], texts: Sequence[str | bytes]) ->
         [{"job_id": job["job_id"], "job_sha256": job["job_sha256"]} for job in index["jobs"]]
     )
     return index, blobs
-
-
-def make_converter(monkeypatch):
-    pytest.importorskip("temporalio")
-    from temporalio.api.common.v1 import Payload  # pyright: ignore[reportMissingImports]
-    from temporalio.converter import DataConverter, PayloadCodec  # pyright: ignore[reportMissingImports]
-
-
-    class Codec(PayloadCodec):
-        async def encode(self, payloads):
-            return [Payload(metadata={"encoding": b"test/original"}, data=p.SerializeToString()) for p in payloads]
-
-        async def decode(self, payloads):
-            return [Payload.FromString(p.data) for p in payloads]
-
-    return DataConverter(payload_codec=Codec())

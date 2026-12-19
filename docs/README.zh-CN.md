@@ -16,7 +16,7 @@
 |登记仓库、tracker、角色和可信检查|[项目登记](zh-CN/projects/registration.md)|
 |保留持久数据进行升级或重建|[升级](zh-CN/install/upgrades.md)|
 |使用本地页面和编辑工作单元草稿|[控制台](zh-CN/operations/console.md)|
-|诊断、启动、停止和恢复选定服务|[服务](zh-CN/operations/services.md)|
+|检查安装、凭据与连通性|[诊断](zh-CN/reference/cli.md#诊断与修复)|
 |建立协调一致的离线恢复点|[备份与恢复](zh-CN/operations/backup-recovery.md)|
 
 安装不会认证 Agent、启动服务或授权任务。Control-home 备份不包含存储在其他位置的执行数据。
@@ -77,7 +77,7 @@
 
 ## 改进后续任务
 
-[图决策指南](zh-CN/improvement/campaigns.md)介绍 STOP 围栏、原始回执、签名通知及持久等待。
+通过[实验反馈与核验](zh-CN/reference/cli.md#9-实验反馈与核验)记录回归并恢复签名回执。
 
 [改进工作流](zh-CN/improvement/workflow.md)连接[来源绑定的复盘候选](zh-CN/improvement/retrospectives.md)、[项目记忆与可选 ReMe](zh-CN/improvement/memory.md)、[可信 Skill 评价/采用](zh-CN/improvement/skills-and-evaluation.md)及[有界来源调研](zh-CN/improvement/research.md)。生成、评价、采用和新任务冻结上下文是独立操作。
 

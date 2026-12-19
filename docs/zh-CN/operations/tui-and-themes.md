@@ -144,4 +144,4 @@ Web 控制台快捷交互：
 - 按 `Alt+G` 打开 Goal Mode 抽屉，按 `Alt+T` 切换 Obsidian 暗色与亮色主题，按 `Alt+R` 刷新工作空间状态。
 - 通过右上角状态按钮查看只读 Goal Mode 状态。
 
-回环地址鉴权与服务生命周期规则请参阅 [使用本地控制台](console.md) 与 [诊断与管理服务](services.md)。
+参阅[控制台登录](console.md)与[诊断](../reference/cli.md#诊断与修复)。

@@ -21,7 +21,7 @@
 | 评测输入 | `data/schemas/evaluation-manifest.json`，严格整数版本 `1` | `improvement.evaluation.register` 拥有严格整数版本 `1`、安全/唯一用例 ID、三划分、可信文件解析与指纹；禁止顶层与用例中出现多余字段 |
 | 评测器响应 | `data/schemas/evaluation-result.json` 校验计分与无分两种信封 | 计分结果提供有限数值的 `score` 与 `cost`、布尔值 `passed` 与字符串 `feedback`。不可评测结果提供 `outcome: "unevaluable"`、`cost`（有限非负数或 `null`）与字符串 `feedback`。若套件固定了 `execution_identity`，两种响应均会识别该字段，接受分数前先核验并在冻结单位下汇总成本。[评测器协议](../../improvement/skills-and-evaluation.md#skill-候选评价与采用) |
 | 离线控制平面备份 | `data/schemas/state-backup.json`，严格整数版本 `1` | `operations.backups` 校验数据库、文件、Skill 与来源身份以及同平台原主目录恢复；CLI 状态命令不会先创建或迁移 `State` |
-| 完整项目登记与旧登记导入 | `data/schemas/project-registration.json`；导入规范与旧项目格式复用其属性结构，版本均严格为整数 `1` | `configuration.registrations` 拥有 Git 根目录、角色能力、检查项、修订号以及意图/恢复；`native.registration` 拥有投影路径、原始范围/路径校验与不覆盖发布。每份投影上限 1 MiB；旧来源需为原始运行时可读的 UTF-8 |
+| 项目登记 | `data/schemas/project-registration.json` 要求版本为整数 `1`。 | `configuration.registrations` 校验 Git 根目录、角色能力、检查项与修订号，记录意图并恢复原操作。`configuration.registration_files` 校验范围与路径，发布不可覆盖的投影，每份上限为 1 MiB。已有文件缺少所有权标记时会拒绝登记。 |
 | CLI JSON 文件 / Web 请求体 | CLI 保留 `utf-8-sig`（接受 UTF-8 BOM）；Web 保留原有 Pydantic 传输 DTO | 业务绑定与评测复用同一组函数；传输层错误仍由各自入口解释。Agent 与评测器的 stdout 保持严格 UTF-8 JSON，不自动剥离 BOM |
 | Skill 元数据与资产、记忆、调研与持久化文档 | 沿用各领域既有格式与 `schema_version` | 原模块在统一 SQLite schema 2 基线上拥有目录、修订号、来源与领域状态，并执行显式 schema 版本校验 |
 

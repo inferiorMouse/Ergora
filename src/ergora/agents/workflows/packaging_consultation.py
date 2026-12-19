@@ -10,7 +10,7 @@ REPLY = 'packaging-reply.json'
 _ACTION = 'review-standalone-packaging'
 _EVIDENCE = ('input_id', 'candidate_id', 'candidate_import', 'pyproject_excerpt')
 _REPLY = ('reply_to', 'candidate_id', 'recommendation', 'classification', 'basis')
-_QUESTION = 'Does the proposed eager import require temporalio in the standalone CLI installation?'
+_QUESTION = 'Does the proposed eager import make an optional dependency mandatory for the standalone CLI?'
 
 
 def binding(composition, inputs, selector, *, admit: bool = True):

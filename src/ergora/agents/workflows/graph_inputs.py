@@ -19,7 +19,6 @@ RESULT_LIMIT = 8_388_608
 _RECEIPT_LIMIT = 10_000_000
 _GRAPH_MODES = {'enum': ['text-only']}
 _TERMINAL_STATUSES = ('succeeded', 'failed', 'cancelled', 'timed_out')
-_VERIFICATION_NODES = ('verify-evidence', 'verify-fixed-check')
 _RECOVERY_FIELDS = ('project', 'project_revision', 'root', 'manifest_digest', 'inputs', 'timeout', 'max_prompt_bytes')
 _AWAITING_ROUTE = 'awaiting_route_decision'
 _ROUTE_DECISION = 'route-operator-decision.json'
@@ -40,12 +39,12 @@ class PinnedFixedReview:
 
 
 def _verify_sources(composition, inputs):
-    from ergora.execution.verification import validate_fixed_check_source, validate_readback_source
+    from ergora.execution.verification import validate_fixed_check_source
 
     sources = {}
     nodes = {node['path']: node for node in composition['instances']}
     for node in nodes.values():
-        if node['kind'] not in _VERIFICATION_NODES:
+        if node['kind'] != 'verify-fixed-check':
             continue
         binding = node['inputs']['source']
         parent = node['parent']
@@ -55,9 +54,8 @@ def _verify_sources(composition, inputs):
             scope = nodes[parent]
             binding = scope['inputs'][binding['input']]
             parent = scope['parent']
-        validate = validate_fixed_check_source if node['kind'] == 'verify-fixed-check' else validate_readback_source
         try:
-            sources[node['path']] = validate(inputs[binding['input']])
+            sources[node['path']] = validate_fixed_check_source(inputs[binding['input']])
         except ValueError as error:
             raise RouteBlocked(node['path'], str(error)) from error
     return sources

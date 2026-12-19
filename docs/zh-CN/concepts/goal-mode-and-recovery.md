@@ -34,7 +34,7 @@ flowchart LR
 
 ## 离线全栈备份
 
-先停止所有写入方。使用 `ergora ops state backup "$BACKUP/control" --offline` 备份 `$ERGORA_HOME`，再用 `ergora ops state verify-backup "$BACKUP/control"` 校验备份包。完整任务恢复还须在同一离线窗口归档外部 `STATE`、Temporal 数据库与业务 Git 仓库。
+先停止所有写入方。使用 `ergora ops state backup "$BACKUP/control" --offline` 备份 `$ERGORA_HOME`，再用 `ergora ops state verify-backup "$BACKUP/control"` 校验备份包。要[恢复完整任务](../operations/backup-recovery.md)，须在同一离线窗口内一并归档外部执行配置 `CONFIG`、状态 `STATE`、执行环境和业务 Git 仓库。
 
 ## 延伸阅读
 

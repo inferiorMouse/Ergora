@@ -995,7 +995,6 @@ def invoke(binding: dict, role: str, prompt: str, cwd: Path, output: Path, timeo
            lock_fd: int | None = None, leaf_clock: LeafClock | None = None,
            session: dict | None = None, stop_requested=None, record_lifecycle: bool = False,
            deadline: float | None = None, on_start=None, observe_direct_child_start: bool = False,
-           launch_prefix: list[str] | None = None, payload_executable: tuple[int, int] | None = None,
            allow_omitted_response: bool = False, inactivity_timeout: float | None = None,
            on_progress: Callable[[ProgressEvent], None] | None = None) -> dict:
     """Invoke the selected backend. Live progress subscribers run synchronously and must return promptly."""
@@ -1028,8 +1027,8 @@ def invoke(binding: dict, role: str, prompt: str, cwd: Path, output: Path, timeo
             request,
             (
                 output, env, supervised, lock_fd, stop_requested, record_lifecycle,
-                deadline, on_start, observe_direct_child_start, launch_prefix,
-                payload_executable, allow_omitted_response, inactivity_timeout, on_progress,
+                deadline, on_start, observe_direct_child_start,
+                allow_omitted_response, inactivity_timeout, on_progress,
             ),
         )
         return outcome
@@ -1103,15 +1102,11 @@ def _invoke_body(
     )
     (
         output, env, supervised, lock_fd, stop_requested, record_lifecycle,
-        deadline, on_start, observe_direct_child_start, launch_prefix,
-        payload_executable, allow_omitted_response, inactivity_timeout, on_progress,
+        deadline, on_start, observe_direct_child_start,
+        allow_omitted_response, inactivity_timeout, on_progress,
     ) = options
     argv, stdin = backend.command(request)
     cwd = backend.invocation_cwd(request)
-    if launch_prefix is not None:
-        if session is None or on_start is None or payload_executable is None:
-            raise ValueError('Protected launch requires one original native continuation and its payload witness')
-        argv = [*launch_prefix, *argv]
     if stop_requested is not None and stop_requested():
         timing = build_pre_launch_stage_timing(binding["tool"], mode, "cancelled")
         return record_telemetry({
@@ -1129,7 +1124,7 @@ def _invoke_body(
     }
     optional = {
         "deadline": deadline, "inactivity_timeout": inactivity_timeout, "on_start": on_start,
-        "payload_executable": payload_executable, "lock_fd": lock_fd,
+        "lock_fd": lock_fd,
         "poll_progress": progress.poll if progress.reader is not None else None,
     }
     run_kwargs.update((key, value) for key, value in optional.items() if value is not None)

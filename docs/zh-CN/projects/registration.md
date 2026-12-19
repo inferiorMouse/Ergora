@@ -89,42 +89,6 @@ ergora project resume-registration my-project --revision CURRENT_REVISION
 
 使用 `ergora project show PROJECT --raw` 查看登记，使用 `ergora project show --effective PROJECT` 查看有效绑定。[候选检查](../development/run-and-recover.md)使用记录的项目修订和原操作标识。
 
-## 显式导入已有登记
-
-已有参考登记必须显式导入，`register` 不会自动接管。先停止该配置目录的登记写者，保留旧任务及原运行目录。导入仅读取同名 `projects/ID.json`、`policies/ID/scope.json` 与可选 `execution.json`，不导入模型密钥或服务设置。
-
-保存 `import.json`，填写已有登记 ID、预期 Git 根目录、启用模板及三个绝对执行目录：
-
-```json
-{
-  "schema_version": 1,
-  "id": "my-project",
-  "repo": "/example/projects/my-project",
-  "templates": ["repository-governance"],
-  "execution": {
-    "installation": "/example/multi-agent-platform",
-    "config_directory": "/example/.config/multi-agent-platform",
-    "state_directory": "/example/.local/state/multi-agent-platform"
-  }
-}
-```
-
-可选 `bindings` 选择角色与支持工具，省略时保留现有控制项目选择（新项目使用默认值）。基线、tracker、检查、允许路径与范围取自旧文件；Git 根目录不符、未知字段/版本、角色能力或检查不足均会被拒绝。若旧执行策略存在，开发模板成员集必须一致并保留原成员顺序与 JSON 排版；若不存在，则显式生成所选开发模板白名单（可能收窄原本未限定的任务类型）。
-
-```bash
-# 默认只读预览；新控制项目用 revision 0，已有轻量项目用当前 revision。
-ergora project memory import-reference import.json --revision 0
-# 审阅 definition、changes、files 与目标 control_home 后，填入该 preview_sha256。
-ergora project memory import-reference import.json --revision 0 --apply --preview-sha256 REVIEWED_SHA256
-```
-
-预览 `changes` 采用 JSON Pointer，`files` 列出每项 `adopt`/`create` 动作、源原始字节 SHA 与预期投影语义 SHA。`preview_sha256` 绑定目标控制目录、修订、定义与文件意图。应用时会重读并校验源文件，即便只改空白字符也须重新预览。兼容旧文件保留原始字节，仅补建缺失策略与归属记录；导入不扫描或迁移在途任务。
-
-导入复用同一 pending 意图与 `resume-registration` 路径；恢复记录另保存预览 SHA、各源身份与前后控制项目，仅作为恢复证据而非原目录完整备份。若其他进程在预留后改动了已采用文件，恢复会拒绝，须先核验并还原原文件或保留 pending 记录交维护者处理，切勿覆盖原配置绕过冲突。已被其他控制目录占用的登记不能再次采用。
-
-|方法与路径|输入与输出|
-|---|---|
-|`POST /api/project-registration-imports/preview`|`{"definition": IMPORT_SPEC, "revision": 0}`，返回只读预览|
-|`POST /api/project-registration-imports`|同上输入加 `"preview_sha256": "REVIEWED_SHA256"`，显式采用|
+新登记请选择干净的执行配置目录。已有项目或策略文件缺少归属标记时，即使内容一致，登记也会拒绝接管。保留原目录。若发布中断，请在原控制目录中恢复。
 
 继续阅读：[快速上手](../getting-started.md) · [工作流组合](../definitions/workflows/compose.md)。

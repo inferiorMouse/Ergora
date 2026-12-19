@@ -26,7 +26,7 @@
 |`resources`|有序本地 instructions/context/Skill，可为空；复用 Agent 资源格式与完整摘要检查。|
 |`inputs`|输入端口名称数组；静态检查映射，正式 `dag` 按冻结绑定投影根任务或已完成前驱的具名输出。|
 |`outputs`|输出端口 → 来源绑定，取自本工作流输入或本地节点输出。|
-|`nodes`|Agent 引用、Workflow 引用、all-join，以及独立的 `verify-evidence`、`verify-fixed-check`、`tool` 与 `choose-agent` 操作，共同决定实例与本地图。|
+|`nodes`|Agent 引用、Workflow 引用、all-join，以及独立的 `verify-fixed-check`、`tool` 与 `choose-agent` 操作，共同决定实例与本地图。|
 |`permissions`|本工作流的请求/子级上限；沿完整结构祖先链并与项目授权共同检查。|
 |`limits`|本子树的深度、实例、并发与完整静态材料上限；根与项目总限额覆盖全部子树。|
 
@@ -37,28 +37,6 @@ Agent/Workflow 引用必须包含 `kind`、`id`、`version` 与 `digest`。`dige
 在独立 Workflow 中，Agent 或子工作流输入可通过 `{"fields":{"request":{"input":"task"},"analysis":{"node":"analyze","output":"result"}}}` 组装为一个对象。每个字段使用一条普通绑定；字段名须唯一且符合端口命名语法，数量为 1 至 32。所有引用的前驱节点都必须列入 `depends_on`。独立图根据原输入与已完成输出组装对象，在预留后继 Agent 前应用完整输入与提示上限。具名字段绑定由独立图路由支持；单叶调用仍由调用方提供完整任务。
 
 `{"id":"gather","join":"all","depends_on":["structure","correctness","test-value"]}` 声明汇合，其 `result` 输出为所有依赖分支完整具名输出的映射。汇合是等待所有列出分支的数据屏障。正式只读并行审查要求根输出指向覆盖所有叶的显式 all-join；原可信运行器在核对每个必需分支的候选、会话与回执后才产出聚合引用。静态 all-join 本身既非多数票，也不是人工批准。
-
-## 原始固定验证证据
-
-在 Workflow 定义（`schema_version: 1`）中使用 `operation: "verify-evidence"` 并通过独立图路由执行。编译器将该实例记录为 `verify-evidence` 类型，其 `source` 绑定必须沿工作流输入端口追溯到显式提供的根输入（嵌套工作流与根均适用）。以下片段将该操作的固定 `result` 端口暴露为工作流输出：
-
-```json
-{
-  "schema_version": 1,
-  "inputs": ["source"],
-  "outputs": {"evidence": {"node": "verify", "output": "result"}},
-  "nodes": [
-    {
-      "id": "verify",
-      "depends_on": [],
-      "operation": "verify-evidence",
-      "inputs": {"source": {"input": "source"}}
-    }
-  ]
-}
-```
-
-定位器绑定原 `task_id`、`run_id`、`event_id`、`candidate_sha` 与 `receipt_sha256`。原生读取器对照原历史、完整检查结果与进程记录重新校验该精确成功的固定验证作业；证据缺失或不匹配会使节点失败。读取成功返回定位器、原项目与项目修订、`check_results_sha256`、`fixed_check_ids` 与 `status: validated`。检查执行、批准、发布及对原任务的修改仍由各自既有正式所有者承担；独立图输入与运行要求见[读取原始固定验证证据](compose.md#读取原始固定验证证据)。
 
 ## 条件 Agent 路由
 

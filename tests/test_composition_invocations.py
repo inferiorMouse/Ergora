@@ -519,7 +519,9 @@ stamp('finished')
             inputs['slow']['wait_for'] = 'next.finished'
             if nested_cap == 2:
                 inputs['a']['wait_for'] = 'b.started'
-                inputs['b']['wait_for'] = 'a.started'
+                # Hold b while slow fills a's slot. Otherwise slow and next can
+                # become ready together and their subprocesses may start in either order.
+                inputs['b']['wait_for'] = 'slow.started' if case == 'success' else 'a.started'
             else:
                 inputs['a']['wait_for'] = 'slow.started'
         if case == 'timed_out':
@@ -2162,7 +2164,7 @@ if 'request_id' in task:
     artifacts = {'response': json.dumps(response)}
 else:
     response = {key: task[key] for key in ('input_id', 'candidate_id', 'candidate_import', 'pyproject_excerpt')}
-    response['question'] = 'Does the proposed eager import require temporalio in the standalone CLI installation?'
+    response['question'] = 'Does the proposed eager import make an optional dependency mandatory for the standalone CLI?'
     if case == 'wrong-evidence':
         response['pyproject_excerpt'] = task['private']
     artifacts = {'route': 'dependency', 'response': json.dumps(response)}
@@ -2171,8 +2173,8 @@ stage, turns = ('dep' if 'request_id' in task else 'analyze'), 1
 ''' + _MODEL_OUTPUT
     _install_graph_model(monkeypatch, ['-c', model], lambda *_: [str(calls), case], protocols=('agy',))
     inputs = {'task': {'input_id': 'original-input', 'candidate_id': 'original-candidate',
-                       'candidate_import': 'from temporalio import workflow',
-                       'pyproject_excerpt': '[project.optional-dependencies]\ntemporal = ["temporalio"]',
+                       'candidate_import': 'from fastapi import FastAPI',
+                       'pyproject_excerpt': '[project.optional-dependencies]\nweb = ["fastapi"]',
                        'private': 'private marker'}}
     args = (state, 'demo', manifest, frozen['digest'], inputs, directory, 50_000, 45)
     options = {'recoverable': True, 'pause_before_route': 'root/choose', 'packaging_consultation': True}
@@ -2934,241 +2936,6 @@ def test_workflow_tool_binds_one_original_campaign(prepared, tmp_path, monkeypat
         assert calls.pop() == 'status'
     dispatch[dispatch.index(str(run))] = str(tmp_path / 'duplicate')
     assert main(dispatch) == 2 and calls == ['prepare', 'run']
-
-
-@pytest.mark.parametrize('case', ['validated', 'invalid-evidence', 'cancelled', 'invalid-source', 'agent-source'])
-def test_workflow_verification_read_binds_an_operator_source_before_analysis(prepared, tmp_path, monkeypatch, capsys, case):
-    from ergora.agents.checks import check_operations as application
-
-    state, _, _ = prepared()
-    base = workflows.get(state, 'structure-review', '1.0.0')
-    definition = base['definition']
-    verify = {**definition, 'schema_version': 1, 'id': 'verify-original', 'inputs': ['source'],
-              'outputs': {'evidence': {'node': 'verify', 'output': 'result'}}, 'nodes': [
-                  {'id': 'verify', 'operation': 'verify-evidence', 'depends_on': [],
-                   'inputs': {'source': {'input': 'source'}}}]}
-    child = workflows.revise(state, definition['id'], definition['version'], base['digest'], verify, publish=True)
-    analyze = definition['nodes'][0]
-    nested = {'id': 'nested', 'ref': {'kind': 'workflow', 'id': verify['id'], 'version': verify['version'],
-                                     'digest': child['digest']}, 'depends_on': [],
-              'inputs': {'source': {'input': 'locator'}}}
-    draft = {**definition, 'id': 'verified-analysis', 'inputs': ['locator'],
-             'outputs': {'analysis': {'node': 'review', 'output': 'result'}}, 'nodes': [nested, {
-                 **analyze, 'depends_on': ['nested'], 'inputs': {'task': {'node': 'nested', 'output': 'evidence'}}}]}
-    if case == 'agent-source':
-        nested.update(depends_on=['find'], inputs={'source': {'node': 'find', 'output': 'result'}})
-        draft['nodes'].append({**analyze, 'id': 'find', 'inputs': {'task': {'input': 'locator'}}})
-    workflows.revise(state, definition['id'], definition['version'], base['digest'], draft, publish=True)
-    grant = {'schema_version': 1, 'permissions': draft['permissions'], 'limits': draft['limits']}
-    manifest = tmp_path / 'evidence-manifest'
-    selected = workflows.prepare_manifest(state.root, draft['id'], draft['version'], grant, manifest)
-    graph = workflows.inspect_manifest(manifest, material=True)['composition']
-    operation = next(item for item in graph['instances'] if item['path'] == 'root/nested/verify')
-    assert operation['kind'] == 'verify-evidence'
-
-    source = {'task_id': 'demo-task', 'run_id': '00000000-0000-4000-8000-000000000001',
-              'event_id': 12, 'candidate_sha': 'a' * 40, 'receipt_sha256': 'b' * 64}
-    if case == 'invalid-source':
-        source.pop('candidate_sha')
-    project_revision = state.project('demo')['revision']
-    evidence = {**source, 'project': 'demo', 'project_revision': project_revision,
-                'check_results_sha256': 'c' * 64, 'fixed_check_ids': ['config-check'], 'status': 'validated'}
-    reads, deadlines = [], []
-
-    def read(observed_state, project_id, observed, *, expected_revision, deadline, stop_requested):
-        assert observed_state.root == state.root and project_id == 'demo' and expected_revision == project_revision
-        assert observed == source and not stop_requested()
-        reads.append(observed)
-        deadlines.append(deadline)
-        if case == 'invalid-evidence':
-            raise ValueError('Original verify receipt differs')
-        if case == 'cancelled':
-            raise KeyboardInterrupt
-        return evidence
-
-    monkeypatch.setattr(application, 'read_candidate_verification', read)
-    script, received = tmp_path / 'analysis.py', tmp_path / 'received.json'
-    script.write_text('''import json, sys
-from pathlib import Path
-evidence = json.JSONDecoder().raw_decode(sys.stdin.read().split('Workflow task port (JSON value):\\n')[-1])[0]
-Path(sys.argv[2]).write_text(json.dumps(evidence), encoding='utf-8')
-Path(sys.argv[1]).write_text(json.dumps({'summary':'Review', 'artifacts':{'response':'Ready'},
-                                       'decision':'approve'}), encoding='utf-8')
-''', encoding='utf-8')
-    original = agent_backends.CodexBackend.command
-
-    def command(backend, request):
-        argv, prompt = original(backend, request)
-        return [sys.executable, str(script), argv[argv.index('--output-last-message') + 1], str(received)], prompt
-
-    monkeypatch.setattr(agent_backends.CodexBackend, 'command', command)
-    monkeypatch.setattr(agent_backends.CodexBackend, 'check_invocation', lambda self: None)
-    native = processes.run
-
-    def observe(*args, **kwargs):
-        deadlines.append(kwargs['deadline'])
-        return native(*args, **kwargs)
-
-    monkeypatch.setattr(processes, 'run', observe)
-    supplied, directory = tmp_path / 'evidence-input.json', tmp_path / 'evidence-run'
-    supplied.write_text(json.dumps({'locator': source}), encoding='utf-8')
-    status = main(['--home', str(state.root), 'workflow', 'plumbing', 'run', 'demo', str(manifest),
-                   '--manifest-digest', selected['digest'], '--inputs', str(supplied), '--directory', str(directory),
-                   '--max-prompt-bytes', '30000'])
-    captured = capsys.readouterr()
-    if case in ('agent-source', 'invalid-source'):
-        assert status == 2 and not directory.exists() and not reads and not received.exists()
-        if case == 'agent-source':
-            assert 'must come from a workflow root input' in captured.err
-            assert 'root/nested/verify' in captured.err
-        return
-    receipt = json.loads(captured.out)
-    assert receipt == json.loads((directory / 'run.json').read_bytes())
-    assert reads == [source] and receipt['formal_execution_authorized'] is False
-    record, = receipt['verification_reads']
-    assert record['instance'] == 'root/nested/verify' and record['source'] == source
-    if case == 'validated':
-        assert status == 0 and record['evidence'] == evidence
-        assert json.loads(received.read_bytes()) == evidence
-        assert len(deadlines) == 2 and deadlines[0] == deadlines[1]
-    else:
-        assert status == 1 and not received.exists() and receipt['leaves'] == []
-        assert record['status'] == receipt['status'] == ('cancelled' if case == 'cancelled' else 'failed')
-    # Reconstruct the graph-recorded verification reference without opening its original native reader.
-    observation_argv = ['--home', str(state.root), 'workflow', 'plumbing', 'graph', 'inspect', 'demo', str(directory),
-                        '--manifest-digest', selected['digest']]
-    assert main(observation_argv) == 0
-    observation = json.loads(capsys.readouterr().out)
-    verification, = observation['verification_reads']
-    assert verification['locator'] == source
-    assert verification['status'] == record['status']
-    assert verification['original_receipt'] == {'state': 'not_queried'}
-    assert verification['recorded_evidence']['state'] == ('recorded' if case == 'validated' else 'not_recorded')
-    nodes = {node['instance']: node['graph_record'] for node in observation['nodes']}
-    assert nodes['root/review'] == ('recorded' if case == 'validated' else 'not_recorded')
-    if case == 'validated':
-        for field, value in (('receipt_sha256', 'd' * 64), ('event_id', float(source['event_id']))):
-            original_value = record['evidence'][field]
-            record['evidence'][field] = value
-            (directory / 'run.json').write_text(json.dumps(receipt), encoding='utf-8')
-            assert main(observation_argv) == 0
-            observation = json.loads(capsys.readouterr().out)
-            assert observation['verification_reads'][0]['recorded_evidence']['state'] == 'mismatch'
-            record['evidence'][field] = original_value
-
-        record['source']['event_id'] = float(source['event_id'])
-        (directory / 'run.json').write_text(json.dumps(receipt), encoding='utf-8')
-        assert main(observation_argv) == 0
-        observation = json.loads(capsys.readouterr().out)
-        assert observation['verification_reads'][0]['locator_state'] == 'mismatch'
-        assert 'locator' not in observation['verification_reads'][0]
-    assert reads == [source]
-
-
-@pytest.mark.skipif(sys.platform != 'linux', reason='Candidate verification uses registered native Linux readers')
-@pytest.mark.parametrize('end', ['complete', 'stop', 'deadline'])
-def test_pending_verification_allows_a_disjoint_branch_and_keeps_its_original_reader(prepared, tmp_path, monkeypatch, end):
-    from ergora.agents.checks import check_operations as application
-    from ergora.agents.workflows import graph_inspection
-
-    state, _, _ = prepared()
-    base = workflows.get(state, 'structure-review', '1.0.0')
-    definition = base['definition']
-    review = {**definition['nodes'][0], 'review_requirement': 'required'}
-    draft = {**definition, 'id': 'overlapping-verification', 'schema_version': 1, 'inputs': ['locator', 'task'],
-             'outputs': {'analysis': {'node': 'review', 'output': 'result'}}, 'nodes': [
-                 {'id': 'evidence', 'operation': 'verify-evidence', 'depends_on': [],
-                  'inputs': {'source': {'input': 'locator'}}},
-                 {**review, 'id': 'independent'},
-                 {**review, 'depends_on': ['evidence'], 'inputs': {'task': {'node': 'evidence', 'output': 'result'}}}]}
-    workflows.revise(state, definition['id'], definition['version'], base['digest'], draft, publish=True)
-    grant = {'schema_version': 1, 'permissions': draft['permissions'], 'limits': {**draft['limits'], 'concurrency': 1}}
-    manifest = tmp_path / 'manifest'
-    selected = workflows.prepare_manifest(state.root, draft['id'], draft['version'], grant, manifest)
-    source = {'task_id': 'demo-task', 'run_id': '00000000-0000-4000-8000-000000000001',
-              'event_id': 12, 'candidate_sha': 'a' * 40, 'receipt_sha256': 'b' * 64}
-    project = state.project('demo')
-    evidence = {**source, 'project': 'demo', 'project_revision': project['revision'],
-                'check_results_sha256': 'c' * 64, 'fixed_check_ids': ['config-check'], 'status': 'validated'}
-
-    installation = tmp_path / 'installation'
-    interpreter = installation / '.venv/bin/python'
-    interpreter.parent.mkdir(parents=True)
-    interpreter.symlink_to(sys.executable)
-    monkeypatch.setattr(application, '_project', lambda state, project_id: {**state.project(project_id),
-        'registration': {'definition': {'execution': {'installation': str(installation),
-            'config_directory': str(tmp_path), 'state_directory': str(tmp_path)}}}})
-
-    reader_pid, independent, dependent = (tmp_path / name for name in ('reader.pid', 'independent', 'dependent'))
-    reader = '''import json, os, sys, time
-from pathlib import Path
-pid, independent, end, evidence = sys.argv[1:]
-request = json.load(sys.stdin)
-assert request['source'] == {key: json.loads(evidence)[key] for key in request['source']}
-assert request['operation'] == 'verify-evidence'
-Path(pid).write_text(str(os.getpid()))
-while end != 'complete' or not Path(independent).exists():
-    time.sleep(.02)
-print(evidence)
-'''
-    analysis = '''import json, os, sys, time
-from pathlib import Path
-pid, independent, dependent, output = map(Path, sys.argv[1:])
-task = json.JSONDecoder().raw_decode(sys.stdin.read().split('Workflow task port (JSON value):\\n')[-1])[0]
-if task == 'independent work':
-    while not pid.exists() or not pid.read_text():
-        time.sleep(.02)
-    os.kill(int(pid.read_text()), 0)
-    independent.touch()
-else:
-    dependent.write_text(json.dumps(task))
-output.write_text(json.dumps({'summary': 'Review', 'artifacts': {'response': 'Ready'}, 'decision': 'approve'}))
-'''
-    deadlines, reads = {}, []
-    original_run = processes.run
-
-    def run(argv, *args, **kwargs):
-        if argv[-1].endswith('from ergora.evidence.original_jobs import main;main()'):
-            reads.append(kwargs['deadline'])
-            argv = [sys.executable, '-c', reader, str(reader_pid), str(independent), end, json.dumps(evidence)]
-        else:
-            deadlines.setdefault('analysis', kwargs['deadline'])
-        return original_run(argv, *args, **kwargs)
-
-    monkeypatch.setattr(processes, 'run', run)
-    original_command = agent_backends.CodexBackend.command
-
-    def command(backend, request):
-        argv, prompt = original_command(backend, request)
-        output = argv[argv.index('--output-last-message') + 1]
-        return [sys.executable, '-c', analysis, str(reader_pid), str(independent), str(dependent), output], prompt
-
-    monkeypatch.setattr(agent_backends.CodexBackend, 'command', command)
-    monkeypatch.setattr(agent_backends.CodexBackend, 'check_invocation', lambda self: None)
-    directory = tmp_path / 'run'
-    receipt = graphs.run_graph(state, 'demo', manifest, selected['digest'], {'locator': source, 'task': 'independent work'},
-        directory, 30_000, 5, stop_requested=lambda: end == 'stop' and independent.exists())
-
-    assert independent.exists(), 'A ready disjoint Agent must start while the original evidence reader is pending'
-    assert not Path('/proc', reader_pid.read_text()).exists(), 'The original reader must be reaped before returning'
-    record, = receipt['verification_reads']
-    assert record['source'] == source and record['instance'] == 'root/evidence'
-    assert receipt == json.loads((directory / 'run.json').read_bytes())
-    if end == 'complete':
-        assert receipt['status'] == 'succeeded'
-        assert record['status'] == 'validated' and record['evidence'] == evidence
-        assert json.loads(dependent.read_bytes()) == evidence
-        assert [leaf['instance'] for leaf in receipt['leaves']] == ['root/independent', 'root/review']
-    else:
-        status = 'cancelled' if end == 'stop' else 'timed_out'
-        assert receipt['status'] == record['status'] == status
-        assert [leaf['instance'] for leaf in receipt['leaves']] == ['root/independent']
-        assert not dependent.exists() and 'outputs' not in receipt
-    observation = graph_inspection.inspect_graph(state, 'demo', directory, selected['digest'])
-    observed, = observation['verification_reads']
-    assert observed['locator'] == source and observed['status'] == record['status']
-    assert observed['original_receipt'] == {'state': 'not_queried'}
-    assert reads == [deadlines['analysis']]
 
 
 def test_standalone_graph_rechecks_selected_manifest_at_each_leaf(prepared, tmp_path, monkeypatch):

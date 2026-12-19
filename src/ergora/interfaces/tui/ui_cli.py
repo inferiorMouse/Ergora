@@ -30,7 +30,6 @@ _OPTIONAL_EXTRAS: tuple[tuple[str, str], ...] = (
     ("rich", "rich"),
     ("fastapi", "fastapi"),
     ("uvicorn", "uvicorn"),
-    ("temporalio", "temporalio"),
     ("mcp", "mcp"),
 )
 

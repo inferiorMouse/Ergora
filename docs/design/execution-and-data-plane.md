@@ -8,7 +8,7 @@ English · [简体中文](../zh-CN/design/execution-and-data-plane.md) · [Docum
 
 ## Job requests and handles
 
-A job tool consumes the selected root request with explicit shell and tool grants. The `JobRunner` protocol exposes `submit`, `observe`, `cancel` and `fetch_artifacts`. Save the handle returned on submission. The local runner supervises the original process tree, while Kubernetes binds observation to the batch Job UID and its Pods. An uncertain submission stays with that identity. Cancellation and confirmed release are separate observations. [Job runners](../delivery/job-runners.md)
+A job tool consumes the selected root request with explicit shell and tool grants. The `JobRunner` protocol exposes `submit`, `observe`, `cancel` and `fetch_artifacts`. Save the handle returned on submission. The local runner supervises the original process tree, while Kubernetes binds observation to the batch Job UID and its Pods. An uncertain submission stays with that identity. Cancellation and confirmed release are separate observations. [Job runners](../operations/autopilot.md#detached-jobs-and-recovery)
 
 The specialist benchmark checks the selected candidate, effective parameters, paired samples and quality in the original Job receipt. [Benchmark workflow](../operations/autopilot.md)
 

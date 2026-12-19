@@ -24,7 +24,7 @@ export PATH="$HOME/.local/bin:$PATH"
 ergora ui web
 ```
 
-Sign in to the local console. Web assets and graph components ship in the Python package; Node, a runtime CDN and a frontend build are not required. The installer places the application in `~/.local/share/ergora-app/venv` and the command in `~/.local/bin/ergora`. Runtime data defaults to the separate `~/.local/share/ergora/` directory; use `ERGORA_HOME` or the global `--home` option to select a persistent directory. Containers should persist these directories and the business repository. [Console sign-in](../operations/services.md#sign-in-to-the-local-console)
+Sign in to the local console. Web assets and graph components ship in the Python package; Node, a runtime CDN and a frontend build are not required. The installer places the application in `~/.local/share/ergora-app/venv` and the command in `~/.local/bin/ergora`. Runtime data defaults to the separate `~/.local/share/ergora/` directory; use `ERGORA_HOME` or the global `--home` option to select a persistent directory. Containers should persist these directories and the business repository. [Console sign-in](../operations/console.md#sign-in-to-the-local-console)
 
 If Python is already available, you can also install into your own environment:
 

@@ -31,7 +31,7 @@ ergora review --help
 ergora ui web
 ```
 
-从 `ergora ui web` 显示的文件路径读取本地登录令牌，再打开控制台。随包控制台无需 Node 构建或运行时 CDN。已登记候选检查需要 Linux/WSL2 和明确受信任的容器。[控制台登录](docs/zh-CN/operations/services.md#登录本地控制台) · [Windows 安装](docs/zh-CN/install/windows.md)
+从 `ergora ui web` 显示的文件路径读取本地登录令牌，再打开控制台。随包控制台无需 Node 构建或运行时 CDN。已登记候选检查需要 Linux/WSL2 和明确受信任的容器。[控制台登录](docs/zh-CN/operations/console.md#登录本地控制台) · [Windows 安装](docs/zh-CN/install/windows.md)
 
 `control`（默认）、`development` 和 `research` 三种 profile 均安装 Web 控制平面。[安装指南](docs/zh-CN/install/linux.md)介绍各 profile 和离线 wheel。Profile 不会认证 Agent、启动服务或运行训练。复现验收记录时应固定完整 Git 提交；仅凭包版本不能确定源码等价。
 
@@ -42,7 +42,7 @@ ergora ui web
 |定义专家或嵌套工作流|[Agent 定义](docs/zh-CN/definitions/agents.md)和[工作流组合](docs/zh-CN/definitions/workflows/compose.md)|
 |采集和审查精确 PR/MR 材料|[审查材料](docs/zh-CN/review/materials.md)，然后[明确调用审查者并汇总](docs/zh-CN/review/invoke-and-aggregate.md)|
 |设计和测量训练优化方案|[专家提案](docs/zh-CN/training/proposals.md) · [基准作业](docs/zh-CN/operations/autopilot.md)|
-|运行有界轮次并核对原始图回执|[图决策与持久等待](docs/zh-CN/improvement/campaigns.md)|
+|运行有界轮次并检查指标目标|[工作流控制器](docs/zh-CN/training/controllers.md)|
 |根据原始证据撰写报告|[证据报告](docs/zh-CN/review/evidence-reports.md)|
 |将复盘用于后续任务|[改进工作流](docs/zh-CN/improvement/workflow.md)|
 |迁移或恢复本地任务栈|[联合备份与恢复](docs/zh-CN/operations/backup-recovery.md)|

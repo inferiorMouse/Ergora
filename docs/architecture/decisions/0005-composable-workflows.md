@@ -74,7 +74,7 @@ Parallel executors each have a single writer owning an isolated work unit/checko
 
 ## Durable execution, compatibility, and delivery order
 
-Continue using Temporal as the owner of durable execution facts, reusing existing process monitors, native IDs, trusted checks, and side-effect intents/reconciliation. Choosing child workflows or bounded activities is a local implementation decision after AC4d measurements; do not run another top-level LangGraph scheduler concurrently. LangGraph may later integrate as a constrained leaf adapter, without taking over Ergora's trusted approval and joins.
+Autopilot persists run state and ordered events in SQLite. Standalone graphs resume from the original manifest and receipts. Both use the bounded graph kernel, original process owners and trusted checks.
 
 The first vertical slice resolves execution/review subgraphs into execution plans within the original six-stage contract, first supporting parallel specialist subgraphs in the review stage and explicit work units in the work stage. Original plan approval, trusted integrate/verify, and the REVIEW_READY exit remain mandatory. Further topologies crossing these contracts require separate versioned design; do not nest an entire legacy workflow and repeat approvals, checks, or reviews. The old 283 files and old run contracts remain unchanged; new capabilities enter through explicit new-version admission, while old tasks read and recover under original IDs.
 

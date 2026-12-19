@@ -1,6 +1,5 @@
 """Validate execution installations and inspect and publish registration files."""
 
-import hashlib
 import json
 import re
 from pathlib import Path
@@ -23,8 +22,7 @@ def registration_paths(project_id: str) -> tuple[str, ...]:
 
 
 def registration_io(execution: dict, project_id: str, *, files: dict | None = None,
-                    publish: bool = False, paths: list | None = None, scope: dict | None = None,
-                    source_sha256: dict | None = None) -> dict:
+                    publish: bool = False, paths: list | None = None, scope: dict | None = None) -> dict:
     """Read or publish immutable registration projections under their selected config root."""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}", project_id):
         raise ValueError("Invalid project identifier")
@@ -45,13 +43,9 @@ def registration_io(execution: dict, project_id: str, *, files: dict | None = No
             raw = read_regular_bytes(path, max_bytes=1_048_576, reject_symlink_ancestors=True)
         except FileNotFoundError:
             return None
-        return {"document": json.loads(raw.decode("utf-8")), "sha256": hashlib.sha256(raw).hexdigest()}
+        return {"document": json.loads(raw.decode("utf-8"))}
 
     observed = {relative: inspect(relative) for relative in registration_paths(project_id)}
-    for relative, expected in (source_sha256 or {}).items():
-        entry = observed[relative]
-        if entry is None or entry["sha256"] != expected:
-            raise ValueError(f"Legacy source bytes changed since the approved preview: {relative}")
     other_projects = []
     directory = assets.check_input_path(root / "projects", root)
     for path in sorted(directory.glob("*.json")):

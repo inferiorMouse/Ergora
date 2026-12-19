@@ -29,7 +29,7 @@
 
 观察器核验每次提供方调用的密封遥测回执，包括重试。回执缺失或不一致时无法观察。无法获取的令牌数保持未知。验证时遥测摘要必须与原始记录完全一致。
 
-[自动驾驶观察器](../delivery/bundled-presets.md#模板工坊与结构化回放资格验证)提供原始运行冻结的 `leaf_projections`。观察时在推理前验证该策略，并保留它用于回放。
+[自动驾驶观察器](../../../src/ergora/autopilot/coordination/observer_input.py)提供原始运行冻结的 `leaf_projections`。观察时在推理前验证该策略，并保留它用于回放。
 
 ```bash
 ergora workflow plumbing retrospective observe PROJECT --run RUN_ID --snapshot ROOT_DIGEST --suite suite.json --endpoint https://inference.example/observe --wall-share 0.1 --cost-share 0.1
@@ -68,7 +68,7 @@ ergora workflow plumbing retrospective ablate --suite suite.json --archive trial
 
 ## 为单个项目文档提出更正提案
 
-当一次行为纠正应当沉淀为持久的项目规则或经验教训时，使用此显式路径。在已登记项目仓库中选择一个现有 Markdown 文件（例如 `AGENTS.md`）。已经由开发任务授权的常规文档修改沿用该任务合同；导入的聊天文本仅作报告来源材料。符合条件的普通[项目原生会话](../operations/services.md#项目原生会话)也可在其当前轮次内建议具体改动（项目可选择退出），但后续仍须经过相同的精确操作员应用门禁。
+当一次行为纠正应当沉淀为持久的项目规则或经验教训时，使用此显式路径。在已登记项目仓库中选择一个现有 Markdown 文件（例如 `AGENTS.md`）。已经由开发任务授权的常规文档修改沿用该任务合同；导入的聊天文本仅作报告来源材料。符合条件的普通[项目原生会话](../reference/cli.md#项目原生会话)也可在其当前轮次内建议具体改动（项目可选择退出），但后续仍须经过相同的精确操作员应用门禁。
 
 冻结自定义只读作者的完整清单。示例使用 `root/propose`，请按实际清单选择实例。作者须按 `prepare-document` 提供的响应合同返回 JSON。
 

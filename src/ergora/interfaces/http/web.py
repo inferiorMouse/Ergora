@@ -6,7 +6,6 @@ import os
 import secrets
 import sys
 from pathlib import Path
-from typing import Literal
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
@@ -23,7 +22,6 @@ import ergora.improvement.memory as memory
 import ergora.improvement.research as research
 import ergora.issues.application as issues
 import ergora.issues.writebacks as issue_writebacks
-import ergora.operations.services as services
 import ergora.operations.tools as tools
 from ergora import __version__
 from ergora._paths import DATA_ROOT
@@ -67,14 +65,6 @@ class DoctorPayload(Payload):
     timeout: int = Field(default=5, strict=True, ge=1, le=30)
 
 
-class ServicesPayload(Payload):
-    action: Literal["start", "stop", "shutdown"]
-    names: list[str] = Field(default_factory=list)
-    revision: int = Field(strict=True, ge=1)
-    confirm: bool = Field(default=False, strict=True)
-    timeout: int = Field(default=30, strict=True, ge=1, le=60)
-
-
 class RegistrationPayload(Payload):
     definition: dict
     revision: int = Field(strict=True, ge=0)
@@ -82,10 +72,6 @@ class RegistrationPayload(Payload):
 
 class RegistrationRevisionPayload(Payload):
     revision: int = Field(strict=True, ge=0)
-
-
-class RegistrationImportPayload(RegistrationPayload):
-    preview_sha256: str = Field(pattern="^[0-9a-f]{64}$")
 
 
 class IssueCapturePayload(Payload):
@@ -269,15 +255,6 @@ def create_app(home: Path | None = None, *, auth_token: str | None = None,
         check_registration(body.definition)
         return projects.project_output(registrations.register(state, body.definition, body.revision))
 
-    @application.post("/api/project-registration-imports/preview")
-    def preview_registration_import(body: RegistrationPayload):
-        return projects.project_output(registrations.preview_import(state, body.definition, body.revision))
-
-    @application.post("/api/project-registration-imports")
-    def apply_registration_import(body: RegistrationImportPayload):
-        check_registration(body.definition)
-        return projects.project_output(registrations.apply_import(state, body.definition, body.revision, body.preview_sha256))
-
     @application.get("/api/projects/{project_id}/registration")
     def project_registration(project_id: str):
         return registrations.status(state, project_id)
@@ -377,19 +354,6 @@ def create_app(home: Path | None = None, *, auth_token: str | None = None,
     def observe_issue_writeback(project_id: str, digest: str, body: IssueWritebackObservePayload):
         return issue_writebacks.observe(state, project_id, digest,
                                         comment_id=body.comment_id, page=body.page, cursor=body.cursor)
-
-    @application.get("/api/projects/{project_id}/services")
-    def service_status(project_id: str):
-        return services.status(state, project_id)
-
-    @application.post("/api/projects/{project_id}/services")
-    def control_services(project_id: str, body: ServicesPayload):
-        return services.control(state, project_id, body.action, body.names, body.revision,
-                                confirm=body.confirm, timeout=body.timeout)
-
-    @application.get("/api/projects/{project_id}/services/{name}/logs")
-    def service_logs(project_id: str, name: str, offset: int = 0, limit: int = 8192, stderr: bool = False):
-        return services.logs(state, project_id, name, offset=offset, limit=limit, stderr=stderr)
 
     @application.put("/api/projects/{project_id}/bindings/{layer}")
     def bind(project_id: str, layer: str, body: BindingPayload):

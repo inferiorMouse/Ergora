@@ -27,18 +27,11 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = ROOT / "src" / "ergora"
 TESTS_DIR = ROOT / "tests"
 
-# Modules importing optional extras (mcp/anyio, temporalio, fastapi/pydantic) that are not
+# Modules importing optional extras (mcp/anyio, fastapi/pydantic) that are not
 # installed in lightweight core CI; every other first-party module under src/ergora/ is
 # governed by Pyright `standard` mode by default (zero legacy type-error exemptions).
 PYRIGHT_OPTIONAL_EXTRA_EXEMPTIONS: frozenset[str] = frozenset({
     "src/ergora/agents/mcp/server.py",
-    "src/ergora/agents/sessions/job_readback.py",
-    "src/ergora/agents/sessions/recipient.py",
-    "src/ergora/evidence/original_jobs.py",
-    "src/ergora/graph/history.py",
-    "src/ergora/graph/temporal_activities.py",
-    "src/ergora/graph/temporal_runs.py",
-    "src/ergora/graph/temporal_tasks.py",
     "src/ergora/interfaces/http/autopilot_http.py",
     "src/ergora/interfaces/http/definitions_http.py",
     "src/ergora/interfaces/http/http_models.py",
@@ -103,7 +96,7 @@ def _require_tool(name: str, purpose: str) -> str:
 # Known optional-extra top-level import names (matching optional-dependencies / durable extras).
 _DECLARED_OPTIONAL_EXTRA_IMPORTS = frozenset({
     "PIL", "anyio", "fastapi", "httpx", "mcp", "prompt_toolkit",
-    "pydantic", "pynvml", "rich", "starlette", "supervisor", "temporalio", "uvicorn",
+    "pydantic", "pynvml", "rich", "starlette", "uvicorn",
 })
 
 
@@ -477,7 +470,6 @@ def test_contextive_glossary_yaml_is_valid_and_disambiguates_core_terms():
         "Development Task",
         "Task Queue",
         "Agent Run",
-        "Campaign",
         "Round",
         "Execution Job",
         "Agent Session",
@@ -489,7 +481,6 @@ def test_contextive_glossary_yaml_is_valid_and_disambiguates_core_terms():
         "Work Unit",
         "Task Contract",
         "Acceptance Decision",
-        "Successor Claim",
         "Fixed Check",
         "Handoff Packet",
         "Writeback",
@@ -548,7 +539,7 @@ def test_precommit_ci_and_vale_configs_are_valid():
     reject_path = ROOT / ".vale" / "styles" / "config" / "vocabularies" / "Ergora" / "reject.txt"
     assert reject_path.is_file()
     reject_text = reject_path.read_text(encoding="utf-8")
-    for active_term in ("Human Approval", "Acceptance Evidence", "Task Contract", "Tool Binding", "Project Policy", "record-only campaign"):
+    for active_term in ("Human Approval", "Acceptance Evidence", "Task Contract", "Tool Binding", "Project Policy"):
         assert active_term not in reject_text, f"Active domain term must not be rejected by Vale: {active_term}"
 
 

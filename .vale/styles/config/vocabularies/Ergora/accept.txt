@@ -1,7 +1,5 @@
 Ergora
-Temporal
 Readback
-Rollover
 Playwright
 Pyright
 Contextive

@@ -37,7 +37,7 @@ DDL runs only during storage initialization. Issues, memory, Skills, evaluation,
 
 ## Backup before upgrading
 
-First stop CLI work, the console, research runs and optional executors, and reconcile external work in flight; then back up the entire persistent home. SQLite and local assets, business repositories, the full reference distribution / Temporal / MLflow state each need their respective backups. A directory copy while files are changing cannot be called a consistent recovery point.
+First stop CLI work, the console, research runs and optional executors, and reconcile external work in flight; then back up the entire persistent home. SQLite and local assets, business repositories, registered execution state each need their respective backups. A directory copy while files are changing cannot be called a consistent recovery point.
 
 Initializing a nonempty unversioned database creates `schema-v0-<random-id>.sqlite3` under the home's `backups/`. One open saves just one original database snapshot. A read-only connection captures the original database, including committed WAL data, with the SQLite backup API. The temporary `.part` file becomes final after `integrity_check`. Initialization then reserves the writer and rejects changes detected by `data_version`. Initialization does not start if backup fails, and never rewrites existing rows or file assets.
 
@@ -70,7 +70,7 @@ Compare source-file inventories before and after copying, check copied contents,
 
 Restore first verifies the backup, then stages a copy in the target's parent directory and rechecks manifest identity and contents before publishing to the original home. It requires the same platform, original absolute home and an absent target; it does not automatically relocate or overwrite existing data. Users should first move the existing home elsewhere in persistent storage to preserve it. Restoring a database preserves its original version; an uninitialized `user_version: 0` database initializes to baseline schema 2 only when `State` formally opens it, whereas unsupported legacy baselines are refused without modifying the restored files. `state info`, backup and package verification do not themselves modify it. Interrupted staging may leave a temporary directory; do not treat it as a completed backup or home.
 
-The manifest covers local files in the control-plane home; it does not mean that business repositories, model authentication, external evaluators, Temporal / MLflow, reference runtime state or remote ReMe have been restored. After restore, still check their paths, trusted files and tasks in flight; do not let runtime-state rows trigger automatic resubmission. The ReMe projection uses the existing explicit rebuild without changing canonical memory.
+The manifest covers local files in the control-plane home; it does not mean that business repositories, model authentication, external evaluators, reference runtime state or remote ReMe have been restored. After restore, still check their paths, trusted files and tasks in flight; do not let runtime-state rows trigger automatic resubmission. The ReMe projection uses the existing explicit rebuild without changing canonical memory.
 
 ## Old-program access and rollback
 

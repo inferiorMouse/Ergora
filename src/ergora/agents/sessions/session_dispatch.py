@@ -22,9 +22,7 @@ import ergora.improvement.document_corrections as document_corrections
 from ergora._paths import IMPORT_ROOT
 from ergora.agents.attempts import run_admission, run_records
 from ergora.agents.sessions import continuations, session_records
-from ergora.agents.sessions.recipient_gate import RecipientGate
 from ergora.definitions.bundles import parse_json
-from ergora.graph.receipts import CampaignFiles
 from ergora.runtime import budget_clock
 from ergora.runtime.process import process_identity
 from ergora.storage.assets import inventory_tree, publish_directory
@@ -122,13 +120,12 @@ def _start_session(state, project_id, role, prompt, timeout, skill_names, recall
 
 
 def continue_session(state: State, project_id: str, session_id: str, parent_run_id: str, prompt: str, *,
-                     expected_revision: int, intent_id: str, timeout: int = 300, wait_for_slot: bool = False,
-                     campaign_recipient: dict | None = None) -> dict:
+                     expected_revision: int, intent_id: str, timeout: int = 300, wait_for_slot: bool = False) -> dict:
     ident = continuations.continuation_run_id(session_id, intent_id)
     agent_sources.session_id(parent_run_id, 'Parent run')
     session_records._session_prompt(prompt, timeout)
-    submitted = continuations._continuation_submission(parent_run_id, prompt, expected_revision, intent_id, timeout,
-                                        campaign_recipient)
+    submitted = {'parent_run': parent_run_id, 'prompt': prompt, 'expected_revision': expected_revision,
+                 'timeout': timeout, 'intent_id': intent_id}
 
     def observe_existing():
         existing = agent_sources.find_run(state, project_id, ident)
@@ -140,10 +137,9 @@ def continue_session(state: State, project_id: str, session_id: str, parent_run_
     observed = observe_existing()
     if observed is not None:
         return observed
-    gate = RecipientGate.load(state.root, project_id, campaign_recipient) if campaign_recipient is not None else None
     clock = None
     if wait_for_slot:
-        clock = gate.native_clock if gate is not None and gate.native_clock is not None else budget_clock.authorize(timeout)
+        clock = budget_clock.authorize(timeout)
         parent = agent_sources.find_run(state, project_id, parent_run_id)
         if parent is None or parent.get('session', {}).get('id') != session_id:
             raise ValueError('Wait requires a recorded parent from the selected session')
@@ -151,16 +147,12 @@ def continue_session(state: State, project_id: str, session_id: str, parent_run_
     lock_path = state.root / 'runs' / (session_id + '.session.lock')
     with ExitStack() as resources:
         while True:
-            if gate is not None:
-                gate.require_open()
             try:
                 lock = resources.enter_context(file_lock(lock_path, blocking=False))
             except BlockingIOError:
                 if clock is None:
                     raise
                 remaining = budget_clock.remaining(clock, timeout)
-                if gate is not None:
-                    remaining = min(remaining, gate.remaining())
                 if remaining <= 0:
                     raise continuations._SessionSlotTimeout('Timed out waiting for the original session slot') from None
                 time.sleep(min(.1, remaining))
@@ -171,10 +163,10 @@ def continue_session(state: State, project_id: str, session_id: str, parent_run_
         if observed is not None:
             return observed
         latest, ordinal, context, context_digest = continuations._continuation_parent(
-            state, project_id, session_id, parent_run_id, ident, submitted, gate)
+            state, project_id, session_id, parent_run_id, ident)
         return _reserve_session_turn(state, project_id, session_id, latest, ident, ordinal, prompt, timeout,
                                      clock or budget_clock.authorize(timeout), context, context_digest,
-                                     submitted, lock, check_admission_deadline=wait_for_slot, gate=gate)
+                                     submitted, lock, check_admission_deadline=wait_for_slot)
 
 
 def _current_original_memories(state: State, project: str, recalled: list[dict]) -> tuple[list[dict], str]:
@@ -214,7 +206,7 @@ def _continuation_suffix(state: State, project: str, context: dict, recalled: li
 
 
 def _reserve_session_turn(state, project, root, parent, ident, ordinal, prompt, timeout, clock, context, digest,
-                          submitted, lock, *, check_admission_deadline=False, gate=None):
+                          submitted, lock, *, check_admission_deadline=False):
     selected = session_records._validate_session_authority(state, context)
     if type(submitted['expected_revision']) is not int or submitted['expected_revision'] != selected['revision']:
         raise ValueError('Turn requires the current project revision; reload the project and session')
@@ -229,8 +221,6 @@ def _reserve_session_turn(state, project, root, parent, ident, ordinal, prompt, 
     policy = context.get('correction_suggestions')
     if policy and policy['available'] and not projects.correction_suggestions_enabled(selected):
         policy = None
-    if gate is not None and policy is not None:
-        policy = {**policy, 'available': False, 'reason': 'Campaign authorizes only the frozen native continuation'}
     correction = None
     task = None
     admitted = False
@@ -256,8 +246,6 @@ def _reserve_session_turn(state, project, root, parent, ident, ordinal, prompt, 
                 raise session_records.SessionRejected('Originally selected memory changed before continuation admission',
                                       submitted['intent_id'])
             require_time()
-            if gate is not None:
-                gate.require_open(native_clock=clock, native_timeout=timeout)
         admitted = True
 
     if policy is not None:
@@ -295,17 +283,16 @@ def _reserve_session_turn(state, project, root, parent, ident, ordinal, prompt, 
     except ValueError as error:
         raise session_records.SessionRejected(str(error), submitted['intent_id']) from error
     folder = agent_sources.turn_folder(state, ident)
-    with gate.admission(native_clock=clock, native_timeout=timeout) if gate is not None else nullcontext():
-        admit()
-        run_records._publish_session_packet(folder, {'request.json': encoded_request})
-        document = {'id': ident, 'project': project, 'kind': 'native-agent-run', 'role': context['role'],
-                    'binding': context['binding'], 'project_revision': selected['revision'],
-                    'requested_effort': context['requested_effort'], 'effective_effort': context['effective_effort'],
-                    'template': context['template'], 'session': session, 'submitted': submitted,
-                    'context_digest': digest, 'request_sha256': hashlib.sha256(encoded_request).hexdigest(),
-                    'prompt_sha256': hashlib.sha256(full_prompt.encode()).hexdigest(),
-                    'started': now(), 'status': 'reserved', 'formal_execution_authorized': False}
-        run_records._store(state, document)
+    admit()
+    run_records._publish_session_packet(folder, {'request.json': encoded_request})
+    document = {'id': ident, 'project': project, 'kind': 'native-agent-run', 'role': context['role'],
+                'binding': context['binding'], 'project_revision': selected['revision'],
+                'requested_effort': context['requested_effort'], 'effective_effort': context['effective_effort'],
+                'template': context['template'], 'session': session, 'submitted': submitted,
+                'context_digest': digest, 'request_sha256': hashlib.sha256(encoded_request).hexdigest(),
+                'prompt_sha256': hashlib.sha256(full_prompt.encode()).hexdigest(),
+                'started': now(), 'status': 'reserved', 'formal_execution_authorized': False}
+    run_records._store(state, document)
     try:
         if task is not None:
             document_corrections.bind_native(state, project, task['proposal_id'], ident)
@@ -355,10 +342,7 @@ def stop_session(state: State, project_id: str, session_id: str, run_id: str, *,
     folder = agent_sources.turn_folder(state, run_id)
     stop = {'project': project_id, 'session': session_id, 'run_id': run_id,
             'request_sha256': document['request_sha256'], 'intent_id': intent_id}
-    recipient = document['submitted'].get('campaign_recipient')
-    if recipient is not None:
-        admission = file_lock(CampaignFiles(state.root, project_id, recipient['campaign']).lock, blocking=False)
-    elif 'active_fixed_check' in document['submitted']:
+    if 'active_fixed_check' in document['submitted']:
         admission = file_lock(folder / 'active-send.lock', blocking=False)
     else:
         admission = nullcontext()

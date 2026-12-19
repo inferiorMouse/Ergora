@@ -89,42 +89,6 @@ Recovery uses only the saved original intent. Identical files may be retried ide
 
 Use `ergora project show PROJECT --raw` for registration and `ergora project show --effective PROJECT` for effective bindings. A [candidate check](../development/run-and-recover.md) uses its recorded project revision and original operation identity.
 
-## Explicit import of an existing registration
-
-Existing reference registrations require explicit import; `register` cannot adopt them automatically. First stop registration writers for that configuration directory and retain old tasks and their original runtime directories. Import reads only same-ID `projects/ID.json`, `policies/ID/scope.json` and optional `execution.json`; it does not import model keys or service settings.
-
-Save `import.json` with the existing registration ID, expected Git root, enabled templates and all three absolute execution directories:
-
-```json
-{
-  "schema_version": 1,
-  "id": "my-project",
-  "repo": "/example/projects/my-project",
-  "templates": ["repository-governance"],
-  "execution": {
-    "installation": "/example/multi-agent-platform",
-    "config_directory": "/example/.config/multi-agent-platform",
-    "state_directory": "/example/.local/state/multi-agent-platform"
-  }
-}
-```
-
-Optional `bindings` select roles/support tools. Omission retains existing control-project choices; new projects use defaults. The baseline, tracker, checks, allowed paths and scope come from the old files. A different Git root, unknown fields/versions, insufficient role capabilities or checks are rejected. If an old execution policy exists, its development-template member set must match, and its original member order and JSON formatting are preserved. If absent, the selected development-template allowlist is explicitly generated; this can narrow previously unrestricted task types.
-
-```bash
-# Read-only preview by default with revision 0 for a new control project or the current revision for a lightweight project.
-ergora project memory import-reference import.json --revision 0
-# Review definition, changes, files and target control_home, then supply that preview_sha256.
-ergora project memory import-reference import.json --revision 0 --apply --preview-sha256 REVIEWED_SHA256
-```
-
-Preview `changes` use JSON Pointer. `files` lists each `adopt/create` action, raw source-byte SHA and expected projection-semantic SHA. `preview_sha256` binds the target control directory, revision, definition and file intent. Apply rereads and verifies the source: even whitespace changes require a new preview. Compatible old files retain their original bytes; only missing policies and ownership records are created. Import does not scan or migrate in-flight tasks.
-
-Import uses the same pending intent and `resume-registration` path. Its recovery record also stores the preview SHA, each source identity and the before/after control project; it is recovery evidence, not a complete backup of the original directory. If another process changes an adopted file after reservation, recovery refuses. Verify and restore the original file first, or retain the pending record for maintenance. Do not overwrite the original configuration to bypass conflicts. A registration already owned by another control directory cannot be adopted again.
-
-|Method and path|Input/output|
-|---|---|
-|`POST /api/project-registration-imports/preview`|`{"definition": IMPORT_SPEC, "revision": 0}`, returns a read-only preview|
-|`POST /api/project-registration-imports`|The same input plus `"preview_sha256": "REVIEWED_SHA256"`, explicitly adopts it|
+For a new registration, choose a clean execution configuration directory. If a project or policy file exists without its ownership marker, registration refuses to use it even when the content matches. Preserve the original directory and recover any interrupted publication from its original control home.
 
 Continue: [getting started](../getting-started.md) · [workflow composition](../definitions/workflows/compose.md).

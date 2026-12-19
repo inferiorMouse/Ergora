@@ -883,9 +883,8 @@ def test_http_private_research_registration_requires_server_opt_in(console):
     client, state, _ = console
     binding = {"tool": "urls", "allow_private": True}
     body = {"definition": {"bindings": {"research": binding}}, "revision": 1}
-    for path, extra in (("project-registrations", {}), ("project-registration-imports", {"preview_sha256": "a" * 64})):
-        response = client.post(f"/api/{path}", json={**body, **extra})
-        assert response.status_code == 400 and "opt-in" in response.json()["error"]
+    response = client.post("/api/project-registrations", json=body)
+    assert response.status_code == 400 and "opt-in" in response.json()["error"]
     headers = {"Origin": "http://127.0.0.1:8977", "X-Ergora-Request": "1"}
     with TestClient(create_app(state.root, allow_private_research=True), base_url=headers["Origin"], headers=headers) as enabled:
         result = enabled.put("/api/projects/demo/bindings/research", json={"binding": binding, "revision": 1})

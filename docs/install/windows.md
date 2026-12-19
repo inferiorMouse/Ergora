@@ -13,13 +13,12 @@ Ergora `0.2.0` provides a native Windows CLI and local graphical console using t
 |Standalone Agent / nested Workflow definitions, complete resource revisions, preview / manifest / composition graph|Static editing, validation and sharing supported; complete packages can be exported|Supported; runtime admission remains separate|
 |Fixed-task MCP|Use WSL2/Linux|Requires the optional MCP SDK|
 |Offline handoff-package verification|Supported by the basic CLI; no online service or SDK required|Supported|
-|Original graph history|Offline receipts|Online reads require the original Temporal service|
 |Standalone Codex / Claude Code role calls|Native `.exe`; each tool owns authentication|Linux CLI|
 |Custom Agents and evaluators|Native programs or explicit interpreters; argv and UTF-8 stdin|Linux programs|
 |SQLite memory, Skill versions, evaluation, adoption and rollback|Supported|Supported|
 |ReMe HTTP and bounded source observation|Optional integrations; configure remote services separately|Optional integrations|
 |mini-swe-agent Bash driver, native ForgeKernel campaigns|Use WSL2|Linux driver supported; prepare devices and models separately|
-|Supervisor-managed services and registered fixed checks|Use WSL2/Linux|Fixed checks require the trusted Linux container|
+|Registered fixed checks|Use WSL2/Linux|Fixed checks require the trusted Linux container|
 
 Install the native control plane directly from this repository. Select WSL2 for Linux-specific operations.
 
@@ -38,7 +37,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -A
 & "$env:LOCALAPPDATA\Ergora\bin\ergora.exe" ui web
 ```
 
-Sign in to the local console. The console assets ship in the package; Node and a frontend build are unnecessary. `-AddToPath` adds the command directory to the current user's PATH. New terminals can use `ergora` directly; existing terminals can use the absolute path above. ExecutionPolicy in this command applies only to that PowerShell process. Organization policies may still require signed scripts or administrator deployment. [Console sign-in](../operations/services.md#sign-in-to-the-local-console)
+Sign in to the local console. The console assets ship in the package; Node and a frontend build are unnecessary. `-AddToPath` adds the command directory to the current user's PATH. New terminals can use `ergora` directly; existing terminals can use the absolute path above. ExecutionPolicy in this command applies only to that PowerShell process. Organization policies may still require signed scripts or administrator deployment. [Console sign-in](../operations/console.md#sign-in-to-the-local-console)
 
 In an empty environment, download the [source ZIP for the v0.2.0 tag](https://github.com/inferiorMouse/Ergora/archive/refs/tags/v0.2.0.zip), extract it to a persistent user directory, and open PowerShell in the directory containing `pyproject.toml`:
 
@@ -125,11 +124,9 @@ Save the sender's exported ZIP and an independently obtained expected SHA on thi
 ergora workflow plumbing handoff verify .\task-handoff.zip --sha256 EXPECTED_PACKET_SHA256
 ```
 
-The basic installation can verify the package without starting the console, Temporal or a model, and without extracting or executing the materials. `verified` means the packaged bytes match the declared relationships among contracts, receipts and materials. It does not authenticate the source or infer successful execution; the original cancellation result remains unchanged. A digest carried by the package itself does not prove provenance. Verify candidate code and original history separately. See the [handoff guide](../development/evidence-and-export.md#collect-and-verify-handoff-packets-offline) for the format, limits and Linux-side collection.
+The basic installation can verify the package without starting the console or a model, and without extracting or executing the materials. `verified` means the packaged bytes match the declared relationships among contracts, receipts and materials. It does not authenticate the source or infer successful execution; the original cancellation result remains unchanged. A digest carried by the package itself does not prove provenance. Verify candidate code and original history separately. See the [handoff guide](../development/evidence-and-export.md#collect-and-verify-handoff-packets-offline) for the format, limits and Linux-side collection.
 
 ## Run the complete workflow in WSL2
-
-Local Supervisor management through `ergora ops services status/start/stop/logs/shutdown` runs on Linux/WSL2. Native Windows explicitly returns WSL2 guidance. Installing the control plane or Temporal SDK does not start these services; see [explicit service management](../operations/services.md#manage-services-explicitly).
 
 Enable WSL2 using the [Windows installation instructions](https://learn.microsoft.com/en-us/windows/wsl/install) if a selected operation needs Linux.
 
@@ -141,9 +138,9 @@ Install interpreters, Agents and dependencies separately on Windows and WSL2, an
 
 Stop the console and in-flight tasks, select the desired published source commit, then rerun the same installation command with the same directory arguments. The installer checks the existing entry point's ownership, interpreter path and SHA. It refuses to overwrite another application's or a modified entry point. Preserve conflicting files and choose a new `-BinDir`. The same source can be installed repeatedly; project state remains in the separate data directory.
 
-After stopping writers, back up the complete `ERGORA_HOME` (the default data directory), business Git repositories and external tool configuration. Reinstall the application on the new machine, then check every project path and login. See [recovery and maintenance](../operations/services.md#remote-access-recovery-and-maintenance) for restore and deletion semantics.
+After stopping writers, back up the complete `ERGORA_HOME` (the default data directory), business Git repositories and external tool configuration. Reinstall the application on the new machine, then check every project path and login. See [recovery and maintenance](../operations/backup-recovery.md) for restore and deletion semantics.
 
-Registering a new project at a new path, importing exact templates and choosing role backends is [rebuilding a new environment](upgrades.md#move-to-another-machine-or-rebuild-a-new-project). Continuing historical tasks requires the same platform, original absolute home and matching state. A control-plane backup does not include external execution CONFIG/STATE, Temporal, business Git or authentication. The current database uses schema 2 with the `ERG2` application ID. Use a fresh control home when switching from a different SQLite baseline, and keep the source commit with each installation. Before rolling back, preserve the upgraded state, then restore the matching old application and old backup. Do not lower user_version or only switch Git code. Use the [coordinated recovery guide](../operations/backup-recovery.md) for a complete Linux/WSL2 stack. Windows application CI does not establish recovery of active workflows.
+Registering a new project at a new path, importing exact templates and choosing role backends is [rebuilding a new environment](upgrades.md#move-to-another-machine-or-rebuild-a-new-project). Continuing historical tasks requires the same platform, original absolute home and matching state. A control-plane backup does not include external execution CONFIG/STATE, business Git or authentication. The current database uses schema 2 with the `ERG2` application ID. Use a fresh control home when switching from a different SQLite baseline, and keep the source commit with each installation. Before rolling back, preserve the upgraded state, then restore the matching old application and old backup. Do not lower user_version or only switch Git code. Use the [coordinated recovery guide](../operations/backup-recovery.md) for a complete Linux/WSL2 stack. Windows application CI does not establish recovery of active workflows.
 
 The control plane offers complete offline backups without administrator privileges. Stop the console, workers and other work, and reconcile external jobs first:
 

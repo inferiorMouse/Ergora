@@ -12,7 +12,7 @@
 
 ## 决定下一轮
 
-`graph.loop.LoopNode` 检查 STOP 并执行原始轮次上限。配置指标目标时，按指定方向比较有限观测值。实验卡与已证伪约束承载经过校验的反馈。Temporal 调用方可在原截止时间内保存检查点、等待或接续运行。[有界轮次](../training/controllers.md)
+`graph.loop.LoopNode` 检查 STOP 并执行原始轮次上限。配置指标目标时，按指定方向比较有限观测值。实验卡与已证伪约束承载经过校验的反馈。[有界轮次](../training/controllers.md)
 
 ## 观察原始作业
 

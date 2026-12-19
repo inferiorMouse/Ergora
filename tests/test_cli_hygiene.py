@@ -34,10 +34,9 @@ def test_subcommands_and_exp_arguments_have_help() -> None:
     check(cli.parser())
 
 
-@pytest.mark.parametrize("argv", [["ui", "theme", "keymap"], ["project", "import-reference", "spec", "--revision", "0"]])
-def test_removed_duplicate_paths_are_rejected(argv):
+def test_removed_duplicate_path_is_rejected():
     with pytest.raises(SystemExit) as error:
-        cli.parser().parse_args(argv)
+        cli.parser().parse_args(['ui', 'theme', 'keymap'])
     assert error.value.code == 2
 
 

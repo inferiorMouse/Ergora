@@ -14,12 +14,12 @@ After Ergora evolved from 27 flat modules ([ADR 0002](https://github.com/inferio
 1. **Preserve strict foundation & transport layers**:
    - `storage/` and `runtime/` remain acyclic foundations with zero outgoing dependencies on other Ergora packages; foundation modules listed in `tests/test_architecture_boundaries.py` remain stdlib-only.
    - `interfaces/` remains the top transport layer; no domain or application module may import `ergora.interfaces` or `ergora.__main__`.
-   - Reference platform internals (`agent_platform`, `dev_platform`, `perf_temporal`) may be imported only at declared native/runtime boundaries.
+   - First-party modules cannot import reference platform internals.
 2. **Enforce monotonic package-cycle & SCC ratchets**:
    - `tests/test_repo_governance.py` computes the top-level package dependency graph and Tarjan SCCs, forbidding any new 2-cycle or 3+-cycle package entry and shrinking `ALLOWED_LEGACY_PACKAGE_CYCLE_PAIRS` (`15 → 10`) and `ALLOWED_LEGACY_SCC_PACKAGES` (`10 → 9`, liberating `native/`) as reverse edges are broken.
    - Dynamic `importlib.import_module` calls must never be used to smuggle reverse dependencies past static boundary checks.
 3. **Guard single-owner authoritative write entrypoints via AST gates**:
-   - `_AUTHORITATIVE_WRITE_GATES` in `tests/test_architecture_boundaries.py` statically restricts mutating gateways (Campaign workflow updates, workspace runs, native registration/task/training RPCs, cycle admission/stop witnesses, external issue writebacks, offline backups, service control) to their authorized gateway modules, blocking direct, relative, aliased, `getattr`, `importlib.import_module`, and wildcard `*` bypasses for both module functions and class methods.
+   - `_AUTHORITATIVE_WRITE_GATES` in `tests/test_architecture_boundaries.py` restricts registration file publication, candidate check authorization and cancellation, issue writebacks and offline backups to their declared callers. It checks direct, relative, aliased, dynamic, `getattr` and wildcard access.
 
 ## Consequences
 

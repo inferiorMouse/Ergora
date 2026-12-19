@@ -8,12 +8,6 @@
       "path": ".agents/skills/ergora-development-delivery/SKILL.md",
       "required": true,
       "when": "Any feature, bugfix, or structural slice in Ergora"
-    },
-    {
-      "name": "ergora-task-acceptance",
-      "path": ".agents/skills/ergora-task-acceptance/SKILL.md",
-      "required": false,
-      "when": "Completing, reviewing, or triaging a Work Unit under ERG-REL-07 Task Contract acceptance and durable continuation"
     }
   ],
   "recommended_global_skills": [

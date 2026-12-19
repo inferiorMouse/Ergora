@@ -163,7 +163,7 @@ def _install(output: Path, temporary: Path, git_sha: str, supplied: Path | None)
     venv.create(temporary, with_pip=True)
     python = temporary / ('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
     environment = _environment(temporary, python)
-    command = [str(python), '-m', 'pip', 'install', f'{wheel}[{INSTALL_EXTRAS}]', 'temporalio==1.34.0']
+    command = [str(python), '-m', 'pip', 'install', f'{wheel}[{INSTALL_EXTRAS}]']
     if _execute(command, environment, output / 'install.txt'):
         raise ValueError('Wheel installation failed; see install.txt')
     return python, wheel

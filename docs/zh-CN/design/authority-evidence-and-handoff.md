@@ -8,10 +8,10 @@ Ergora 把权威性校验与崩溃恢复当作一等公民状态机不变量来�
 
 ## 为什么“干完活”绝不等于“已验收”
 
-在 Ergora 中，执行结束（`status = completed`）与获得变更或晋升授权是完全分离的事实。贯穿 [ADR 0001](../architecture/decisions/0001-refactoring-foundations.md) 与 [ADR 0010](../architecture/decisions/0010-durable-campaign-orchestration-and-task-acceptance.md)，Ergora 严格执行**事实分离**：
+执行状态与变更晋升授权是独立的事实。参阅 [ADR 0001](../architecture/decisions/0001-refactoring-foundations.md)。
 
 - **五重能力诚实报告**：组件声明、包是否安装、后端认证、服务连通与任务验收彼此独立汇报——在 `components.json` 中写一条元数据绝不会凭空造出未实现的能力。
-- **四事实任务验收（`task-acceptance-contract.json`）**：执行状态、验收裁决、命名后继认领（原子预留防重复续跑）与属主核验的资源释放是四件相互独立的事实。
+- **恢复**分别核验原尝试、批准决定和属主确认的资源释放。单凭 STOP 请求无法证明清理完成。
 - **默认不授权执行**：Autopilot 导出的交接包永远标记 `execution_authorized: false`。只读规划或优化提案绝不会静默触发 GPU 训练或向代码库推送提交。
 - **三档证据信任边界**：
   1. **零冻结材料**：默认阻断（fail-closed），任何审查者不得批准缺失或无法核验的结论；

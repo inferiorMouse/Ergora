@@ -26,6 +26,6 @@ ergora ops state verify-backup "$HOME/ergora-backups/snapshot-001"
 
 新项目可沿[快速上手](../getting-started.md)重新登记真实仓库路径、选择后端、导入精确 preset 并准备授权与完整 manifest。相同定义包保留其版本与内容摘要；项目修订、含绝对路径的配置及调用输入归属当前新环境。请分享完整定义包及其精确依赖，页面下载的预览 JSON 不能替代完整 manifest。凭据通过工具登录或外部环境变量重新提供，配置中仅保存变量名。
 
-若需续接历史正式任务，按[联合备份与恢复](../operations/backup-recovery.md)在同平台原绝对路径恢复控制目录、外部 CONFIG/STATE、兼容应用、Temporal 数据库与业务 Git/worktree，再核对原任务/运行、候选、批准与外部作业。`state backup` 仅覆盖控制目录，新建项目或重新登记无法恢复原运行身份。本地匹配应用与状态的回退验收也不证明跨机器恢复活动工作流。Windows 与 WSL2 须分别安装，切勿在活跃写入期间共享 SQLite 数据库或互拷 venv。
+若需续接历史正式任务，按[联合备份与恢复](../operations/backup-recovery.md)在同平台原绝对路径恢复控制目录、外部 CONFIG/STATE、兼容应用与业务 Git/worktree，再核对原任务/运行、候选、批准与外部作业。`state backup` 仅覆盖控制目录，新建项目或重新登记无法恢复原运行身份。本地匹配应用与状态的回退验收也不证明跨机器恢复活动工作流。Windows 与 WSL2 须分别安装，切勿在活跃写入期间共享 SQLite 数据库或互拷 venv。
 
 更换服务的控制目录后，请完整刷新页面再读取当前项目与原操作记录。已有页面表单不保证跨服务端重启继续有效；浏览器缓存仅保存选择项，不能替代服务端意图与回执。

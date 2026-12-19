@@ -59,8 +59,7 @@ def settings() -> dict:
 def environment() -> dict[str, str]:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(IMPORT_ROOT)
-    env.update(TEMPORAL_ADDRESS="127.0.0.1:7233", TEMPORAL_NAMESPACE="default", TEMPORAL_LOCAL_DEV="1",
-               XDG_RUNTIME_DIR=str(RUNTIME), DO_NOT_TRACK="1", LANGCHAIN_TRACING_V2="false")
+    env.update(XDG_RUNTIME_DIR=str(RUNTIME), DO_NOT_TRACK="1", LANGCHAIN_TRACING_V2="false")
     secrets_file = CONFIG / "credentials.json"
     if secrets_file.exists():
         require(secrets_file.stat().st_mode & 0o077 == 0, "credentials.json must have mode 0600")

@@ -13,13 +13,12 @@ Ergora `0.2.0` 提供原生 Windows CLI 与本地图形控制台，与 Linux 共
 |独立 Agent / 嵌套 Workflow 定义、完整资源修订、预览 / manifest / 组合图|支持静态编辑、校验与分享；可导出完整包|支持；运行时准入仍独立核验|
 |固定任务 MCP|使用 WSL2/Linux|需要可选 MCP SDK|
 |离线交接包核验|基础 CLI 支持，无需在线服务或 SDK|支持|
-|原图历史|离线回执|在线读取需要原 Temporal 服务|
 |独立 Codex / Claude Code 角色调用|原生 `.exe`，由各工具负责认证|Linux CLI|
 |自定义 Agent 与评价器|原生程序或显式解释器；使用 argv 与 UTF-8 stdin|Linux 程序|
 |SQLite 记忆、Skill 版本、评价、采用与回退|支持|支持|
 |ReMe HTTP 与有界来源观察|可选集成；远端服务另行配置|可选集成|
 |mini-swe-agent Bash 驱动、ForgeKernel 原生 campaign|使用 WSL2|支持 Linux 驱动；设备与模型另行准备|
-|Supervisor 管理的服务与登记固定检查|使用 WSL2/Linux|固定检查需要受信任的 Linux 容器|
+|登记固定检查|使用 WSL2/Linux|固定检查需要受信任的 Linux 容器|
 
 从本仓库安装原生控制平面。Linux 专用操作请在 WSL2 中执行。
 
@@ -38,7 +37,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -A
 & "$env:LOCALAPPDATA\Ergora\bin\ergora.exe" ui web
 ```
 
-登录本地控制台。控制台资源已随包提供，无需 Node 或前端构建。`-AddToPath` 将命令目录加入当前用户 PATH，新终端可直接使用 `ergora`，已有终端可使用上方绝对路径。此命令中的 ExecutionPolicy 仅作用于该 PowerShell 进程；组织策略仍可能要求签名脚本或管理员部署。详见[控制台登录](../operations/services.md#登录本地控制台)。
+登录本地控制台。控制台资源已随包提供，无需 Node 或前端构建。`-AddToPath` 将命令目录加入当前用户 PATH，新终端可直接使用 `ergora`，已有终端可使用上方绝对路径。此命令中的 ExecutionPolicy 仅作用于该 PowerShell 进程；组织策略仍可能要求签名脚本或管理员部署。详见[控制台登录](../operations/console.md#登录本地控制台)。
 
 在空环境中，先下载[v0.2.0 标签的源码 ZIP](https://github.com/inferiorMouse/Ergora/archive/refs/tags/v0.2.0.zip)，解压到持久用户目录，并在包含 `pyproject.toml` 的目录打开 PowerShell：
 
@@ -125,11 +124,9 @@ Windows 上命令与资料抓取使用 Job Object 管理生命周期：超时、
 ergora workflow plumbing handoff verify .\task-handoff.zip --sha256 EXPECTED_PACKET_SHA256
 ```
 
-基础安装即可离线核包，无需启动控制台、Temporal 或模型，也不解压或执行材料。`verified` 仅证明包字节符合声明的合同/回执/材料关系，不认证来源也不推断执行成功，原取消结果保持不变；包自带摘要不证明来源，候选代码与原历史须另行核查。格式、限额与 Linux 侧收集见[收集与离线核对交接包](../development/evidence-and-export.md#离线收集与验证交接包)。
+基础安装即可离线核包，无需启动控制台或模型，也不解压或执行材料。`verified` 仅证明包字节符合声明的合同/回执/材料关系，不认证来源也不推断执行成功，原取消结果保持不变；包自带摘要不证明来源，候选代码与原历史须另行核查。格式、限额与 Linux 侧收集见[收集与离线核对交接包](../development/evidence-and-export.md#离线收集与验证交接包)。
 
 ## 在 WSL2 中运行完整工作流
-
-通过 `ergora ops services status/start/stop/logs/shutdown` 进行的本地 Supervisor 管理仅运行于 Linux/WSL2；原生 Windows 会显式返回 WSL2 指引。安装控制平面或 Temporal SDK 不会自动启动这些服务，见[显式服务管理](../operations/services.md#显式服务管理)。
 
 所选操作需要 Linux 时，请按 [Windows 安装说明](https://learn.microsoft.com/en-us/windows/wsl/install)启用 WSL2。
 
@@ -141,9 +138,9 @@ ergora workflow plumbing handoff verify .\task-handoff.zip --sha256 EXPECTED_PAC
 
 先停止控制台与在途任务，切换到目标已发布源码提交，再用相同目录参数重跑同一安装命令。安装器会校验已有入口的归属、解释器路径与 SHA，拒绝覆盖其他应用或被手工修改的入口；遇冲突时请保留冲突文件并选择新的 `-BinDir`。同一源码可重复安装，项目状态保存在独立数据目录中。
 
-停止写入后备份完整 `ERGORA_HOME`（默认 data 目录）、业务 Git 仓库与外部工具配置。换机后重新安装应用并核对每个项目路径与登录状态。恢复与删除语义见[服务远程访问、恢复与维护](../operations/services.md#远程访问恢复与维护)。
+停止写入后备份完整 `ERGORA_HOME`（默认 data 目录）、业务 Git 仓库与外部工具配置。换机后重新安装应用并核对每个项目路径与登录状态。恢复与删除语义见[备份与恢复](../operations/backup-recovery.md)。
 
-在新路径登记新项目、导入精确模板并选择角色后端属于[换机与新项目重建](upgrades.md#换机与新项目重建)。续接历史任务要求同平台、原绝对数据目录与匹配状态；控制平面备份不包含外部执行 CONFIG/STATE、Temporal、业务 Git 或认证信息。当前数据库使用 schema 2 和 `ERG2` 应用标识。从其他 SQLite 基线切换时使用全新控制目录，并为每份安装保留准确的源码提交。回退前先留存升级后的状态，再恢复匹配的旧应用与旧备份，切勿手动降低 `user_version` 或只切 Git 代码。完整 Linux/WSL2 栈请按[联合备份与恢复](../operations/backup-recovery.md)处理；Windows 应用 CI 通过不证明活动工作流恢复。
+在新路径登记新项目、导入精确模板并选择角色后端属于[换机与新项目重建](upgrades.md#换机与新项目重建)。续接历史任务要求同平台、原绝对数据目录与匹配状态；控制平面备份不包含外部执行 CONFIG/STATE、业务 Git 或认证信息。当前数据库使用 schema 2 和 `ERG2` 应用标识。从其他 SQLite 基线切换时使用全新控制目录，并为每份安装保留准确的源码提交。回退前先留存升级后的状态，再恢复匹配的旧应用与旧备份，切勿手动降低 `user_version` 或只切 Git 代码。完整 Linux/WSL2 栈请按[联合备份与恢复](../operations/backup-recovery.md)处理；Windows 应用 CI 通过不证明活动工作流恢复。
 
 控制平面无需管理员权限即可执行完整离线备份。先停止控制台、Worker 与其他工作，并对账外部作业：
 

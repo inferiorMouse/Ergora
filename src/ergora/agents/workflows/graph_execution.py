@@ -425,9 +425,9 @@ class _GraphRun:
             self.frame.preferred_agent = None
         elif kind == 'tool':
             ticket = self.reserve_tool(node)
-        elif kind in graph_inputs._VERIFICATION_NODES:
+        elif kind == 'verify-fixed-check':
             record, attempt = graph_verification.prepare_verification(self, path, ports['source'])
-            read = partial(graph_verification.read_verification, self, kind, ports['source'], attempt)
+            read = partial(graph_verification.read_verification, self, ports['source'], attempt)
             ticket = kernel.Ticket(path, ((record, attempt), read))
         elif kind == 'choose-agent':
             ticket = kernel.Ticket(path, (None, partial(graph_routes.route_decision, self, node, ports['source'])))
@@ -445,7 +445,7 @@ class _GraphRun:
                 record['status'] = 'not_dispatched'
             elif kind == 'tool':
                 record[1]['status'] = 'not_dispatched'
-            elif kind in graph_inputs._VERIFICATION_NODES:
+            elif kind == 'verify-fixed-check':
                 record[0]['status'] = 'cancelled'
             return kernel.NodeEffects()
         if kind == 'choose-agent':

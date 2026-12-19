@@ -108,7 +108,7 @@ def _task_operation(project: dict, home: Path, operation: str, payload: dict, ti
                        ERGORA_EXECUTION_INSTALLATION=str(installation),
                        AGENTFLOW_CONFIG_DIR=execution['config_directory'],
                        AGENTFLOW_STATE_DIR=execution['state_directory'])
-    command = _registered_command(installation, module='evidence.original_jobs' if operation == 'verify-evidence' else 'agents.candidate_checks', application_dependencies=True)
+    command = _registered_command(installation, module='agents.candidate_checks', application_dependencies=True)
     request = {**payload, 'project': project, 'control_home': str(home), 'operation': operation, 'timeout': timeout}
     try:
         if deadline is None:
@@ -232,13 +232,6 @@ def read_fixed_check_proof(state: State, project_id: str, source: dict, review: 
         stop_requested=stop_requested, **{key: value for key, value in
             (('lock_fd', lock_fd), ('original_wait_seconds', original_wait_seconds)) if value is not None})
 
-
-
-def read_candidate_verification(state, project_id, source, *, expected_revision, deadline, stop_requested=None):
-    project = _project(state, project_id)
-    _revision(project, expected_revision)
-    return _task_operation(project, state.root, 'verify-evidence', {'source': verification.validate_readback_source(source)},
-                           20, deadline=deadline, stop_requested=stop_requested)
 
 
 def worker(state: State, project_id: str, request: Path | None) -> dict | None:

@@ -116,7 +116,6 @@ def test_directory_dag_detects_cycles_between_individually_acyclic_modules():
     ("ergora.configuration.validation", {"ergora._paths"}),
     ("ergora.storage.state", set()), ("ergora.storage.git_repository", set()), ("ergora.storage.verification_cache", set()),
     ("ergora.storage.git", {"ergora.storage.git_repository"}),
-    ("ergora.graph.signed_notice", {"ergora.storage.assets"}),
     ("ergora.storage.assets", {"ergora.identity"}),
     ("ergora.improvement.case_markdown", {"ergora.storage.assets"}),
     ("ergora.definitions.graph_contracts", set()),
@@ -148,7 +147,7 @@ def test_directory_dag_detects_cycles_between_individually_acyclic_modules():
 def test_foundations_do_not_depend_on_application_modules(local_dependencies, module_imports, module, allowed):
     assert local_dependencies[module] <= allowed, (module, local_dependencies[module] - allowed)
     if module in {
-        "ergora.graph.signed_notice", "ergora.identity", "ergora.stdio",
+        "ergora.identity", "ergora.stdio",
         "ergora._paths", "ergora.configuration.catalog", "ergora.definitions.graph_contracts", "ergora.review.dags",
         "ergora.issues.identity",
         "ergora.agents.checks.action_observations", "ergora.runtime.budget_clock",
@@ -186,11 +185,18 @@ def test_application_modules_do_not_import_entry_points(local_dependencies):
             assert not dependencies & entry_points, (module, dependencies & entry_points)
 
 
-def test_reference_internals_are_imported_only_at_the_boundary(module_imports):
-    internal_roots = ("agent_platform", "dev_platform", "perf_temporal", "ergora.data.reference")
+def test_application_imports_only_public_dependencies_and_packaged_drivers(module_imports):
+    public = sys.stdlib_module_names | {
+        "ergora", "jsonschema", "justhtml", "nh3", "referencing", "yaml",
+        "anyio", "fastapi", "mcp", "prompt_toolkit", "pydantic", "pynvml", "rich", "starlette", "uvicorn",
+    }
+    drivers = {"deepseek_harness", "forgekernel", "minisweagent"}
     for module, names in module_imports.items():
-        internals = {name for name in names if any(name == root or name.startswith(root + ".") for root in internal_roots)}
-        assert not internals, (module, internals)
+        allowed = public | drivers if module.startswith("ergora.data.drivers.") else public
+        assert {name.partition(".")[0] for name in names} <= allowed, module
+        for name in names:
+            if name.startswith("ergora.data."):
+                assert name.split(".")[2] == "drivers", (module, name)
 
 
 
@@ -219,11 +225,6 @@ _AUTHORITATIVE_WRITE_GATES: tuple[tuple[str, frozenset[str], frozenset[str]], ..
         "ergora.operations.backups",
         frozenset({"create", "restore"}),
         frozenset({"ergora.operations.backups", "ergora.interfaces.cli"}),
-    ),
-    (
-        "ergora.operations.services",
-        frozenset({"control"}),
-        frozenset({"ergora.operations.services", "ergora.interfaces.cli", "ergora.interfaces.http.web"}),
     ),
 )
 
@@ -263,7 +264,6 @@ def _find_guarded_symbol_uses(
     package: str,
     target_module: str,
     guarded_symbols: frozenset[str],
-    allowed_attributes: frozenset[ast.expr] = frozenset(),
     require_import: bool = True,
 ) -> list[tuple[int, str]]:
     """Return (lineno, reason) for direct, relative, aliased, wildcard, or getattr references to guarded symbols."""
@@ -278,7 +278,7 @@ def _find_guarded_symbol_uses(
                         findings.append((node.lineno, f"wildcard import from {target_module}"))
                     elif alias.name in guarded_symbols:
                         findings.append((node.lineno, f"direct import of {target_module}.{alias.name}"))
-        elif imports_target and isinstance(node, ast.Attribute) and node.attr in guarded_symbols and node not in allowed_attributes:
+        elif imports_target and isinstance(node, ast.Attribute) and node.attr in guarded_symbols:
             findings.append((node.lineno, f"attribute access .{node.attr} alongside {target_module} import"))
         elif imports_target and isinstance(node, ast.Call):
             if (
@@ -344,9 +344,9 @@ def test_authoritative_write_entrypoints_allow_only_authorized_callers(module_pa
     [
         # Positive controls: adapter calling the application entry or reading a backup.
         (
-            "ergora.operations.services",
-            "from ergora.operations.services import status\n"
-            "status()\n",
+            "ergora.operations.tools",
+            "from ergora.operations.tools import catalog\n"
+            "catalog()\n",
             False,
         ),
         (
@@ -356,7 +356,7 @@ def test_authoritative_write_entrypoints_allow_only_authorized_callers(module_pa
         ),
         # Negative controls: direct, relative, aliased, dynamic, getattr, and wildcard bypasses.
         (
-            "ergora.operations.services",
+            "ergora.operations.tools",
             "from ergora.operations.backups import create\ncreate()\n",
             True,
         ),
@@ -371,17 +371,17 @@ def test_authoritative_write_entrypoints_allow_only_authorized_callers(module_pa
             True,
         ),
         (
-            "ergora.operations.services",
+            "ergora.operations.tools",
             "from . import backups as local_wf\ngetattr(local_wf, 'restore')()\n",
             True,
         ),
         (
-            "ergora.graph.task_acceptance",
+            "ergora.graph.kernel",
             "import importlib\nwf = importlib.import_module('ergora.operations.backups')\nwf.create()\n",
             True,
         ),
         (
-            "ergora.operations.services",
+            "ergora.operations.tools",
             "from .backups import *\n",
             True,
         ),
@@ -610,14 +610,9 @@ _HTTP_GATES = {
 
 
 def _http_transport_violations(tree, module):
-    allowed = frozenset(
-        base for node in tree.body
-        if module == "ergora.operations.services" and isinstance(node, ast.ClassDef) and node.name == "_UnixConnection"
-        for base in node.bases if ast.unparse(base) == "http.client.HTTPConnection"
-    )
     return [hit for target, symbols in _HTTP_GATES.items() for hit in _find_guarded_symbol_uses(
         tree, package=module.rpartition(".")[0], target_module=target, guarded_symbols=symbols,
-        allowed_attributes=allowed, require_import=False,
+        require_import=False,
     )]
 
 
@@ -629,7 +624,7 @@ def _http_transport_violations(tree, module):
     ("from http import client as c; c.HTTPSConnection", True),
     ("from urllib.request import Request", False),
     ("from http.client import HTTPConnection", True),
-    ("class _UnixConnection(http.client.HTTPConnection): pass", False),
+    ("class _UnixConnection(http.client.HTTPConnection): pass", True),
     ("class Other(http.client.HTTPConnection): pass", True),
     ("class _UnixConnection(http.client.HTTPConnection): other = http.client.HTTPConnection", True),
     ("class _UnixConnection(factory(http.client.HTTPConnection)): pass", True),
@@ -640,8 +635,7 @@ def _http_transport_violations(tree, module):
 ])
 def test_http_transport_scanner_contract(statement, blocked):
     tree = ast.parse(statement)
-    assert bool(_http_transport_violations(tree, "ergora.operations.services")) is blocked
-    assert bool(_http_transport_violations(tree, "ergora.operations.other")) is (blocked or "_UnixConnection" in statement)
+    assert bool(_http_transport_violations(tree, "ergora.operations.tools")) is blocked
 
 
 def test_outbound_http_transport_is_centralized_in_storage_urls(module_paths):

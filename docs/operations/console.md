@@ -2,6 +2,20 @@
 
 English · [简体中文](../zh-CN/operations/console.md) · [Documentation](../README.md)
 
+## Sign in to the local console
+
+`ergora ui web` displays the path to the login token file in the selected control home. Read the token on the serving machine and open `http://127.0.0.1:8977/?token=TOKEN`, substituting its value for `TOKEN`. The browser receives a session cookie and returns to the plain console URL. For API clients send the value as an `Authorization: Bearer TOKEN` header.
+
+## Remote access
+
+The service listens on loopback. From another machine, use SSH forwarding and sign in at the forwarded address.
+
+```bash
+ssh -L 8977:127.0.0.1:8977 user@server
+```
+
+Keep the token private. Send `X-Ergora-Request: 1` on same-origin requests that change state. See [diagnostics](../reference/cli.md#diagnose-and-repair) and [project sessions](../reference/cli.md#project-native-sessions).
+
 ## Use the pages
 
 1. **Project overview** shows actual memory, Skills, source proposals and tool calls. Invoke a selected role once, optionally including active Skills, project-memory retrieval and template artifact requirements. Records preview stdout/diagnostics up to 64 KiB per stream; complete files remain in persistent run archives. The fixed six-stage diagram describes the protocol, without inventing task state.

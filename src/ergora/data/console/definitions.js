@@ -28,12 +28,11 @@ const currentLibrary = (home) => home === library.controlDirectory && home === a
 const editors = new Map();
 const textOf = (value) => JSON.stringify(value, null, 2) + "\n";
 const referenceText = ({ kind, id, version, digest }) => JSON.stringify({ kind, id, version, digest });
-const verifyEvidence = "verify-evidence";
 const chooseAgent = "choose-agent";
 const verifyFixedCheck = "verify-fixed-check";
 const toolOperation = "tool";
 const standaloneOperations = new Map([
-  [verifyEvidence, "证据验证"], [chooseAgent, "条件分派"], [verifyFixedCheck, "固定检查凭证核验"],
+  [chooseAgent, "条件分派"], [verifyFixedCheck, "固定检查凭证核验"],
   [toolOperation, "第三方工具"],
 ]);
 const editorKey = (home, kind, base, starter) => JSON.stringify(["ergora-definition-editor", home, kind, base.id, base.version,
@@ -841,8 +840,6 @@ function definitionForm(current, render, action, updateControls) {
       fields.append(field("实例输入绑定 JSON", "nodeInputs", values.nodeInputs, "textarea", { spellcheck: "false" }));
     if (selected.operation === toolOperation)
       fields.append(node("p", {}, `工具能力 · ${selected.capability}`));
-    if (selected.operation === verifyEvidence)
-      fields.append(node("p", {}, "source 绑定须追溯到操作者提供的根输入端口，输出端口为 result。"));
     if (selected.operation === verifyFixedCheck)
       fields.append(node("p", {}, "source 绑定到根输入 check 提供的原固定检查定位信息，核验后的凭证由 result 输出。"));
     if (selected.operation === chooseAgent)
@@ -896,10 +893,6 @@ function definitionForm(current, render, action, updateControls) {
       item.operation = toolOperation;
       item.capability = capability;
       item.inputs = { request: { input: port } };
-    } else if (kind === verifyEvidence) {
-      if (!next.inputs.includes("source")) next.inputs.push("source");
-      item.operation = verifyEvidence;
-      item.inputs = { source: { input: "source" } };
     } else if (kind === chooseAgent) {
       item.operation = chooseAgent;
       item.inputs = {};
@@ -920,7 +913,7 @@ function definitionForm(current, render, action, updateControls) {
   };
   const nodeTypes = [["agent", "增加 Agent 实例"], ["workflow", "增加子工作流实例"], ["join", "增加 all-join"]];
   if (current.definition.schema_version === 1)
-    nodeTypes.push([verifyEvidence, "增加证据验证实例"], [chooseAgent, "增加条件分派实例"]);
+    nodeTypes.push([chooseAgent, "增加条件分派实例"]);
   return node("div", {}, row(node("label", {}, "编辑实例", picker),
     ...nodeTypes.map(([kind, label]) =>
       action(label, () => add(kind), () => pending(current) || Boolean(current.request))),

@@ -319,18 +319,12 @@ def test_cli_maintenance_does_not_create_or_migrate_state_implicitly(archive_sta
     assert json.loads(result.stdout)["status"] == "restored"
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local Supervisor recovery is supported on Linux")
-def test_recovery_scope_rejects_omitted_or_replaced_temporal_target(registration, tmp_path):
+@pytest.mark.skipif(sys.platform != "linux", reason="Registered project recovery is supported on Linux")
+def test_recovery_scope_requires_original_registered_execution_directory(registration, tmp_path):
     state, definition = registration
     project = registrations.register(state, definition, 0)
     runtime = Path(definition["execution"]["state_directory"])
     runtime.mkdir(exist_ok=True)
-    database = runtime / "temporal.sqlite3"
-    payload = tmp_path / "original-temporal.sqlite3"
-    with sqlite3.connect(payload) as db:
-        db.execute("CREATE TABLE original (identity TEXT)")
-        db.execute("INSERT INTO original VALUES ('first')")
-    database.symlink_to("../original-temporal.sqlite3")
     expected = tmp_path / "scope.json"
 
     def inspect(*arguments):
@@ -344,29 +338,20 @@ def test_recovery_scope_rejects_omitted_or_replaced_temporal_target(registration
     inventory = json.loads(observed.stdout)["inventory"]
     assert inventory["project"]["sha256"] == project["registration"]["sha256"]
     assert inventory["roots"]["repository"] == project["repo"]
-    assert inventory["temporal"]["database"]["link"] == "../original-temporal.sqlite3"
-    assert inventory["temporal"]["database"]["payload_path"] == str(payload)
+    assert inventory["roots"]["state_directory"] == str(runtime)
     verified = inspect("--expected", str(expected))
     assert verified.returncode == 0, verified.stderr
     assert json.loads(verified.stdout) == {"status": "verified", "inventory": inventory}
 
-    retained = tmp_path / "retained.sqlite3"
-    payload.rename(retained)
-    assert database.is_symlink() and not database.exists()
+    retained = runtime.rename(tmp_path / "retained")
     missing = inspect("--expected", str(expected))
-    assert missing.returncode == 2 and "Missing original local Temporal SQLite dependency" in missing.stderr
-    assert str(payload) in missing.stderr and not payload.exists()
-
-    with sqlite3.connect(payload) as db:
-        db.execute("CREATE TABLE replacement (identity TEXT)")
-    replaced = inspect("--expected", str(expected))
-    assert replaced.returncode == 2 and "Restored temporal differs" in replaced.stderr
-    payload.unlink()
-    retained.rename(payload)
+    assert missing.returncode == 2 and "Missing or redirected original state_directory" in missing.stderr
+    assert not runtime.exists()
+    retained.rename(runtime)
     assert inspect("--expected", str(expected)).returncode == 0
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local Supervisor recovery is supported on Linux")
+@pytest.mark.skipif(sys.platform != "linux", reason="Registered project recovery is supported on Linux")
 @pytest.mark.parametrize("promisor", [False, True], ids=["shared", "shared-promisor"])
 def test_recovery_scope_verifies_shared_git_object_directories(registration, tmp_path, promisor):
     state, definition = registration
@@ -406,8 +391,6 @@ def test_recovery_scope_verifies_shared_git_object_directories(registration, tmp
     project = registrations.register(state, definition, 0)
     runtime = Path(definition["execution"]["state_directory"])
     runtime.mkdir(exist_ok=True)
-    with closing(sqlite3.connect(runtime / "temporal.sqlite3")) as db:
-        db.execute("CREATE TABLE original (identity TEXT)")
 
     def inspect(*arguments):
         return subprocess.run([sys.executable, "-m", "ergora", "--home", str(state.root), "ops", "state",
@@ -447,7 +430,7 @@ def test_recovery_scope_verifies_shared_git_object_directories(registration, tmp
     assert restored.returncode == 0 and json.loads(restored.stdout)["inventory"] == inventory, restored.stderr
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Local Supervisor recovery is supported on Linux")
+@pytest.mark.skipif(sys.platform != "linux", reason="Registered project recovery is supported on Linux")
 @pytest.mark.parametrize("sidecars", [(), ("-wal",), ("-wal", "-shm")],
                          ids=["checkpointed", "committed-wal", "committed-wal-and-shm"])
 def test_recovery_scope_reads_control_wal_without_writing_original(registration, sidecars):
@@ -474,8 +457,6 @@ def test_recovery_scope_reads_control_wal_without_writing_original(registration,
 
     runtime = Path(definition["execution"]["state_directory"])
     runtime.mkdir(exist_ok=True)
-    with closing(sqlite3.connect(runtime / "temporal.sqlite3")) as db:
-        db.execute("CREATE TABLE original (identity TEXT)")
 
     def original_inputs():
         return {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in state.root.glob("ergora.sqlite3*")}
@@ -529,15 +510,13 @@ def test_sync_tree_skips_readonly_fsync_on_windows(tmp_path, monkeypatch):
     backups._sync_tree(staged)
 
 
-@pytest.mark.skipif(sys.platform != 'linux', reason='Local Supervisor recovery uses Linux')
+@pytest.mark.skipif(sys.platform != 'linux', reason='Registered project recovery uses Linux')
 def test_recovery_scope_observes_each_original_dispatch_checkpoint(registration):
     from fixtures.candidate_archive import save_export
 
     state, definition = registration
     exported = save_export(state, definition)
     runtime = Path(definition['execution']['state_directory'])
-    with sqlite3.connect(runtime / 'temporal.sqlite3') as db:
-        db.execute('CREATE TABLE original (identity TEXT)')
     folder = runtime / 'ergora/task-submissions'
 
     def inspect():

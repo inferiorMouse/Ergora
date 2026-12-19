@@ -1,7 +1,7 @@
 contexts:
   - name: Ergora Domain
     domainVisionStatement: >
-      Controlled multi-agent software delivery, durable campaign orchestration, and
+      Controlled multi-agent software delivery, checkpointed workflow execution, and
       bounded training optimization with explicit human authorization boundaries.
     terms:
       - name: Development Task
@@ -20,11 +20,6 @@ contexts:
         definition: >
           One concrete execution of a configured agent backend with bounded inputs,
           captured outputs, and verified process teardown.
-      - name: Campaign
-        definition: >
-          A durable multi-round optimization orchestration supporting Record-Only Mode
-          and Recipient Mode while tracking plans, worker notices, observations,
-          acceptance decisions, successor claims, rollovers, and stop receipts.
       - name: Round
         definition: >
           One iteration of a frozen Autopilot workflow within its original deadline
@@ -68,16 +63,11 @@ contexts:
           with explicit dependencies and acceptance bounds.
       - name: Task Contract
         definition: >
-          A durable acceptance and continuation contract separating execution status,
-          acceptance decision, successor continuation, and owner-verified resource release.
+          The inputs, working agreements, project constraints and acceptance requirements frozen for a task.
       - name: Acceptance Decision
         definition: >
           An authoritative verdict on completed work bound to verified evidence,
           distinct from raw process exit or model output.
-      - name: Successor Claim
-        definition: >
-          An exclusive atomic reservation of one named continuation task preventing
-          concurrent executors from launching duplicate work.
       - name: Fixed Check
         definition: >
           An operator-pinned read-only verification check bound to a specific candidate
@@ -109,15 +99,7 @@ contexts:
         definition: >
           An acknowledgement or stop decision proving an Attempt was accepted,
           observed, or rejected.
-      - name: Rollover
-        definition: >
-          A verified handoff from one active Campaign worker instance to a successor
-          instance while preserving exact observation lineage.
       - name: Readback
         definition: >
           Re-observing persisted state or execution history after a lost
           acknowledgement instead of blindly resending a side effect.
-      - name: Recipient
-        definition: >
-          The authorized downstream Campaign or workflow target woken when an
-          upstream observation or stop receipt settles.

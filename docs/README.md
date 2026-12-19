@@ -16,7 +16,7 @@ Choose the task you are performing. English and Simplified Chinese documentation
 |Register repository, tracker, roles and trusted checks|[Project registration](projects/registration.md)|
 |Upgrade or rebuild while retaining persistent data|[Upgrades](install/upgrades.md)|
 |Use local pages and edit work-unit drafts|[Console](operations/console.md)|
-|Diagnose, start, stop and recover selected services|[Services](operations/services.md)|
+|Check installation, credentials and connectivity|[Diagnostics](reference/cli.md#diagnose-and-repair)|
 |Create a coordinated offline recovery point|[Backup and recovery](operations/backup-recovery.md)|
 
 Installation does not authenticate an Agent, start services or authorize a task. Control-home backups do not include execution data stored elsewhere.
@@ -77,7 +77,7 @@ Use [optimization specialists](training/specialists.md) to investigate the workl
 
 ## Improve the next task
 
-Read the [graph guide](improvement/campaigns.md) for STOP fences, original receipts, signed notices and durable waits.
+Use [experiment feedback and verification](reference/cli.md#9-experiment-feedback-and-verification) to record a regression and recover a signed receipt.
 
 The [improvement workflow](improvement/workflow.md) connects [source-bound retrospective candidates](improvement/retrospectives.md), [project memory and optional ReMe](improvement/memory.md), [trusted Skill evaluation/adoption](improvement/skills-and-evaluation.md), and [bounded source research](improvement/research.md). Generation, evaluation, adoption and a new task's frozen context are separate operations.
 

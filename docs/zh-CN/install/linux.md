@@ -24,7 +24,7 @@ export PATH="$HOME/.local/bin:$PATH"
 ergora ui web
 ```
 
-在本地登录控制台。网页资源与图组件已随 Python 包分发，无需 Node、运行时 CDN 或前端构建。安装脚本将应用装入 `~/.local/share/ergora-app/venv`，并将命令链接至 `~/.local/bin/ergora`。运行数据默认存放在独立的 `~/.local/share/ergora/` 目录；可通过 `ERGORA_HOME` 或全局 `--home` 选项指定持久目录。容器部署应持久化这些目录及业务仓库。详见[控制台登录](../operations/services.md#登录本地控制台)。
+在本地登录控制台。网页资源与图组件已随 Python 包分发，无需 Node、运行时 CDN 或前端构建。安装脚本将应用装入 `~/.local/share/ergora-app/venv`，并将命令链接至 `~/.local/bin/ergora`。运行数据默认存放在独立的 `~/.local/share/ergora/` 目录；可通过 `ERGORA_HOME` 或全局 `--home` 选项指定持久目录。容器部署应持久化这些目录及业务仓库。详见[控制台登录](../operations/console.md#登录本地控制台)。
 
 若已有 Python 环境，也可安装至自定义虚拟环境：
 

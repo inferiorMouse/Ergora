@@ -181,7 +181,7 @@ Supply the flags on `start` and repeat them on subsequent `advance` (including `
 
 For comparable measurements the ledger records the paired means `score` and `comparator_score`. The signed `delta_score` is the candidate mean minus the comparator mean. A negative delta indicates improvement for `at_most`.
 
-Check `requested_isolation` and `effective_isolation` on the receipt. A `pinned_offline_verifier` reads only the staged measurement inputs and cannot see the candidate checkout. A [`read_only_detached` packager](../delivery/bundled-presets.md#forge-and-its-host-check) can inspect a detached snapshot. Both profiles block sockets, writes and truncation on Linux, including under `landlock_v1_seccomp`. Ordinary acceptance requires Landlock ABI 4 or higher and seccomp.
+Check `requested_isolation` and `effective_isolation` on the receipt. A `pinned_offline_verifier` reads only the staged measurement inputs and cannot see the candidate checkout. A [`read_only_detached` packager](#forge-and-its-host-check) can inspect a detached snapshot. Both profiles block sockets, writes and truncation on Linux, including under `landlock_v1_seccomp`. Ordinary acceptance requires Landlock ABI 4 or higher and seccomp.
 
 The writer returns `{"measure_request":{"candidate_commit":"<full OID>","configuration_ref":"<name>","purpose":"trial"}}` in the `artifacts.response` string. The host verifies the clean commit, pins it at `refs/ergora/trials/<run_id>/r<round>/m<ordinal>` and atomically records the debit, pending measurement and intent before sending. Reconcile an uncertain send by its original operation. Never resubmit it. An `external_wait` records an existing handle and provides no proof of a result.
 
@@ -192,6 +192,53 @@ For a measured candidate, copy `measurement.receipt_sha256` from the Reviewer Fa
 The reviewer supplies `candidate_disposition`, `measurement_ref`, `measured_delta_summary` and `falsified_constraints` in `artifacts.response`. The host verifies the candidate, comparator, workload, quality, unprofiled paired samples and cleanup against the authenticated receipt and computes the gain. A verified gain can `advance_incumbent` with `request-changes` below target. A conclusive failure can `discard_to_incumbent`. Use `diagnostic_only` on unchanged HEAD, with human acceptance at final delivery. A null reference is allowed only without a measurement or advancement. Unverified observations, timeouts, missing receipts and infrastructure failures preserve the candidate for inspection and prevent automatic approval.
 
 In `amendable_rules`, each eligible rule ID declares its `kind` (`comparison_noise` or `parity_tolerance`), `tolerance` and `replacement`. The writer or reviewer can attach an `assumption_challenge` and `salvageable_candidate`. Only authenticated contradictory controls for that rule, contract and candidate can open `pending_decision.decision_card`, at most once per sprint. After inspection, run `ergora run decide RUN_ID amend_contract --decision-id ID` or use `reject_challenge` to keep the verdict. Amendment preserves the observations and creates a versioned contract for regrading or a matched remeasurement within the remaining grant. Safety checks, time and shot limits still apply.
+
+## Forge and its host check
+
+Install `template-forge` and give Autopilot a clean Git workspace. The offline author `root/author-and-pack` can prove unchanged reuse, simplify an existing package or deliver a pinned closure. Keep rationale under `notes/` in the evidence drop. The independent offline auditor `root/adversarial-stress-auditor` initially sees host observations and an opaque inventory of submissions. It can request specific raw items. Author tests remain exploratory. Neither commentary nor a favorable review can certify the product.
+
+1. At startup configure a trusted `acceptance_command` with `isolation: detached-worktree`. Verify the materialized package, dependencies, locks and effective permissions at the clean writer commit. On success return an untruncated JSON object on stdout containing `product_inventory` (the installed product pin map) or its canonical `product_inventory_sha256`.
+
+    For data-only inspection, set `read_only_detached: true` inside `acceptance_command` and use the exact host `sys.executable`, `-I`, `-B` and an absolute external Python script as `argv`. Admission pins the script. Stage a complete library first because no path is writable. Landlock ABI 1–3 relies on read-only seccomp for network denial. ABI 4+ adds Landlock TCP controls. Ordinary acceptance still requires ABI 4+. Packaging cannot authorize trial measurements.
+
+2. Supply a trusted Python `counterfactual_provider(scope)` through Autopilot's `StartOptions` or on advance, decision or retry. The host supplies `run_id`, `round`, writer `leaf`, `attempt`, `head`, `workspace_sha256` and `product_inventory_sha256`. Construct a [`ComparisonManifest`](../../src/ergora/improvement/template_forge_eval.py) for that subject with independently staged arms, frozen cases, grant, runtime, grader and budget. Return `HostComparison(manifest, stages, key, runner=runner)` or supply `archive=original_bytes` for the matching authenticated execution. Keep the key, hidden controls and grader outside agent grants. The [host fixture](../../tests/fixtures/autopilot_support.py) illustrates the interface with a synthetic workload.
+3. The scheduler verifies the detached capture and the current clean HEAD before reserving an auditor ticket or freezing its input. It records the comparison request and reserves wall time before execution. A CLI run without a host provider or matching sealed check stops at `host_check_required`. Supply the missing check through the host API. A failed comparison requires revision or abort. Ordinary human approval cannot replace `template-forge.counterfactual`.
+
+Keep the original grader logs through settlement. Recovery charges an outstanding reservation once and reopens the original sealed archive. If the grader's process tree lacks confirmed cleanup, the run stays in `needs_reconciliation` even after STOP. Resume with the original cleanup receipts and comparison evidence. The scheduler never resends a recorded comparison request.
+
+The auditor checks the package, reuse proof, controls and a matching `host_verified` receipt with `certifies_candidate=true`. Settlement, cold inspection and handoff verify the dispatched and latest receipts against the original archive, comparison manifest, verdict, winning arm, inventory and digests. A different archive with identical inventory, a later failure in scope or an earlier attempt at the same HEAD cannot certify this attempt. RSI publication and retry must identify that same winning product. Human adoption remains separate.
+
+A composed check resolves one transitive writer from the frozen graph. Revisions restart the affected writer and its required reviews. Forge returns to `root/author-and-pack` with the same dossier and no new discovery.
+
+## Optional design council
+
+Use `ergora-design-council` for independent proposals before a new workflow, topology change or redesign of authority, isolation or verification. Without a dossier, preview and `run_started` may recommend it before author spend. The advice requires no acknowledgement. With a Forge configuration and detached verifier in `forge.yaml`, choose one of the following starts.
+
+```bash
+ergora run start forge.yaml --preview
+ergora run start forge.yaml --with-design-council
+ergora run start forge.yaml --evidence-file ./design-dossier.json --no-advance
+```
+
+Preview runs no agents or research. The composed start runs the council before freezing Forge. For a separate run, use `workflow: ergora-design-council` and retain the file at `design_dossier.path`. Supply that file through `--evidence-file`. Import verifies the dossier digest, original project, receipts and source evidence even if the file was renamed. Writer and council runs reject whole dossiers and untrusted research documents in task inputs, context, carried blockers and operator feedback. An unavailable family or a failed council stops composition.
+
+The two read-only inspectors use distinct model families. After Skill selection, filtering, spill and fitting, the host compares `common_premise_digest` across the actual brief, repository OID, authorized inventory, grants and neutral card digest. Critics receive no peer responses or default lesson recall. `--council-neutral-lessons` allows identical factual cards. Compare deletion and reuse with existing helpers, installed tools and maintained packages. Record official versions, fit, maintenance, licensing and offline availability before proposing new infrastructure.
+
+For a focused second exchange supply `--council-disputes disputes.json`. Use `--council-round-one FILE` to reuse an opening dossier. Each claim covers `authority`, `correctness`, `capability` or `cost` and cites a committed file, research snapshot reference or proposal output digest. Keep the original proposals and any remaining disagreement.
+
+```json
+[{"category":"authority","claim":"Check which step needs write access","references":["README.md#L1"]}]
+```
+
+`--council-url` and `--council-query` request optional public research on the host. Outbound filtering stays active even with private-enabled defaults. Bounded excerpts retain their URLs, snapshot references and truncation markers. Web evidence stays `untrusted_external_evidence` with `execution_authorized=false`. The dossier grants no control over commands, graders, permissions, budgets, destinations, credentials, keys, trust anchors or adoption.
+
+| Material and effective writer isolation | Handoff |
+|---|---|
+| No web evidence | Continue under existing grants. |
+| Web evidence with filesystem, credentials and egress enforced | Attach the sealed dossier to the writer. |
+| Web evidence with advisory isolation, including `current-container` | Inspect the dossier and policy at the pre-writer `node_checkpoint`. The decision binds both. |
+| Same advisory policy with explicit `--trust-advisory-writer-egress` | Continue with recorded residual risk. Advisory shell egress stays advisory. |
+
 
 ## 2. Default Automation, Concurrency, Timeout Semantics, and Checkpoints
 
@@ -347,7 +394,7 @@ The CLI uses the `ergora.autopilot.handoff` APIs below.
 
 - **Zero secrets in configs and metrics**: Autopilot rejects credential-named keys (such as `api_key`, `token`, `secret`, `password`, `authorization`) anywhere in configs, saved profiles, or attached evidence metrics, rejects YAML anchors/aliases, rejects non-JSON native types and non-finite `NaN`/`Infinity` numbers, and refuses symlinked paths.
 - **Repository-contained inputs**: `inputs.task_file` and `inputs.context_files` must be ordinary repository-relative paths with no `..` traversal or intermediate symlinks. The limits are 64 KiB per file and 256 KiB total for inline material. Eligible context overflow uses a run-owned artifact handle.
-- **No silent privilege escalation**: By default, Agent calls execute within read-only leaf admission (`task-mcp` when supported, or `text-only` as explicit fallback). If a workflow reaches a leaf requesting workspace `write` or `shell` permissions without explicit `--workspace-dir` authorization on an approved clean Git worktree, Autopilot fails closed with `workspace_handoff_required` and offers the abort action. Passing `--workspace-dir` authorizes only the declared workspace executor leaf under `workspace-task-mcp` while keeping planning and review leaves read-only. Search requires its own [explicit grant](../definitions/workflows/permissions.md) and Task MCP. Review and blind leaves remain offline. A granted job tool can execute its frozen request. Graphs containing `choose-agent`, `verify-evidence`, or `verify-fixed-check` nodes fail closed at start and should run via `ergora workflow plumbing run`.
+- **No silent privilege escalation**: By default, Agent calls execute within read-only leaf admission (`task-mcp` when supported, or `text-only` as explicit fallback). If a workflow reaches a leaf requesting workspace `write` or `shell` permissions without explicit `--workspace-dir` authorization on an approved clean Git worktree, Autopilot fails closed with `workspace_handoff_required` and offers the abort action. Passing `--workspace-dir` authorizes only the declared workspace executor leaf under `workspace-task-mcp` while keeping planning and review leaves read-only. Search requires its own [explicit grant](../definitions/workflows/permissions.md) and Task MCP. Review and blind leaves remain offline. A granted job tool can execute its frozen request. Graphs containing `choose-agent` or `verify-fixed-check` nodes fail closed at start and should run via `ergora workflow plumbing run`.
 - **Handoff authority**. Exports record `execution_authorized: false`. The receiving project authorizes a benchmark Job or candidate check under its own grant.
 - Autopilot and the Supervisor enforce the frozen per-leaf timeouts, run wall budget, concurrency, round count and checkpoint TTL.
 - **Non-blocking live control and lost-parent recovery**: `stop` and `checkpoint` update run control state without waiting on in-flight leaf processes; `stop` signals active leaves through `stop_requested` (`stopping` → `stopped`) and permanently blocks further `advance`. Before spawning any leaf backend, Autopilot persists the exact `agent_run_id` and `input_digest` (`status: dispatched`); if the driver process exits unexpectedly, a later `advance` inspects only that original attempt and holds `needs_reconciliation` rather than blindly dispatching a duplicate backend process.

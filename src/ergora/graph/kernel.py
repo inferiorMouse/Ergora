@@ -328,25 +328,18 @@ class RoundFrame:
 
     def ready(self, plan):
         active = self.active_paths
-        occupied = Counter(scope["path"] for path in active if plan.nodes[path].get("kind") != "verify-evidence"
-                           for scope in plan.scopes[path])
-        reader = any(plan.nodes[path].get("kind") == "verify-evidence" for path in active)
-        slots = self.concurrency - len(active) + int(reader)
+        occupied = Counter(scope["path"] for path in active for scope in plan.scopes[path])
+        slots = self.concurrency - len(active)
         ready = []
         for node in self.frontier(plan):
             path = node["path"]
             if node.get("kind") == "agent" and self.preferred_agent not in (None, path):
                 continue
-            if node.get("kind") == "verify-evidence":
-                if reader:
-                    continue
-                reader = True
-            else:
-                scopes = plan.scopes[path]
-                if slots <= 0 or any(occupied[s["path"]] >= s["limit"] for s in scopes):
-                    continue
-                slots -= 1
-                occupied.update(s["path"] for s in scopes)
+            scopes = plan.scopes[path]
+            if slots <= 0 or any(occupied[s["path"]] >= s["limit"] for s in scopes):
+                continue
+            slots -= 1
+            occupied.update(s["path"] for s in scopes)
             ready.append((node, self.bind(node)))
         return ready
 
@@ -400,7 +393,7 @@ class _RoundCoordinator:
                         and ticket.path not in self.frame.waiting):
                     raise ValueError(f"Round ticket settled without a completion, block or checkpoint: {ticket.path}")
 
-    def step(self, reader, workers):
+    def step(self, workers):
         self.observe(self.control())
         self.collect()
         if self.decision.status != "continue":
@@ -420,15 +413,14 @@ class _RoundCoordinator:
             for ticket in batch.tickets:
                 self.collect()
                 self.observe(self.control())
-                self.submit(ticket, reader, workers)
+                self.submit(ticket, workers)
         return bool(batch.tickets or batch.effects.blocked or batch.effects.outputs or batch.effects.waiting)
 
-    def submit(self, ticket, reader, workers):
+    def submit(self, ticket, workers):
         if self.decision.status == "continue":
-            pool = reader if self.plan.nodes[ticket.path].get("kind") == "verify-evidence" else workers
             self.submitting = ticket
             self.unsent.remove(ticket)
-            self.frame.active[pool.submit(self.dispatch, ticket, self.frame.fence.is_set)] = ticket
+            self.frame.active[workers.submit(self.dispatch, ticket, self.frame.fence.is_set)] = ticket
             self.submitting = None
         else:
             self.apply(self.settle(ticket, Outcome(lambda: None, sent=False)))
@@ -479,16 +471,15 @@ def _drain(coordinator, before_fence, error):
 
 
 def run_window(capacity: int, coordinator: _RoundCoordinator) -> None:
-    """Backfill until no admissible nodes or active workers remain, joining both lanes on every exit."""
+    """Backfill until no admissible nodes or active workers remain, joining workers on every exit."""
     frame = coordinator.frame
     workers = ThreadPoolExecutor(max_workers=concurrency(capacity), thread_name_prefix="ergora-leaf")
-    reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ergora-evidence")
     fence = frame.fence
     error = None
     before_fence = set()
     try:
         while True:
-            if coordinator.step(reader, workers):
+            if coordinator.step(workers):
                 continue
             if not frame.active:
                 break
@@ -500,8 +491,7 @@ def run_window(capacity: int, coordinator: _RoundCoordinator) -> None:
         fence.set()
         raise
     finally:
-        interrupted = _join_pool(reader, frame.active, fence)
-        interrupted |= _join_pool(workers, frame.active, fence)
+        interrupted = _join_pool(workers, frame.active, fence)
         interrupted |= _drain(coordinator, before_fence, error)
         if interrupted and error is None:
             raise KeyboardInterrupt

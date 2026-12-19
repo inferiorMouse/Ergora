@@ -8,10 +8,10 @@ Ergora treats authority and recovery as first-class state-machine invariants rat
 
 ## Why work never equals acceptance
 
-In Ergora, completing execution (`status = completed`) and gaining authority to promote or execute a change are completely separate facts. Across both [ADR 0001](../architecture/decisions/0001-refactoring-foundations.md) and [ADR 0010](../architecture/decisions/0010-durable-campaign-orchestration-and-task-acceptance.md), Ergora enforces strict **fact separation**:
+Execution status and authority to promote a change are separate facts. See [ADR 0001](../architecture/decisions/0001-refactoring-foundations.md).
 
 - **Five-fact capability honesty**: Component declaration, package installation, backend authentication, live service connectivity, and task acceptance are reported independently—declaring metadata in `components.json` never manufactures an unimplemented capability.
-- **Four-fact task acceptance (`task-acceptance-contract.json`)**: Execution status, acceptance decision, named successor claim (atomic reservation preventing duplicate continuations), and owner-verified resource release are four separate facts.
+- **Recovery** keeps the original attempt, approval decision and owner-confirmed resource release distinct. A STOP request alone cannot establish cleanup.
 - **Default non-authorizing exports**: Autopilot handoffs always stamp `execution_authorized: false`. A planning or optimization proposal never silently launches GPU training or pushes code to a repository.
 - **Three-tier evidence trust boundary**:
   1. **Zero frozen material**: Fail-closed rejection; no reviewer may approve missing or unverified claims.

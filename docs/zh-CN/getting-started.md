@@ -212,7 +212,7 @@ ergora ui web
 
 如果你未通过 `scripts/install.sh` 安装（例如裸装 `pip install .`），运行 `ergora ui web` 前需先安装 `web` 扩展（`pip install '.[web]'`）；`scripts/install.sh` 默认已包含 `web`。
 
-控制台全部使用一等本地资源，无需 Node 构建，也不访问外部 CDN。打开控制台不会认证模型后端，也不会启动训练运行。登录与服务管理步骤见[使用本地控制台](operations/console.md)与[诊断和管理服务](operations/services.md)。
+控制台全部使用一等本地资源，无需 Node 构建，也不访问外部 CDN。打开控制台不会认证模型后端，也不会启动训练运行。登录步骤见[使用本地控制台](operations/console.md)。
 
 ### 4.3 提案、执行与采用分离
 
@@ -244,7 +244,7 @@ Ergora 将三类决定彼此隔离，因此任何 Agent 消息都不会自动授
 
 - **中断恢复**：使用原记录 ID 或 `intent_sha256` 恢复，而不是另起重复运行。
 - **失败的叶节点**保留其输入和可用结果。使用 `ergora workflow plumbing graph leaf PROJECT RUN_ID` 读取原始运行。
-- **离线备份**：先停止所有写入方，再运行 `ergora ops state backup "$BACKUP/control" --offline` 与 `ergora ops state verify-backup "$BACKUP/control"` 备份 `$ERGORA_HOME`。完整任务恢复还需在同一离线窗口归档外部执行 `STATE`、Temporal 数据库与业务 Git 仓库。
+- **离线备份**：先停止所有写入方，再运行 `ergora ops state backup "$BACKUP/control" --offline` 与 `ergora ops state verify-backup "$BACKUP/control"` 备份 `$ERGORA_HOME`。要[恢复完整任务](operations/backup-recovery.md)，须在同一离线窗口内一并归档外部执行配置 `CONFIG`、状态 `STATE`、执行环境和业务 Git 仓库。
 
 ```mermaid
 flowchart LR

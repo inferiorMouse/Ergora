@@ -3,7 +3,7 @@ name: Portability
 on:
   push:
     branches: ["feat/windows-support", "feat/evolution-console", "refactor/**", "main", "master"]
-    paths-ignore: ["docs/**.md", "docs/delivery/evidence/*.json", "README.md", "AGENTS.md"]
+    paths-ignore: ["docs/**.md", "README.md", "AGENTS.md"]
   pull_request:
   workflow_dispatch:
 
@@ -78,7 +78,7 @@ jobs:
         shell: bash
         run: |
           wheel="$(python -c 'from pathlib import Path; from scripts.ci.build_wheel import PROVENANCE, git_output, wheel_binding; wheel, = Path("dist").glob("*.whl"); wheel_binding(wheel, wheel.with_name(PROVENANCE), git_output("rev-parse", "HEAD")); print(wheel.as_posix())')"
-          python -m pip install "$wheel[dev,web,task-mcp]" temporalio==1.34.0
+          python -m pip install "$wheel[dev,web,task-mcp]"
           printf 'ERGORA_CI_WHEEL=%s\n' "$wheel" >> "$GITHUB_ENV"
       - name: Early Windows smoke
         if: runner.os == 'Windows' && matrix.group == 'shard-0'

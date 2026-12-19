@@ -8,7 +8,7 @@
 
 ## 作业请求与句柄
 
-作业工具在显式 shell 和工具授权下使用已选择的根请求。`JobRunner` 协议提供 `submit`、`observe`、`cancel` 和 `fetch_artifacts`。提交后应保存返回的句柄。本地运行器监督原进程树，Kubernetes 则将观测绑定到批处理作业的 UID 和所属 Pod。提交结果不确定时须保留原身份。请求取消与确认释放分别记录。[作业运行器](../delivery/job-runners.md)
+作业工具在显式 shell 和工具授权下使用已选择的根请求。`JobRunner` 协议提供 `submit`、`observe`、`cancel` 和 `fetch_artifacts`。提交后应保存返回的句柄。本地运行器监督原进程树，Kubernetes 则将观测绑定到批处理作业的 UID 和所属 Pod。提交结果不确定时须保留原身份。请求取消与确认释放分别记录。[作业运行器](../operations/autopilot.md#分离执行与作业恢复)
 
 专家基准流程通过原作业回执核对所选候选、有效参数、配对样本与质量。[基准工作流](../operations/autopilot.md)
 

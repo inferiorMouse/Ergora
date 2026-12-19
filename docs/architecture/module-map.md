@@ -12,18 +12,18 @@ The 14 top-level Python packages under `src/ergora/` have the following owners. 
 |[definitions](../../src/ergora/definitions/)|Agent result schemas, versioned Agents, Workflows and Skills, grants, manifests and prompt rendering|
 |[evidence](../../src/ergora/evidence/)|Portable handoff verification, original Agent and Job evidence and MCP cleanup|
 |[execution](../../src/ergora/execution/)|Registered fixed candidate checks and their executor|
-|[graph](../../src/ergora/graph/)|Ready-node window, tool lifecycle, bounded LoopNode, STOP, original decisions and receipts|
+|[graph](../../src/ergora/graph/)|Ready-node scheduling, bounded LoopNode and STOP fences|
 |[improvement](../../src/ergora/improvement/)|Memory, evaluation, retrospective candidates and research|
 |[interfaces](../../src/ergora/interfaces/)|CLI parser, HTTP routes, TUI and transport-specific presentation|
 |[issues](../../src/ergora/issues/)|Tracker observations, issue snapshots and candidate writeback intents|
-|[operations](../../src/ergora/operations/)|Backup, service control and tool diagnostics|
+|[operations](../../src/ergora/operations/)|Backup, recovery and tool diagnostics|
 |[review](../../src/ergora/review/)|Review material, review DAGs and source packets|
 |[runtime](../../src/ergora/runtime/)|Process supervision, budget clocks, GPU leases and local/k8s JobRunner implementations|
 |[storage](../../src/ergora/storage/)|Atomic file and SQLite state, locking and content identity|
 
 ## Graph execution
 
-`graph.kernel.RoundPlan` validates the frozen dependency graph, including nested workflow entry and completion. It resolves leaf dependencies, blocked outputs and the scope of a revision. `RoundFrame` binds ports and tracks completed, waiting and active nodes. `run_round` fills available slots in manifest order, checks STOP between submissions and drains both worker pools before returning.
+`graph.kernel.RoundPlan` validates the frozen dependency graph, including nested workflow entry and completion. It resolves leaf dependencies, blocked outputs and the scope of a revision. `RoundFrame` binds ports and tracks completed, waiting and active nodes. `run_round` fills available slots in manifest order, checks STOP between submissions and drains the worker pool before returning.
 
 For standalone workflows, `agents.workflows.graphs` owns launch and recovery. `agents.workflows.graph_bindings` applies the selected policy and `agents.workflows.graph_inputs` reconstructs leaf inputs. `agents.workflows.graph_execution` reserves and settles nodes. `agents.workflows.graph_routes` persists operator decisions and `agents.workflows.graph_verification` enforces fixed-check deadlines. Offline inspection uses `agents.workflows.graph_inspection`, `agents.workflows.graph_recovery` and `agents.workflows.graph_followup` to verify original records. Autopilot supplies its own callbacks to the same coordinator.
 
@@ -33,7 +33,6 @@ For standalone workflows, `agents.workflows.graphs` owns launch and recovery. `a
 - `agents.mcp.scope` freezes the read grant. The stdio server in `agents.mcp.server` opens `agents.mcp.view.ResourceView`. Its resource, paging and search modules enforce byte limits. `agents.mcp.audit` verifies delivered ranges and `agents.attempts.run_delivery` binds them to the original attempt and wall budget.
 - `agents.repository.repo_views` publishes descriptors. `agents.repository.git_object_store` reads trees through a persistent worker and `agents.repository.git_proxy` authenticates socket clients. Git configuration and object probes share `evidence.git_commands` for owned child cleanup, with the offline command and stream limits from `storage.git`.
 - `runtime.process.processes` owns command lifetimes. `process_identity` checks process generations, `process_tree` reaps descendants and `process_streams` bounds output observation. Linux uses `subreaper` and `subreaper_child` for the launch handshake and cleanup receipt. `detached_spawn` keeps the spawning thread alive. `windows_command` assigns the child to its Job before releasing input.
-- The optional online receipt reader in `graph.history` loads `temporal_runs`, `temporal_tasks` and `temporal_activities` for the original service. Offline inspection and local execution do not load this SDK.
 
 ## Autopilot dispatch and evidence
 

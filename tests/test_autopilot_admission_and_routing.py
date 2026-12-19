@@ -638,8 +638,8 @@ def test_r3_allowlist_checkpoint_conflicts_and_input_limits(tmp_path):
     state, repo = _make_project(tmp_path)
     install_training_dag(state, tmp_path / "workflows")
 
-    # Allowlist rejects verify-evidence, choose-agent, and unknown instance kinds
-    for bad_kind in ("verify-evidence", "choose-agent", "custom-future-op"):
+    # The standalone route selector and unknown operations cannot run as Autopilot leaves.
+    for bad_kind in ("choose-agent", "custom-future-op"):
         with pytest.raises(ValueError, match="does not support workflow graph constructs"):
             _scheduler.extract_leaves({
                 "instances": [

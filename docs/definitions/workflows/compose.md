@@ -86,7 +86,7 @@ ergora --home ROOT workflow plumbing graph inspect PROJECT DIRECTORY --manifest-
 
 The reader verifies the frozen manifest and reports its root, the saved `run.json` status and digest, the recorded output port names and Agent attempts in reservation order. Each attempt includes the reserved input identity and separate observations of the original Agent run, input, prompt and result. For example, a saved `attempted` entry can have an observed `succeeded` Agent run while the graph receipt still reads `incomplete`. For an omitted optional output, the reader checks the producer and the recorded failure against the frozen dependency graph. It reports whether the original attempts corroborate the reason. Use the original Agent run ID for complete result content. [Read an original leaf by ID](leaf-calls.md#read-an-original-composition-run-by-exact-id)
 
-In `route_decisions`, a `corroborated` automatic choice matches the frozen branch list and the original analyzer's verified result. A corroborated supervised choice also checks the original operator action against that recommendation and checkpoint. For `verify-evidence`, the report shows the graph-recorded locator and evidence status with the original native receipt marked `not_queried`. Per-leaf `original_run.process_start` shows the original Agent run's historical direct-child observation. The graph-level `process_start` and `stop_and_cleanup` report `unknown`. Inspection is for observation only. Repeat the read with the same identifiers when more evidence becomes available.
+In `route_decisions`, a `corroborated` automatic choice matches the frozen branch list and the original analyzer's verified result. A corroborated supervised choice also checks the original operator action against that recommendation and checkpoint. For `verify-fixed-check`, the report shows the graph-recorded locator and evidence status with the original native receipt marked `not_queried`. Per-leaf `original_run.process_start` shows the original Agent run's historical direct-child observation. The graph-level `process_start` and `stop_and_cleanup` report `unknown`. Inspection is for observation only. Repeat the read with the same identifiers when more evidence becomes available.
 
 For a recoverable run, `recovery.authorization.state: corroborated` means that the saved authority matches the selected graph, original directory, control home and lock file identity. The `recovery` section also reports the original and current project revisions, clock and stop observations, and any saved terminal status. `recovery.clock.state` reports `invalid` for invalid saved clock data and `unknown` when the current boot comparison is unavailable. Valid saved evidence remains readable when that comparison is unavailable, after expiry or after completion.
 
@@ -136,24 +136,6 @@ For a bounded Python follow-up, import `PinnedFixedReview` from `ergora.agents.w
 Use `--packaging-consultation` with `--manifest-digest`, `--recoverable`, and `--pause-before-route` for the original route instance. Freeze a custom read-only graph with two direct `reviewer` leaves and a single-branch `choose-agent`. The requester reads root `task` directly. The route reads the requester's original `result`. The recipient depends on the requester and route, with a read scope within the requester's. Supply the original `input_id`, `candidate_id`, `candidate_import`, and `pyproject_excerpt` as strings in root `task`. The recipient receives the approved fixed question and bounded evidence.
 
 Approve the original route checkpoint through `workflow plumbing graph recover`. The graph checks the request against the frozen question and confirms the original input, prompt and result before recording the request and reserving the specialist. The specialist receives the selected fields and stable request ID. The graph confirms the matching original specialist evidence and records its decision before making dependent output available. Read `packaging_consultation` in `workflow plumbing graph inspect` to see the issued request and verified reply decision alongside the original leaf receipts. When a completed graph's reply receipt is missing, inspection reports the consultation as missing and still shows the historical graph and leaf outcomes. The original specialist result is also readable via `workflow plumbing graph leaf`. The original graph deadline and STOP apply to the request, specialist and dependent output.
-
-### Read original fixed verification evidence
-
-For a Workflow graph with a `verify-evidence` node, run the same command with the registered project. Supply the original fixed-verify locator through the declared root input. Use the original verify job's activity scheduling event ID, candidate SHA and receipt SHA256. This input example assumes the graph declares `source`. [registered candidate checks](../../development/run-and-recover.md)
-
-```json
-{
-  "source": {
-    "task_id": "TASK_ID",
-    "run_id": "RUN_ID",
-    "event_id": 42,
-    "candidate_sha": "CANDIDATE_SHA",
-    "receipt_sha256": "RECEIPT_SHA256"
-  }
-}
-```
-
-Replace the placeholders and example event ID with values from the original run. The read requires the project's original Linux/WSL2 reference installation, Temporal history and job files. One candidate evidence read can wait alongside dependency-ready Agent calls under the original graph deadline. The coordinator records the verified evidence before making it available on the `result` port. Stop collects the original reader before the graph returns. The graph receipt records each original locator and the read outcome in `verification_reads`. Formal verification, approval and candidate release continue through their original owners. [Node and port contract](contracts.md#original-fixed-verification-evidence)
 
 ### Gate an advisory review on a completed fixed check
 
@@ -225,7 +207,7 @@ A native proof reader can outlive the coordinator and keep the original graph lo
 
 An unfinished wait can continue once `workflow plumbing graph recover` acquires the original lock. The original durable wait attempt must match the saved `attempted` progress, and the directory must have no completion record, prepared dependent input or reservation. Resume observes the same authorized Job read-only under the first observation cutoff and the original graph deadline. It durably records passing proof before preparing the reviewer. A missing or mismatched attempt, partial or mismatched proof, stop or expired cutoff blocks resumption.
 
-The original executor retains the fixed-check Job's execution, stop and cleanup authority. Formal `verify-evidence` uses ordinary standalone execution. [Observe the original graph](#observe-an-original-graph-run)
+The original executor retains the fixed-check Job's execution, stop and cleanup authority. [Observe the original graph](#observe-an-original-graph-run)
 
 ### Choose a follow-up Agent
 
@@ -289,7 +271,7 @@ Run `ergora workflow presets` to retrieve the exact roots and versions in your i
 | `evidence-report` | `ergora-evidence-report` | Read-only report author |
 | `engineering-review` | `ergora-orthogonal-review` | Four independent review axes |
 | `template-forge` | `ergora-template-forge` | Template authoring and audit |
-| `ergora-design-council` | `ergora-design-council` | [Independent design proposals](../../delivery/bundled-presets.md#optional-design-council) |
+| `ergora-design-council` | `ergora-design-council` | [Independent design proposals](../../operations/autopilot.md#optional-design-council) |
 | `training-optimization-loop` | `ergora-training-optimization-loop` | Plan, experiment and review |
 | `training-optimization-fork` | `ergora-training-optimization-fork` | Blind proposal and calibration |
 | `dev-loop` | `ergora-dev-loop` | Development |
@@ -310,7 +292,7 @@ List the installable workflow definitions with `ergora workflow presets`.
 
 ## Run the example
 
-Install basic Ergora first using the [installation guide](../../install/linux.md); these commands require no model credentials, Web, issue or Temporal service. Example files are in the repository's [examples/composition](../../../examples/composition/README.md). From the repository root, import dependencies before the workflows that reference them:
+Install basic Ergora first using the [installation guide](../../install/linux.md); these commands require no model credentials, Web or issue service. Example files are in the repository's [examples/composition](../../../examples/composition/README.md). From the repository root, import dependencies before the workflows that reference them:
 
 ```bash
 ergora workflow agents import examples/agents/kernel-implementer

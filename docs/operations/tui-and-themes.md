@@ -144,4 +144,4 @@ Web console controls:
 - Press `Alt+G` to open the Goal Mode drawer, `Alt+T` to toggle Obsidian Dark and Light theme, and `Alt+R` to refresh workspace state.
 - Use the top-right status button to inspect read-only Goal Mode status.
 
-Read [Use the local console](console.md) and [Diagnose and manage services](services.md) for loopback authentication and service lifecycle rules.
+See [console sign-in](console.md) and [diagnostics](../reference/cli.md#diagnose-and-repair).

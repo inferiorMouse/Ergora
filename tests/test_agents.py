@@ -22,7 +22,6 @@ from ergora._paths import DATA_ROOT
 from ergora.agents import run_inspection
 from ergora.agents.attempts import run_admission, run_delivery, run_records
 from ergora.agents.sessions import continuations, session_dispatch, session_records
-from ergora.agents.sessions.recipient_gate import RecipientBlocked, RecipientGate
 from ergora.evidence import agent_sources
 from ergora.improvement import document_corrections
 from ergora.runtime import budget_clock
@@ -818,141 +817,25 @@ def test_session_concurrent_parent_has_one_real_effect(native_session_case):
     assert len((repo / 'native-calls.jsonl').read_text().splitlines()) == 2
 
 
-def test_campaign_recipient_rejects_a_consumed_parent_before_native_reservation(native_session_case, monkeypatch):
-    from types import SimpleNamespace
-
-    state, repo, config, runs = native_session_case
-    revision = state.project('demo')['revision']
-    original = runs.run_agent(state, 'demo', 'implementer', 'first', timeout=10,
-                              session_intent='campaign-parent', expected_revision=revision, codex_config=config)
-    parent = original['id']
-    assert session_dispatch.continue_session(state, 'demo', parent, parent, 'already authorized follow-up',
-        expected_revision=revision, intent_id='existing-turn', timeout=10)['status'] == 'succeeded'
-    gate = SimpleNamespace(native_clock=None, require_open=lambda: None, require_turn_context=lambda *args: None)
-    monkeypatch.setattr(RecipientGate, 'load', lambda *args: gate)
-    with pytest.raises(RecipientBlocked, match='stale_parent'):
-        session_dispatch.continue_session(state, 'demo', parent, parent, 'the frozen Campaign prompt', expected_revision=revision,
-                              intent_id='campaign-intent', campaign_recipient={'original': True}, timeout=10, wait_for_slot=True)
-    assert continuations.continuation_receipt(state, 'demo', parent, parent, 'campaign-intent')['dispatch'] == 'unrecorded'
-    assert len((repo / 'native-calls.jsonl').read_text().splitlines()) == 2
-
-
-@pytest.mark.parametrize(('altered', 'message'), [
-    ({'context_digest': 'b' * 64}, 'frozen Campaign recipient'),
-    ({'role': 'reviewer'}, 'frozen Campaign recipient'),
-    ({'native_id': 'different-native'}, 'frozen Campaign recipient'),
-    ({'expected_revision': 2}, 'frozen Campaign recipient'),
-    ({'status': 'unknown'}, 'Select the latest stopped turn'),
-    ({'execution_stopped': False}, 'Select the latest stopped turn'),
-    ({'native_id': None}, 'Select the latest stopped turn'),
-    ({'latest_id': 'successor'}, 'Select the latest stopped turn'),
-    ({'latest_id': 'successor', 'unverified_authority': True}, 'Original repository identity is unavailable'),
-    ({}, 'Original role generation advanced'),
-])
-def test_campaign_recipient_requires_original_parent_before_reporting_revocation(tmp_path, monkeypatch,
-                                                                                altered, message):
+@pytest.mark.parametrize('wait_for_slot', [False, True])
+def test_native_continuation_forwards_original_context_to_inert_reservation(tmp_path, monkeypatch, wait_for_slot):
     from contextlib import nullcontext
 
     from ergora.agents.sessions import continuations, session_dispatch, session_records
 
-    gate = object.__new__(RecipientGate)
-    gate.native_clock = None
-    gate.binding = {'context_digest': 'a' * 64, 'role': 'implementer', 'native_id': 'original-native'}
-    gate.attempt = {'native_run_id': continuations.continuation_run_id('session', 'intent')}
-    gate.declaration = {'session_id': 'session', 'parent_run_id': 'parent', 'intent_id': 'intent',
-                        'prompt': 'Read the result.', 'timeout_seconds': 20}
-    gate.opening = {'project_revision': 1}
-    gate.reference = {'original': True}
-    gate.require_open = lambda **kwargs: None
-    parent = {'id': 'parent', 'session': {'id': 'session'},
-              'context_digest': altered.get('context_digest', gate.binding['context_digest']),
-              'status': altered.get('status', 'succeeded'),
-              'execution_stopped': altered.get('execution_stopped', True),
-              'native_session': {'id': altered.get('native_id', gate.binding['native_id'])}}
-    turns = [parent]
-    if 'latest_id' in altered:
-        turns.append({**parent, 'id': altered['latest_id']})
-    authority_reads = []
-
-    def observe_authority(*args):
-        authority_reads.append(True)
-        if altered.get('unverified_authority'):
-            raise ValueError('Original repository identity is unavailable')
-        raise session_records._SessionAuthorityRevoked('Original role generation advanced')
-
-    monkeypatch.setattr(agent_sources, 'find_run',
-                        lambda *args: parent if args[-1] == 'parent' else None)
-    monkeypatch.setattr(RecipientGate, 'load', lambda *args: gate)
-    monkeypatch.setattr(session_dispatch, 'file_lock', lambda *args, **kwargs: nullcontext())
-    # This proof uses an inert slot, so supply the boot sample without a host clock.
-    monkeypatch.setattr(budget_clock, '_clock', lambda: ('00000000-0000-4000-8000-000000000001', 1))
-    monkeypatch.setattr(session_records, '_session_turns', lambda *args: turns)
-    monkeypatch.setattr(session_records, '_read_session_context', lambda *args: {'role': altered.get('role', 'implementer')})
-    monkeypatch.setattr(session_records, '_validate_session_authority', observe_authority)
-    with pytest.raises(ValueError, match=message) as caught:
-        session_dispatch.continue_session(State(tmp_path), 'demo', 'session', 'parent', 'Read the result.',
-                              expected_revision=altered.get('expected_revision', 1), intent_id='intent',
-                              timeout=20, wait_for_slot=True, campaign_recipient={'original': True})
-    assert authority_reads == ([] if altered.keys() & {'context_digest', 'role'} else [True])
-    assert type(caught.value) is (ValueError if altered else session_records._SessionAuthorityRevoked)
-    assert not (tmp_path / 'runs').exists()
-
-
-@pytest.mark.parametrize('route', ['ordinary', 'campaign-result', 'campaign-assignment', 'campaign-bound-assignment'])
-def test_native_continuation_forwards_original_context_to_inert_reservation(tmp_path, monkeypatch, route):
-    from contextlib import nullcontext
-
-    from ergora.agents.sessions import continuations, recipient_gate, session_dispatch, session_records
-
     state = State(tmp_path)
-    session, parent_id, intent_id = f'{route}-session', f'{route}-parent', 'original-intent'
-    native_id, revision, timeout = f'{route}-native', 7, 23
+    session, parent_id, intent_id = 'ordinary-session', 'ordinary-parent', 'original-intent'
+    native_id, revision, timeout = 'ordinary-native', 7, 23
     prompt = 'Use the frozen original evidence'
-    digest = {'ordinary': 'a', 'campaign-result': 'b', 'campaign-assignment': 'c', 'campaign-bound-assignment': 'd'}[route] * 64
+    digest = 'a' * 64
     native_run_id = continuations.continuation_run_id(session, intent_id)
     root = {'id': session, 'context_digest': digest}
     parent = {'id': parent_id, 'session': {'id': session}, 'status': 'succeeded', 'execution_stopped': True,
               'native_session': {'id': native_id}}
     context = {'role': 'implementer', 'repo': str(tmp_path), 'binding': {'tool': 'codex'}}
-    wait_for_slot = route != 'ordinary'
-    reference = {'campaign': 'original', 'attempt_sha256': 'd' * 64} if wait_for_slot else None
     clock, lock = {'original-clock': True}, object()
-    gate = None
     order = []
     calls = []
-    frozen_binding = {'role': 'implementer', 'context_digest': digest, 'native_id': native_id}
-    if reference is not None:
-        gate = object.__new__(RecipientGate)
-        gate.reference = reference
-        gate.binding = frozen_binding
-        gate.attempt = {'native_run_id': native_run_id}
-        gate.declaration = {'session_id': session, 'parent_run_id': parent_id, 'intent_id': intent_id,
-                            'prompt': prompt, 'timeout_seconds': timeout}
-        gate.independent = route in ('campaign-assignment', 'campaign-bound-assignment')
-        gate.native_clock = clock if route == 'campaign-bound-assignment' else None
-        gate.opening = {'project_revision': revision, 'plan': {'assignment': {
-            'assignee': {'role': 'implementer', 'generation': 4}, 'next_task': {'task_id': 'independent'}}}}
-        gate.require_open = lambda **kwargs: None
-        expected_opening = gate.opening
-
-        def read_campaign_authority(actual_state, opening):
-            assert actual_state is state and opening is expected_opening
-            order.append('campaign-authority')
-            return {'revision': revision, 'native_authority_revisions': {'implementer': 4}}
-
-        def load_gate(home, project, submitted_reference):
-            assert (home, project, submitted_reference) == (tmp_path, 'demo', reference)
-            return gate
-
-        original_context_check = gate.require_turn_context
-
-        def check_context(actual_digest, actual_role):
-            original_context_check(actual_digest, actual_role)
-            order.append('frozen-context')
-
-        monkeypatch.setattr(recipient_gate, 'require_check_project', read_campaign_authority)
-        monkeypatch.setattr(RecipientGate, 'load', load_gate)
-        monkeypatch.setattr(gate, 'require_turn_context', check_context)
 
     def read_context(actual_state, selected_root):
         assert actual_state is state and selected_root is root
@@ -964,21 +847,14 @@ def test_native_continuation_forwards_original_context_to_inert_reservation(tmp_
 
     submitted = {'parent_run': parent_id, 'prompt': prompt, 'expected_revision': revision,
                  'timeout': timeout, 'intent_id': intent_id}
-    if reference is not None:
-        submitted['campaign_recipient'] = reference
 
     expected_args = (state, 'demo', session, parent, native_run_id, 2, prompt, timeout, clock, context,
                      digest, submitted, lock)
     admitted = {'id': native_run_id, 'context_digest': digest}
 
-    def reserve(*args, check_admission_deadline, gate):
+    def reserve(*args, check_admission_deadline):
         assert args == expected_args and args[3] is parent and args[9] is context
         assert check_admission_deadline is wait_for_slot
-        if wait_for_slot:
-            assert gate.binding is frozen_binding and gate.submission() == submitted
-            assert gate.independent is (route in ('campaign-assignment', 'campaign-bound-assignment'))
-        else:
-            assert gate is None
         calls.append(args)
         order.append('inert-reserve')
         return admitted
@@ -988,40 +864,18 @@ def test_native_continuation_forwards_original_context_to_inert_reservation(tmp_
     monkeypatch.setattr(session_records, '_session_turns', lambda *args: [root, parent])
     monkeypatch.setattr(session_records, '_read_session_context', read_context)
     monkeypatch.setattr(session_records, '_validate_session_authority', read_authority)
+
     def authorize(_timeout):
-        assert route != 'campaign-bound-assignment', 'A bound Campaign retry must keep its original clock'
+        assert _timeout == timeout
         return clock
 
     monkeypatch.setattr(budget_clock, 'authorize', authorize)
     monkeypatch.setattr(session_dispatch, '_reserve_session_turn', reserve)
     actual = session_dispatch.continue_session(state, 'demo', session, parent_id, prompt, expected_revision=revision,
-                                   intent_id=intent_id, timeout=timeout, wait_for_slot=wait_for_slot,
-                                   campaign_recipient=reference)
+                                   intent_id=intent_id, timeout=timeout, wait_for_slot=wait_for_slot)
     assert actual is admitted and calls == [expected_args]
-    assert order == (['frozen-context', 'native-authority', 'frozen-context', 'campaign-authority', 'inert-reserve']
-                     if wait_for_slot else ['native-authority', 'inert-reserve'])
+    assert order == ['native-authority', 'inert-reserve']
     assert not (tmp_path / 'runs').exists()
-
-
-def test_campaign_recipient_slot_timeout_leaves_the_original_intent_unreserved(native_session_case, monkeypatch):
-    from types import SimpleNamespace
-
-    state, repo, config, runs = native_session_case
-    revision = state.project('demo')['revision']
-    original = runs.run_agent(state, 'demo', 'implementer', 'first', timeout=10,
-                              session_intent='held-campaign-parent', expected_revision=revision, codex_config=config)
-    parent = original['id']
-    gate = SimpleNamespace(native_clock=None, require_open=lambda: None, remaining=lambda: 90)
-    monkeypatch.setattr(RecipientGate, 'load', lambda *args: gate)
-    monkeypatch.setattr(budget_clock, 'remaining', lambda *args: 0)
-    with session_dispatch.file_lock(state.root / 'runs' / f'{parent}.session.lock', blocking=False), pytest.raises(
-        continuations._SessionSlotTimeout, match='original session slot'
-    ):
-        session_dispatch.continue_session(state, 'demo', parent, parent, 'the frozen Campaign prompt', expected_revision=revision,
-                              intent_id='held-campaign-intent', campaign_recipient={'original': True}, timeout=10,
-                              wait_for_slot=True)
-    assert continuations.continuation_receipt(state, 'demo', parent, parent, 'held-campaign-intent')['dispatch'] == 'unrecorded'
-    assert len((repo / 'native-calls.jsonl').read_text().splitlines()) == 1
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Requires the original Linux process semantics')

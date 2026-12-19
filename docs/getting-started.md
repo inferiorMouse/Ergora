@@ -212,7 +212,7 @@ ergora ui web
 
 If you installed without `scripts/install.sh` (for example, bare `pip install .`), install the `web` extra (`pip install '.[web]'`) before you run `ergora ui web`. `scripts/install.sh` installs `web` by default.
 
-The console uses first-party assets with no Node build and no external CDN. Opening the console does not authenticate a model backend or start a training run. Read [Use the local console](operations/console.md) and [Diagnose and manage services](operations/services.md) for sign-in steps.
+The console uses first-party assets with no Node build and no external CDN. Opening the console does not authenticate a model backend or start a training run. Read [Use the local console](operations/console.md) for sign-in steps.
 
 ### 4.3 Separation of proposal, execution, and promotion
 
@@ -244,7 +244,7 @@ The control home retains definitions, original run IDs and receipts. Back up ext
 
 - **Interrupted operations**: Recover with the original recorded ID or `intent_sha256` instead of creating a duplicate run.
 - **Failed leaves** retain their input and available results. Read the original run with `ergora workflow plumbing graph leaf PROJECT RUN_ID`.
-- **Offline backups**: Stop writers first. Run `ergora ops state backup "$BACKUP/control" --offline` and `ergora ops state verify-backup "$BACKUP/control"` to back up `$ERGORA_HOME`. For full task recovery, also archive external execution `STATE`, the Temporal database, and business Git repositories from the same offline window.
+- **Offline backups**: Stop writers first. Run `ergora ops state backup "$BACKUP/control" --offline` and `ergora ops state verify-backup "$BACKUP/control"` to back up `$ERGORA_HOME`. For [full task recovery](operations/backup-recovery.md), archive the execution configuration (`CONFIG`), state (`STATE`), installation and business Git repositories in the same offline window.
 
 ```mermaid
 flowchart LR

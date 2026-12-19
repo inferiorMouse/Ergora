@@ -10,7 +10,7 @@ Ergora 将你的业务代码仓库与控制平面状态、运行时工作区清�
 
 1. **业务 Git 仓库**：你的代码仓库（例如 `demo-opt` 对应的 `$WORK_DIR/demo-repo`）。Ergora 读取固定提交并导出独立候选分支，不会直接改写你当前检出的工作区。
 2. **控制主目录（`ERGORA_HOME`）**：本地 SQLite 状态、项目登记、Agent 与工作流定义、冻结清单以及保存的 `runs/` 运行回执。
-3. **外部执行状态（`STATE`）**保存已登记安装的执行账本、工作树、进程日志和 Temporal 数据库。
+3. **外部执行状态（`STATE`）**保存已登记安装的执行账本、工作树、进程日志。
 
 ```mermaid
 flowchart LR
@@ -39,7 +39,7 @@ ergora project add demo-opt --repo "$WORK_DIR/demo-repo"
 
 ## 候选分支与备份边界
 
-正式开发任务会将可审查变更导出到独立本地分支，不会自动合并或推送到远端。控制主目录备份（`ergora ops state backup --offline`）仅覆盖 `$ERGORA_HOME`；完整灾备需要在同一离线窗口内同步归档 `$ERGORA_HOME`、外部 `STATE`、Temporal 数据库与业务 Git 仓库。
+正式开发任务会将可审查变更导出到独立本地分支，不会自动合并或推送到远端。控制主目录备份（`ergora ops state backup --offline`）仅覆盖 `$ERGORA_HOME`；要[恢复完整任务](../operations/backup-recovery.md)，须在同一离线窗口内一并归档外部执行配置 `CONFIG`、状态 `STATE`、执行环境和业务 Git 仓库。
 
 ## 延伸阅读
 
