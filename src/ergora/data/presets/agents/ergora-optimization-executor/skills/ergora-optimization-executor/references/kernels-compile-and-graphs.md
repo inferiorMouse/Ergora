@@ -10,7 +10,7 @@
 
 ## Silent Dispatch, Compiler & Graph Traps
 
-1. **Silent fallback to eager/math**: Non-contiguous strides, unsupported `head_dim`, mask/bias dtypes, or hooks silently downgrade fused kernels—confirm actual kernel names in traces.
+1. **Silent fallback** can follow from strides, `head_dim`, mask/bias dtypes or hooks. Compare kernel names in traces. A different SM architecture can select another GEMM or convolution backend on a proxy GPU. Parity there leaves the direction of the target speed change unverified.
 2. **Regional compile over `fullgraph=True`**: Compile repeated compute blocks rather than whole-trainer `fullgraph=True` to avoid distributed/RL graph breaks and multi-minute compile latency.
 3. **Silent recompile-limit fallback**: Compilers silently fall back to eager after hitting recompile caps (frequent when toggling `requires_grad` in RL or varying multimodal shapes). Run smoke checks with `TORCH_LOGS="graph_breaks,recompiles,cudagraphs,+dynamic"` and `torch.compiler.set_stance("fail_on_recompile")`.
 4. **Capture != replay & CUDAGraph Trees**:

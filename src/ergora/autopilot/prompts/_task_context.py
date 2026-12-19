@@ -9,6 +9,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+import ergora.agents.mcp.resources as mcp_resources
 import ergora.definitions.workflows as workflow_definitions
 from ergora.autopilot.attempts import _agent_receipts, _routing
 from ergora.autopilot.inputs import _grants, _views
@@ -405,7 +406,8 @@ def _spilled_diagnostics(grant: dict) -> set[str]:
     return signatures
 
 
-def _sibling_pointers(run: dict, leaf: dict, directory: Path, state_root: Path) -> list[dict]:
+def _sibling_pointers(run: dict, leaf: dict, directory: Path, state_root: Path,
+                      mcp_inputs: tuple[list | None, list | None] | None) -> list[dict]:
     ctx = run["initial_context"]
     scope = ctx.get("repo_scope") or {}
     extra = ctx.get("extra") or {}
@@ -426,7 +428,8 @@ def _sibling_pointers(run: dict, leaf: dict, directory: Path, state_root: Path) 
     projection = _projections.effective_run_projection(run, leaf)
     query = "\n".join(str(ctx.get(key) or "") for key in ("goal", "task_text"))
     signatures = _diagnostics(query)
-    grants = _grants.external_context(directory, ctx, leaf=leaf)
+    grants = (_grants.external_context(directory, ctx, leaf=leaf) if mcp_inputs is None else
+              _views.leaf_read_grants(directory, run, leaf, extra_grants=mcp_inputs)[0] or {})
     for item in (ctx.get("task_file"), *ctx.get("context_files", ()), *ctx.get("evidence_files", ()), *_grants.spilled_evidence(ctx)):
         if not item or not _projections.attachment_entry_visible_for_leaf(run, leaf, item, projection=projection):
             continue
@@ -437,8 +440,12 @@ def _sibling_pointers(run: dict, leaf: dict, directory: Path, state_root: Path) 
     facts = scope.get("applicability") or {}
     hardware = extra.get("hardware") or facts.get("hardware") or facts.get("platform")
     try:
-        return shared_cases.sibling_pointers(library, query_text=query, error_signatures=signatures,
-                                             hardware=str(hardware or ""))
+        pointers = shared_cases.sibling_pointers(library, query_text=query, error_signatures=signatures,
+                                                 hardware=str(hardware or ""))
+        if mcp_inputs is None:
+            return pointers
+        slots = mcp_resources.remaining_external_slots(grants)
+        return [_grants.freeze_sibling(directory, library, item) for item in pointers[:slots]]
     except (OSError, ValueError) as error:
         # A broken optional library must not stop an authorized actor. Original
         # artifact authentication above remains mandatory and is never suppressed.
@@ -446,11 +453,12 @@ def _sibling_pointers(run: dict, leaf: dict, directory: Path, state_root: Path) 
         return []
 
 
-def freeze_actor_context(run: dict, leaf: dict, directory: Path, *, state_root: Path) -> None:
-    """The optional advice is selected once per dispatch, before either fitting pass."""
+def freeze_actor_context(run: dict, leaf: dict, directory: Path, *, state_root: Path,
+                         mcp_inputs: tuple[list | None, list | None] | None = (None, None)) -> None:
+    """Select advice once after required inputs have claimed their grant slots."""
     if _projections.mode_b_actor(run, leaf):
         node = run["node_states"][leaf["path"]]
-        node["sibling_pointers"] = _sibling_pointers(run, leaf, directory, state_root)
+        node["sibling_pointers"] = _sibling_pointers(run, leaf, directory, state_root, mcp_inputs)
 
 
 def _neutral_council_lines(run: dict, leaf: dict, recalled: dict | None) -> list[str]:

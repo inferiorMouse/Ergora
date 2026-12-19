@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, cast
 
 import ergora.agents.mcp.audit as mcp_audit
+import ergora.agents.mcp.resources as mcp_resources
 import ergora.agents.mcp.scope as mcp_scope
 import ergora.agents.mcp.view as mcp_view
 from ergora.agents.repository import git_blobs, git_proxy
@@ -83,14 +84,13 @@ class _GrepArguments:
 
 @dataclass(kw_only=True)
 class _QueryArguments:
-    """Query a listed external_artifact by uri, using a compatible raw or indexed target.
-    For ordinary text and Markdown attachments use read(path=...) directly.
-    For sqlite_ro, query is one read-only SQL string with optional params (array or object).
-    For structured_filter, query is a JSON object with inline values and no params.
-    Use {"mode":"lines"}, {"mode":"regex","pattern":"..."} or
+    """Omit target to prefer a compatible index, falling back to raw.
+    structured_filter takes a query object (no params, 64 KiB per line).
+    Use {"mode":"regex","pattern":"..."}, {"mode":"lines"} or, for NDJSON objects,
     {"mode":"ndjson_filter","filter":{"key":"ms","op":"gt","value":5}}.
-    All filter modes accept max_matches and zero-based start_line. NDJSON supports fields (array of names),
-    order_by (numeric field, descending) and operators eq, contains, gt, gte, lt, lte.
+    Use zero-based start_line and positive max_matches. NDJSON supports fields (array of names),
+    order_by (numeric field, descending) and eq, contains, gt, gte, lt, lte.
+    sqlite_ro takes one read-only SQL string with optional params (array or object).
     """
     uri: str
     adapter: QueryAdapter
@@ -128,8 +128,12 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
 
     has_context = any(uri.startswith("context/") for uri in view.external)
 
-    symbol_roots = [root for root, granted in (("repo/", has_repo), ("context/", has_context),
-                                              ("packet/", view.packet_files)) if granted]
+    code_limit = f"{mcp_resources._MAX_OUTLINE_BYTES // 1024} KiB"
+    context_limit = f"{mcp_resources.MAX_CONTEXT_ARTIFACT_BYTES // (1024 * 1024)} MiB"
+    symbol_roots = ", ".join(f"{root} (up to {limit})" for root, granted, limit in (
+        ("repo/", has_repo, code_limit), ("context/", has_context, context_limit),
+        ("packet/", view.packet_files, code_limit),
+    ) if granted)
 
     @wraps(_SymbolReadArguments if symbol_roots else _ReadArguments)
     def read_resource(**arguments):
@@ -137,7 +141,7 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
 
     description = _read_tool_description(view.max_response_bytes)
     if symbol_roots:
-        description += f" Use symbol (e.g. Class.method) for Python files under {', '.join(symbol_roots)} with absolute lines or a byte offset."
+        description += f" Use symbol (e.g. Class.method) for Python files under {symbol_roots} with absolute lines or a byte offset."
         description += " Find symbols with outline."
         description += " Repeat symbol with next_line or next_offset while truncated=true. eof refers to the entire file."
     listing = _LIST_TOOL_DESCRIPTION
@@ -147,8 +151,8 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
     server.add_tool(_client_errors(read_resource), name="read", description=description, annotations=annotations, structured_output=False)
     if symbol_roots:
         server.add_tool(_client_errors(view.outline), name="outline", annotations=annotations,
-                        description=f"Page declarations in {', '.join(symbol_roots)} files by path. "
-                                    "Returns qualified names and line spans. "
+                        description=f"On large code files under {symbol_roots}, use outline(path) before read "
+                                    "to save context. Pick a qualified symbol or start_line/end_line from the returned spans. "
                                     "Lexical results cover one line. Continue with offset=next_offset. No delivery credit.")
 
     if has_repo:
@@ -172,7 +176,7 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
             return view.query(**arguments)
 
         server.add_tool(_client_errors(query_resource), name="query", annotations=annotations, structured_output=False,
-                        description=_QueryArguments.__doc__)
+                        description=f"{mcp_view.QUERY_GUIDE}\n{_QueryArguments.__doc__}")
 
     return server
 

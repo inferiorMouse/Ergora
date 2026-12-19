@@ -10,6 +10,7 @@ from fixtures.autopilot_support import REVIEW_CONFIG, prepare_review_inputs
 from fixtures.review_support import make_packet_source
 
 from ergora.autopilot.coordination import engine
+from ergora.autopilot.inputs import _grants, _views
 from ergora.autopilot.prompts import _task_context, _tasks
 from ergora.autopilot.state import _projections, _store
 from ergora.configuration import projects
@@ -244,7 +245,7 @@ def test_writer_freezes_default_library_from_original_warning_and_replays_withou
         assert not frozen and "[ADVISORY ONLY]" not in task
         return
     assert len(frozen) == 3 and all(row["match"] == "error_signature" for row in frozen)
-    assert "shared-case://self" in task
+    assert "read(path='advisory/shared-cases/self/1.md')" in task and "shared-case://" not in task
     lines = "\n".join(line for line in task.splitlines() if "[ADVISORY ONLY]" in line)
     assert lines == shared_cases.render_sibling_pointers(frozen) and len(lines.encode()) <= 600
     assert "Raw trajectory" not in task and "3.81x" not in task
@@ -291,6 +292,27 @@ def test_invalid_optional_library_does_not_block_writer_or_hide_evidence_corrupt
     ctx["context_files"] = [{"source": "worker.log", "uri": "context/0000", "handle": {}}]
     with pytest.raises(ValueError, match="frozen source"):
         _task_context.freeze_actor_context(run, leaf, tmp_path, state_root=tmp_path)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Task MCP requires Linux no-follow descriptors")
+@pytest.mark.parametrize("damage", ["drift", "link", "ancestor", "oversize"])
+def test_case_changed_between_selection_and_freeze_is_never_granted(library, tmp_path, damage):
+    _publish(library, "encoder-case")
+    pointer, = shared_cases.sibling_pointers(library, error_signatures=[_OBSERVED])
+    path = library / "cases/encoder-case/1/case.md"
+    if damage == "drift":
+        path.write_bytes(path.read_bytes().replace(b"3.81", b"9.99"))
+    elif damage == "link":
+        path.unlink()
+        path.symlink_to(tmp_path / "case.md")
+    elif damage == "ancestor":
+        (tmp_path / "alias").symlink_to(tmp_path, target_is_directory=True)
+        library = tmp_path / "alias" / library.name
+    else:
+        path.write_bytes(b"x" * (shared_cases.MAX_MARKDOWN_BYTES + 1))
+    with pytest.raises((ValueError, OSError)):
+        _grants.freeze_sibling(tmp_path, library, pointer)
+    assert not (tmp_path / "artifacts/shared-cases").exists()
 
 
 def test_visible_diagnostic_keeps_short_backtick_symbol_without_matching_log_level(library, tmp_path):
@@ -393,12 +415,14 @@ def test_mode_a_openings_never_receive_lessons_pointers_or_workbench(library, tm
     extra = run["initial_context"]["extra"]
     extra.update(shared_library=str(library), nested={"recalled_lessons": "LEAK", "sibling_pointers": "LEAK"})
     _publish(library, "encoder-case")
-    run["node_states"][leaf["path"]]["sibling_pointers"] = shared_cases.sibling_pointers(library, error_signatures=[_OBSERVED])
+    pointer, = shared_cases.sibling_pointers(library, error_signatures=[_OBSERVED])
+    run["node_states"][leaf["path"]]["sibling_pointers"] = [_grants.freeze_sibling(tmp_path, library, pointer)]
     monkeypatch.setattr(shared_cases, "sibling_pointers", lambda *a, **kw: pytest.fail("unexpected recall for blind leaf"))
     _task_context.freeze_actor_context(run, leaf, tmp_path, state_root=tmp_path)
     _tasks.freeze_host_workbench(run, leaf)
     task = _tasks.build_leaf_task(run, leaf).content.decode()
-    for hidden in ("PRIVATE TIER ONE", "LEAK", "shared-case://", "[ADVISORY ONLY]", str(library), "PATH present"):
+    assert _views.leaf_read_grants(tmp_path, run, leaf) == (None, None)
+    for hidden in ("PRIVATE TIER ONE", "LEAK", "shared-case://", "advisory/shared-cases", "[ADVISORY ONLY]", str(library), "PATH present"):
         assert hidden not in task
     assert "host_workbench" not in run["admission"]
     if mode == "reviewer_factual_manifest" or workflow == "design-council":

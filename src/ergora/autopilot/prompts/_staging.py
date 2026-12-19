@@ -121,9 +121,13 @@ def _compile_leaf_tasks(
             tasks.append((leaf, _routing.LeafTask(b"", None), None, attempt_id, None))
             continue
         _continuations.prepare(ctx, run, leaf)
-        _task_context.freeze_actor_context(run, leaf, ctx.run_dir, state_root=ctx.state.root)
+        run["node_states"][leaf["path"]].pop("sibling_pointers", None)
         upstream, references, diagnostic, spilled_upstream, workspace_artifacts = _upstream.format_upstream_evidence(
             ctx, run, leaf, composition=composition,
+        )
+        _task_context.freeze_actor_context(
+            run, leaf, ctx.run_dir, state_root=ctx.state.root,
+            mcp_inputs=(spilled_upstream, workspace_artifacts) if ctx.leaf_runner is None else None,
         )
         drop_binding = None
         if ws_identity.workspace_authorized(run["config"], leaf):

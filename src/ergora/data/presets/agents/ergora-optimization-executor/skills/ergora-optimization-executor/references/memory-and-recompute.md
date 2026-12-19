@@ -1,6 +1,10 @@
 # Memory Lifetimes, Recompute, Allocator & Offload
 
-*Reference clues only — reconcile logical tensors, allocator pools, and physical device peaks on the failing rank and phase.*
+## Spare HBM and repeated work
+
+Compare activations by exposed replay ms saved per additional live GiB. Count repeats per step and overlapping lifetimes across microbatches. Check the limiting rank's peaks during and after optimizer updates, including resident state, temporaries and communication buffers.
+
+Compare saving expensive GEMMs with replaying cheap pointwise ops. Replaying a whole MoE block can repeat routing and dispatch/combine collectives. Weigh exposed traffic against peak relief and verify collective order across ranks. Under `torch.compile`, try `activation_memory_budget` for selective recompute.
 
 ## 4-Way OOM Disambiguation
 
@@ -9,9 +13,8 @@
 3. **External peak (`nvidia-smi`) `>>` framework `reserved`**: Non-allocator GPU memory (NCCL buffers, cuBLAS/cuDNN workspaces, IPC contexts; note framework CUDA Graph private pools may count inside `reserved`). Separate allocator pools from external allocations before tuning allocators.
 4. **SIGKILL / `oom-kill` with GPU headroom**: Host/cgroup RAM or pinned exhaustion. Audit cgroup `memory.current`, anon + pinned bytes, and workers; never sum per-process RSS (fork-shared double count) or poll `/proc/*/smaps_rollup` during timed steps (`mmap_lock` stalls).
 
-## Recompute, Snapshot & Offload Traps
+## Snapshot & Offload Traps
 
-- **Recompute physics**: Recompute high-byte, low-FLOP ops (norms, pointwise, softmax); save heavy GEMMs and **never recompute collectives** (`whole_moe` replays routing and dispatch/combine traffic). Recomputing FlashAttention saves near-zero memory. Under `torch.compile`, sweep `activation_memory_budget` before coarse layer checkpoints.
 - **Snapshot blind spots**: Ring-buffer truncation yields unmatched frees and invalid baselines; CUDA Graph pools look quieter in traces while retaining equal or higher peak VRAM.
 - **Expandable segments hazards**: Virtual-memory stitching can conflict with CUDA Graph + NCCL auto-registration or bypass pluggable allocators—validate exact replay stability.
 - **Offload & NUMA**: Avoid synchronous `save_on_cpu()` in hot loops; use pre-allocated pinned pools + async copy streams. Bind CPU threads and memory to each GPU's local PCIe NUMA node *before* pool init (remote NUMA cuts bandwidth ~3× and breaks overlap). Verify reload finishes before first consumer and check CPU AdamW contention.

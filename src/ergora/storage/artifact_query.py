@@ -70,7 +70,7 @@ class _Source:
                 end = block.find(b"\n", start)
                 stop = len(block) if end == -1 else end
                 if len(pending) + stop - start > _MAX_LINE_BYTES:
-                    raise ValueError("Artifact line exceeds the byte limit")
+                    raise ValueError(f"Artifact line exceeds {_MAX_LINE_BYTES} bytes. Use read(path=..., offset=..., max_bytes=...) instead.")
                 pending.extend(memoryview(block)[start:stop])
                 if end != -1:
                     yield line_start, bytes(pending)
@@ -199,11 +199,12 @@ def _ndjson(source: _Source, lines: Iterable[tuple[int, bytes]], query: dict, co
 def _structured(source: _Source, request: dict) -> dict:
     q = request["query"]
     if not isinstance(q, dict) or request["params"] is not None:
-        raise ValueError("Structured queries require a query object with inline filter values")
+        raise ValueError('structured_filter requires a query object such as {"mode":"regex","pattern":"..."} with no params.')
     mode = q.get("mode")
     allowed = {"lines": set(), "regex": {"pattern"}, "ndjson_filter": {"filter", "fields", "order_by"}}
     if mode not in allowed or q.keys() - {"mode", "start_line", "max_matches"} - allowed[mode]:
-        raise ValueError("Unsupported structured query mode or option")
+        raise ValueError("Use mode lines, regex or ndjson_filter with zero-based start_line and positive max_matches. "
+                         "Use read(path=..., start_line=..., end_line=...) for 1-based ranges.")
     count = bounded_integer(q.get("max_matches", request["max_rows"]), "max_matches", 1, request["max_rows"])
     start = bounded_integer(q.get("start_line", 0), "start_line", 0, sys.maxsize)
     lines = islice(source.lines(), start, None)
@@ -236,7 +237,7 @@ def select_query_target(handle: dict, adapter: str, target: str | None) -> tuple
     if target is None:
         target = "derived_index" if index and _index_matches(index, adapter) else "raw"
     if target not in get_args(QueryTarget) or (target == "derived_index" and not (index and _index_matches(index, adapter))):
-        raise ValueError("Unsupported artifact query target for adapter")
+        raise ValueError("Unsupported artifact query target for adapter. Omit target to select a compatible index or raw data.")
     return target, handle if target == "raw" else handle["derived_index"]["index_handle"]
 
 
@@ -274,7 +275,10 @@ def _worker() -> None:
         signal.setitimer(signal.ITIMER_REAL, max(0.001, request["deadline"] - time.monotonic()))
     try:
         response = _execute(request)
-    except (OSError, sqlite3.Error, MemoryError, OverflowError, RecursionError, TypeError, re.error):
+    except sqlite3.Error:
+        response = {"error": "sqlite_ro requires a SQLite database and one permitted read-only statement. "
+                             "For text use structured_filter or read(path=...)."}
+    except (OSError, MemoryError, OverflowError, RecursionError, TypeError, re.error):
         # Filesystem and SQLite diagnostics can contain private host paths or SQL values.
         response = {"error": "Artifact verification or read-only query failed"}
     except ValueError as error:

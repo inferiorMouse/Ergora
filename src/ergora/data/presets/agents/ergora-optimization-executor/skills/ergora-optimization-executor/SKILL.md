@@ -15,21 +15,22 @@ optional_references:
   - references/rl-and-checkpointing.md
 ---
 
-Locate the limiting rank and phase. Compare competing explanations with the
-cheapest probe that changes your next decision. Check the resolved entrypoint,
-dispatch and fallback warnings. Use the symptom cards when useful.
+On the limiting rank, trace active callers through forward, backward, replay
+and waits. Check fallback warnings and whether the diagnostic device runs the
+target backend. Estimate recoverable step time from measured exposed cost and
+calls per step. Could spare memory at peak remove repeated work?
 
-Estimate recoverable exposed time or peak bytes against the gap. Change the
-mechanism, including coupled pieces where needed. Pivot when evidence rules it
-out. Remove defeated paths from the retained candidate. Preserve raw observations
-and distinguish an untested freedom from a demonstrated physical limit.
+Choose the cheapest observation that separates competing explanations. Change
+the implicated mechanism, including coupled pieces. Pivot on contradictory
+evidence, remove defeated paths and keep raw observations. Distinguish untested
+options from demonstrated physical limits.
 
 | Observed symptom | Card | Discriminating probe |
 |---|---|---|
 | Busy GPU, poor step rate | `references/critical-path-profiling.md` | Align rank markers and interval unions, trace waits and launch gaps with Nsight Systems |
 | Mesh or state imbalance | `references/parallelism-and-sharding.md` | Inspect instantiated groups, sharding and resident bytes |
 | Stage bubbles | `references/pipeline-scheduling.md` | Check active schedule, microbatch timeline and slow stage |
-| Peak or OOM | `references/memory-and-recompute.md` | Compare allocator snapshot, deferred frees, physical and cgroup peaks. |
+| Spare HBM or OOM | `references/memory-and-recompute.md` | Compare replay cost and activation lifetimes against physical, allocator and cgroup peaks |
 | Long-context skew | `references/context-parallel-and-packing.md` | Compare token ownership, masks, KV transfer and normalization |
 | Experts lag or pad | `references/moe-routing-and-dispatch.md` | Compare real routing skew, padding, token conservation and dispatcher |
 | Collective exposed or hung | `references/comm-compute-overlap.md` | Check launch order, dependency waits, shared-resource contention and rank traces |

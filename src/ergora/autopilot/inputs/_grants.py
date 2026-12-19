@@ -11,8 +11,10 @@ from typing import Any
 import ergora.agents.mcp.resources as mcp_resources
 import ergora.evidence.experiments as experiments
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.autopilot.workspace.receipts import evidence
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.definitions import workflows as workflow_definitions
+from ergora.improvement import shared_cases
 from ergora.review import ledger
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 from ergora.storage.assets import read_regular_bytes, write_atomic_bytes
@@ -104,6 +106,40 @@ def external_context(directory: Path, context: dict, *, verify: bool = False, le
                 "handle": handle, "grant_root": str(history), "block_table_dir": str(tables),
             }
     return resources
+
+
+def freeze_sibling(directory: Path, library: Path, pointer: dict) -> dict:
+    """Seal the exact published Markdown without granting access to the library."""
+    digest = pointer["sha256"]
+    case = shared_cases.show(library, pointer["case_id"], revision=pointer["revision"], sha256=digest)
+    root = directory / "artifacts/shared-cases"
+    uri = shared_cases.sibling_resource_uri(pointer)
+    name = digest + ".md"
+    evidence._publish_evidence_bytes(root, name, case["markdown"].encode())
+    handle = LocalReadOnlyArtifactStore().register(
+        root, name, block_table_dir=root.parent / "blocks", media_type="text/markdown; charset=utf-8",
+        provenance={"uri": uri}, sealed_readonly=True,
+    )
+    if handle["sha256"] != digest:
+        raise ValueError("Shared case changed before sealing")
+    return {**pointer, "uri": uri, "handle": handle}
+
+
+def sibling_grants(directory: Path, pointers: list[dict]) -> dict:
+    root, tables = directory / "artifacts/shared-cases", directory / "artifacts/blocks"
+    grants = {}
+    for pointer in pointers:
+        if "handle" not in pointer:
+            continue
+        uri = shared_cases.sibling_resource_uri(pointer)
+        handle = experiments.sealed_handle(pointer)
+        if (pointer["uri"] != uri or handle["provenance"] != {"uri": uri}
+                or handle["sha256"] != pointer["sha256"] or handle["locator"] != pointer["sha256"] + ".md"
+                or handle["size_bytes"] > shared_cases.MAX_MARKDOWN_BYTES):
+            raise ValueError("Shared case grant differs from its pinned revision")
+        LocalReadOnlyArtifactStore().verify(handle, grant_root=root, block_table_dir=tables, verify_all_blocks=True)
+        grants[uri] = {"handle": handle, "grant_root": str(root), "block_table_dir": str(tables)}
+    return grants
 
 
 def register_spilled_upstream(run_dir: Path, reference: dict[str, str], response: str) -> dict[str, Any]:

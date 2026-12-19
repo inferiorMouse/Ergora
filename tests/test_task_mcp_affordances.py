@@ -113,9 +113,9 @@ def test_outline_uses_only_granted_files_without_delivery_credit(scoped, tmp_pat
             assert sorted(session.tools) == expected
             assert "experiments/" not in session.tools["list"].description
             assert "Markdown" in session.tools["read"].description
-            if "query" in session.tools:
-                query = session.tools["query"].description
-                assert all(term in query for term in ("read(path=", "external_artifact", "sqlite_ro", "structured_filter"))
+            outline = session.tools["outline"].description
+            assert all(term in outline for term in ("large code files", "before read", "start_line/end_line", uri.split("/")[0]))
+            assert ("256 KiB" if uri.startswith("packet/") else "8 MiB") in outline
             result = await session.call("outline", path=uri)
             assert [row["name"] for row in result["symbols"]] == ["Model", "Model.forward"]
             for denied in ("packet/head/other.py", "packet/head/../src/example.py", "context/0001", "context/../example.py"):
@@ -138,6 +138,32 @@ def test_outline_uses_only_granted_files_without_delivery_credit(scoped, tmp_pat
         verify_reads(document, json.dumps(event).encode())
     with pytest.raises(ValueError, match="Outline differs"):
         summarize_read_coverage(document, json.dumps(event).encode())
+
+
+def test_query_guides_evidence_search_and_range_reads_over_stdio(scoped, tmp_path, source_task_mcp):
+    _, prepared, _ = scoped
+    uri = "evidence/0000"
+    (tmp_path / "log").write_bytes(b"step=4\n" + b"x" * 65_537)
+    grant = external_grant(tmp_path, tmp_path / "tables", "log")
+    scope = freeze(prepared, "d" * 32, tmp_path / "log.json", external_artifacts={uri: grant})
+
+    async def exercise(stderr):
+        async with stdio_session(launch_server(scope, tmp_path / "log.jsonl"), stderr) as session:
+            args = {"adapter": "structured_filter", "query": {"mode": "lines"}}
+            directory = await session.error("query", uri="evidence", **args)
+            for hint in (session.tools["query"].description, directory):
+                assert all(term in hint for term in ("list()", "external_artifact", "sqlite_ro", "structured_filter",
+                                                    "read(path=", "grep", "outline"))
+            entry, = await session.files(path="evidence")
+            assert entry["uri"] == uri and entry["kind"] == "external_artifact"
+            malformed = await session.error("query", uri=uri, adapter="structured_filter", query="step")
+            assert 'query object' in malformed and '"mode":"regex"' in malformed
+            assert "structured_filter" in await session.error("query", uri=uri, adapter="sqlite_ro", query="SELECT 1")
+            oversized = await session.error("query", uri=uri, **args)
+            assert "read(path=" in oversized and "offset" in oversized
+            assert (await session.read(uri, offset=0, max_bytes=7))["content"] == "step=4\n"
+
+    run_client(exercise, tmp_path / "stdio.stderr")
 
 
 def test_experiment_listing_describes_only_a_mounted_catalog(scoped, tmp_path, source_task_mcp):

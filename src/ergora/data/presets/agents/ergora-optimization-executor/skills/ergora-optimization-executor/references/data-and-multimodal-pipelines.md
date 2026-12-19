@@ -4,7 +4,8 @@
 
 ## Disambiguate Upstream Stalls vs. Model Compute
 
-- **Synthetic dummy-batch probe**: Run 10 steps on pre-allocated device tensors **matching real shapes, routing, and model work** (no constant tensors skewing MoE routing/lengths). If step time collapses, the bottleneck is upstream.
+- Compare device-resident batches matching real shapes, routing and model work to isolate upstream waits.
+- Warmup or compilation can fill prefetch queues before timing starts. Compare producer completions with consumption and queue depth over the window. A draining backlog can hide an unsustainable producer rate.
 - **CPU decode vs. `pin_memory` FD churn**: Disable `pin_memory` briefly or profile the pin thread; main-process `close`/`munmap` spikes indicate `/dev/shm` FD thrashing rather than slow decode.
 - **Modality imbalance vs. slow GPU**: Correlate per-rank visual token/frame counts with step time across DP ranks; high correlation means packing skew, not hardware stragglers.
 

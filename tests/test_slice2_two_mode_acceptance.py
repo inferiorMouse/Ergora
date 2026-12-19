@@ -18,8 +18,9 @@ from fixtures.task_mcp_support import checkout, external_grant, git, make_scoped
 from ergora.agents.backend_adapters import antigravity, grant_walk
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.agents.mcp import audit, resources, scope, server
+from ergora.agents.mcp.view import ResourceView
 from ergora.autopilot import handoff
-from ergora.autopilot.attempts import _completion
+from ergora.autopilot.attempts import _agent_receipts, _completion
 from ergora.autopilot.coordination import engine, observer_input
 from ergora.autopilot.inputs import _admission
 from ergora.autopilot.policy import profiles, trial_custody
@@ -1601,7 +1602,8 @@ def test_nfs_single_link_grants_do_not_traverse_large_protected_checkout(tmp_pat
             antigravity._check_landlock_excludes_git_store((store,), [path])
 
 
-def test_same_project_fallback_log_reaches_writer_as_sibling_advice_only(sprint, tmp_path):
+@pytest.mark.usefixtures("source_task_mcp")
+def test_same_project_fallback_log_reaches_writer_as_sibling_advice_only(sprint, tmp_path, monkeypatch):
     state, _, _, config = sprint
     library = tmp_path / "cases"
     library.mkdir()
@@ -1612,21 +1614,45 @@ def test_same_project_fallback_log_reaches_writer_as_sibling_advice_only(sprint,
               "applicability": {"project": config["project"], "technology": "torch", "versions": ["2.7"], "environment": "GPU"}}
     draft = tmp_path / "case.md"
     draft.write_text("---\n" + json.dumps(record) + "\n---\nSIBLING_PRIVATE_DIAGNOSIS\n")
-    shared_cases.publish(library, draft, 0, sha256=hashlib.sha256(draft.read_bytes()).hexdigest())
+    digest = hashlib.sha256(draft.read_bytes()).hexdigest()
+    shared_cases.publish(library, draft, 0, sha256=digest)
     config["goal"] = "[rank0] Warning: `causal_conv1d_fn` is falling back to a slow implementation"
     config["inputs"] = {"extra": {"shared_library": str(library)}}
-    seen = []
+    uri = f"advisory/shared-cases/{name}/1.md"
 
-    def runner(req):
-        task = req["task_text"]
-        assert "SIBLING_PRIVATE_DIAGNOSIS" not in task
-        seen.append(f"shared-case://{name}/1" in task)
-        if req["leaf"]["short_path"] == "review":
-            return _review(req, "diagnostic_only")
-        return {"status": "succeeded", "summary": "No change"}
+    def command(self, request):
+        assert "SIBLING_PRIVATE_DIAGNOSIS" not in request.prompt
+        path, pin, _ = request.task_mcp["args"][-3:]
+        with ResourceView.load(Path(path), pin) as view:
+            if request.role == "implementer":
+                assert f"read(path='{uri}') sha256={digest}" in request.prompt
+                shutil.rmtree(library)
+                assert view.read(uri)["content"] == draft.read_text()
+                return workspace_reply(request, {"summary": "No change", "artifacts": {"response": "Done"}})
+            assert _projections.REVIEWER_MANIFEST_HEADING in request.prompt
+            for hidden in ("advisory/shared-cases", name, digest):
+                assert hidden not in request.prompt and hidden not in json.dumps(view.document)
+            with pytest.raises(ValueError, match="Unknown task resource"):
+                view.read(uri)
+        return workspace_reply(request, {"summary": "Reviewed", "decision": "approve", **trial_review("diagnostic_only")}, read=False)
 
-    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    run = engine.start_run(state, raw_config=config)
     assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
-    assert seen == [True, False]
-    pointer, = run["node_states"]["root/execute"]["sibling_pointers"]
-    assert pointer["match"] == "error_signature"
+    cold = State(state.root)
+    directory, run = _store.load_run_state(cold, run["run_id"])
+    writer, reviewer = run["leaves"]
+    _agent_receipts.verify_agent_leaf(cold, run, writer)
+    _agent_receipts.verify_agent_leaf(cold, run, reviewer)
+    node = run["node_states"][writer["path"]]
+    pointer, = node["sibling_pointers"]
+    assert pointer["match"] == "error_signature" and pointer["uri"] == uri
+    events = audit.read_audit(state.root / "runs" / (node["last_run_id"] + ".mcp-native.jsonl"))
+    read, = [e["read"] for e in mcp_cleanup.parse_audit_events(events, "test") if e.get("read", {}).get("uri") == uri]
+    assert read["sha256"] == read["slice_sha256"] == digest
+    sealed = directory / "artifacts/shared-cases" / (digest + ".md")
+    sealed.chmod(0o600)
+    sealed.write_bytes(draft.read_bytes().replace(b"PRIVATE", b"CHANGED"))
+    sealed.chmod(0o400)
+    with pytest.raises(ValueError, match="changed"):
+        _agent_receipts.verify_agent_leaf(cold, run, writer)

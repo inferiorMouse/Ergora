@@ -24,6 +24,12 @@ _MAX_EXTERNAL_LINE_INDEX_BYTES = 10 << 20
 
 
 _MAX_QUERIES = 256
+QUERY_GUIDE = (
+    "Use list() to find an exact external_artifact file URI outside experiments/. "
+    "Use structured_filter for UTF-8 lines or sqlite_ro for SQLite. "
+    "For ordinary files and line ranges use read(path=...). "
+    "When available, use grep for repo/ literals and outline for code declarations."
+)
 
 
 class ResourceView:
@@ -561,9 +567,9 @@ class ResourceView:
 
     def query(self, uri: str, adapter: str, query: str | dict, **options: Unpack[QueryOptions]) -> dict:
         if uri == "experiments" or uri not in self._external_grants:
-            raise ValueError("Unknown external artifact")
+            raise ValueError(f"Unknown external artifact. {QUERY_GUIDE}")
         if adapter not in QUERY_ADAPTERS:
-            raise ValueError("Unsupported artifact adapter")
+            raise ValueError(f"Unsupported artifact adapter. {QUERY_GUIDE}")
         requested_output = bounded_integer(options.get("max_output_bytes", git_blobs._PAGE_BYTES), "max_output_bytes", 1, git_blobs._PAGE_BYTES)
         timeout = options.get("timeout_seconds", 10)
         if type(timeout) not in (float, int) or not 0 < timeout <= MAX_SECONDS:

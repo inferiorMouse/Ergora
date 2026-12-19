@@ -17,7 +17,7 @@ from pathlib import Path
 from ergora.improvement import memory
 from ergora.improvement.case_markdown import CASE_ID, MAX_MARKDOWN_BYTES, MAX_REVISION, decode_markdown, validate_id
 from ergora.improvement.memory import parse_expiry, validate_source
-from ergora.storage.assets import is_link, publish_directory
+from ergora.storage.assets import fixed_file, is_link, publish_directory
 from ergora.storage.state import file_lock, now, resolve_home
 
 DEFAULT_LIMIT = 5
@@ -71,11 +71,8 @@ def _require_regular(path: Path) -> os.stat_result:
 
 def _read_markdown(path: Path) -> bytes:
     original = _require_regular(path)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    with os.fdopen(os.open(path, flags), "rb") as stream:
-        current = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
-                or (original.st_dev, original.st_ino) != (current.st_dev, current.st_ino)):
+    with fixed_file(path.parent, path.name, "Shared case Markdown") as (stream, current):
+        if not os.path.samestat(original, current):
             raise ValueError("Shared case Markdown changed while opening")
         raw = stream.read(MAX_MARKDOWN_BYTES + 1)
     if len(raw) > MAX_MARKDOWN_BYTES:
@@ -345,6 +342,10 @@ def _sibling_candidates(library: Path, signatures: set[str], words: set[str], ha
                      "match": "error_signature" if exact else "mechanism"}
 
 
+def sibling_resource_uri(item: dict) -> str:
+    return f"advisory/shared-cases/{validate_id(item['case_id'])}/{item['revision']}.md"
+
+
 def _bounded_siblings(pointers: Iterable[dict], limit: int, max_bytes: int):
     if type(limit) is not int or type(max_bytes) is not int or min(limit, max_bytes) < 0:
         raise ValueError("Sibling count and byte budget must be nonnegative integers")
@@ -354,12 +355,14 @@ def _bounded_siblings(pointers: Iterable[dict], limit: int, max_bytes: int):
         return
     for item in pointers:
         case_id, revision = validate_id(item["case_id"]), item["revision"]
-        uri = f"shared-case://{case_id}/{revision}"
+        mounted = "handle" in item
+        uri = sibling_resource_uri(item) if mounted else f"shared-case://{case_id}/{revision}"
         if (type(revision) is not int or not 1 <= revision <= MAX_REVISION or item["uri"] != uri
                 or not memory.valid_digest(item["sha256"]) or not re.fullmatch(r"\w+", item["keyword"])):
             raise ValueError("Invalid pinned sibling pointer")
-        line = (f"[ADVISORY ONLY] {uri} sha256={item['sha256']} "
-                f"{item['keyword']} (check applicability and verify locally)")
+        # Keep the mounted line within the original selection's byte budget.
+        target, caution = (f"read(path='{uri}')", "verify locally") if mounted else (uri, "check applicability and verify locally")
+        line = f"[ADVISORY ONLY] {target} sha256={item['sha256']} {item['keyword']} ({caution})"
         size = len(line.encode("utf-8"))
         if size <= remaining:
             yield item, line

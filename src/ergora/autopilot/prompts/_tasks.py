@@ -529,6 +529,7 @@ def _fit_leaf_task(
             _routing._check_compiled_prompt_capacity(candidate_run, composition, path, (task, limit), run_dir=run_dir)
             return _with_factual_tail_digest(candidate_run, leaf, task)
         except workflow_definitions.PromptCapacityError:
+            run["node_states"][path].pop("sibling_pointers", None)
             candidate_run = _without_lessons(candidate_run)
             task = build_leaf_task(
                 candidate_run,

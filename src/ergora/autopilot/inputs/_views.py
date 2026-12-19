@@ -383,8 +383,10 @@ def leaf_read_grants(
     prior = views.prior.execution
     prior_artifacts = [prior["workspace_artifact"]] if prior else []
     audience = _continuations.disclosure_audience(run, leaf, projection)
+    node = (run.get("node_states") or {}).get(leaf["path"], {})
     for extra in (
         _continuations.read_grants(directory, run, leaf, projection),
+        _grants.sibling_grants(directory, node.get("sibling_pointers", [])) if audience == "writer" else {},
         _grants.verify_spilled_upstream_grants(directory, spilled_upstream, verify=verify) if spilled_upstream else {},
         _grants.verify_workspace_artifact_grants(directory, workspace_artifacts, receipts=views.receipts,
                                                  audience=audience),
