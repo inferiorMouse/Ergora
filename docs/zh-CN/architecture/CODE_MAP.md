@@ -188,7 +188,7 @@
 - **`src/ergora/autopilot/attempts/tool_nodes.py`**（575 行）
   - 公开符号：`class ToolEnded` (L38), `grant_clock()` (L53), `remaining_budget()` (L59), `submit_exploratory_probe()` (L72), `selection()` (L118), `request()` (L125)，…（另 11 项）
 
-## `autopilot/coordination`（7 个文件，6,535 行）
+## `autopilot/coordination`（7 个文件，6,506 行）
 
 - **`src/ergora/autopilot/coordination/_council.py`**（222 行）
   - 公开符号：`recommendation()` (L37), `require_ordinary_feedback()` (L159), `prepare()` (L165), `admit_writer()` (L206)
@@ -196,12 +196,12 @@
   - 公开符号：`research_evidence()` (L22), `inspect()` (L125), `verify_import()` (L131), `read_opening()` (L142), `require_ordinary_inputs()` (L163), `import_evidence()` (L180)
 - **`src/ergora/autopilot/coordination/_incident_projection.py`**（711 行）
   - 公开符号：`class IncidentProjection` (L38), `verify_cancelled()` (L134), `failure_observation()` (L147), `raw_events()` (L192), `interrupted_reads()` (L219), `project_indexed_skills()` (L257)，…（另 11 项）
-- **`src/ergora/autopilot/coordination/_review_planning.py`**（159 行）
-  - 公开符号：`verified_review_history()` (L41), `validate_candidate()` (L58), `class ReviewSelection` (L68), `skill_hints()` (L112), `select()` (L141)
+- **`src/ergora/autopilot/coordination/_review_planning.py`**（129 行）
+  - 公开符号：`verified_review_history()` (L40), `validate_candidate()` (L57), `class ReviewSelection` (L67), `select()` (L111)
 - **`src/ergora/autopilot/coordination/_scheduler.py`**（2395 行）
   - 公开符号：`extract_leaves()` (L58), `verify_dispatch_leaves()` (L125), `observe_in_flight_for_stop()` (L244), `finalize_stopping_if_idle()` (L271), `refresh_tool_attempts()` (L726), `refresh_workspace_attempts()` (L734)，…（另 8 项）
-- **`src/ergora/autopilot/coordination/engine.py`**（2007 行）
-  - 公开符号：`bind_start_options()` (L132), `preview_start()` (L1124), `start_run()` (L1154), `class DistillSynthesisOptions` (L1352), `distill_terminal_lessons()` (L1375), `advance_run()` (L1446)，…（另 16 项）
+- **`src/ergora/autopilot/coordination/engine.py`**（2008 行）
+  - 公开符号：`bind_start_options()` (L133), `preview_start()` (L1125), `start_run()` (L1155), `class DistillSynthesisOptions` (L1353), `distill_terminal_lessons()` (L1376), `advance_run()` (L1447)，…（另 16 项）
 - **`src/ergora/autopilot/coordination/observer_input.py`**（844 行）
   - 公开符号：`read()` (L150), `read_incident_projection()` (L160), `lesson_evidence()` (L800)
 
@@ -404,7 +404,7 @@
 - **`src/ergora/data/drivers/mini.py`**（67 行）
   - 公开符号：`class ManagedLocalEnvironment` (L17), `main()` (L29)
 
-## `definitions`（8 个文件，5,045 行）
+## `definitions`（8 个文件，5,074 行）
 
 - **`src/ergora/definitions/agents.py`**（112 行）
   - 公开符号：`response_text()` (L16), `result_schema()` (L22), `validate_result()` (L30), `validate_admission()` (L45), `inspect_bundle()` (L55), `library()` (L62)，…（另 7 项）
@@ -418,8 +418,8 @@
   - 公开符号：`dependency_closure()` (L75), `write_lock()` (L130), `write_preset_lock()` (L135), `sync()` (L285)
 - **`src/ergora/definitions/skill_material.py`**（82 行）
   - 公开符号：`class SkillBindings` (L12), `validate_leaf_targets()` (L22), `rendered_bytes()` (L27), `uri()` (L31), `catalog_line()` (L35), `attachment_text()` (L40)，…（另 2 项）
-- **`src/ergora/definitions/skills.py`**（326 行）
-  - 公开符号：`project_selector()` (L25), `parse_leaf_selector()` (L29), `check_optional_references()` (L58), `validate_skill_metadata()` (L65), `metadata()` (L85), `parse_metadata()` (L114)，…（另 12 项）
+- **`src/ergora/definitions/skills.py`**（355 行）
+  - 公开符号：`project_selector()` (L25), `parse_leaf_selector()` (L29), `check_optional_references()` (L58), `validate_skill_metadata()` (L65), `metadata()` (L85), `parse_metadata()` (L114)，…（另 13 项）
 - **`src/ergora/definitions/workflows.py`**（2462 行）
   - 公开符号：`bundled_skill_ids()` (L167), `preset_bundle_sha256()` (L172), `preset_reference()` (L177), `inspect_preset_catalog()` (L267), `preset_leaf_projections_for_preset()` (L321), `preset_leaf_projections_for_root()` (L381)，…（另 53 项）
 

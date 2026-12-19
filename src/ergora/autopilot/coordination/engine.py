@@ -17,6 +17,7 @@ import ergora.agents.attempts.invocation as agent_invocation
 import ergora.agents.mcp.scope as mcp_scope
 import ergora.configuration.routing as configuration_routing
 import ergora.definitions.agents as agent_definitions
+import ergora.definitions.skills as skill_definitions
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents.backend_adapters import registry as backends
 from ergora.agents.workflows import graph_bindings
@@ -978,7 +979,7 @@ def _prepare_start_admission(
         for path in leaf["permissions"]["read"]
     )
     skill_diagnostics, mandatory_skills, optional_skills = _admission.skill_attachment_requirements(state.root, previewed, routes)
-    skill_diagnostics.extend(_review_planning.skill_hints(
+    skill_diagnostics.extend(skill_definitions.skill_hints(
         bundled.get("id"), initial_context, effective_leaves, config.get("leaf_skills", {}),
     ))
     admission = _admission.admission_report(
