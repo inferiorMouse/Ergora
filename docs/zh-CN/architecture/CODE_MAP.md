@@ -5,7 +5,7 @@
 > **请勿手工编辑。** 本文件由 `scripts/dev/gen_code_map.py` 基于 `src/ergora/**/*.py` 的 Python AST 确定性生成，并受 `tests/test_repo_governance.py` 门禁校验。
 > 新增辅助函数、解析器、CLI 子命令或子系统前，请先核对本图以确认是否已有现成实现。
 
-- **追踪 Python 模块**：`323` 个文件（`125,261` 行）
+- **追踪 Python 模块**：`323` 个文件（`125,283` 行）
 - **子包列表**：`(root)`, `agents`, `agents/attempts`, `agents/backend_adapters`, `agents/checks`, `agents/mcp`, `agents/repository`, `agents/sessions`, `agents/tools`, `agents/workflows`, `autopilot`, `autopilot/attempts`, `autopilot/coordination`, `autopilot/dispatch`, `autopilot/exports`, `autopilot/inputs`, `autopilot/policy`, `autopilot/prompts`, `autopilot/settlement`, `autopilot/state`, `autopilot/workspace/execution`, `autopilot/workspace/git`, `autopilot/workspace/receipts`, `configuration`, `data/drivers`, `definitions`, `evidence`, `execution`, `graph`, `improvement`, `interfaces`, `interfaces/http`, `interfaces/presentation`, `interfaces/terminal`, `interfaces/tui`, `issues`, `operations`, `review`, `runtime`, `runtime/gpu`, `runtime/jobs`, `runtime/process`, `storage`
 
 ## `(root)`（5 个文件，90 行）
@@ -267,14 +267,14 @@
 - **`src/ergora/autopilot/policy/trial_custody.py`**（446 行）
   - 公开符号：`validate_measurement_contract()` (L43), `frozen_contract()` (L72), `validate_measure_request()` (L79), `reserved_contract()` (L91), `validate_measurement_receipt()` (L146), `canonical_receipt_digest()` (L176)，…（另 14 项）
 
-## `autopilot/prompts`（10 个文件，3,521 行）
+## `autopilot/prompts`（10 个文件，3,525 行）
 
 - **`src/ergora/autopilot/prompts/_capacity.py`**（134 行）
   - 公开符号：`compute_leaf_prompt_budget()` (L17), `freeze_packet_diff_delivery_plan()` (L48), `compute_initial_prompt_budgets()` (L82), `prompt_headroom_diagnostics()` (L98), `check_initial_prompt_capacity()` (L117)
 - **`src/ergora/autopilot/prompts/_feedback.py`**（318 行）
   - 公开符号：`extract_flow_map_identities()` (L45), `class FlowMapBlockError` (L66), `extract_advisory_blockers_for_leaf()` (L272)
-- **`src/ergora/autopilot/prompts/_patch_history.py`**（89 行）
-  - 公开符号：`patch_history_notice()` (L61)
+- **`src/ergora/autopilot/prompts/_patch_history.py`**（93 行）
+  - 公开符号：`patch_history_notice()` (L65)
 - **`src/ergora/autopilot/prompts/_premise.py`**（85 行）
   - 公开符号：`freeze()` (L65), `verify()` (L80)
 - **`src/ergora/autopilot/prompts/_project_skills.py`**（291 行）
@@ -614,7 +614,7 @@
 - **`src/ergora/issues/writebacks.py`**（447 行）
   - 公开符号：`prepare()` (L259), `prepare_label()` (L263), `status()` (L327), `send()` (L345), `observe()` (L401), `validate_storage()` (L433)
 
-## `operations`（6 个文件，3,109 行）
+## `operations`（6 个文件，3,127 行）
 
 - **`src/ergora/operations/backups.py`**（842 行）
   - 公开符号：`info()` (L421), `recovery_scope()` (L523), `verify()` (L714), `create()` (L740), `restore()` (L810)
@@ -622,8 +622,8 @@
   - 公开符号：`aggregate_evidence()` (L277)
 - **`src/ergora/operations/experience.py`**（882 行）
   - 公开符号：`class Inventory` (L36), `list_runs()` (L59), `cluster_failures()` (L181), `find_observed_cluster()` (L197), `dismiss_advisory()` (L215), `advisory_hint()` (L231)，…（另 17 项）
-- **`src/ergora/operations/rsi_observability.py`**（413 行）
-  - 公开符号：`bucketed_telemetry()` (L353), `trajectory_view()` (L372), `passive_affordance_audit()` (L379)
+- **`src/ergora/operations/rsi_observability.py`**（431 行）
+  - 公开符号：`bucketed_telemetry()` (L370), `trajectory_view()` (L390), `passive_affordance_audit()` (L397)
 - **`src/ergora/operations/services.py`**（377 行）
   - 公开符号：`status()` (L94), `local_temporal_recovery()` (L102), `control()` (L182), `logs()` (L321)
 - **`src/ergora/operations/tools.py`**（302 行）

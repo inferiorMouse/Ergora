@@ -4,11 +4,12 @@ import json
 import re
 
 _STAT = re.compile(r" *(.+?) +\| +(\d{1,9}) +([+-]+) *")
-_SINGLE = re.compile(r" *1 file changed(?:, (\d{1,9}) insertions?\(\+\))?(?:, (\d{1,9}) deletions?\(-\))? *")
+_SUMMARY = re.compile(r" *(\d+) files? changed, (\d{1,9}) insertions?\(\+\)(?:, (\d{1,9}) deletions?\(-\))? *")
 
 
 def _growth(stat: str):
     lines = stat.splitlines()
+    summary = _SUMMARY.fullmatch(lines[-1]) if lines else None
     for line in lines:
         match = _STAT.fullmatch(line)
         if not match:
@@ -17,8 +18,10 @@ def _growth(stat: str):
         # Git shortens long paths, rewrites renames and scales the graph to fit.
         if path.startswith(("...", '"')) or "=>" in path or not path.isprintable():
             continue
-        if len(lines) == 2 and (summary := _SINGLE.fullmatch(lines[1])):
-            added, deleted = (int(n or 0) for n in summary.groups())
+        if summary and summary[1] == "1" and len(lines) == 2:
+            added, deleted = int(summary[2]), int(summary[3] or 0)
+        elif summary and not summary[3] and "-" not in graph:
+            added, deleted = int(total), 0
         elif len(graph) == int(total):
             added, deleted = graph.count("+"), graph.count("-")
         else:
@@ -27,10 +30,10 @@ def _growth(stat: str):
             yield path, added, deleted
 
 
-def _feedback(snapshot: dict):
+def _feedback(snapshot: dict, writer: str):
     number = snapshot["round"]
-    for node in snapshot["node_states"].values():
-        if node.get("verdict") == "request-changes" and node.get("completed_round") == number:
+    for path, node in snapshot["node_states"].items():
+        if path != writer and node.get("verdict") == "request-changes" and node.get("completed_round") == number:
             yield node.get("summary")
             yield node.get("response_excerpt")
     for item in snapshot.get("advisory_blocker_handoffs", ()):
@@ -50,11 +53,12 @@ def _cited_growth(snapshot: dict, writer: str) -> dict[str, tuple[int, int]]:
     if node.get("completed_round") != number or receipt.get("round") != number:
         return {}  # Partial revisions can preserve a previous writer's capture.
     paths = receipt.get("diff_paths")
-    feedback = "\n".join(text for text in _feedback(snapshot) if isinstance(text, str))
+    feedback = "\n".join(text for text in _feedback(snapshot, writer) if isinstance(text, str))
     return {
         path: (added, deleted)
         for path, added, deleted in _growth(receipt.get("round_diff_stat") or "")
-        if (paths is None or path in paths) and re.search(r"(?<![\w./-])" + re.escape(path) + r"(?![\w/-]|\.[\w.-])", feedback)
+        if (paths is None or path in paths)
+        and re.search(r"(?<![\w./-])(?:\./)?" + re.escape(path) + r"(?![\w/-]|\.[\w.-])", feedback)
     }
 
 

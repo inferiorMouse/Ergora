@@ -75,6 +75,16 @@ def test_windows_and_bucket_boundaries(tmp_path):
     assert before == _files(state.root)
 
 
+def test_wall_time_excludes_unfinished_execution_budget(tmp_path):
+    state = State(tmp_path / "state")
+    _seed(state, 1, seconds=60)
+    _seed(state, 2, "running", finished_at=None, execution_elapsed_seconds=0)
+    bucket, = bucketed_telemetry(state)["buckets"]
+    assert (bucket["total"], bucket["completed"], bucket["completion_rate"]) == (2, 1, 0.5)
+    assert bucket["wall_s"] == {"samples": 1, "median": 60, "p95": 60}
+    assert trajectory_view(state)["trajectories"][0]["wall_s"] is None
+
+
 @pytest.mark.parametrize("view", [trajectory_view, passive_affordance_audit, bucketed_telemetry])
 @pytest.mark.parametrize("bad", [0, -1, 1001, True])
 def test_window_bound(tmp_path, view, bad):
@@ -124,6 +134,23 @@ def test_retries_cumulative_heartbeats_and_privileges_across_runs(tmp_path):
     latest = passive_affordance_audit(state, window_runs=1)
     assert "capability:job.local" in {s["grant"] for s in latest["unobserved_in_window"]}
     assert before == _files(state.root)
+
+
+def test_suspended_retry_and_reviewer_attribution(tmp_path):
+    state = State(tmp_path / "state")
+    leaves = [{"path": _WRITER, "role": "implementer"}, {"path": _REVIEW, "role": "reviewer", "review_requirement": "advisory"}]
+    first, retry, resumed, advisory = [
+        {"node": path, "agent_run_id": aid, "round": 1, "used_custom_runner": True}
+        for aid, path in (("a", _WRITER), ("b", _WRITER), ("c", _WRITER), ("d", _REVIEW))
+    ]
+    events = [("leaf_dispatched", first), ("leaf_failed", first),
+              ("leaf_dispatched", retry), ("external_wait_recorded", retry)]
+    _seed(state, 1, "waiting_external", leaves=leaves, events=events)
+    for dispatch in (resumed, advisory):
+        events.extend([("leaf_dispatched", dispatch), ("leaf_completed", {**dispatch, "verdict": "request-changes"})])
+    _seed(state, 2, leaves=leaves, events=events)
+    rows = trajectory_view(state)["trajectories"]
+    assert [(r["retries"], r["review_requests"]) for r in rows] == [(1, 0), (1, 0)]
 
 
 @pytest.fixture
@@ -210,6 +237,15 @@ def test_native_mcp_server_and_audit_digest(base, review, monkeypatch, source_ta
     slack = {s["grant"] for s in report["unobserved_in_window"]}
     assert "mcp:list" in slack and "mcp:read" not in slack
     assert burst["run_id"] == rid and burst["errors"] == 2
+
+    def missing_transcript(*args):
+        raise ValueError("Transcript missing during observation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(rsi_observability, "_native_tools", missing_transcript)
+        partial, = trajectory_view(state)["trajectories"]
+        assert partial["incomplete_attempts"] == 1 and partial["mcp_read_bytes"] == row["mcp_read_bytes"]
+        assert partial["mcp_errors"] == 2
     attempt = run["node_states"][_REVIEW]["last_run_id"]
     (state.root / "runs" / f"{attempt}.mcp-native.jsonl").write_bytes(b"{}\n")
     damaged, = trajectory_view(state)["trajectories"]
@@ -233,12 +269,27 @@ def test_provider_denials_exclude_prose_and_successful_output(tmp_path):
     ]
     raw = b"".join(json.dumps(event).encode() + b"\n" for event in events)
     (folder / "stdout.txt").write_bytes(raw)
-    telemetry = {"attempt_id": folder.name, "source_artifact": "stdout.txt", "source_sha256": sha256_bytes(raw)}
+    telemetry = {"source": "codex", "attempt_id": folder.name, "source_artifact": "stdout.txt", "source_sha256": sha256_bytes(raw)}
     signals = rsi_observability._Leaf()
     errors = rsi_observability._native_tools(state, telemetry, signals)
     assert errors == {"grep": 1}
     assert signals.denials == 2 and signals.other_errors == 1
     assert signals.used == {"shell", "write:workspace", "network:web_search"}
+
+
+def test_denied_hook_does_not_prove_shell_usage(tmp_path):
+    state = State(tmp_path / "state")
+    folder = state.root / "runs" / ("b" * 32)
+    folder.mkdir(parents=True)
+    step = {"step_index": 1, "step_type": "tool", "tool_name": "run_command", "state": "ERROR",
+            "tool_info": {"error": {"type": "TOOL_ERROR", "message": "tool call denied by pre-tool hook"}}}
+    raw = (json.dumps({"event": "step_update", "step_update": step}) + "\n").encode() * 2
+    (folder / "stdout.txt").write_bytes(raw)
+    telemetry = {"source": "antigravity-cli", "attempt_id": folder.name,
+                 "source_artifact": "stdout.txt", "source_sha256": sha256_bytes(raw)}
+    signals = rsi_observability._Leaf()
+    rsi_observability._native_tools(state, telemetry, signals)
+    assert signals.denials == signals.other_errors == 1 and not signals.used
 
 
 def _round(number, stat="src/core.py | 4 +++-", note="BLOCKER src/core.py:31"):
@@ -256,6 +307,28 @@ def _round(number, stat="src/core.py | 4 +++-", note="BLOCKER src/core.py:31"):
 ])
 def test_notice_needs_exact_feedback_and_net_growth_in_both_rounds(stat, note):
     assert patch_history_notice([_round(1), _round(2, stat, note)], _WRITER, 3) is None
+
+
+def test_scaled_multifile_stat_requires_unambiguous_growth():
+    stat = "src/core.py | 150 +++++++\n tests.py | 20 +\n 2 files changed, 170 insertions(+)"
+    recent = _round(2, stat, "./src/core.py:7")
+    history = [_round(1), recent]
+    assert '"src/core.py" (rounds 1-2, +153/-1)' in str(patch_history_notice(history, _WRITER, 3))
+    receipt = recent["node_states"][_WRITER]["workspace_receipt"]
+    receipt["diff_paths"] = ["other.py"]
+    assert patch_history_notice(history, _WRITER, 3) is None
+    receipt["diff_paths"] = ["src/core.py", "tests.py"]
+    receipt["round_diff_stat"] = stat.replace("170 insertions(+)", "160 insertions(+), 10 deletions(-)")
+    assert patch_history_notice(history, _WRITER, 3) is None
+
+
+def test_notice_excludes_writer_prose_and_stale_reviewer_feedback():
+    recent = _round(2)
+    recent["node_states"][_WRITER].update(verdict="request-changes", summary="src/core.py")
+    recent["node_states"][_REVIEW]["completed_round"] = 1
+    assert patch_history_notice([_round(1), recent], _WRITER, 3) is None
+    recent["loop_feedback"] = {"round": 2, "falsified_constraints": [{"stop_reason": "src/core.py failed"}]}
+    assert patch_history_notice([_round(1), recent], _WRITER, 3)
 
 
 def test_notice_streaks_archived_blockers_and_partial_revisions():
@@ -298,6 +371,8 @@ def test_archived_writer_notice_cold_replay(tmp_path):
         assert task.count("Patch history") == int(number >= 3 and path == writer)
     assert '"src/core.py" (rounds 1-2, +2/-0)' in tasks[3, writer]
     assert '"src/core.py" (rounds 1-3, +3/-0)' in tasks[4, writer]
+    trace, = trajectory_view(state)["trajectories"]
+    assert trace["review_requests"] == 3 and trace["review_blockers"] == 0 and trace["retries"] == 0
     cold = engine.inspect_run(State(state.root, read_only=True), run["run_id"])
     repo.rename(tmp_path / "offline")
     for number in range(1, 5):
