@@ -1,74 +1,55 @@
-# 权威性、证据链与崩溃恢复
+# 6. 证据、权限与人工决策
 
-[English](../../design/authority-evidence-and-handoff.md) · 简体中文 · [文档索引](../../README.zh-CN.md) · [设计哲学与第一性原理](overview.md)
+[English](../../design/authority-evidence-and-handoff.md) · 简体中文 · [文档索引](../../README.zh-CN.md) · [设计概览](overview.md)
 
-自治工程系统里最危险的缺陷往往藏在边界处：零审查叶运行时系统竟宣称“全部审查通过”、进程恰好在提交决定与追加事件日志之间崩溃、修改展示投影文件就绕过了审批门禁，或者单个审查叶误把父工作流的全局描述当成自己职责而尝试拉起兄弟审查员。
+报告可以格式完整、每一处引用都能找到原文，却依然得出错误结论。2026 年 12 月的一次分布式训练诊断中，**28 条引用全部解析成功**，因果解释却错了。这只是单份报告的观察。换用更强的模型后，应以独立对照复测诊断，另行评估引用准确性。定位证据和证明因果之间的逻辑距离依然存在。
 
-Ergora 把权威性校验与崩溃恢复当作一等公民状态机不变量来设计，而不是事后打补丁。
+## M3 保护什么
 
-## 为什么“干完活”绝不等于“已验收”
+M3 划分了有说服力的文字和需要授权的行为。执行者可以提出补丁，审查者可以建议接受，摘要可以指出可能的加速。宿主要核对观察由谁产生、对应哪个候选、适用哪份契约以及谁有权据此行动。
 
-执行状态与变更晋升授权是独立的事实。参阅 [ADR 0001](../architecture/decisions/0001-refactoring-foundations.md)。
+| 问题 | 能回答问题的证据 | 尚待回答的问题 |
+|---|---|---|
+| 引用解析成功了吗？ | [`verified_refs`](../../../src/ergora/definitions/evidence_report.py) 要求依据可用的原始证据解析出来源，且没有未解析的引用。 | 来源支持这个推断吗？ |
+| 客户端收到了什么？ | 经过认证的工具审计记录已交付的范围。 | 审查者理解关键代码了吗？ |
+| 审查通过了吗？ | [重新打开的回执](../../../src/ergora/autopilot/attempts/_completion.py)将审查成员和结论绑定到冻结清单。 | 候选通过了必要检查吗？ |
+| 按契约衡量，收益真实吗？ | 经过认证、可比、配对且质量已核验的测量。 | 当前获准采取这项行动吗？ |
 
-- **五重能力诚实报告**：组件声明、包是否安装、后端认证、服务连通与任务验收彼此独立汇报——在 `components.json` 中写一条元数据绝不会凭空造出未实现的能力。
-- **恢复**分别核验原尝试、批准决定和属主确认的资源释放。单凭 STOP 请求无法证明清理完成。
-- **默认不授权执行**：Autopilot 导出的交接包永远标记 `execution_authorized: false`。只读规划或优化提案绝不会静默触发 GPU 训练或向代码库推送提交。
-- **三档证据信任边界**：
-  1. **零冻结材料**：默认阻断（fail-closed），任何审查者不得批准缺失或无法核验的结论；
-  2. **操作者证明（`--evidence-file`）**：SHA-256 仅证明操作者提交文件的字节完整（`evidence_trust_level: "operator_attestation"`），可用于 `proposal-readiness` 提案准入，但**绝不能**单独放行 `measured-adoption` 实测采纳；
-  3. **可信实测采纳**：必须满足原候选身份、可信执行器/质量回执与显式验收权三方机检匹配。
-- **必审集合非空**：自动验收严格校验 `bool(required_reviews) and all(verdict == "approve")`。零审查叶或仅含 `advisory` 审查叶的工作流永远无法满足 `all_reviews_approved`——从根本上消灭 Python 的 `all([]) == True` 空集合陷阱与纯建议审查绕过。
+进程成功退出不会产生赞成票。自动审查判定要求必需审查集合非空。没有审查者、只有咨询性审查或缺少必需结论，都不能令 `all_reviews_approved` 成立。有效的修改请求记录了异议，答复不完整则意味着契约尚未满足。
 
-## 运行状态与所有者回执
+## 保护审查者的首次判断
 
-SQLite 保存运行状态、准入时冻结的绑定与超时策略、所有者回执和有序事件。每次修改运行记录都须匹配原 `fencing_epoch`。提交后才向调用方发送进度。文件系统保存冻结的输入与证据。
+[实验证据](../../../src/ergora/evidence/experiments.py)按生产者区分 `host_observation`、`writer_submission` 和 `writer_commentary`。盲审在生成预览、索引和授权前过滤视图。初始审查可以查看宿主观察，以及只含不透明标识的原始提交清单。按需补读具体材料会留下审计记录，作者评论仍然隔离。这样既限制了文件名和摘要对判断的引导，也保留了调查所需的原始观察。
 
-```mermaid
-sequenceDiagram
-  participant C as 协调器
-  participant DB as SQLite WAL
-  participant A as 执行器
-  C->>DB: 提交原始尝试、输入标识与截止时间
-  C->>DB: 核对版本并提交派发授权和事件
-  DB-->>C: 提交成功
-  C->>A: 使用原始尝试启动
-  A-->>C: 返回结果与证据
-  C->>DB: 核对版本并记录结果
-```
+同样的区别也适用于操作人提交的材料。对 `measured-adoption` 审查，[准入逻辑](../../../src/ergora/autopilot/inputs/_admission.py)拒绝缺少冻结材料的请求。在 `operator_attestation` 下，SHA-256 保障提交内容的完整性，审查者可以评估方法和报告的结果。该路径当前记录 `measured_adoption_eligible=false`，仍缺少来自可信训练执行器的结果与质量回读，以及实际验收权限。给文字多加一个签名也填不上这个缺口。
 
-### 中断后如何恢复
+[优化试验路径](../../../src/ergora/autopilot/policy/trial_custody.py)单独认证原始操作、候选和比较策略。要以收益申请晋级，候选与对照必须是不同提交，样本必须配对且未开启性能剖析，科学条件须匹配，质量须通过，清理须确认。不可比的结果不能计作已验证的无改进。清理未确认还需要对账。
 
-启用所有者回执时，准备完成且尚未授权的尝试可以在原时钟域内恢复。协调器检查原始输入、剩余时间和本地执行记录。授权后中断则先核对已记录尝试的结果与清理状态。手动验收必须覆盖全部选定叶节点的原始预留。
+## 哪些信号能中断工作
 
-操作决策按 `decision_id` 保存。重试相同请求时，按 `event_slot` 补齐缺失的事件。重复请求不会再次消费决策，参数冲突会被拒绝。
+| 信号 | 如何解读 |
+|---|---|
+| [测试卫生检查](../../../src/ergora/review/hygiene.py) | `authority_effect="none"` 提醒审查者关注可疑改动，例如被削弱的断言。提出阻断意见前先核实行为。 |
+| [`_patch_history`](../../../src/ergora/autopilot/prompts/_patch_history.py) | 纯文本提示指出修订反馈连续多轮提及、且每轮均有净增长的路径。它没有序列化的权限字段，也不能强制重写。 |
+| [`host_summary.md`](../../../src/ergora/autopilot/workspace/receipts/evidence.py) | 宿主封存原始诊断字节，标记 `authority_effect="none"`。时钟或显存观察可以引导调查，不能用来填补必需的晋级证据。 |
 
-## 单源原件核验与结构化能力谓词
+冻结的比较规则可能有误时，执行者或审查者可以提出 `assumption_challenge`。只有与符合条件的规则、契约和候选绑定且经过认证的矛盾对照，才能触发暂缓决定。证据不足的质疑只作建议。操作人可以维持结论，也可以采用预先声明的替代容差。修订会保留原始观察，为契约生成新版本，允许在剩余预算内重评或按匹配条件重测。安全检查失败不能由此豁免。
 
-真实狗粮自测暴露了两类隐蔽架构反模式，Ergora 均从根部消除：
+## 人工决策如何跨越崩溃
 
-### 1. 安全门禁绝不轻信展示缓存
+专用检查点共用 [`decision_card`](../../../src/ergora/autopilot/state/_checkpoints.py)，其中包含绑定信息、`kind` 和 `allowed_actions`。暂停时还可能提供中止等通用操作。CLI 和控制台展示记录中的选项，由宿主校验请求。
 
-自动验收与交接检查均须核验原始回执。运行记录中的缓存裁决和自定义执行器标志无法单独证明验收通过。
+| 卡片类型 | 专用操作 | 作用 |
+|---|---|---|
+| `triage_short_circuit` | `continue_specialists` | 在同一轮放行跳过的专家，同时保留原始异议。 |
+| `assumption_challenge` | `amend_contract`、`reject_challenge` | 决定如何处理暂缓的候选和规则。 |
 
-Ergora 抽取了**唯一的无环底层原件核验器**，位于 `_checkpoints` 与 `handoff` 下游供两者共用：
+`decision_id` 绑定运行、序号、轮次、节点、阶段和卡片。中断后重放同一笔已提交的请求，可以补齐缺失事件，且不会让决策生效两次。参数冲突或卡片被替换时校验失败。自由文本中的“已批准”不具备这些绑定。
 
-- 入口处即校验完整审查叶集合与唯一叶路径（`bind_frozen_review_requirements` 与 `extract_leaves` 同步拦截缺失、多余或重复叶路径）；
-- 对全部真实持久化运行，始终直接重读并校验磁盘上的冻结输入、输出 SHA-256 摘要与裁决；
-- 单元测试的内存 `leaf_runner` 回调只能经进程内可信调用上下文显式注入，绝不信任持久化标志，且永不可签发 `owner-backed` 交接包。
+## 封存的离线交接能证明什么
 
-### 2. 用结构化能力谓词替代硬编码白名单
+[导出和检查](../../../src/ergora/autopilot/handoff.py)核验原始运行证据。[回执验证器](../../../src/ergora/autopilot/exports/_handoff_receipts.py)重新打开清单与叶节点回执，核验终态决策，检查适用的试验历史。由所有者回执背书的导出要求人工最终验收。编辑缓存报告无法制造批准。
 
-在 `--owner-receipts` 中写死 `if preset == "training-optimization"`，会在第二个合规工作流（如 `engineering-review`）需要属主回执时立刻失灵；而把写死 1 个改成写死 2 个只是拖延问题。
+`training-experiment` 或 `development-work` 交接通过密码学摘要绑定运行、清单、预览、验收报告和回执。离线证据验证会重新计算证据包和引用文件的哈希。应与可信的原始摘要比较。一套自洽的替换材料也可以带有自己的哈希，单靠哈希无法认证签名者。
 
-Ergora 改为基于冻结清单与运行契约的**结构化能力谓词**进行准入：
-
-- 冻结的确定性只读 DAG；
-- 原生执行器与已核验的 Linux 时钟域；
-- 显式声明 `final_accept = {mode: "human", when: "after"}` 人工终态门禁；
-- 导出时选择 `training-experiment` 或 `development-work` 交接类型，均记录 `execution_authorized: false`。
-
-同时，存储准入诊断（`admission_clock`）仅输出稳定错误码、固定逻辑位置标签（`home`、`autopilot`、`autopilot/runs`、`ancestor`、`clock`）与可操作修复建议（如 `chmod 700`），严禁泄露宿主机绝对路径、真实 UID 或 procfs 标识。
-
-## 叶节点作用域与回执
-
-多叶图运行在准备好的提示词中标明所选节点及其职责。冻结的渲染策略决定准入与分派使用的确切字节。每次尝试各有资源测量记录。恢复时，操作者可以先比较原始提示词和结果，再复用证据。[渲染策略](composition-and-definitions.md)
+导出和验证结果都带有 `execution_authorized: false`。接收项目决定是否授权作业或检查。发送结果不确定时，应[恢复原始操作](storage-and-identity.md)。重新导出证据无法创建新的尝试。[交接测试](../../../tests/test_autopilot_handoff.py) · [CLI 参考](../reference/cli.md)

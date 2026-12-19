@@ -41,7 +41,7 @@ Check [CLI commands](reference/cli.md), [contracts and receipts](reference/contr
 
 ## Design and philosophy
 
-Read the [design overview](design/overview.md) for the reasoning behind [storage](design/storage-and-identity.md), [composition](design/composition-and-definitions.md), [execution](design/execution-and-data-plane.md), [evidence](design/authority-evidence-and-handoff.md) and [governance](design/interfaces-governance-and-rsi.md).
+Read the [design overview](design/overview.md) for the reasoning behind [storage](design/storage-and-identity.md), [composition](design/composition-and-definitions.md), [coordination and parallelism](design/coordination-and-parallelism.md), [execution](design/execution-and-data-plane.md), [evidence](design/authority-evidence-and-handoff.md) and [governance](design/interfaces-governance-and-rsi.md).
 
 ## Architecture and decisions
 

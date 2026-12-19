@@ -1546,7 +1546,7 @@ def test_docs_concepts_and_zensical_navigation_integrity(monkeypatch: pytest.Mon
     for asset in publication.assets:
         data = pub.read_input(ROOT / "docs" / asset).decode()
         assert not _EXTERNAL_WEB_REF_RE.search(data), asset
-    assert len(publication.pages) == 144
+    assert len(publication.pages) == 146
     for source in publication.pages:
         assert pub.read_input(ROOT / source), source
 

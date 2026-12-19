@@ -19,16 +19,16 @@ HTTP 接口 `POST /api/workflow-definitions/{id}/{version}/revisions/check` 与 
 
 ### 针对所选根评估草稿影响
 
-发布共享工作流修订前，在 `ergora workflow plumbing revise` 的 `--check` 或 `--preview-resources` 模式下传入 `--impact ./selected-roots.json`（HTTP 检查或资源预览路由中传入 `impact` 字段）。提供最多 16 个已发布的精确根引用及各自授权；例如使用跨端发布器或所选 MoE 发布器返回的根与待核验授权：
+发布共享工作流修订前，在 `ergora workflow plumbing revise` 的 `--check` 或 `--preview-resources` 模式下传入 `--impact ./selected-roots.json`（HTTP 检查或资源预览路由中传入 `impact` 字段）。提供最多 16 个已发布的精确根引用及各自授权。以下示例使用内置的正交审查工作流与只读授权。请从发布回执中复制确切的版本和摘要。
 
 ```json
 {
   "schema_version": 1,
   "roots": [{
-    "ref": {"kind": "workflow", "id": "ergora-cross-end-template", "version": "1.0.0", "digest": "ROOT_DIGEST"},
+    "ref": {"kind": "workflow", "id": "ergora-orthogonal-review", "version": "1.0.23", "digest": "ROOT_DIGEST"},
     "grant": {
       "schema_version": 1,
-      "permissions": {"read": ["workspace", "definitions"], "write": ["workspace"], "shell": true, "network": []},
+      "permissions": {"read": ["workspace", "definitions"], "write": [], "shell": false, "network": []},
       "limits": {"depth": 8, "instances": 128, "concurrency": 4, "material_bytes": 262144}
     }
   }]

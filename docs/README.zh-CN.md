@@ -41,7 +41,7 @@
 
 ## 设计与理念
 
-从[设计概览](zh-CN/design/overview.md)了解[存储](zh-CN/design/storage-and-identity.md)、[组合](zh-CN/design/composition-and-definitions.md)、[执行](zh-CN/design/execution-and-data-plane.md)、[证据](zh-CN/design/authority-evidence-and-handoff.md)和[治理](zh-CN/design/interfaces-governance-and-rsi.md)背后的取舍。
+从[设计概览](zh-CN/design/overview.md)了解[存储](zh-CN/design/storage-and-identity.md)、[组合](zh-CN/design/composition-and-definitions.md)、[协同与并行](zh-CN/design/coordination-and-parallelism.md)、[执行](zh-CN/design/execution-and-data-plane.md)、[证据](zh-CN/design/authority-evidence-and-handoff.md)和[治理](zh-CN/design/interfaces-governance-and-rsi.md)背后的取舍。
 
 ## 架构与决策
 

@@ -128,8 +128,6 @@ ergora workflow preview structure-review 1.0.0 \
 
 要预览有界的 Python 固定审查跟进，提供包含 `branch`、`manifest`、`manifest_digest` 和 `inputs` 的 `fixed_follow_up`，并选择原 `pause_before_route` 与 `recoverable: true`。预览使用与 `run_graph` 相同的本地准入检查，报告所选分支、manifest 摘要、grant 摘要、inputs 摘要与输出投影。与子实例绑定的错误保留子路径。批准与原 Job 的实时检查仍属于执行所选跟进的步骤。
 
-
-
 对于 `single-leaf`，提供 `project`、准备好的输入 `directory` 及其经校验的 `input_digest`。可选的 `mode`、`backend`、`model`、`backend_reason` 和 `codex_config` 复用现有 `check-input` 选项。预览针对该精确输入运行这些本地准入检查。
 
 响应分别展示必需绑定、所选能力与 `runtime_status`。缺少输入字段时报告可能显示 `not_checked`；`not_queried` 表示预览未联系运行中的服务或模型。`composition` 对象保留原精确图与预览摘要；留空该选项则直接返回原图响应。

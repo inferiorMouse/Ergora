@@ -19,16 +19,16 @@ HTTP `POST /api/workflow-definitions/{id}/{version}/revisions/check` and `/api/w
 
 ### Measure a draft against its selected roots
 
-Before publishing a shared workflow revision, use `ergora workflow plumbing revise` with `--check` or `--preview-resources` and add `--impact ./selected-roots.json`. Pass the same selection as `impact` on the Workflow HTTP check or resource-preview route. Supply up to 16 exact published root references and the grant for each. For example, use the root returned from the cross-end publisher or selected MoE publisher and the grant you intend to check.
+Before publishing a shared workflow revision, use `ergora workflow plumbing revise` with `--check` or `--preview-resources` and add `--impact ./selected-roots.json`. Pass the same selection as `impact` on the Workflow HTTP check or resource-preview route. Supply up to 16 exact published root references and the grant for each. This example uses the bundled orthogonal review workflow with a read-only grant. Copy the exact version and digest from the publication receipt.
 
 ```json
 {
   "schema_version": 1,
   "roots": [{
-    "ref": {"kind": "workflow", "id": "ergora-cross-end-template", "version": "1.0.0", "digest": "ROOT_DIGEST"},
+    "ref": {"kind": "workflow", "id": "ergora-orthogonal-review", "version": "1.0.23", "digest": "ROOT_DIGEST"},
     "grant": {
       "schema_version": 1,
-      "permissions": {"read": ["workspace", "definitions"], "write": ["workspace"], "shell": true, "network": []},
+      "permissions": {"read": ["workspace", "definitions"], "write": [], "shell": false, "network": []},
       "limits": {"depth": 8, "instances": 128, "concurrency": 4, "material_bytes": 262144}
     }
   }]

@@ -128,8 +128,6 @@ Graph previews accept `use_project_bindings`, `backend_overrides`, `allow_provid
 
 To preview the bounded Python fixed-review follow-up, supply `fixed_follow_up` with `branch`, `manifest`, `manifest_digest` and `inputs`. Select the original `pause_before_route` with `recoverable: true`. The preview uses the same local admission checks as `run_graph` and reports the selected branch, manifest digest, grant digest, inputs digest and output projection. Errors tied to a child instance retain the child path. Approval and the live check of the original Job remain part of executing the selected follow-up.
 
-
-
 For `single-leaf`, supply `project`, the prepared input `directory`, and its verified `input_digest`. Optional `mode`, `backend`, `model`, `backend_reason` and `codex_config` use the existing `check-input` choices. The preview runs those local admission checks against that exact input.
 
 The response displays required bindings, the selected capability and `runtime_status` separately. A report can show `not_checked` with missing input fields. `not_queried` means the preview did not contact a running service or model. The `composition` object retains the exact previous graph and preview digest. Leaving the selection empty returns the original graph response directly.

@@ -1,74 +1,55 @@
-# Authority, evidence, and crash recovery
+# 6. Evidence, authority and human decisions
 
-English · [简体中文](../zh-CN/design/authority-evidence-and-handoff.md) · [Documentation](../README.md) · [Design philosophy](overview.md)
+English · [简体中文](../zh-CN/design/authority-evidence-and-handoff.md) · [Documentation](../README.md) · [Design overview](overview.md)
 
-The hardest bugs in autonomous engineering systems happen at boundaries: a workflow claims "all reviews passed" when zero reviewers ran, a crash occurs between saving a decision and appending the event log, a model mutates a projection file and skips an approval gate, or a reviewer leaf gets confused by parent workflow prose and tries to spawn sibling leaves.
+A report can be well formed, cite every source correctly and still draw the wrong conclusion. In a December 2026 distributed-training diagnosis, **28 of 28 references resolved** while the causal explanation was wrong. That observation concerns one report. With stronger models, retest diagnosis against independent controls and score citation accuracy separately. The logical gap between locating evidence and proving a cause remains.
 
-Ergora treats authority and recovery as first-class state-machine invariants rather than afterthoughts.
+## What M3 protects
 
-## Why work never equals acceptance
+M3 is the boundary between persuasive text and actions that require authority. A writer can propose a patch, a reviewer can recommend acceptance and a summary can point to a promising speedup. The host checks who produced the observations, which candidate they concern, which contract applies and who may act on them.
 
-Execution status and authority to promote a change are separate facts. See [ADR 0001](../architecture/decisions/0001-refactoring-foundations.md).
+| Question | Evidence that answers it | What remains open |
+|---|---|---|
+| Did a reference resolve? | [`verified_refs`](../../src/ergora/definitions/evidence_report.py) requires resolved sources and no unresolved references against the available original evidence. | Does the source support the inference? |
+| What reached the client? | An authenticated tool audit records delivered ranges. | Did the reviewer understand the important lines? |
+| Did review approve? | [Reopened receipts](../../src/ergora/autopilot/attempts/_completion.py) bind reviewer membership and verdicts to the frozen manifest. | Did the candidate pass the required checks? |
+| Was the gain real under the contract? | Authenticated, comparable, paired measurements with verified quality. | Is this action authorized now? |
 
-- **Five-fact capability honesty**: Component declaration, package installation, backend authentication, live service connectivity, and task acceptance are reported independently—declaring metadata in `components.json` never manufactures an unimplemented capability.
-- **Recovery** keeps the original attempt, approval decision and owner-confirmed resource release distinct. A STOP request alone cannot establish cleanup.
-- **Default non-authorizing exports**: Autopilot handoffs always stamp `execution_authorized: false`. A planning or optimization proposal never silently launches GPU training or pushes code to a repository.
-- **Three-tier evidence trust boundary**:
-  1. **Zero frozen material**: Fail-closed rejection; no reviewer may approve missing or unverified claims.
-  2. **Operator attestation (`--evidence-file`)**: SHA-256 proves byte integrity of the files the operator submitted (`evidence_trust_level: "operator_attestation"`), which is sufficient for `proposal-readiness` review but **never** sufficient to auto-certify `measured-adoption`.
-  3. **Verified measured adoption**: Requires machine-verified agreement across original candidate identity, trusted runner/quality receipts, and explicit acceptance authority.
-- **Non-empty required reviewers**: Auto-acceptance checks `bool(required_reviews) and all(verdict == "approve")`. A workflow with zero reviewers or only `advisory` reviewers can never satisfy `all_reviews_approved`—preventing both the classic Python `all([]) == True` trap and advisory-only bypasses.
+A successful process exit contributes no reviewer vote. The automatic review predicate requires a nonempty set of required reviews. Zero reviewers, advisory-only reviews or missing required verdicts cannot establish `all_reviews_approved`. A valid request for changes records dissent. An incomplete response leaves a contract gap.
 
-## Run state and owner receipts
+## Protect the reviewer's first look
 
-SQLite holds the run, frozen admission bindings and timeouts, owner receipts and ordered events. A writer must match the saved `fencing_epoch` to update a run. Callbacks receive events after commit. Frozen inputs and evidence remain on disk.
+[Experiment evidence](../../src/ergora/evidence/experiments.py) distinguishes `host_observation`, `writer_submission` and `writer_commentary` by producer. Blind disclosure filters the view before making previews, indexes and grants. The initial reviewer can inspect host observations and an opaque inventory of raw submissions. Specific supplemental reads are auditable. Author commentary stays out. This limits persuasion through filenames and summaries while keeping raw observations available for investigation.
 
-```mermaid
-sequenceDiagram
-  participant C as Coordinator
-  participant DB as SQLite WAL
-  participant A as Executor
-  C->>DB: Reserve original attempt, input and deadline
-  C->>DB: Check epoch and commit dispatch with its event
-  DB-->>C: Committed
-  C->>A: Launch original attempt
-  A-->>C: Return result and evidence
-  C->>DB: Check epoch and record outcome
-```
+The same distinction applies to operator submissions. For a `measured-adoption` review, [admission](../../src/ergora/autopilot/inputs/_admission.py) rejects missing frozen material. With `operator_attestation`, SHA-256 protects submitted bytes and reviewers can evaluate methodology and reported results. This path currently records `measured_adoption_eligible=false`. It lacks trusted training runner and quality readback with live acceptance authority. Adding another signature to the prose would leave that gap intact.
 
-### Recovery after interruption
+The [optimization trial path](../../src/ergora/autopilot/policy/trial_custody.py) separately authenticates the original operation, candidate and comparison policy. A promotion-eligible gain requires distinct candidate and comparator commits, paired unprofiled samples, matching scientific conditions, quality and confirmed cleanup. Incomparable results cannot count as verified non-improvements. Missing cleanup also requires reconciliation.
 
-With owner receipts enabled, a prepared attempt can resume before dispatch authorization in its original clock domain. The coordinator verifies the input, remaining time and absence of native execution evidence. After authorization, recovery reconciles the saved attempt and checks cleanup. Manual acceptance must cover the original reservations of all selected leaves.
+## Which signals can interrupt work?
 
-Operator decisions persist under `decision_id`. Retrying the same request fills missing events by `event_slot`. A repeated request cannot spend the decision twice, and conflicting parameters are rejected.
+| Signal | How to interpret it |
+|---|---|
+| [Test hygiene](../../src/ergora/review/hygiene.py) | `authority_effect="none"` points the reviewer to a suspicious change, such as a weakened assertion. Investigate the behavior before raising a blocker. |
+| [`_patch_history`](../../src/ergora/autopilot/prompts/_patch_history.py) | A plain prompt notice reports consecutive rounds of net growth on paths cited in revision feedback. It has no serialized authority field and cannot compel a rewrite. |
+| [`host_summary.md`](../../src/ergora/autopilot/workspace/receipts/evidence.py) | The host seals the original diagnostic bytes with `authority_effect="none"`. A clock or memory observation can guide investigation. This member cannot fill a required promotion evidence slot. |
 
-## Single-source receipt verification and capability predicates
+If a frozen comparison rule appears defective, a writer or reviewer can submit an `assumption_challenge`. Only authenticated contradictory controls tied to an eligible rule, contract and candidate can open a hold. An unsupported challenge remains advice. The operator can retain the verdict or apply a predeclared replacement tolerance. Amendment preserves the old observation, versions the contract and allows regrading or a matched remeasurement within the remaining budget. Safety failures cannot be waived this way.
 
-Two subtle architectural antipatterns appeared during real dogfooding—and both were eliminated at the root:
+## How a human decision survives a crash
 
-### 1. Never trust cached projections for security gates
+Specialized checkpoints share a [`decision_card`](../../src/ergora/autopilot/state/_checkpoints.py) containing the binding, `kind` and `allowed_actions`. The pause can also offer general actions such as abort. The CLI and console present the recorded choices. The host validates the request.
 
-Both automatic acceptance and handoff inspection must verify original receipts. Cached verdicts and the saved custom-runner flag alone cannot establish acceptance.
+| Card kind | Specialized actions | Effect |
+|---|---|---|
+| `triage_short_circuit` | `continue_specialists` | Release skipped specialists in the same round while preserving the original objection. |
+| `assumption_challenge` | `amend_contract`, `reject_challenge` | Decide what happens to the held candidate and rule. |
 
-Ergora extracts **one shared, acyclic receipt verifier** sitting below both `_checkpoints` and `handoff`:
+The `decision_id` binds run, sequence, round, node, phase and card. After interruption, replay of the same committed request can complete missing event entries without spending the decision twice. Conflicting parameters or a substituted card fail validation. A free-text “approved” has none of those bindings.
 
-- It binds the complete set of manifest reviewers (rejecting missing, extra, or duplicate leaf paths up front via unique-path checks in `bind_frozen_review_requirements` and `extract_leaves`).
-- For every real persisted run, it always re-reads and verifies the frozen disk attempt inputs, output SHA-256 digests, and verdicts directly from the run store.
-- In-memory unit-test `leaf_runner` callbacks are supplied exclusively through trusted in-process call context—never via a persisted JSON flag—and can never mint `owner-backed` exports.
+## What a sealed offline handoff proves
 
-### 2. Capability predicates instead of hardcoded preset allowlists
+[Export and inspection](../../src/ergora/autopilot/handoff.py) check original run evidence. The [receipt verifier](../../src/ergora/autopilot/exports/_handoff_receipts.py) reopens the manifest and leaf receipts, verifies the terminal decision and checks applicable trial history. Owner-backed exports require human final acceptance. Editing a cached report cannot manufacture an approval.
 
-Hardcoding `if preset == "training-optimization"` to gate `--owner-receipts` fails the `1 -> 2 -> N` test the moment a second workflow (such as `engineering-review`) needs owner-backed auditability. Turning a 1-item allowlist into a 2-item allowlist only delays the problem.
+A `training-experiment` or `development-work` handoff binds the run, manifest, preview, acceptance report and receipts with cryptographic digests. Offline evidence verification recomputes the packet and referenced file hashes. Compare against a trusted original digest. A self-consistent replacement can carry its own hashes, and a hash alone authenticates no signer.
 
-Instead, Ergora gates owner receipts via **structural capability predicates** evaluated against the frozen manifest and runtime contract:
-
-- Frozen deterministic read-only DAG;
-- Native runner and verified Linux clock domain;
-- Explicit `final_accept = {mode: "human", when: "after"}` gate;
-- A handoff kind of `training-experiment` or `development-work`, selected on export. Both record `execution_authorized: false`.
-
-Storage preflight diagnostics (`admission_clock`) report stable error codes and fixed logical labels (`home`, `autopilot`, `autopilot/runs`, `ancestor`, `clock`) with actionable remediation (`chmod 700`), deliberately withholding raw host paths, UIDs, and procfs identifiers.
-
-## Leaf scope and receipts
-
-Multi-leaf graph runs identify the selected leaf and its responsibility in the prepared prompt. The frozen render policy determines the exact bytes used for admission and dispatch. The resource meter attaches to the individual attempt. On recovery, an operator can compare the original prompt and result before reusing any evidence. [Rendering policy](composition-and-definitions.md)
+The export and verification result both carry `execution_authorized: false`. The receiving project decides whether to authorize a Job or check. After an uncertain send, [recover the original operation](storage-and-identity.md). Re-exporting evidence cannot create a new attempt. [Handoff tests](../../tests/test_autopilot_handoff.py) · [CLI reference](../reference/cli.md)

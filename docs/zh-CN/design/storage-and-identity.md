@@ -1,75 +1,62 @@
-# 最底层：存储、标识与安全原语
+# 2. 存储、身份与安全
 
-[English](../../design/storage-and-identity.md) · 简体中文 · [文档索引](../../README.zh-CN.md) · [设计哲学与第一性原理](overview.md)
+[English](../../design/storage-and-identity.md) · 简体中文 · [文档索引](../../README.zh-CN.md) · [设计概览](overview.md)
 
-Ergora 的所有高层承诺——可复现运行、防篡改交接、崩溃安全停机与跨平台一致——全部建立在第 0 层之上：`storage/` 与 `runtime/`。如果底层会泄漏文件描述符、轻信墙钟时间、误跟符号链接或反向导入上层业务逻辑，那么上层再精妙的提示词与编排设计都无法保证系统可靠。
+调度器刚接收一项昂贵的作业，进程就崩溃了。磁盘上最后一条事实可能只是“准备发送”。如果进程在调用前一刻崩溃，留下的记录也可能完全相同。**恢复时必须保留这种不确定性**，直到提供方或获授权的操作人作出判定。
 
-本章拆解第 0 层为什么这样划分、为什么它的接口被刻意收窄，以及哪些真实的操作系统故障模式塑造了这些原语。
+## 为什么只用一个本地数据库
 
-## 为什么 `storage/` 与 `runtime/` 必须对其他包零出边
+[SQLite WAL](https://sqlite.org/wal.html) 允许读者查看已提交的状态，同时由一个写者更新控制记录。[State](../../../src/ergora/storage/state.py) 要求可写连接支持 WAL，启用外键并使用 `synchronous=FULL`。采用短事务后，STOP 请求可以竞争写锁，无需等一次网络往返结束。
 
-在 `tests/test_repo_governance.py` 中，Ergora 用静态门禁锁死了一条铁律：**`storage/` 与 `runtime/` 均不得导入任何其他 Ergora 包**，且 `runtime/` 连 `storage/` 也不导入。
+Stage B 移除了 Temporal 子系统。跨服务协调时，事件历史重放和成组工作进程很有价值。对于单个操作人，运行这套基础设施、维护可重放的工作流代码，意味着故障时还要恢复一套服务。本地状态无需数据库守护进程，代价是放弃分布式调度和多主机并发写入。数据库应放在支持 SQLite 锁和共享内存的存储上。
+
+“单文件”指主数据库。运行中的 WAL 可能含有已提交的页，SQLite 还可能使用共享内存辅助文件，大型产物则另行保存。只复制主文件可能丢失证据。请遵循[离线备份和迁移流程](../architecture/state-migrations.md)。
+
+## 每种身份保护哪类写入
+
+| 身份 | 防止的故障 |
+|---|---|
+| 模式版本和写者令牌 | 已经打开的旧连接修改保留下来的表。 |
+| 运行的 `fencing_epoch` | 已被替换的协调者以当前所有者的身份提交迟到结果。 |
+| `operation_key` 和请求摘要 | 重试把回复丢失变成重复提交，或替换原始请求。 |
+| SHA-256 和字节长度 | 路径仍在，内容却已改变。 |
+
+`SCHEMA_VERSION = 3` 对应应用标识 `ERG3`。23 张标准表分别为 `INSERT`、`UPDATE` 和 `DELETE` 设置触发器，共 69 道写入围栏，检查各连接注册的令牌。只改 `user_version` 会让已打开的 `ERG2` 写者仍能修改数据。这些兼容性检查以数据库管理员可信为前提。
+
+只读打开不会改变 v2。可写升级先在初始化锁内验证结构、记录 `data_version`，再通过 SQLite 创建并校验备份。执行 `BEGIN IMMEDIATE` 后重新检查数据和模式。必须确认 `kernel_runs` 和 `memory_mirrors` **两张表都为空**才能删除其中任何一张。事务替换其余围栏，检查结构和外键，再一起提交两个头部标识。检查失败时回滚改动，保留已完成的备份。[迁移测试](../../../tests/test_state_migrations.py)覆盖非空表、并发修改、回滚和旧写者。
+
+## 先发布内容，再提交引用
+
+用一组可变 JSON 文件很难原子地更新多条记录。把每个大型归档都存入控制数据库，又会让大块数据传输占用写者。[二进制对象存储](../../../src/ergora/storage/blobs.py)将小于 65,536 字节的内容直接存入表中。达到或超过该大小时，先发布以 SHA-256 寻址的不可变文件，再提交引用。
+
+[文件发布逻辑](../../../src/ergora/storage/assets.py)会同步文件内容和目录项。独占发布遇到其他写者抢先完成时，会核对已有字节。读取时检查常规文件，拒绝对象路径上的符号链接替换，并验证长度和摘要。在 Linux 上，相对于固定的目录描述符用 `O_NOFOLLOW` 逐级打开路径，可以避免只依赖先前的路径检查。崩溃可能留下无人引用的文件。这种顺序避免了先提交指向尚未写完内容的引用。
+
+## 回复丢失时如何恢复
 
 ```mermaid
-flowchart BT
-  Stdlib["Python 标准库与操作系统原语\n(os, sqlite3, hashlib, fcntl, subprocess, pathlib)"]
-  Storage["storage/\n原子文件 · 内容哈希 · 钉扎目录遍历\n严格 URL 校验 · 加固 Git · SQLite 控制状态"]
-  Runtime["runtime/\n单调与 boot-ID 时钟 · 进程收割\n本地 GPU 池与 subreaper 守卫 · Landlock 沙箱"]
-  Upper["全部上层包\nconfiguration/ · definitions/ · agents/ · autopilot/ · 各领域引擎 · interfaces/"]
-
-  Stdlib --> Storage
-  Stdlib --> Runtime
-  Storage --> Upper
-  Runtime --> Upper
+sequenceDiagram
+  participant H as 宿主
+  participant D as SQLite
+  participant P as 提供方
+  H->>D: 预留尝试和操作键
+  D-->>H: 提交等待状态
+  H->>P: 用原键提交
+  Note over H,P: 回复丢失
+  H->>P: 按原键查询
+  alt 找到句柄
+    P-->>H: 原始句柄
+    H->>D: 绑定句柄
+  else 没有可靠答复
+    H->>D: 记录未决状态
+  end
 ```
 
-为什么要划这条看似严苛的红线？
+对新作业，[操作日志](../../../src/ergora/autopilot/state/external_ops.py)检查运行是否活跃、所有权代次和 STOP 围栏。只有插入意图的调用者才能在事务外提交。复用同一键时，如果运行、叶节点、尝试、提供方或摘要不同，请求就会失败。匹配的重试读取原记录。恢复时按键查询或观察已保存的句柄。查询无定论时保留 `unknown_resolution_required` 状态。
 
-- **从根部杜绝循环依赖**：所有上层模块都能安全组合原子写入、URL 校验与进程监督原语，而绝不会在底层滋生包级环路。
-- **支撑无第三方依赖的原生隔离（`python -P -S`）**：多处安全关键入口（包括原生工作节点门禁与封存的 `GATE_SOURCES` 模块）必须在未安装第三方库时依然可导入。保持 `storage/assets.py`、`storage/urls.py` 与 `runtime/*` 为纯标准库模块，确保底层安全原语绝不因缺少 Web 框架或 Schema 库而失效。
-- **独立可测性**：存储耐久性、符号链接拒绝、时钟单调性与 GPU 进程回收都可以脱离 FastAPI 与大模型后端直接做高强度压力测试。
+这条宿主路径保证至多提交一次。发送前崩溃也可能意味着**一次都没提交**。端到端去重取决于提供方行为。[中断测试](../../../tests/test_external_operations.py)覆盖了这一区别。测量有[专门的恢复路径](execution-and-data-plane.md)。
 
-## 内容标识与原子耐久性
+## 时间和所有权也有身份
 
-Ergora 将持久化状态明确拆为两种各司其职的存储形态：
+[原生预算时钟](../../../src/ergora/runtime/budget_clock.py)在原启动标识下比较 UTC 与 Linux `CLOCK_BOOTTIME` 记录的已用时间。它取较大值，拒绝跨重启或时钟不连续的恢复。重启无法刷新预算。
 
-- **SQLite 控制面状态（`storage/state.py`）**通过事务保存项目、运行记录、租约和指针。新主目录采用 schema 3。写入 schema 2 数据库前请按[迁移流程](../architecture/state-migrations.md)操作。
-- **不可变内容寻址文件（`storage/assets.py`）**：将 Skill 目录树、Agent/Workflow 定义、冻结清单、叶输入包与回执存为按 SHA-256 寻址的规范文件。
-
-为什么不全部塞进 SQLite，或全部存成普通 JSON 文件？把多文件 Skill 树与大证据快照塞进 SQLite 会让控制库迅速膨胀且不利于离线核验；反过来，如果只用扁平目录，并发列表查询与状态更新又极易竞态且低效。将**可变索引（SQLite）**与**不可变载荷（SHA-256 文件）**分离，同时换来了高速检索与离线可核验的密码学原件。
-
-### 原子落盘、二进制读取与消除符号链接竞态
-
-直接调用 `Path.write_text()` 或 `Path.read_bytes()` 会在三类真实工程故障下失守，Ergora 对它们逐一设防：
-
-1. **崩溃撕裂写**：全部权威文件统一经 `write_atomic_bytes(..., mode=0o600)` 写入——先写同目录临时文件、对文件描述符执行 `fsync`、原子 `os.replace`，再执行 `fsync_directory`，保证断电或进程被杀后不会残留半截 JSON。
-2. **Windows 文本模式损坏**：底层 `os.open` 统一附带 `getattr(os, "O_BINARY", 0)`，防止原生 Windows 自动转换 CRLF 或在 `0x1A` 字节截断文件哈希。
-3. **TOCTOU 符号链接穿越**：先查 `path.is_symlink()` 再打开 `path` 存在竞态窗口，攻击者或并发操作可在间隙替换祖先目录。在 Linux/WSL2 上，`storage/assets.py` 通过钉扎的 `O_PATH | O_DIRECTORY | O_NOFOLLOW` 描述符逐级遍历目录（既能合法穿过 `0o111` 仅执行权限的祖先目录，又保证零 FD 泄漏），并通过 `dir_fd` 配合 `O_NOFOLLOW | O_NONBLOCK` 打开文件；在 Windows 上补充 reparse-point 检查与打开前后 `(st_dev, st_ino)` 身份核验。
-
-## 纯叶校验器：在边界处收敛单一真源
-
-边缘输入校验最常见的退化方式，是五个模块各自写一套略有不同的临时解析器。Ergora 把高风险边界解析收敛为极小、可复用的纯叶模块：
-
-- **严格 URL 语法校验（`storage/urls.py`）**：纯标准库叶模块，被服务绑定、后端适配器与远端工单读取器共同复用。在调用 `urlsplit` 前直接拦截空白、C0/DEL/C1 控制字符（`\x00-\x1f`、`\x7f-\x9f`）、原始 `?` 或 `#` 分隔符、空端口或零端口（`:`、`:0`）、空 userinfo（`https://@host`）与非法主机名字符（如 `|`）。各调用方再在统一语法之上叠加各自的传输策略（强制 HTTPS、回环 HTTP 或带 `ProxyHandler({})` 的 SSRF IP 钉扎）。
-- **安全 YAML 解析（`configuration/document_yaml.py`）**：统一替代 Skill frontmatter、包清单与 Autopilot 配置档里的裸 `yaml.safe_load`。它惰性导入 PyYAML，禁用锚点与别名（消灭 YAML 别名炸弹），拒绝重复键与解码后 NUL 字节，并限制嵌套深度与总节点数。
-- **ECMA-262 严格 JSON Schema（`configuration/validation.py`）**：Python `re` 引擎默认允许 `$` 匹配尾随换行符（例如 `"run-1\n"`），会静默放过标准 `jsonschema` 的 `^...$` 正则。`StrictValidator` 用单遍 $O(N)$ 线性扫描把字符类外的未转义 `$` 重写为 `\Z`（避免对 `4,096 * "["` 等病态输入触发二次方回溯），并在显式 Draft 2020-12 `$schema` 子校验器中保持同等严格度。
-- **加固 Git 子进程（`storage/git.py`）**：所有 Git 调用统一清洗宿主 `GIT_*` 环境变量、设置 `GIT_NO_LAZY_FETCH=1`，并附加 `-c core.fsmonitor=false -c core.hooksPath=<devnull> -c protocol.allow=never` 与显式超时——彻底阻断不可信仓库通过 `.git/config` 执行任意命令或在离线校验期暗中联网。
-
-## 时钟、进程、GPU 与两类截然不同的锁
-
-真实多卡宿主机总会击碎单元测试里的理想假设：NTP 会把墙钟往回调、Linux 会复用 PID、子进程派生的孙代 GPU 进程会在父进程退出后继续存活，而慢速网络 RPC 会饿死操作者的 `STOP` 指令。
-
-### 单调时钟 + 启动标识域（`runtime/budget_clock.py`）
-
-墙钟时间（`time.time()`）会因校时或迁移跳变。Ergora 把预算和属主回执链绑定到**单调时钟域 + 操作系统 boot ID + 时间命名空间**。预算在任务诞生时即不可续期：重启工作进程、重跑或交接都绝不能把已耗尽的时间或尝试配额重置回满。
-
-### 协作式 GPU 池与 subreaper 守卫（`runtime/gpu/gpu_pool.py`、`runtime/gpu/gpu_guard.py`）
-
-在共享多卡机器上，普通锁文件无法保证被杀掉的训练任务真的释放了显存。Ergora 用两层协作机制解决这一问题（见 [ADR 0009](../architecture/decisions/0009-local-gpu-pool-ownership-and-subreaper-guard.md)）：
-
-- **本地 GPU 会话守护进程（`gpu_pool.py`）**：通过带 `SO_PEERCRED` 对端身份校验的 Unix 域套接字发放独占 GPU 租约，底层配合 `O_EXCL`/`O_NOFOLLOW` 原子日志与不确定写回读恢复。
-- **GPU 进程所有权**绑定守卫与 `gpu_pool.GUARD_SOURCES` 列出的 Linux 进程管理源码。守卫跨线程识别后代进程，发信号前核验进程代次，确认 GPU 已释放后才清除租约。
-
-### 短元数据锁
-
-发送请求前，用短事务保存意图。发起网络调用前释放元数据锁，让状态查询和 STOP 请求可以继续。收到响应后，先核对原始操作身份与修订号，再提交回执。结果不确定时，先对原尝试进行对账。
+PID 可能被复用。可选的[本地 GPU 池](../architecture/decisions/0009-local-gpu-pool-ownership-and-subreaper-guard.md)记录独占租约，检查套接字对端，并通过守护进程追踪进程代次和后代。回复丢失时需要回读日志。STOP 发起清理，所有者还需取得实际释放的证据才能复用资源。该机制只协调配合协议的本地客户端。
