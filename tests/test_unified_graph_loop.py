@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 from fixtures.autopilot_support import install_benchmark, install_job_workflow, tool_node
-from fixtures.workflow_support import definition, imported, sha, trial_control_agents
+from fixtures.workflow_support import READ, definition, imported, sha, trial_control_agents
 
 from ergora.agents.workflows import graph_execution, graph_inspection, graphs
 from ergora.autopilot.coordination import engine
@@ -1479,11 +1479,11 @@ def test_nested_join_exports_only_its_declared_evidence():
     from ergora.definitions.graph_contracts import flatten_composition_leaves
 
     plan = kernel.RoundPlan([
-        {"path": "seed", "kind": "agent", "permissions": {}, "ref": {}},
+        {"path": "seed", "kind": "agent", "permissions": READ, "ref": {}},
         {"path": "study", "kind": "workflow", "depends_on": ["seed"], "limits": {"concurrency": 1}},
-        {"path": "study/sample", "parent": "study", "kind": "tool", "permissions": {}, "capability": "job.local"},
+        {"path": "study/sample", "parent": "study", "kind": "tool", "permissions": READ, "capability": "job.local"},
         {"path": "study/join", "parent": "study", "kind": "join", "depends_on": ["study/sample"]},
-        {"path": "audit", "kind": "agent", "depends_on": ["study"], "permissions": {}, "ref": {}},
+        {"path": "audit", "kind": "agent", "depends_on": ["study"], "permissions": READ, "ref": {}},
     ])
     assert plan.leaf_dependencies() == {"seed": [], "study/sample": ["seed"], "audit": ["study/sample"]}
     leaves = flatten_composition_leaves({"instances": plan.instances})
