@@ -182,6 +182,8 @@ def handle_doctor(args: Any) -> int:
         print(f"  Project revision  : {checks['project_revision']} ({checks['configuration_sha256']})")
         for check in checks["checks"]:
             print(f"  {check['layer']} ({check['tool']}): {check['task_availability']}, probe={check['probe_status']}")
+            print(f"    installed={check['installed']} version={check['version']} "
+                  f"authentication={check['authentication']} connectivity={check['connectivity']}")
             for hint in check["remediation"]:
                 print(f"    {hint}")
     return 0

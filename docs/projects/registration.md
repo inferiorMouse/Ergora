@@ -43,7 +43,7 @@ ergora project show --effective my-project
 ergora project registration my-project
 ```
 
-Use revision0 for a new project. When registering an existing lightweight project, use its current revision from `ergora project show PROJECT --raw --raw`. An existing project must retain the same Git root; omitted tool bindings remain unchanged. Optional `bindings` use the same format as `project bind`; missing formal role capabilities or the `stage-json` protocol are rejected. Optional `base_sha` pins an existing commit; omission selects HEAD. Unknown fields/versions are rejected, and project definitions do not store API keys.
+Use revision `0` for a new project. When registering an existing lightweight project, use its current revision from `ergora project show PROJECT --raw`. An existing project must retain the same Git root; omitted tool bindings remain unchanged. Optional `bindings` use the same format as `project bind`; missing formal role capabilities or the `stage-json` protocol are rejected. Optional `base_sha` pins an existing commit; omission selects HEAD. Unknown fields/versions are rejected, and project definitions do not store API keys.
 
 For `large-change`, include `integration`, `compatibility` and `migration-rollback`. The executor provides `scope` and `baseline-regression`. If several templates are selected, configure the checks required by each development template.
 
@@ -112,7 +112,7 @@ Save `import.json` with the existing registration ID, expected Git root, enabled
 Optional `bindings` select roles/support tools. Omission retains existing control-project choices; new projects use defaults. The baseline, tracker, checks, allowed paths and scope come from the old files. A different Git root, unknown fields/versions, insufficient role capabilities or checks are rejected. If an old execution policy exists, its development-template member set must match, and its original member order and JSON formatting are preserved. If absent, the selected development-template allowlist is explicitly generated; this can narrow previously unrestricted task types.
 
 ```bash
-# Read-only preview by default; revision0 for a new control project, current revision for a lightweight one.
+# Read-only preview by default with revision 0 for a new control project or the current revision for a lightweight project.
 ergora project memory import-reference import.json --revision 0
 # Review definition, changes, files and target control_home, then supply that preview_sha256.
 ergora project memory import-reference import.json --revision 0 --apply --preview-sha256 REVIEWED_SHA256

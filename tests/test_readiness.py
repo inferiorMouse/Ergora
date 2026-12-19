@@ -9,6 +9,7 @@ import pytest
 import ergora.agents.attempts.invocation as agents
 import ergora.configuration.projects as projects
 import ergora.operations.tools as tools
+from ergora.interfaces import cli
 from ergora.runtime.process import processes
 from ergora.storage.state import State
 
@@ -88,6 +89,21 @@ def test_codex_probe_discards_auth_output_and_never_reports_task_acceptance(proj
     assert review["task_availability"] == "not_checked" and review["connectivity"] == "not_checked"
     assert calls == [["codex", "--version"], ["codex", "login", "status"]]
     assert "secret-value" not in json.dumps(result)
+
+
+def test_doctor_cli_preserves_failed_version_probe_after_successful_login_check(project, monkeypatch, capsys):
+    state, _ = project
+    monkeypatch.setattr(agents, "available", lambda *args: True)
+    monkeypatch.setattr(processes, "resolve_program", lambda *args: "codex")
+
+    def run(argv, *args):
+        return {"status": "failed" if argv[1:] == ["--version"] else "succeeded"}
+
+    monkeypatch.setattr(processes, "run", run)
+    assert cli.main(["--home", str(state.root), "doctor", "--project", "demo", "--probe"]) == 0
+    output = capsys.readouterr().out
+    assert "reviewer (codex): not_checked, probe=failed" in output
+    assert "version=not_confirmed authentication=credentials_present connectivity=not_checked" in output
 
 
 def test_missing_reme_credential_is_distinct_from_tcp_reachable(project, monkeypatch):

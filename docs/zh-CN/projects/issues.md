@@ -23,7 +23,7 @@ ergora project bind PROJECT tracker --binding tracker.json --revision 1
 ergora project issue show PROJECT 7
 ```
 
-`--revision` 填写 `ergora project show PROJECT --raw --raw` 返回的当前值。GitHub 绑定使用 `"tool":"github"` 与 `"project":"owner/repository"`，默认 API 为 `https://api.github.com`，REST 版本默认固定为 `2022-11-28`（可用 `api_version` 显式选择受支持的日期版本）。GitLab 默认 API 为 `https://gitlab.com/api/v4` 并支持完整子组路径。自托管 API 必须使用 HTTPS（仅回环地址允许 HTTP）。公共工单可省略 `token_env` 匿名读取；若已配置变量名但环境中缺少值，操作会显式失败。未知字段与 URL 中的凭据会被拒绝，接口不跟随重定向。
+`--revision` 填写 `ergora project show PROJECT --raw` 返回的当前值。GitHub 绑定使用 `"tool":"github"` 与 `"project":"owner/repository"`，默认 API 为 `https://api.github.com`，REST 版本默认固定为 `2022-11-28`（可用 `api_version` 显式选择受支持的日期版本）。GitLab 默认 API 为 `https://gitlab.com/api/v4` 并支持完整子组路径。自托管 API 必须使用 HTTPS（仅回环地址允许 HTTP）。公共工单可省略 `token_env` 匿名读取；若已配置变量名但环境中缺少值，操作会显式失败。未知字段与 URL 中的凭据会被拒绝，接口不跟随重定向。
 
 `issue show` 参数为 GitHub 仓库 issue number 或 GitLab 项目 issue iid，响应另存全局 native ID，并返回完整标题/正文/标签、原生状态与更新时间、ETag（如有）、原始响应 SHA256、API 地址/命名空间、项目修订/配置摘要及观察时间。正文保持纯文本并标记 `context_only: true`。`show` 不持久化，保存请使用下文的 `capture`；它不扫描远端列表、不读评论、不派工也不回写。ETag、更新时间与摘要仅为观察线索，既不提供写 CAS，也不是任务批准。
 

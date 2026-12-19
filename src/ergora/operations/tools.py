@@ -238,6 +238,8 @@ def _run_probes(commands, check, repo, deadline):
         check["probe_status"] = "unsupported" if not check["supported"] else "not_applicable"
         return
     with tempfile.TemporaryDirectory(prefix="ergora-doctor-") as temporary:
+        # A later successful command cannot erase an earlier probe failure.
+        check["probe_status"] = "succeeded"
         for index, (dimension, argv) in enumerate(commands):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -246,8 +248,8 @@ def _run_probes(commands, check, repo, deadline):
             try:
                 output = Path(temporary) / str(index)
                 result = processes.run(argv, repo, output, remaining)
-                check["probe_status"] = result["status"]
                 if result["status"] != "succeeded":
+                    check["probe_status"] = result["status"]
                     check[dimension] = "timed_out" if result["status"] == "timed_out" else "not_confirmed"
                     continue
                 check[dimension] = _probe_value(dimension, output)
