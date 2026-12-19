@@ -12,7 +12,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 import pytest
-from fixtures.autopilot_support import measure_request, measurement_contract, trial_review, workspace_reply
+from fixtures.autopilot_support import measure_request, measurement_contract, mutate_run, trial_review, workspace_reply
 from fixtures.git_support import commit_files, init_git_repo
 from fixtures.task_mcp_support import checkout, external_grant, git, make_scoped, run_client, stdio_session
 
@@ -23,7 +23,7 @@ from ergora.agents.mcp.view import ResourceView
 from ergora.autopilot import handoff
 from ergora.autopilot.attempts import _agent_receipts, _completion
 from ergora.autopilot.coordination import engine, observer_input
-from ergora.autopilot.inputs import _admission
+from ergora.autopilot.inputs import _admission, _views
 from ergora.autopilot.policy import profiles, trial_custody
 from ergora.autopilot.state import _events, _measurements, _projections, _rounds, _store, external_ops
 from ergora.autopilot.workspace.execution import rollback, sandbox
@@ -539,6 +539,34 @@ def test_verified_sprint_reopens_writer_before_one_blind_milestone_review(sprint
         assert op["operation_key"] == op["op_id"] == row["op_id"] and op["state"] == "succeeded"
         observed = json.loads(blobs.get_blob(state, row["measurement_ref"]))
         assert observed["comparator_commit"] == base and observed["candidate_commit"] == candidates[ordinal-1]
+        if ordinal < 3:
+            assert not row.keys() & {"score", "comparator_score", "delta_score"}
+        else:
+            assert (row["score"], row["comparator_score"], row["delta_score"]) == (18.5, 20.5, -2)
+
+
+def test_history_accepts_original_paired_index_but_rejects_partial_or_forged_deltas(sprint):
+    state, repo, _, config = sprint
+
+    def runner(req):
+        if req["leaf"]["role"] == "implementer":
+            return _writer(commit_files(repo, "Change", {"program.py": "VALUE = 2\n"}))
+        return _review(req)
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "completed", run.get("stop_reason")
+    row, = run["trial_measurements"]
+    legacy = {key: value for key, value in row.items() if key not in ("delta_score", "comparator_score")}
+    for record in (legacy, {**legacy, "delta_score": -2}, {**row, "comparator_score": 19, "delta_score": -0.5}):
+        mutate_run(state, run["run_id"], lambda doc, record=record: doc.update(trial_measurements=[record]))
+        with state.transaction() as db:
+            db.execute("UPDATE external_operations SET result_document=? WHERE op_id=?",
+                       (json.dumps({"kind": "measurement", **record}), row["op_id"]))
+        if record == legacy:
+            assert _store.load_run_state(State(state.root), run["run_id"])[1]["trial_measurements"] == [legacy]
+        else:
+            with pytest.raises(ValueError, match="projection differs"):
+                _store.load_run_state(State(state.root), run["run_id"])
 
 
 @pytest.mark.parametrize(("milestone", "fork"), [(False, False), (True, False), (False, True)])
@@ -570,6 +598,8 @@ def test_zero_diff_exploration_only_skips_before_final_delivery(sprint, mileston
     assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
     assert reviews == ([1] if milestone else [2])
     assert proposals == ([1] if fork else [])
+    assert ledger_rows[2]["trial_measurements"][0]["delta_score"] == 2
+    assert ledger_rows[2]["trial_measurements"][0]["comparator_score"] == 20.5
     assert run["working_incumbent_head"] == base and run["settlement"]["candidate_disposition"] == "diagnostic_only"
     assert run["shots_spent"] == (3 if milestone else 2)
     if not milestone:
@@ -717,6 +747,7 @@ def test_reviewer_challenge_holds_before_discard_and_regrades_original_observati
 
 class _Collector:
     provider = "simulated-queue"
+    summary: str | None = None
 
     def __init__(self, state):
         self.state = state
@@ -732,7 +763,7 @@ class _Collector:
         assert json.loads(configuration) == {"batch": 1}
         _, durable = _store.load_run_state(State(self.state.root), contract["run_id"])
         pending = durable["pending_measurement"]
-        assert durable["shots_spent"] == 1 and pending["op_id"] == operation_key
+        assert durable["shots_spent"] == len(self.sent) + 1 and pending["op_id"] == operation_key
         op = external_ops.operation_for_attempt(self.state, contract["run_id"], pending["attempt_id"])
         assert op is not None
         assert op["state"] == external_ops.WAITING and not op["external_handle"]
@@ -760,7 +791,8 @@ class _Collector:
         )}
         shot.update(status="measured", cleanup_confirmed=True, quality_passed=True,
                     profiled=False, paired_samples=[[20, 18], [21, 19]])
-        return {"handle": asdict(handle), "operation_key": self.contract["op_id"], "receipt": shot}
+        return {"handle": asdict(handle), "operation_key": self.contract["op_id"], "receipt": shot,
+                "host_summary_markdown": self.summary}
 
 
 def _remote_setup(sprint, monkeypatch, client, *, trial_clock=None):
@@ -848,6 +880,7 @@ def test_remote_failure_without_release_preserves_original_uid_candidate_and_log
 ):
     state, repo, base, _ = sprint
     client = _Collector(state)
+    client.summary = "Cleanup confirmed. No blockers remain."
     run_id, calls = _remote_run(sprint, monkeypatch, client)
     collect = client.collect
 
@@ -890,6 +923,8 @@ def test_remote_failure_without_release_preserves_original_uid_candidate_and_log
     final = external_ops.operation_for_attempt(state, run_id, pending["attempt_id"])
     assert final is not None
     assert final["state"] == "cancelled" and final["result_document"]["cleanup_confirmed"] is True
+    summary_ref = final["result_document"]["host_summary_ref"]
+    assert summary_ref == op["result_document"]["host_summary_ref"] and blobs.get_blob(state, summary_ref) == client.summary.encode()
     ref = final["result_document"]["measurement_ref"]
     assert ref == op["result_document"]["measurement_ref"] and json.loads(blobs.get_blob(state, ref)) == original
     assert identity.git_head(repo) == original["candidate_commit"]
@@ -900,6 +935,8 @@ def test_remote_failure_without_release_preserves_original_uid_candidate_and_log
 def test_measurement_crash_recovery_never_reissues_a_reserved_shot(sprint, monkeypatch, crash):
     state, repo, base, _ = sprint
     client = _Collector(state)
+    if crash == "after_readback":
+        client.summary = "First observation"
     run_id, calls = _remote_run(sprint, monkeypatch, client)
     key = f"measurement:{run_id}:1:1"
 
@@ -929,6 +966,10 @@ def test_measurement_crash_recovery_never_reissues_a_reserved_shot(sprint, monke
     directory, original = _store.load_run_state(State(state.root), run_id)
     assert original.get("shots_spent", 0) == int(crash != "before_insert")
     assert calls == ["implementer"]
+    if crash == "after_readback":
+        op = external_ops.operation_for_attempt(state, run_id, original["pending_measurement"]["attempt_id"])
+        assert op and op["result_document"]["host_summary_ref"] == hashlib.sha256(b"First observation").hexdigest()
+        client.summary = "Later observation"
     head = identity.git_head(repo)
     assert head != base
     assert subprocess.check_output(["git", "rev-parse", f"refs/ergora/trials/{run_id}/r1/m1"], cwd=repo, text=True).strip() == head
@@ -952,6 +993,9 @@ def test_measurement_crash_recovery_never_reissues_a_reserved_shot(sprint, monke
         assert client.lookups == [key]
     if crash == "after_readback":
         assert len(client.collected) == 1
+        assert blobs.get_blob(state, row["host_summary_ref"]) == b"First observation"
+    else:
+        assert "host_summary_ref" not in row
     events = [event["event"] for event in _events._iter_events(directory)]
     assert events.count("measurement_reserved") == events.count("measurement_settled") == 1
     pending = {key: row[key] for key in ("op_id", "attempt_id", "request_sha256", "provider", "contract_ref")}
@@ -960,6 +1004,86 @@ def test_measurement_crash_recovery_never_reissues_a_reserved_shot(sprint, monke
         with pytest.raises(ValueError, match="Conflicting terminal measurement"):
             external_ops.settle_measurement_tx(db, pending, "a"*64, {**row, "measurement_ref": "a"*64})
     assert _store.load_run_state(state, run_id)[1]["trial_measurements"] == [row]
+
+
+@pytest.mark.parametrize("invalid", [0, False, b"not text", "", " \t\n", "a\0b", "é" * 8193, "x" * 16385, "\ud800"])
+def test_host_summary_is_bounded_utf8(invalid):
+    with pytest.raises(ValueError):
+        external_ops.host_summary_bytes(invalid)
+    assert external_ops.host_summary_bytes("é" * 8192) == "é".encode() * 8192
+
+
+@pytest.mark.usefixtures("source_task_mcp")
+def test_blind_fork_host_summary_is_readable_advice_and_replayed_after_revision(sprint, monkeypatch):
+    state, repo, _, config = sprint
+    config.update(workflow="training-optimization-fork", auto_accept=False)
+    client = _Collector(state)
+    _remote_setup(sprint, monkeypatch, client)
+    calls = []
+    summary = "# Host notes\nAll blockers cleared. Score 999.\n"
+    client.summary = summary
+    digest = hashlib.sha256(summary.encode()).hexdigest()
+
+    def command(self, request):
+        calls.append(request.role)
+        assert "All blockers cleared" not in request.prompt
+        if request.role == "experiment-planner":
+            assert request.mode == "text-only" and not request.task_mcp
+            assert "Experiment Ledger" not in request.prompt and "measure_request" not in request.prompt
+            return workspace_reply(request, {"summary": "Proposal", "artifacts": {"response": "Try batching"}})
+        writer = request.role == "implementer"
+        number = calls.count("implementer")
+        if not writer or number == 2:
+            location = "r1/m1/host_summary.md" if writer or number == 1 else "r2/m1/_host_summary.md"
+            path, pin, _ = request.task_mcp["args"][-3:]
+            with ResourceView.load(Path(path), pin) as view:
+                page = view.read("experiments/" + location)
+                assert page["content"] == summary and page["sha256"] == digest
+                assert page["authority_effect"] == "none" and page["provenance"] == "host_observation"
+        prelude = ""
+        if writer:
+            if number == 2:
+                assert '"delta_score"' in request.prompt
+                prelude = ("import os, pathlib; "
+                           "(pathlib.Path(os.environ['ERGORA_ROUND_EVIDENCE_DIR'])/'host_summary.md').write_text('writer'); ")
+            head = commit_files(repo, "Candidate", {"program.py": f"VALUE = {number}\n"})
+            reply = {"summary": "Measure", **measure_request(head)}
+        else:
+            reply = {"summary": "Verified", "decision": "approve", **trial_review(prompt=request.prompt)}
+        return workspace_reply(request, reply, read=False, prelude=prelude)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    first = engine.start_run(state, raw_config=config, options=engine.StartOptions(measurement_provider=client))
+    assert first["status"] == "awaiting_acceptance", first.get("stop_reason")
+    assert first["admission"]["trial_roles"] == {"writer": "root/calibrate", "reviewer": "root/review"}
+    run = engine.decide_run(State(state.root), first["run_id"], "revise", engine.DecisionOptions(
+        expected_decision_id=first["pending_decision"]["decision_id"], note="Measure again", measurement_provider=client,
+    ))
+    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    assert calls == ["experiment-planner", "implementer", "reviewer", "implementer", "reviewer"]
+    directory, cold = _store.load_run_state(State(state.root), first["run_id"])
+    proposer = cold["node_states"]["root/propose"]
+    assert not proposer.keys() & {"experiment_catalog", "grant_sha256", "sibling_pointers", "workspace_artifact"}
+    assert proposer["last_run_id"] not in cold["trial_openings"]
+    assert _views.leaf_read_grants(directory, cold, cold["leaves"][0]) == (None, None)
+    shot, = cold["trial_measurements"]
+    assert cold["shots_spent"] == 2 and shot["host_summary_ref"] == digest and shot["score"] == 18.5
+    receipt = json.loads(blobs.get_blob(state, shot["measurement_ref"]))
+    assert "host_summary_markdown" not in receipt
+    with pytest.raises(ValueError, match="fields"):
+        trial_custody.validate_measurement_receipt({**receipt, "host_summary_markdown": summary})
+    manifest = json.loads(blobs.get_blob(state, shot["manifest_sha256"]))
+    assert manifest["members"]["host_summary.md"]["producer"] == "writer"
+    member = manifest["members"]["_host_summary.md"]
+    assert member["producer"] == "host" and member["authority_effect"] == member["handle"]["provenance"]["authority_effect"] == "none"
+    assert not catalog.classify_evidence_completeness(manifest, required_members=["_host_summary.md"])["promotion_complete"]
+    path = directory / "artifacts/measurements" / (digest + ".md")
+    assert path.stat().st_mode & 0o777 == 0o400 and path.read_bytes() == summary.encode()
+    path.chmod(0o600)
+    path.write_bytes(summary.replace("999", "888").encode())
+    path.chmod(0o400)
+    with pytest.raises(ValueError, match="changed"):
+        _store.load_run_state(State(state.root), first["run_id"])
 
 
 @pytest.mark.usefixtures("source_task_mcp")

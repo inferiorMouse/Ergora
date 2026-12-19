@@ -29,6 +29,11 @@ def _paired_score(trial):
     return statistics.mean(pair[1] for pair in pairs)
 
 
+def comparator_score(trial):
+    """Mean of the baseline column of validated paired samples."""
+    return statistics.mean(pair[0] for pair in trial["paired_samples"])
+
+
 def measured_workspace_gain(trial: dict, candidate: str, comparator: str | None) -> bool:
     """Apply the same numerical and identity checks to both authorized measurement sources."""
     if not comparator or candidate == comparator:
@@ -41,7 +46,7 @@ def measured_workspace_gain(trial: dict, candidate: str, comparator: str | None)
                 or trial.get("profiled") is not False or evidence_exclusion(trial)):
             return False
         score = _paired_score(trial)
-        reference = statistics.mean(pair[0] for pair in trial["paired_samples"])
+        reference = comparator_score(trial)
         return score > reference if comparison == "at_least" else score < reference
     except (ValueError, RecursionError):
         return False

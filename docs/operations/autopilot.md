@@ -177,6 +177,10 @@ Load trusted host Python code with `--measurement-provider "$PROVIDER_DIR/collec
 
 Supply the flags on `start` and repeat them on subsequent `advance` (including `--retry-failed`), `decide` (including `extend`) and `stop` commands. The run does not store loader arguments. Preview disallows loading host code.
 
+`collect` may return `host_summary_markdown` alongside `receipt`. Omit it, use null, or supply nonblank UTF-8 text up to 16 KiB without NUL characters. The host seals the original bytes at readback. The reviewer and later writers can use Task MCP to list `experiments/r1/m1/` and read `host_summary.md`. Name collisions add a leading underscore. The summary carries `authority_effect=none` and cannot certify a metric or clear a blocker.
+
+For comparable measurements the ledger records the paired means `score` and `comparator_score`. The signed `delta_score` is the candidate mean minus the comparator mean. A negative delta indicates improvement for `at_most`.
+
 Check `requested_isolation` and `effective_isolation` on the receipt. A `pinned_offline_verifier` reads only the staged measurement inputs and cannot see the candidate checkout. A [`read_only_detached` packager](../delivery/bundled-presets.md#forge-and-its-host-check) can inspect a detached snapshot. Both profiles block sockets, writes and truncation on Linux, including under `landlock_v1_seccomp`. Ordinary acceptance requires Landlock ABI 4 or higher and seccomp.
 
 The writer returns `{"measure_request":{"candidate_commit":"<full OID>","configuration_ref":"<name>","purpose":"trial"}}` in the `artifacts.response` string. The host verifies the clean commit, pins it at `refs/ergora/trials/<run_id>/r<round>/m<ordinal>` and atomically records the debit, pending measurement and intent before sending. Reconcile an uncertain send by its original operation. Never resubmit it. An `external_wait` records an existing handle and provides no proof of a result.

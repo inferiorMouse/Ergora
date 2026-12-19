@@ -17,7 +17,7 @@ from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import catalog
 from ergora.autopilot.workspace.receipts import report as ws_report
 from ergora.evidence import experiments
-from ergora.identity import canonical_sha256
+from ergora.identity import canonical_sha256, sha256_bytes
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 from ergora.storage.assets import (
     canonical_json_bytes,
@@ -158,13 +158,22 @@ def evidence_handles(root: Path, receipt: dict, *, verify: bool, audience: str =
     return visible
 
 
-def measurement_manifest(run_dir: Path, receipt: dict, contract: dict, ref: str) -> dict:
+def _host_name(members: dict, name: str) -> str:
+    roots = {path.partition("/")[0] for path in members}
+    while name in roots:
+        name = "_" + name
+    return name
+
+
+def measurement_manifest(run_dir: Path, receipt: dict, contract: dict, ref: str, *, host_summary: bytes | None = None) -> dict:
     """Bind a host receipt and its sealed raw drops without copying any experiment payloads."""
     root = run_dir / "artifacts"
     tables = root / "blocks"
-    handle = LocalReadOnlyArtifactStore().register(
+    store = LocalReadOnlyArtifactStore()
+    provenance = {"run_id": run_dir.name, "op_id": contract["op_id"]}
+    handle = store.register(
         root, f"measurements/{ref}.json", media_type="application/json", sealed_readonly=True,
-        block_table_dir=tables, provenance={"run_id": run_dir.name, "op_id": contract["op_id"]},
+        block_table_dir=tables, provenance=provenance,
     )
     if handle["sha256"] != ref:
         raise ValueError("Experiment receipt differs from original measurement")
@@ -175,12 +184,37 @@ def measurement_manifest(run_dir: Path, receipt: dict, contract: dict, ref: str)
             continue
         members[name] = {"handle": {**source, "locator": "workspace/" + source["locator"]},
                          "producer": "writer", "clipped": source["provenance"]["clipped"]}
-    host_name = "measurement.json"
-    while any(name.partition("/")[0] == host_name for name in members):
-        host_name = "_" + host_name
-    members[host_name] = {"producer": "host", "handle": handle}
+    members[_host_name(members, "measurement.json")] = {"producer": "host", "handle": handle}
+    if host_summary is not None:
+        digest = sha256_bytes(host_summary)
+        locator = f"measurements/{digest}.md"
+        _publish_evidence_bytes(root, locator, host_summary)
+        summary = store.register(
+            root, locator, media_type="text/markdown; charset=utf-8", format_hint="markdown", sealed_readonly=True,
+            block_table_dir=tables, provenance={**provenance, "authority_effect": "none"},
+        )
+        if summary["sha256"] != digest:
+            raise ValueError("Host summary changed before sealing")
+        members[_host_name(members, "host_summary.md")] = {"producer": "host", "authority_effect": "none", "handle": summary}
     return {"run_id": run_dir.name, "round": contract["round"], "ordinal": contract["ordinal"],
             "grant_root": str(root), "block_table_dir": str(tables), "members": members}
+
+
+def verify_host_summary(run_dir: Path, contract: dict, manifest: dict, digest: str) -> None:
+    """Authenticate the original advisory file even when no later leaf consumed it."""
+    root = run_dir / "artifacts"
+    members = manifest["members"]
+    writers = {name: item for name, item in members.items() if item.get("producer") == "writer"}
+    member = members.get(_host_name(writers, "host_summary.md"))
+    handle = experiments.sealed_handle(member)
+    if (experiments.roots(manifest) != (root, root / "blocks") or manifest.get("run_id") != run_dir.name
+            or any(manifest.get(k) != contract[k] for k in ("round", "ordinal"))
+            or member != {"producer": "host", "authority_effect": "none", "handle": handle}
+            or handle["sha256"] != digest or handle["locator"] != f"measurements/{digest}.md"
+            or handle["media_type"] != "text/markdown; charset=utf-8" or handle["format_hint"] != "markdown"
+            or handle["provenance"] != {"run_id": run_dir.name, "op_id": contract["op_id"], "authority_effect": "none"}):
+        raise ValueError("Host summary differs from the measurement readback")
+    LocalReadOnlyArtifactStore().verify(handle, grant_root=root, block_table_dir=root / "blocks", verify_all_blocks=True)
 
 
 def _verify_existing_sealed(

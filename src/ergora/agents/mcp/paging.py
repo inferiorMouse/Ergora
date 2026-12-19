@@ -22,7 +22,7 @@ class ReadOptions(TypedDict, total=False):
 
 def evidence_labels(details: dict) -> dict:
     """Keep producer trust visible on both raw reads and derived query results."""
-    return {k: details[k] for k in ("clipped", "provenance", "untrusted_writer_submission") if k in details}
+    return {k: details[k] for k in ("clipped", "provenance", "authority_effect", "untrusted_writer_submission") if k in details}
 
 
 def _serialized_response_bytes(payload: dict) -> int:

@@ -159,6 +159,8 @@ def _file_info(uri: str, member: dict) -> dict:
     handle = member["handle"]
     info = {"uri": uri, "kind": "file", "sha256": handle["sha256"], "size_bytes": handle["size_bytes"],
             "clipped": member["clipped"], "provenance": member["provenance"]}
+    if member.get("authority_effect") == "none":
+        info["authority_effect"] = "none"
     if member.get("untrusted_writer_submission"):
         info["untrusted_writer_submission"] = True
     return info

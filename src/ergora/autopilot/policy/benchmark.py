@@ -20,7 +20,6 @@ import hashlib
 import math
 import random
 import re
-import statistics
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,7 +27,7 @@ from pathlib import Path
 from ergora.agents.tools import job_tool
 from ergora.autopilot.policy import trial_custody
 from ergora.autopilot.policy.experiment_cards import validate_ceiling
-from ergora.autopilot.policy.paired import _digest, _name, _paired_score, _positive
+from ergora.autopilot.policy.paired import _digest, _name, _paired_score, _positive, comparator_score
 from ergora.autopilot.policy.paired import measured_workspace_gain as measured_workspace_gain
 from ergora.autopilot.policy.trial_custody import is_promotion_eligible_measurement as is_promotion_eligible_measurement
 from ergora.definitions import graph_contracts
@@ -558,7 +557,7 @@ class RoundReview:
 
 
 def _baseline_comparison(rule, trial, previous, score):
-    baseline = statistics.mean(pair[0] for pair in trial["paired_samples"]) if score is not None else None
+    baseline = comparator_score(trial) if score is not None else None
     reference = previous["reference_baseline"] if previous else baseline
     tolerance = rule["benchmark"].get("baseline_relative_tolerance", 0)
     comparable = baseline is not None and reference is not None and abs(baseline - reference) <= tolerance * reference

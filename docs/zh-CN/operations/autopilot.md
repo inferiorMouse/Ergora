@@ -177,6 +177,10 @@ routing:
 
 在 `start` 时指定提供方，并在后续的 `advance`（含 `--retry-failed`）、`decide`（含 `extend`）和 `stop` 命令中再次提供相同参数。运行记录不会保存加载参数。预览不加载宿主代码。
 
+`collect` 可以在 `receipt` 同级返回 `host_summary_markdown`。该字段可省略或设为 null，提供文本时须为非空白 UTF-8 字符串，最多 16 KiB，且不含 NUL 字符。宿主在读回时封存原始字节。审查者和后续写入者可通过 Task MCP 列出 `experiments/r1/m1/` 并读取 `host_summary.md`。若遇重名，文件名会加下划线前缀。摘要标记为 `authority_effect=none`，不能认证指标或解除阻塞项。
+
+对于可比的测量，台账记录配对样本中候选和基准的均值 `score` 与 `comparator_score`。`delta_score` 等于候选均值减去基准均值。当方向为 `at_most` 时，负值表示改善。
+
 检查回执中的 `requested_isolation` 和 `effective_isolation`。`pinned_offline_verifier` 仅读取已暂存的测量输入，无法访问候选工作树。[`read_only_detached` 打包脚本](../delivery/bundled-presets.md#模板工坊与宿主检查)可以检查独立快照。两种配置在 Linux 上都禁止套接字、写入和截断，包括使用 `landlock_v1_seccomp` 时。普通验收要求 Landlock ABI 4 或更高版本和 seccomp。
 
 执行节点在 `artifacts.response` 字符串内交回 `{"measure_request":{"candidate_commit":"<完整提交 ID>","configuration_ref":"<配置名>","purpose":"trial"}}`。主机核验干净的提交，在 `refs/ergora/trials/<run_id>/r<round>/m<ordinal>` 固定它，并在发送前原子记录扣减、待处理测量与操作意图。效果不明时，按原操作核对，不能重发。`external_wait` 只记录已知句柄，无法证明测量结果。

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from pathlib import Path
 
 from ergora.autopilot.policy import paired, trial_custody
 from ergora.autopilot.state import external_ops
+from ergora.autopilot.workspace.receipts import evidence
 from ergora.identity import canonical_json_bytes, canonical_sha256
 from ergora.storage import blobs
 from ergora.storage.assets import decode_record
@@ -66,7 +68,8 @@ def authenticate(state: State, contract: dict, digest: str, *, db=None) -> tuple
     return observed, bound
 
 
-def index_entry(contract: dict, pending: dict, observed: dict, bound: dict, artifact_sha256: str, manifest_sha256: str) -> dict:
+def index_entry(contract: dict, pending: dict, observed: dict, bound: dict, artifact_sha256: str, manifest_sha256: str,
+                *, host_summary_ref: str | None = None) -> dict:
     comparison = trial_custody.comparable_gain(observed, bound)
     row = {
         **pending, "artifact_sha256": artifact_sha256, "manifest_sha256": manifest_sha256, "measurement_ref": canonical_sha256(observed),
@@ -78,6 +81,10 @@ def index_entry(contract: dict, pending: dict, observed: dict, bound: dict, arti
         row["control_refs"] = {ref: control["subject"] for ref, control in controls.items()}
     if comparison is not None:
         row["score"] = paired._paired_score({**observed, "window_sha256": observed["scoring_window_digest"]})
+        row["comparator_score"] = paired.comparator_score(observed)
+        row["delta_score"] = row["score"] - row["comparator_score"]
+    if host_summary_ref is not None:
+        row["host_summary_ref"] = host_summary_ref
     if "peak_hbm_gib" in observed:
         row["peak_hbm_gib"] = observed["peak_hbm_gib"]
     if observed.get("warning_signatures"):
@@ -85,7 +92,7 @@ def index_entry(contract: dict, pending: dict, observed: dict, bound: dict, arti
     return row
 
 
-def verify(state: State, run: dict, journal: dict) -> None:
+def verify(state: State, run: dict, journal: dict, *, directory: Path) -> None:
     """A mutable projection cannot substitute a different shot or refund a prior debit."""
     grant = run.get("admission", {}).get("measurement_contract")
     if not grant:
@@ -93,11 +100,11 @@ def verify(state: State, run: dict, journal: dict) -> None:
                for key in ("shots_spent", "pending_measurement", "trial_measurements", "contract_revisions", "sprint_attempts")):
             raise ValueError("Measurement history without a frozen grant")
         return
-    state.read_query(lambda db: _verify_journal(db, state, run, grant, dict(journal)))
+    state.read_query(lambda db: _verify_journal(db, state, run, grant, dict(journal), directory))
     _verify_revisions(state, run, grant)
 
 
-def _verify_journal(db, state: State, run: dict, grant: dict, journal: dict) -> None:
+def _verify_journal(db, state: State, run: dict, grant: dict, journal: dict, directory: Path) -> None:
     if run.get("shots_spent", 0) != len(journal) or len(journal) > grant["shot_limit"]:
         raise ValueError("Measurement debit differs from the campaign allowance or original journal")
     versions = {canonical_sha256(grant): grant}
@@ -152,7 +159,20 @@ def _verify_journal(db, state: State, run: dict, grant: dict, journal: dict) -> 
                 raise ValueError("Missing original terminal measurement")
             observed, bound = authenticate(state, contract, row["measurement_ref"], db=db)
             reservation = {k: row[k] for k in ("op_id", "attempt_id", "contract_ref", "request_sha256", "provider")}
-            if index_entry(contract, reservation, observed, bound, row["artifact_sha256"], row["manifest_sha256"]) != row:
+            if "host_summary_ref" in row:
+                ref = row["host_summary_ref"]
+                if observed["producer_kind"] != "host_collector_verified":
+                    raise ValueError("Invalid host summary reference")
+                external_ops.read_host_summary(state, ref, db=db)
+                manifest = decode_record(blobs.get_blob(state, row["manifest_sha256"], db=db))
+                evidence.verify_host_summary(directory, contract, manifest, ref)
+            expected = index_entry(contract, reservation, observed, bound, row["artifact_sha256"], row["manifest_sha256"],
+                                   host_summary_ref=row.get("host_summary_ref"))
+            # Older terminal journals and their frozen prompts predate both paired fields.
+            if not row.keys() & {"comparator_score", "delta_score", "host_summary_ref"}:
+                expected.pop("comparator_score", None)
+                expected.pop("delta_score", None)
+            if canonical_json_bytes(expected) != canonical_json_bytes(row):
                 raise ValueError("Measurement projection differs from the authenticated result")
     if journal:
         raise ValueError("Measurement history omits original operations")
@@ -216,7 +236,8 @@ def inventory(run: dict, through: int, opening: dict, head: str | None) -> dict:
         anchor = min(memory, key=lambda r: r["peak_hbm_gib"])
         anchors["memory_headroom_anchor"] = {key: anchor[key] for key in ("candidate_commit", "measurement_ref", "peak_hbm_gib")}
     window = run["admission"].get("ledger_window") or len(rows)
-    keys = ("op_id", "measurement_ref", "candidate_commit", "configuration_ref", "status", "score", "peak_hbm_gib",
+    keys = ("op_id", "measurement_ref", "candidate_commit", "configuration_ref", "status", "score", "comparator_score",
+            "delta_score", "peak_hbm_gib",
             "verified_gain", "control_refs", "warning_signatures_sha256")
     return {**opening, "reference_anchors": anchors,
             "trial_measurements": [{k: row[k] for k in keys if k in row} for row in rows[-window:]]}

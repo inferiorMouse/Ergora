@@ -90,6 +90,8 @@ def _project(manifest: dict, audience: str, origins: dict[Path, str], *, preview
             raise ValueError("Conflicting producer assignments for one experiment file")
         clipped = _clipped(entry, handle["size_bytes"])
         projected = {"provenance": provenance, "clipped": clipped}
+        if provenance == PROVENANCE_HOST_OBSERVATION and entry.get("authority_effect") == "none":
+            projected["authority_effect"] = "none"
         visible_name = name
         if audience in experiments.FULL:
             if previews and isinstance(entry.get("preview"), str):
@@ -158,7 +160,8 @@ def classify_evidence_completeness(manifest: dict, *, required_members: Iterable
         clipped = _clipped(member, handle["size_bytes"])
         if name in required:
             provenance = classify_provenance(name, producer=member.get("producer", "writer"))
-            if not handle["size_bytes"] or provenance != PROVENANCE_HOST_OBSERVATION:
+            if (not handle["size_bytes"] or provenance != PROVENANCE_HOST_OBSERVATION
+                    or member.get("authority_effect") == "none" or handle["provenance"].get("authority_effect") == "none"):
                 missing.add(name)
             elif clipped:
                 clipped_required.append(name)

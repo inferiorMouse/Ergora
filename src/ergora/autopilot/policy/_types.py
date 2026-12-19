@@ -73,7 +73,7 @@ class MeasurementProvider(Protocol):
         ...
 
     def collect(self, handle: JobHandle, *, stop_requested: Callable[[], bool]) -> dict | None:
-        """Read back a terminal receipt and original UID, or return None while still pending."""
+        """Return the original UID and receipt, optionally with advisory host_summary_markdown, or None while pending."""
         ...
 
 

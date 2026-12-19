@@ -15,7 +15,7 @@ from typing import Any, Literal, TypedDict, Unpack
 
 from ergora.autopilot.state import _events
 from ergora.definitions.agents import MAX_RESULT_BYTES
-from ergora.identity import sha256
+from ergora.identity import nonblank_text, sha256
 from ergora.runtime.jobs import JobHandle, JobObservation
 from ergora.storage import blobs
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, parse_json
@@ -30,6 +30,7 @@ AGENT_EXTERNAL_WAIT_KIND = "agent_external_wait"
 EXTERNAL_WAIT_RESOLVED = "external_wait_resolved"
 INVALID_EXTERNAL_WAIT = "invalid_external_wait"
 INLINE_CONTINUATION_BYTES = 32_768
+_MAX_HOST_SUMMARY_BYTES = 16 * 1024
 _MAX_WAIT_ERROR_CHARS = 500
 _PROVIDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _ASCII_UNICODE_ESCAPE_RE = re.compile(r"\\u00([0-7][0-9a-fA-F])")
@@ -203,9 +204,25 @@ def bind_external_handle(state: State, op_id: str, *, external_handle, fencing_e
         return _change(db, op, RUNNING, handle=_encode_handle(external_handle, op["provider"]))
 
 
-def record_measurement_readback(state: State, op: dict, observed: dict) -> dict:
+def host_summary_bytes(markdown: str) -> bytes:
+    if not isinstance(markdown, str) or len(markdown) > _MAX_HOST_SUMMARY_BYTES or not nonblank_text(markdown):
+        raise ValueError("Invalid host_summary_markdown")
+    raw = markdown.encode("utf-8")
+    if len(raw) > _MAX_HOST_SUMMARY_BYTES:
+        raise ValueError("host_summary_markdown exceeds 16 KiB")
+    return raw
+
+
+def read_host_summary(state: State, ref: str, *, db: sqlite3.Connection | None = None) -> bytes:
+    if not sha256(ref):
+        raise ValueError("Invalid host summary reference")
+    return host_summary_bytes(blobs.get_blob(state, ref, db=db).decode("utf-8"))
+
+
+def record_measurement_readback(state: State, op: dict, observed: dict, *, host_summary_markdown: str | None = None) -> dict:
     """Pin the original terminal observations before running an offline verifier."""
     raw = canonical_json_bytes(observed)
+    summary = host_summary_bytes(host_summary_markdown) if host_summary_markdown is not None else None
     with state.transaction() as db:
         current = _read(db, op["op_id"])
         if (current["state"] != RUNNING or current["external_handle"] != op["external_handle"]
@@ -213,6 +230,8 @@ def record_measurement_readback(state: State, op: dict, observed: dict) -> dict:
             raise ValueError("Measurement readback differs from the original job")
         ref = blobs.put_blob(state, raw, "application/json", db=db)
         witness = {"kind": "measurement_observed", "measurement_ref": ref}
+        if summary is not None:
+            witness["host_summary_ref"] = blobs.put_blob(state, summary, "text/markdown; charset=utf-8", db=db)
         if current.get("result_document") is not None:
             if current["result_document"] != witness:
                 raise ValueError("Conflicting terminal measurement")
@@ -235,6 +254,8 @@ def record_measurement_stop(state: State, op: dict, terminal: str) -> None:
         result = {"kind": "measurement_cancelled", "cleanup_confirmed": True, "terminal": terminal}
         if op.get("result_document"):
             result["measurement_ref"] = op["result_document"]["measurement_ref"]
+            if "host_summary_ref" in op["result_document"]:
+                result["host_summary_ref"] = op["result_document"]["host_summary_ref"]
         _change(db, op, "cancelled", result=result)
         _events.insert(db, op["run_id"], "measurement_cancelled", {
             "op_id": op["op_id"], "external_handle": op["external_handle"], **result,
@@ -264,8 +285,12 @@ def settle_measurement_tx(db: sqlite3.Connection, pending: dict, digest: str, re
         return
     if op["state"] != RUNNING or not op["external_handle"]:
         raise ValueError("Measurement lacks its original provider handle")
-    if (op["provider"] != "pinned_local_verifier"
-            and op.get("result_document") != {"kind": "measurement_observed", "measurement_ref": digest}):
+    witness = {"kind": "measurement_observed", "measurement_ref": digest}
+    if "host_summary_ref" in result:
+        if op["provider"] == "pinned_local_verifier" or not sha256(result["host_summary_ref"]):
+            raise ValueError("Invalid host summary reference")
+        witness["host_summary_ref"] = result["host_summary_ref"]
+    if op["provider"] != "pinned_local_verifier" and op.get("result_document") != witness:
         raise ValueError("Conflicting terminal measurement")
     _change(db, op, "succeeded", result=terminal)
 

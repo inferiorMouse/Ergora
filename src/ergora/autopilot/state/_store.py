@@ -465,7 +465,7 @@ def _expand_projection(directory: Path, record: dict, journal: dict) -> dict:
     if type(record.get("dependency_graph_version")) is not int or record["dependency_graph_version"] != 2:
         raise ValueError("Unsupported Autopilot dependency graph")
     expanded = _evidence.expand(directory, _rounds.resolve_round_history(directory, record))
-    _measurement_history.verify(_records.database(directory), expanded, journal)
+    _measurement_history.verify(_records.database(directory), expanded, journal, directory=directory)
     return expanded
 
 

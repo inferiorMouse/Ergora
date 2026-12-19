@@ -143,7 +143,7 @@ def _readback(ctx: ExecContext, op: dict, contract: dict, stop_requested: Callab
     bound = {**contract, "authenticated_receipts": {op["op_id"]: canonical_sha256(receipt)}}
     if not trial_custody.authenticated_measurement(receipt, admitted_contract=bound):
         raise ValueError("Host measurement differs from frozen operation")
-    external_ops.record_measurement_readback(ctx.state, op, receipt)
+    external_ops.record_measurement_readback(ctx.state, op, receipt, host_summary_markdown=result.get("host_summary_markdown"))
     return acceptance.seal_verifier_inputs(ctx.run_dir, admitted_contract=bound, host_receipt=receipt)
 
 
@@ -276,9 +276,18 @@ def close(ctx: ExecContext, run: dict, receipt: dict, changes: list[tuple[str, d
         bound if observed["producer_kind"] == "host_collector_verified" else contract
     ):
         raise ValueError("Verifier did not receive the reserved contract")
-    manifest = evidence.measurement_manifest(ctx.run_dir, receipt, contract, check["measurement_ref"])
+    summary_ref = None
+    if observed["producer_kind"] == "host_collector_verified":
+        op = external_ops.operation_for_attempt(ctx.state, run["run_id"], pending["attempt_id"])
+        witness = (op or {}).get("result_document") or {}
+        if witness.get("kind") != "measurement_observed" or witness.get("measurement_ref") != check["measurement_ref"]:
+            raise ValueError("Missing original measurement readback")
+        summary_ref = witness.get("host_summary_ref")
+    summary = external_ops.read_host_summary(ctx.state, summary_ref) if summary_ref is not None else None
+    manifest = evidence.measurement_manifest(ctx.run_dir, receipt, contract, check["measurement_ref"], host_summary=summary)
     digest = blobs.put_blob(ctx.state, canonical_json_bytes(manifest), "application/json")
-    shot = _measurement_history.index_entry(contract, pending, observed, bound, receipt["artifact_sha256"], digest)
+    shot = _measurement_history.index_entry(contract, pending, observed, bound, receipt["artifact_sha256"], digest,
+                                            host_summary_ref=summary_ref)
     for witness in trial_custody.contradictory_controls(observed, bound).values():
         blobs.put_blob(ctx.state, canonical_json_bytes(witness), "application/json")
     run.setdefault("trial_measurements", []).append(shot)
