@@ -159,13 +159,14 @@ def _verify_journal(db, state: State, run: dict, grant: dict, journal: dict, dir
                 raise ValueError("Missing original terminal measurement")
             observed, bound = authenticate(state, contract, row["measurement_ref"], db=db)
             reservation = {k: row[k] for k in ("op_id", "attempt_id", "contract_ref", "request_sha256", "provider")}
-            if "host_summary_ref" in row:
-                ref = row["host_summary_ref"]
-                if observed["producer_kind"] != "host_collector_verified":
-                    raise ValueError("Invalid host summary reference")
-                external_ops.read_host_summary(state, ref, db=db)
+            if observed["producer_kind"] == "host_collector_verified":
+                ref = row.get("host_summary_ref")
+                if ref is not None:
+                    external_ops.read_host_summary(state, ref, db=db)
                 manifest = decode_record(blobs.get_blob(state, row["manifest_sha256"], db=db))
                 evidence.verify_host_summary(directory, contract, manifest, ref)
+            elif "host_summary_ref" in row:
+                raise ValueError("Invalid host summary reference")
             expected = index_entry(contract, reservation, observed, bound, row["artifact_sha256"], row["manifest_sha256"],
                                    host_summary_ref=row.get("host_summary_ref"))
             # Older terminal journals and their frozen prompts predate both paired fields.

@@ -206,7 +206,7 @@ routing:
 - 可在 `routing.node_overrides` 中分别设置 `leaf_timeout_seconds` 与 `inactivity_timeout_seconds`。每个字段依次取叶节点、最近的祖先覆盖项、显式运行预算、所属工作流默认值及全局默认值。祖先条目只接受超时字段。例如，`root/review` 可设定子树的空闲时限，`root/review/correctness` 可另设硬时限。显式设置 10 至 86,400 秒的 `budget.wall_seconds` 后，显式叶节点与空闲时限可延长到该授权值。超过 3,600 秒的原生自动驾驶派发需要 Linux 同次启动时钟，将已预留的截止时间绑定到原尝试、轮次、叶节点和已准备的输入。省略运行时间授权时，显式字段的上限仍为 3,600 秒。节点的两个时限均来自显式设置时，空闲时限不得超过硬时限。
 - 查看 `admission.resolved_timeouts` 可得知每个叶节点的时限与来源。派发时还受整图剩余运行时间及作业原始授权时限的约束。恢复仍在执行的尝试时沿用原始截止时间。作业工具在提交时执行自身时限与剩余运行配额。它们没有流式输出活动接口，准入阶段会拒绝对这类工具指定节点级空闲时限。
 - 审查叶节点默认采用 `review_requirement: required`（必需）。只有必需审查者给出 `request-changes` 才会触发自动修订。若尚未达到 `budget.max_rounds`，Autopilot 将审查意见带入下一轮。
-- 将 `loop.revise_from` 设为叶节点完整路径，可在审查后重跑该叶节点及其下游。指标循环必须重新执行反馈节点。若保留的必需审查节点要求修改，最终检查点会等待操作者决策。基准测试每轮重新测量。
+- 将 `loop.revise_from` 设为叶节点完整路径，可在审查后重跑该叶节点及其下游。指标循环必须重新执行反馈节点。已绑定试验角色的工作流必须对照当前基线重新执行写入和审查节点。若保留的必需审查节点要求修改，最终检查点会等待操作者决策。基准测试每轮重新测量。
 - 在根工作流或 `loop` 中声明 `revise_routes`，可按结果选择重跑起点。例如，配置 `{"source":"root/check","default":"root/plan","routes":{"local":"root/edit"}}` 后，若检查节点的原始结果给出 `artifacts.revise_route = "local"`，则重跑编辑节点及其下游。JSON 空值选择默认起点，未知路由会导致运行失败。每个起点都必须覆盖信号源和反馈生产者，保留盲节点，并覆盖已绑定试验的写入和审查节点。
 - 自定义工作流可通过 `stop_on` 声明只读生产者和允许的处置。主机核对 `stop_disposition` 和 `evidence_refs` 后可在写入前停止，不产生批准或交接。`troubleshoot-loop` 由 `root/develop` 诊断并处理问题，`root/review` 负责独立审查。
 - 启用 `auto_accept: true` 时，必须至少有一位 `required` 审查者，且每位必需审查者都须明确给出 `approve`。`advisory`（建议性）结论供操作者参考，不触发自动修订，也不阻止自动验收。格式无效的建议性结论标为 `unknown` 并注明契约缺口。交接时仍须核验每位已执行审查者的回执。

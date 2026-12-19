@@ -366,7 +366,9 @@ def _verify_control(graph, bindings, rule, blind_paths, slots):
         _verify_stop(bindings["stop_on"], by_path)
     if "revise_routes" not in bindings and "revise_routes" not in rule:
         if "revise_from" in rule:
-            _revision_scope(rule["revise_from"], by_path, ancestry)
+            reset = _revision_scope(rule["revise_from"], by_path, ancestry)
+            if slots and not {slots.writer, slots.reviewer} <= reset:
+                raise ValueError("revise_from must rerun the trial writer and reviewer against the entering incumbent")
         return
     policy = bindings.get("revise_routes", rule.get("revise_routes"))
     validate_revise_routes(policy)

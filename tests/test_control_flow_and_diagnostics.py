@@ -325,6 +325,9 @@ def test_trial_route_cannot_retain_writer():
          "depends_on": ["root/inspect"], "review_requirement": "required"},
     ]
     roles = {"planner": "root/prepare", "writer": "root/edit", "reviewer": "root/check"}
+    assert graph_contracts.admit_workflow_topology(leaves, bindings={"trial_roles": roles}, rule={"revise_from": "root/edit"})
+    with pytest.raises(ValueError, match="revise_from must rerun the trial writer"):
+        graph_contracts.admit_workflow_topology(leaves, bindings={"trial_roles": roles}, rule={"revise_from": "root/check"})
     assert graph_contracts.admit_workflow_topology(leaves, bindings={"trial_roles": roles, "revise_routes": ROUTES})
     with pytest.raises(ValueError, match="revise_routes"):
         graph_contracts.admit_workflow_topology(leaves, bindings={"trial_roles": roles,

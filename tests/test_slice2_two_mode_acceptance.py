@@ -545,6 +545,13 @@ def test_verified_sprint_reopens_writer_before_one_blind_milestone_review(sprint
             assert (row["score"], row["comparator_score"], row["delta_score"]) == (18.5, 20.5, -2)
 
 
+def _replace_measurement_index(state, run_id, record):
+    mutate_run(state, run_id, lambda doc: doc.update(trial_measurements=[record]))
+    with state.transaction() as db:
+        db.execute("UPDATE external_operations SET result_document=? WHERE op_id=?",
+                   (json.dumps({"kind": "measurement", **record}), record["op_id"]))
+
+
 def test_history_accepts_original_paired_index_but_rejects_partial_or_forged_deltas(sprint):
     state, repo, _, config = sprint
 
@@ -558,10 +565,7 @@ def test_history_accepts_original_paired_index_but_rejects_partial_or_forged_del
     row, = run["trial_measurements"]
     legacy = {key: value for key, value in row.items() if key not in ("delta_score", "comparator_score")}
     for record in (legacy, {**legacy, "delta_score": -2}, {**row, "comparator_score": 19, "delta_score": -0.5}):
-        mutate_run(state, run["run_id"], lambda doc, record=record: doc.update(trial_measurements=[record]))
-        with state.transaction() as db:
-            db.execute("UPDATE external_operations SET result_document=? WHERE op_id=?",
-                       (json.dumps({"kind": "measurement", **record}), row["op_id"]))
+        _replace_measurement_index(state, run["run_id"], record)
         if record == legacy:
             assert _store.load_run_state(State(state.root), run["run_id"])[1]["trial_measurements"] == [legacy]
         else:
@@ -1079,6 +1083,10 @@ def test_blind_fork_host_summary_is_readable_advice_and_replayed_after_revision(
     assert not catalog.classify_evidence_completeness(manifest, required_members=["_host_summary.md"])["promotion_complete"]
     path = directory / "artifacts/measurements" / (digest + ".md")
     assert path.stat().st_mode & 0o777 == 0o400 and path.read_bytes() == summary.encode()
+    _replace_measurement_index(state, first["run_id"], {k: v for k, v in shot.items() if k != "host_summary_ref"})
+    with pytest.raises(ValueError, match="Host summary inventory"):
+        _store.load_run_state(State(state.root), first["run_id"])
+    _replace_measurement_index(state, first["run_id"], shot)
     path.chmod(0o600)
     path.write_bytes(summary.replace("999", "888").encode())
     path.chmod(0o400)
@@ -1768,6 +1776,9 @@ def test_same_project_fallback_log_reaches_writer_as_sibling_advice_only(sprint,
 
     def command(self, request):
         assert "SIBLING_PRIVATE_DIAGNOSIS" not in request.prompt
+        if request.role == "implementer" and not library.exists():
+            assert "advisory/shared-cases" not in request.prompt
+            return workspace_reply(request, {"summary": "No change", "artifacts": {"response": "Done"}}, read=False)
         path, pin, _ = request.task_mcp["args"][-3:]
         with ResourceView.load(Path(path), pin) as view:
             if request.role == "implementer":
@@ -1783,14 +1794,21 @@ def test_same_project_fallback_log_reaches_writer_as_sibling_advice_only(sprint,
         return workspace_reply(request, {"summary": "Reviewed", "decision": "approve", **trial_review("diagnostic_only")}, read=False)
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
-    run = engine.start_run(state, raw_config=config)
+    first = engine.start_run(state, raw_config=config)
+    assert first["status"] == "awaiting_acceptance", first.get("stop_reason")
+    run = engine.decide_run(State(state.root), first["run_id"], "revise", engine.DecisionOptions(
+        expected_decision_id=first["pending_decision"]["decision_id"], note="Check the fallback again",
+    ))
     assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
     cold = State(state.root)
-    directory, run = _store.load_run_state(cold, run["run_id"])
-    writer, reviewer = run["leaves"]
-    _agent_receipts.verify_agent_leaf(cold, run, writer)
-    _agent_receipts.verify_agent_leaf(cold, run, reviewer)
-    node = run["node_states"][writer["path"]]
+    directory, current = _store.load_run_state(cold, run["run_id"])
+    attempts = list(_rounds.iter_completed_round_leaves(cold, current, current["leaves"]))
+    assert len(attempts) == 4
+    for view, leaf, *_ in attempts:
+        _agent_receipts.verify_agent_leaf(cold, view, leaf)
+    run, writer, _, node, original_id = attempts[0]
+    current_id = current["node_states"][writer["path"]]["last_run_id"]
+    assert current_id != original_id and current["dispatched_siblings_by_attempt"][current_id] == []
     pointer, = node["sibling_pointers"]
     assert pointer["match"] == "error_signature" and pointer["uri"] == uri
     dispatched = run["dispatched_siblings_by_attempt"]

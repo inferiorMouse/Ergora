@@ -329,7 +329,9 @@ def _revision_attempts(active: dict[str, dict], original: dict, leaves: dict[str
     if checkpoint is None or (isinstance(checkpoint, dict) and checkpoint.get("kind") == "final_acceptance"):
         if revise_from is not None:
             expected = leaves.keys() - RoundPlan(list(leaves.values())).affected(revise_from)
-            if active.keys() != leaves.keys() or retained.keys() != expected:
+            # A human can restart the entire graph after triage skipped the specialists.
+            require_complete = checkpoint is None or bool(expected)
+            if retained.keys() != expected or (require_complete and active.keys() != leaves.keys()):
                 raise ValueError("Selective revision differs from its admitted retained leaf selection")
         elif retained:
             raise ValueError("A full Autopilot revision cannot retain earlier leaf attempts")

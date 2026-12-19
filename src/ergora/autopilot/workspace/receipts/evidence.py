@@ -200,16 +200,26 @@ def measurement_manifest(run_dir: Path, receipt: dict, contract: dict, ref: str,
             "grant_root": str(root), "block_table_dir": str(tables), "members": members}
 
 
-def verify_host_summary(run_dir: Path, contract: dict, manifest: dict, digest: str) -> None:
+def verify_host_summary(run_dir: Path, contract: dict, manifest: dict, digest: str | None) -> None:
     """Authenticate the original advisory file even when no later leaf consumed it."""
     root = run_dir / "artifacts"
-    members = manifest["members"]
+    members = manifest.get("members")
+    if not isinstance(members, dict) or not all(isinstance(item, dict) for item in members.values()):
+        raise ValueError("Invalid host measurement manifest")
     writers = {name: item for name, item in members.items() if item.get("producer") == "writer"}
-    member = members.get(_host_name(writers, "host_summary.md"))
-    handle = experiments.sealed_handle(member)
+    summary_name = _host_name(writers, "host_summary.md")
+    expected = {_host_name(writers, "measurement.json")}
+    if digest is not None:
+        expected.add(summary_name)
     if (experiments.roots(manifest) != (root, root / "blocks") or manifest.get("run_id") != run_dir.name
             or any(manifest.get(k) != contract[k] for k in ("round", "ordinal"))
-            or member != {"producer": "host", "authority_effect": "none", "handle": handle}
+            or members.keys() - writers.keys() != expected):
+        raise ValueError("Host summary inventory differs from the measurement readback")
+    if digest is None:
+        return
+    member = members[summary_name]
+    handle = experiments.sealed_handle(member)
+    if (member != {"producer": "host", "authority_effect": "none", "handle": handle}
             or handle["sha256"] != digest or handle["locator"] != f"measurements/{digest}.md"
             or handle["media_type"] != "text/markdown; charset=utf-8" or handle["format_hint"] != "markdown"
             or handle["provenance"] != {"run_id": run_dir.name, "op_id": contract["op_id"], "authority_effect": "none"}):

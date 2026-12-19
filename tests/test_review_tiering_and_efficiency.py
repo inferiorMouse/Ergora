@@ -2336,15 +2336,24 @@ def test_owner_triage_rejection_can_be_accepted_and_replayed(review):
         handoff.export_execution_handoff(state, first["run_id"], kind="development-work")
 
 
-def test_revise_after_triage_clears_the_stop_reason(review):
+@pytest.mark.parametrize("owner", [False, True])
+def test_revise_after_triage_clears_the_stop_reason(review, owner):
     state, start, _ = review
-    first = start(review_tier="full", triage_prepass="on", max_rounds=2,
+    config = {**REVIEW_CONFIG, "loop": {"revise_from": "root/triage"}} if owner else REVIEW_CONFIG
+    first = start(config=config, review_tier="full", triage_prepass="on", max_rounds=2,
+                  owner_receipts=owner, auto_accept=not owner,
                   replies={"root/triage": [_finding("architecture")], ("root/triage", 2): []})
     assert first["stop_reason"] == "triage_short_circuited"
-    revision = engine.DecisionOptions(note="Recheck the evidence", auto_advance=False)
+    revision = engine.DecisionOptions(note="Recheck the evidence", auto_advance=False,
+                                      expected_decision_id=first["pending_decision"]["decision_id"])
     pending = engine.decide_run(state, first["run_id"], "revise", revision)
     assert pending["round"] == 2 and pending["stop_reason"] is None and pending["acceptance_report"] is None
     completed = engine.advance_run(state, first["run_id"])
+    if owner:
+        assert completed["status"] == "awaiting_acceptance", completed["stop_reason"]
+        completed = engine.decide_run(State(state.root), first["run_id"], "approve", engine.DecisionOptions(
+            expected_decision_id=completed["pending_decision"]["decision_id"],
+        ))
     assert completed["status"] == "completed" and completed["stop_reason"] is None
 
 
