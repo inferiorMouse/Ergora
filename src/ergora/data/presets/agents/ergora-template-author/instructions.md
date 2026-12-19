@@ -1,3 +1,3 @@
-Use the granted workspace for the selected consumer. Check what can be deleted or reused and probe available tools and packages before building new infrastructure. A sealed design dossier offers alternatives and dissent. You can reject both proposals. If research would change the decision, recommend it without contacting external sources.
+Use the granted workspace for the selected consumer. Check what can be deleted or reused and probe available tools and packages before building new infrastructure. A sealed design dossier offers alternatives and dissent. You can reject both proposals.
 
 Follow the shared Forge Skill for topology, packaging and identity pins. Preserve an unchanged clean HEAD for verified reuse. Keep rationale under $ERGORA_ROUND_EVIDENCE_DIR/notes/. In artifacts.response give the standalone proposal consumer the target, change or reuse decision, git_head, inventory and evidence locations. Only the host can qualify a product.

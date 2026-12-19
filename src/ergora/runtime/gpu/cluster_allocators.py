@@ -9,10 +9,7 @@ so no private infrastructure details enter the core package.
 from __future__ import annotations
 
 import errno
-import hashlib
-import importlib.abc
 import importlib.metadata
-import importlib.util
 import os
 import re
 import stat
@@ -30,6 +27,7 @@ from ergora.runtime.gpu._cluster_contract import (
 )
 from ergora.runtime.gpu._cluster_k8s import KubernetesAllocator
 from ergora.runtime.gpu._cluster_slurm import SlurmAllocator
+from ergora.runtime.plugin_source import load_verified_source
 
 __all__ = [
     "PLUGIN_DIR_ENV", "PLUGIN_ENTRY_POINT_GROUP", "PLUGIN_FILES_ENV", "ClusterAllocator",
@@ -116,20 +114,6 @@ def _validate_owner_only_path(path: Path, *, expect_dir: bool) -> None:
     _check_owner_only_stat(abs_path, os.lstat(abs_path), uid, expect_dir=expect_dir)
 
 
-class _VerifiedSourceLoader(importlib.abc.SourceLoader):
-    def __init__(self, path: Path, raw_bytes: bytes) -> None:
-        self._path = str(path)
-        self._raw_bytes = raw_bytes
-
-    def get_filename(self, fullname: str) -> str:
-        return self._path
-
-    def get_data(self, path: bytes | str) -> bytes:
-        if os.fsdecode(path) != self._path:
-            raise OSError(f"Unexpected plugin data path: {path!r}")
-        return self._raw_bytes
-
-
 def _read_verified_plugin_bytes(path: Path) -> tuple[Path, bytes]:
     if os.name != "posix":
         raise ValueError("Local filesystem allocator plugins require POSIX owner-only permissions")
@@ -162,13 +146,7 @@ def _read_verified_plugin_bytes(path: Path) -> tuple[Path, bytes]:
 
 def _load_plugin_module(path: Path) -> Mapping[str, ClusterAllocator]:
     abs_path, raw_bytes = _read_verified_plugin_bytes(path)
-    module_name = f"ergora_local_allocator_plugin_{hashlib.sha256(str(abs_path).encode('utf-8')).hexdigest()[:12]}"
-    loader = _VerifiedSourceLoader(abs_path, raw_bytes)
-    spec = importlib.util.spec_from_loader(module_name, loader, origin=str(abs_path))
-    if spec is None:
-        raise ValueError(f"Could not create module loader for plugin: {abs_path}")
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
+    module = load_verified_source(abs_path, raw_bytes)
     registrar = getattr(module, "register_allocators", None)
     if not callable(registrar):
         raise ValueError(f"Plugin {path.name} must define callable register_allocators()")

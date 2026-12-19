@@ -16,6 +16,7 @@ from ergora.autopilot import handoff, supervisor
 from ergora.autopilot.coordination import engine
 from ergora.autopilot.policy import profiles, slice_metrics
 from ergora.definitions.workflows import presets_by_id
+from ergora.interfaces.terminal import measurement_provider
 from ergora.interfaces.terminal.exp_cli import maybe_emit_advisory
 from ergora.review import findings as review_findings
 from ergora.review import ledger, tiering
@@ -1018,6 +1019,23 @@ def _council_arguments(args: Any) -> dict:
     return overrides
 
 
+def _provider_loader(args: Any):
+    selector = getattr(args, "measurement_provider", None)
+    config = getattr(args, "measurement_provider_config", None)
+    if selector is None:
+        if config is not None:
+            raise ValueError("--measurement-provider-config requires --measurement-provider")
+        return None
+    if getattr(args, "preview", False):
+        raise ValueError("--preview cannot execute a measurement provider")
+    return partial(measurement_provider.load, selector, config)
+
+
+def _run_provider(state: State, args: Any):
+    load = _provider_loader(args)
+    return load(engine.inspect_run(state, args.run_id)["admission"]) if load else None
+
+
 def _handle_start(state: State, args: Any) -> int:
     if bool(args.config is not None) == bool(args.profile is not None):
         raise ValueError("Provide either a config file path or --profile NAME (not both)")
@@ -1049,6 +1067,7 @@ def _handle_start(state: State, args: Any) -> int:
                      allowed_tools=getattr(args, "allow_tool", None),
                      acceptance_command=acceptance_command)
     overrides.update(_council_arguments(args))
+    overrides["measurement_provider_loader"] = _provider_loader(args)
     options = engine.bind_start_options(overrides, auto_advance=not args.no_advance, on_event=on_event)
     if getattr(args, "preview", False):
         preview = engine.preview_start(state, profile_name=args.profile, config_path=args.config, options=options)
@@ -1097,7 +1116,7 @@ def _handle_events(state: State, args: Any) -> int:
 def _handle_advance(state: State, args: Any) -> int:
     on_event = _build_stream_callback(bool(getattr(args, "stream", False)), str(getattr(args, "stream_format", "human")))
     runner = engine.retry_failed_run if getattr(args, "retry_failed", False) else engine.advance_run
-    run = runner(state, args.run_id, on_event=on_event)
+    run = runner(state, args.run_id, on_event=on_event, measurement_provider=_run_provider(state, args))
     return _emit_run(args, run, _execution_exit_code(run))
 
 
@@ -1118,6 +1137,7 @@ def _handle_decide(state: State, args: Any) -> int:
         args.action,
         engine.DecisionOptions(
             note=args.note,
+            measurement_provider=_run_provider(state, args),
             expected_decision_id=args.decision_id,
             auto_advance=not bool(args.no_advance),
             on_event=on_event,
@@ -1193,7 +1213,8 @@ def handle_autopilot(args: Any) -> int:
         "runs": _handle_runs,
         "decide": _handle_decide,
         "note": _handle_note,
-        "stop": lambda st, a: _emit_run(a, engine.stop_run(st, a.run_id, reason=a.reason)),
+        "stop": lambda st, a: _emit_run(a, engine.stop_run(
+            st, a.run_id, reason=a.reason, measurement_provider_loader=_provider_loader(a))),
         "checkpoint": lambda st, a: _emit_json(
             engine.set_checkpoint(
                 st,

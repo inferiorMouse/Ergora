@@ -45,7 +45,7 @@ from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import capture as ws_capture
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.definitions import workflows as workflow_definitions
-from ergora.definitions.graph_contracts import fixed_check_review, is_readonly_agent
+from ergora.definitions.graph_contracts import fixed_check_review, is_readonly_agent, is_search_reader
 from ergora.definitions.workflows import PromptCapacityError
 from ergora.evidence import agent_sources
 from ergora.graph import kernel
@@ -1088,7 +1088,7 @@ def _pending_after(run):
 
 
 def _needs_workspace_handoff(config, leaf):
-    return "capability" not in leaf and not leaf["readonly_safe"] and not ws_identity.workspace_authorized(config, leaf)
+    return "capability" not in leaf and not leaf["readonly_safe"] and not is_search_reader(leaf) and not ws_identity.workspace_authorized(config, leaf)
 
 
 def _before_gate(run, leaf, originals):
@@ -1100,7 +1100,7 @@ def _before_gate(run, leaf, originals):
     if _checkpoints.needs_before_checkpoint(run, leaf, node):
         return leaf, "node_checkpoint"
     # Preserve the tool-free blind proposal, but gate workspace readers on their downstream writer.
-    if leaf["readonly_safe"] and "workspace" in leaf["permissions"]["read"]:
+    if (leaf["readonly_safe"] or is_search_reader(leaf)) and "workspace" in leaf["permissions"]["read"]:
         writers = [path for path, writer in originals.items()
                    if _needs_workspace_handoff(run["config"], writer) and run["node_states"][path]["status"] != "completed"]
         if writers:

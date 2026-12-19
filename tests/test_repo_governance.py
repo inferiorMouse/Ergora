@@ -2373,3 +2373,23 @@ def test_generated_code_map_is_up_to_date() -> None:
         "Auto-generated CODE_MAP.md is out of date; run `python3 scripts/dev/gen_code_map.py`.\n"
         f"stdout: {result.stdout}\nstderr: {result.stderr}"
     )
+
+
+def test_every_bundled_skill_has_a_preset_or_discovery_route():
+    presets = SRC_DIR / "data/presets"
+    bundled = {directory.name for directory in (presets / "skills").iterdir() if directory.is_dir()}
+    catalog = json.loads((presets / "presets.json").read_bytes())["presets"]
+    bound = set()
+    for preset in catalog.values():
+        for kind in ("agent", "workflow"):
+            for definition in preset[kind + "s"]:
+                path = presets / (kind + "s") / definition / f"{kind}.json"
+                for resource in json.loads(path.read_bytes())["resources"]:
+                    if resource["kind"] == "skill" and not (path.parent / resource["path"]).exists():
+                        bound.add(Path(resource["path"]).name)
+    routers = ("review/tiering.py", "autopilot/coordination/_review_planning.py",
+               "autopilot/policy/slice_metrics.py", "interfaces/terminal/exp_cli.py")
+    advertised = {skill for router in routers for node in ast.walk(ast.parse((SRC_DIR / router).read_bytes()))
+                  if isinstance(node, ast.Constant) and isinstance(node.value, str)
+                  for skill in re.findall(r"\bergora-[a-z0-9-]+\b", node.value)}
+    assert not (bundled - bound - advertised), f"Orphaned preset Skills: {sorted(bundled - bound - advertised)}"

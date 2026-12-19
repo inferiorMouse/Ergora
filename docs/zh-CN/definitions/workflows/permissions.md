@@ -19,7 +19,7 @@
 |`read`|可读逻辑子树数组，如 `workspace/src`、`definitions/agent/architecture-reviewer/1.0.0`；`definitions` 代表整个定义资产库。|
 |`write`|可写工作区子树数组，如 `workspace/src`；不能声明对定义库的写权，写权也不隐式授予读权。|
 |`shell`|是否请求运行子进程；Skill 脚本的存在本身不授予该权限。|
-|`network`|精确规范 HTTP(S) origin 数组，如 `https://api.example.com`；主机须为小写 ASCII DNS 名（国际域名使用 punycode）或 IP 字面量，IPv6 须使用压缩形式，省略默认端口；拒绝路径、凭据、查询串、fragment、空白和通配符。|
+|`network`|允许搜索的非审查节点通过 `["web_search"]` 单独申请任务 MCP 搜索。按来源授权时使用精确规范 HTTP(S) origin 数组，如 `https://api.example.com`；主机须为小写 ASCII DNS 名（国际域名使用 punycode）或 IP 字面量，IPv6 须使用压缩形式，省略默认端口；拒绝路径、凭据、查询串、fragment、空白和通配符。|
 
 路径使用 `/` 并按大小写敏感的路径段包含关系判断，`workspace/src` 不能授予 `workspace/src-other`；拒绝 `..`、宿主机绝对路径与 glob。逻辑 `workspace` 预留给执行期项目工作区，`definitions/{agent,workflow}/ID/VERSION/path` 表示精确包资源。这些路径不是当前操作系统挂载点，预览既不创建也不会自动强制执行它们。
 

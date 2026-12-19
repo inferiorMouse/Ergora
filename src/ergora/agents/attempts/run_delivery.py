@@ -334,7 +334,9 @@ def _bind_scope_grant(state, document, requested, external_artifacts, repo_view)
         else:
             policy["capabilities"]["workspace_read"] = view_cap
     policy.update(requested_mode=requested, effective_mode=policy["mode"])
-    policy["capabilities"]["task_mcp"]["tools"] = mcp_scope.scope_tools(external_artifacts, repo_view)
+    policy["capabilities"]["task_mcp"]["tools"] = mcp_scope.scope_tools(
+        external_artifacts, repo_view, web_search=policy["requested_permissions"].get("network") == ["web_search"],
+    )
     grant = task_mcp_grant_digest(external_artifacts=external_artifacts, repo_view=repo_view)
     document.update(scope_grant_sha256=grant, native_input_sha256=_native_input_digest(document["input_digest"], grant))
 

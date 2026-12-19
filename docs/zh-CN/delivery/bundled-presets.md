@@ -86,7 +86,7 @@ Task MCP 首轮有两项失败，分别涉及套接字路径过长和捕获流�
 
 内置预设包括 `dev-loop`、`troubleshoot-loop`、`engineering-review`、`training-optimization-loop`、`training-optimization-fork`、`evidence-report`、`ergora-design-council` 和 `template-forge`。仅当图拓扑、权限边界、宿主投影或状态机契约（例如盲隔离、`revise_from`）有差异时才新增顶层预设。仅领域指令或模板不同，就在原图按需挂载共享技能。
 
-迁移见[已停用的预设](retired-presets.md)。在 `evidence-report` 上使用 `--leaf-skill root/author=ergora-optimization-report`，在 `training-optimization-loop` 上使用 `--leaf-skill root/execute=ergora-training-flow-map`。
+迁移见[已停用的预设](retired-presets.md)。在 `evidence-report` 上使用 `--leaf-skill root/author=ergora-optimization-report`。两个优化预设的执行节点都已包含 `ergora-training-flow-map`。
 
 源码检查覆盖七项预设的安装、按叶挂载、盲隔离、作业计分、回执恢复和交接。共享临时目录清理遇到文件系统忙，改用分组独立目录。检查覆盖迁移后的调用方与模拟读取。延长默认时限必须有原始冻结策略。已安装的分叉若无法绑定盲提案策略，会在派发前被拒绝。
 

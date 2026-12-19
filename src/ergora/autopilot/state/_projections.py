@@ -1079,6 +1079,9 @@ def _check_projection_compatibility(
     coverage_kind = _rounds.admission_coverage(run).get("kind")
     if opening_council_critic(run, leaf) and projection.mode != PROJECTION_REVIEWER_FACTUAL:
         raise ValueError("Council critics require the same factual projection with repository and evidence access")
+    if (projection.mode in (PROJECTION_REVIEWER_FACTUAL, PROJECTION_BLIND_PROBLEM_BRIEF)
+            and (leaf.get("permissions") or {}).get("network")):
+        raise ValueError(f"Projection {projection.mode} at {leaf['path']} must stay offline")
     loop_cfg = (run.get("config") or {}).get("loop", {})
     if projection.mode == PROJECTION_BLIND_PROBLEM_BRIEF and (
         coverage_kind == "workspace-loop" or _has_workspace_upstream(run, leaf) or is_workspace_producer_leaf(run, leaf)

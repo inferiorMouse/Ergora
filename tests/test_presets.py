@@ -506,7 +506,7 @@ def test_template_forge_freezes_one_root_method_and_stage2_workspace_loop(templa
     assert audit['inputs'] == {'task': {'fields': {'task': task, 'proposal': proposal}}}
     assert recipe['agents'] == [author['ref'], audit['ref']]
     assert author['ref']['digest'] != audit['ref']['digest']
-    ws_perms = {'read': ['workspace', 'definitions'], 'write': ['workspace'], 'shell': True, 'network': []}
+    ws_perms = {'read': ['workspace', 'definitions'], 'write': ['workspace'], 'shell': True, 'network': ['web_search']}
     ro_perms = {'read': ['workspace', 'definitions'], 'write': [], 'shell': False, 'network': []}
     assert workflow['permissions'] == ws_perms
     astra = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}
@@ -911,6 +911,8 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     )
     for actor in (propose, calibrate, review):
         assert actor['material_bytes'] == len(actor['prompt'].encode())
+        names = {r['skill']['name'] for r in actor['resources'] if r['kind'] == 'skill'}
+        assert ('ergora-training-flow-map' in names) == (actor is calibrate)
     assert propose['ref']['id'] == 'ergora-blind-optimization-proposer'
     assert calibrate['ref']['id'] == 'ergora-optimization-executor'
     for actor in (calibrate, review):
@@ -930,7 +932,7 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     assert review['backend_request'] == review['invocation_minimum'] == expected_gemini
     assert propose['permissions'] == {'read': ['definitions'], 'write': [], 'shell': False, 'network': []}
     assert calibrate['permissions'] == {
-        'read': ['workspace', 'definitions'], 'write': ['workspace'], 'shell': True, 'network': [],
+        'read': ['workspace', 'definitions'], 'write': ['workspace'], 'shell': True, 'network': ['web_search'],
     }
     assert review['permissions'] == {
         'read': ['workspace', 'definitions'], 'write': [], 'shell': False, 'network': [],
@@ -1051,7 +1053,7 @@ def test_troubleshoot_loop_shares_diagnosis_without_a_separate_planner_or_pre_ed
     )
     assert not review.get('min_start_seconds')
     ro_perms = {'read': ['workspace', 'definitions'], 'write': [], 'shell': False, 'network': []}
-    ws_perms = {'read': ['workspace', 'definitions'], 'write': ['workspace'], 'shell': True, 'network': []}
+    ws_perms = {'read': ['workspace', 'definitions'], 'write': ['workspace'], 'shell': True, 'network': ['web_search']}
     assert develop['permissions'] == ws_perms
     assert review['permissions'] == ro_perms
 
@@ -1162,6 +1164,8 @@ def test_optimization_executor_optional_references_are_on_demand_and_validated(t
     _remove_definition_libraries(state)
     checked = workflows.inspect_manifest(manifest, material=True)
     executor = next(inst for inst in checked['composition']['instances'] if inst['path'] == 'root/execute')
+    assert executor['permissions']['network'] == ['web_search']
+    assert 'ergora-training-flow-map' in {r['skill']['name'] for r in executor['resources'] if r['kind'] == 'skill'}
     assert executor['material_bytes'] == len(executor['prompt'].encode())
     skill_dir = _PRESETS_ROOT / 'agents' / 'ergora-optimization-executor' / 'skills' / 'ergora-optimization-executor'
     opt_refs = skills.metadata(skill_dir)['optional_references']
@@ -1518,3 +1522,22 @@ def test_report_checks_explicit_summary_without_echoing_credentials(secret):
         evidence_report.validate_evidence_report_document(report_document(), summary=secret)
     assert caught.value.diagnostic() == {"field": "summary", "reason": "leaked_secret"}
     assert secret not in str(caught.value)
+
+
+@pytest.mark.parametrize("preset,goal,path,skill", [
+    ("ergora-design-council", "Compare alternatives", "root/composition", "ergora-design-rfc-review"),
+    ("evidence-report", "Summarize optimization runs", "root/author", "ergora-optimization-report"),
+    ("engineering-review", "Review RFC", "root/architecture", "ergora-design-rfc-review"),
+    ("engineering-review", "pretrain.py", "root/correctness-and-tests", "ergora-pretraining-reviewer"),
+    ("engineering-review", "post_training/ppo.py", "root/correctness", "ergora-posttraining-reviewer"),
+])
+def test_contextual_skills_are_suggestions_only(preset, goal, path, skill):
+    from ergora.autopilot.coordination import _review_planning
+
+    leaves = [{"path": path}]
+    context = {"review_packet": {"changed_paths": [goal]}} if goal.endswith(".py") else {"goal": goal}
+    hint, = _review_planning.skill_hints(preset, context, leaves, {})
+    assert hint["severity"] == "info" and f"--leaf-skill {path}={skill}" in hint["message"]
+    assert not _review_planning.skill_hints(preset, context, leaves, {path: [skill]})
+    assert not _review_planning.skill_hints(preset, context, [], {})
+    assert not _review_planning.skill_hints("engineering-review", {"goal": "review docs"}, leaves, {})

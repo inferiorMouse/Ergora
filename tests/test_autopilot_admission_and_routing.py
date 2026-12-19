@@ -3146,3 +3146,16 @@ def test_bundle_capacity_types(tmp_path, strict):
         stream.truncate(MAX_TREE_BYTES + 1)
     with pytest.raises(BundleCapacityError, match="10 MB / 500 files"):
         inventory_tree(tree, reject_symlink_ancestors=strict)
+
+
+@pytest.mark.parametrize("workflow,goal,expected", [
+    ("engineering-review", "Review the pretraining RFC", ["ergora-design-rfc-review", "ergora-pretraining-reviewer"]),
+    ("evidence-report", "Report optimization results", ["ergora-optimization-report"]),
+])
+def test_contextual_skill_hints_reach_admission_without_attachment(tmp_path, workflow, goal, expected):
+    state, _ = _make_project(tmp_path)
+    config = {**REVIEW_CONFIG, "workflow": workflow, "goal": goal, "mode": "text-only"}
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    hints = [d["message"] for d in run["admission"]["diagnostics"] if d["code"] == "leaf_skill_recommended"]
+    assert sorted(item.split("=")[-1].removesuffix(".") for item in hints) == expected
+    assert not run["config"].get("leaf_skills")

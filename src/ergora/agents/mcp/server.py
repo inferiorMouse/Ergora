@@ -123,7 +123,8 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
     annotations = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)  # pyright: ignore[reportCallIssue]
 
     has_repo = "repo_view" in view.document
-    if view.document["tools"] != mcp_scope.scope_tools(view.external | view.packet_files, view.document.get("repo_view")):
+    search = view.document.get("network") == ["web_search"]
+    if view.document["tools"] != mcp_scope.scope_tools(view.external | view.packet_files, view.document.get("repo_view"), web_search=search):
         raise ValueError("Task MCP tool inventory differs from the current grant")
 
     has_context = any(uri.startswith("context/") for uri in view.external)
@@ -166,6 +167,13 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
                                     "for all repo/ files. Optional ASCII case folding. Resume the same search with "
                                     "cursor=next_cursor. Each hit returns uri, byte offset, 1-based line number, and a bounded "
                                     "single-line preview. Files with NUL in the first 64 KiB are listed in skipped_files.")
+
+    if search:
+        server.add_tool(_client_errors(view.web_search), name="web_search", structured_output=False,
+                        annotations=annotations.model_copy(update={"open_world_hint": True}),
+                        description="Search public technical references for untrusted snippets. Keep queries generic and public. "
+                                    "Never send proprietary code, internal hostnames, private data or credentials. "
+                                    "Without a configured provider, source selects a public API (pypi takes a package name).")
 
     if view.external:
         # The SDK inspects the wrapped signature to publish and validate each named wire argument.

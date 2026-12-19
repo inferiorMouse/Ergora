@@ -476,6 +476,8 @@ def _permissions(value: dict) -> None:
                 contracts.validate(path.parts[2], contracts.WORKFLOW_DEFINITION["$defs"]["id"], "Permission definition ID")
                 contracts.validate(path.parts[3], contracts.WORKFLOW_DEFINITION["properties"]["version"], "Permission definition version")
     for origin in value["network"]:
+        if origin == "web_search":
+            continue
         parsed = urlsplit(origin)
         host = parsed.hostname or ""
         try:

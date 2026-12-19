@@ -225,7 +225,8 @@ def prepare_tickets_locked(
         if ctx.leaf_runner is not None and _agent_receipts.requires_mcp_receipt(run, leaf, native=False):
             raise ValueError(f"{leaf['path']}: frozen Task MCP resources require the native runner")
         if "capability" not in leaf:
-            run_admission.check_restricted_permissions(leaf["permissions"], _agent_receipts.effective_leaf_mode(run["config"], leaf["path"], run=run))
+            mode = _agent_receipts.effective_leaf_mode(run["config"], leaf["path"], run=run)
+            run_admission.check_restricted_permissions(leaf["permissions"], mode, leaf=leaf)
     if owner_recorded and run.get("prepared_reservation"):
         return _recover_reservation_locked(ctx, run, leaves)
     bindings = _tickets.bind_tickets(run, ctx.run_dir, leaves, manifest)

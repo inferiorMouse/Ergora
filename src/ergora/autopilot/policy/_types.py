@@ -126,6 +126,7 @@ class StartOptions:
     workspace_dir: Path | None = None
     acceptance_command: dict[str, Any] | None = None
     codex_config: str | None = None
+    measurement_provider_loader: Callable[[dict], MeasurementProvider] | None = None
     measurement_provider: MeasurementProvider | None = None
     counterfactual_provider: CounterfactualProvider | None = None
 

@@ -10,6 +10,7 @@ from ergora.autopilot.policy import benchmark
 from ergora.autopilot.policy._types import MAX_SUMMARY_CHARS
 from ergora.autopilot.prompts import _tasks
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.definitions.graph_contracts import is_search_reader
 from ergora.review import ledger
 
 
@@ -87,7 +88,7 @@ def compute_initial_prompt_budgets(
         leaf["path"]: compute_leaf_prompt_budget(run, composition, leaf)
         for leaf in run["leaves"]
         if "capability" not in leaf and (
-            leaf["readonly_safe"]
+            leaf["readonly_safe"] or is_search_reader(leaf)
             or ws_identity.workspace_authorized(run["config"], leaf)
             or leaf["path"] in run["config"].get("leaf_skills", {})
         )

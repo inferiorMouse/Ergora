@@ -100,12 +100,33 @@ def benchmark_paths(slots: tuple[dict, dict, dict]) -> BenchmarkRoles:
     return BenchmarkRoles(job["path"], planner["path"], reviewer["path"])
 
 
+def web_search_granted(leaf: dict) -> bool:
+    """Only production and planning roles can use the scoped search capability."""
+    network = leaf["permissions"]["network"]
+    if network == []:
+        return False
+    if (leaf.get("role") not in PLANNER_ROLES | {"implementer", "kernel-tuner", "performance-analyst"}
+            or "capability" in leaf or leaf.get("stage") == "review"
+            or leaf.keys() & {"review_requirement", "response_contract", "required_host_check"}):
+        raise ValueError(f"Agent {leaf.get('path')} must stay offline (permissions.network must be empty)")
+    if "web_search" in network and network != ["web_search"]:
+        raise ValueError("web_search cannot grant additional network origins")
+    return network == ["web_search"]
+
+
+def is_search_reader(leaf: dict) -> bool:
+    """A networked reader needs Task MCP and never qualifies as an offline reviewer."""
+    perms = leaf.get("permissions") or {}
+    return (not perms.get("write") and not perms.get("shell") and perms.get("network") == ["web_search"]
+            and web_search_granted(leaf))
+
+
 def is_workspace_writer_leaf(leaf: dict) -> bool:
     perms = leaf.get("permissions") or {}
     return bool(
         "capability" not in leaf and not leaf.get("readonly_safe")
         and isinstance(perms.get("write"), list) and "workspace" in perms["write"]
-        and perms.get("shell") and not perms.get("network")
+        and perms.get("shell") and (not perms.get("network") or web_search_granted(leaf))
     )
 
 
@@ -158,6 +179,7 @@ def flatten_composition_leaves(composition: dict) -> list[dict]:
         if item["kind"] == "tool":
             leaf["capability"] = item["capability"]
         else:
+            web_search_granted(item)
             leaf["ref"] = dict(item["ref"])
             leaf.update({key: item[key] for key in ("stage", "min_start_seconds", "required_host_check") if key in item})
             if leaf["role"] == "reviewer":
@@ -419,6 +441,9 @@ def admit_workflow_topology(leaves, *, runtime_kind=None, bindings=None, blind_p
 
 def _admit_graph(graph, runtime_kind, bindings, blind_paths, rule):
     leaves, ancestry = graph
+    for leaf in leaves:
+        if "capability" not in leaf and (leaf.get("permissions") or {}).get("network"):
+            web_search_granted(leaf)
     _verify_blind(leaves, blind_paths, ancestry)
     if "benchmark" in rule:
         if "benchmark_roles" in bindings and not isinstance(bindings["benchmark_roles"], dict):

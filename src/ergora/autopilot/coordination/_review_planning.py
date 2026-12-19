@@ -1,5 +1,6 @@
 """Bind review workflow and dispatch scope to the prior receipts and candidate packet."""
 
+import re
 from dataclasses import dataclass
 
 from ergora.autopilot.attempts import _agent_receipts, _completion
@@ -106,6 +107,35 @@ def _bundled_options(config: dict, presets: dict, installed: list[dict]) -> tupl
     if triage == "auto":
         triage = "on" if name == tiering.TRIAGED_WORKFLOW_ID and tier == "full" else "off"
     return tier, triage
+
+
+def skill_hints(preset: str | None, context: dict, leaves: list[dict], selections: dict) -> list[dict]:
+    """Suggest relevant bundled Skills without changing the frozen selection or reviewer obligations."""
+    paths = {leaf["path"] for leaf in leaves}
+    text = " ".join(filter(None, [context.get("goal"), context.get("task_text"), (context.get("task_file") or {}).get("text"),
+                                  *context.get("review_packet", {}).get("changed_paths", [])])).lower().replace("_", " ")
+    hints = []
+
+    def suggest(path, skill, reason):
+        if path in paths and skill not in selections.get(path, ()):
+            hints.append({"code": "leaf_skill_recommended", "severity": "info",
+                          "message": f"{reason}. Consider --leaf-skill {path}={skill}."})
+
+    if preset == "ergora-design-council":
+        suggest("root/composition", "ergora-design-rfc-review", "Review design alternatives and interface changes")
+    elif preset == "evidence-report" and re.search(r"optimi[sz]|throughput|latency|profiling|benchmark|优化|吞吐", text):
+        suggest("root/author", "ergora-optimization-report", "Compare optimization trials and evidence")
+    elif preset == tiering.ENGINEERING_PRESET:
+        paired = "root/correctness-and-tests" in paths
+        if re.search(r"\brfcs?\b|design proposal|设计评审", text):
+            suggest("root/structure-and-quality" if paired else "root/architecture",
+                    "ergora-design-rfc-review", "Review the RFC against its callers")
+        target = "root/correctness-and-tests" if paired else "root/correctness"
+        if re.search(r"pre[ -]?train|预训练", text):
+            suggest(target, "ergora-pretraining-reviewer", "Check pretraining updates and recovery")
+        if re.search(r"post[ -]?train|fine[ -]?tun|\b(?:sft|rlhf|dpo|ppo|grpo|rollouts?)\b|后训练|微调", text):
+            suggest(target, "ergora-posttraining-reviewer", "Check posttraining objectives and sampling")
+    return hints
 
 
 def select(state: State, config: dict, opts: StartOptions, presets: dict, installed: list[dict]) -> ReviewSelection:

@@ -87,8 +87,16 @@ def _add_run_output_arguments(parser: Any) -> None:
     parser.add_argument("--compact", action="store_true", help="Omit large inline text from JSON run output")
 
 
+def _add_measurement_arguments(parser: Any) -> None:
+    parser.add_argument("--measurement-provider", metavar="PATH:SYMBOL",
+                        help="Trusted absolute Python file outside the workspace and host collector factory or instance")
+    parser.add_argument("--measurement-provider-config", metavar="JSON_PATH_OR_INLINE_JSON",
+                        help="Optional JSON object passed to the measurement provider factory")
+
+
 def _register_start_parser(ops: Any) -> None:
     start_cmd = ops.add_parser("start", help="Launch an Autopilot run from a config file or saved profile")
+    _add_measurement_arguments(start_cmd)
     start_cmd.add_argument("config", nargs="?", type=Path, help="Optional YAML/TOML/JSON config file")
     start_cmd.add_argument("--profile", help="Saved Autopilot profile name")
     start_cmd.add_argument("--json", action="store_true", help="Write JSON and use NDJSON for requested progress events")
@@ -181,6 +189,7 @@ def _register_run_parsers(ops: Any) -> None:
     events_cmd.add_argument("--ndjson", action="store_true", help="Emit one JSON event per line instead of an envelope")
 
     advance_cmd = ops.add_parser("advance", help="Continue a runnable (--no-advance) Autopilot run")
+    _add_measurement_arguments(advance_cmd)
     advance_cmd.add_argument("run_id", help="Autopilot run ID")
     advance_cmd.add_argument(
         "--retry-failed",
@@ -214,6 +223,7 @@ def register_autopilot_parser(commands: Any) -> None:
     init_cmd.add_argument("--out", type=Path, help="Create a new file instead of writing to stdout")
 
     decide_cmd = ops.add_parser("decide", help="Choose an action offered by a pending Autopilot checkpoint")
+    _add_measurement_arguments(decide_cmd)
     decide_cmd.add_argument("run_id", help="Autopilot run ID")
     decide_cmd.add_argument("action", choices=engine.DECISION_ACTIONS)
     decide_cmd.add_argument("--note", help="Operator feedback or acceptance note (required for revise)")
@@ -254,6 +264,7 @@ def register_autopilot_parser(commands: Any) -> None:
     _add_run_output_arguments(note_cmd)
 
     stop_cmd = ops.add_parser("stop", help="Stop an active or paused Autopilot run immediately")
+    _add_measurement_arguments(stop_cmd)
     stop_cmd.add_argument("run_id", help="Autopilot run ID")
     stop_cmd.add_argument("--reason", help="Explicit operator stop reason")
     _add_output_format_argument(stop_cmd)

@@ -24,6 +24,7 @@ import ergora.evidence.agent_sources as agent_sources
 from ergora.agents import run_inspection
 from ergora.agents.attempts import report_sources, run_admission, run_delivery, run_records
 from ergora.agents.backend_adapters.base import ProgressEvent
+from ergora.agents.mcp import search_host
 from ergora.agents.sessions import session_dispatch
 from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
@@ -413,9 +414,11 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
         if scope is not None and native_audit is not None:
             native_mcp = task_mcp.launch(scope, native_audit, clock=clock)
         invocation_entered = True
-        invoked = agents.invoke(document["binding"], document["role"], saved["prompt"], working, output,
-            timeout, schema, codex_config=codex_config, mode=mode, task_mcp=native_mcp, env=env, codex_bin=codex_bin,
-            supervised=supervised, leaf_clock=clock, **invoke_kwargs)
+        search_digest = scope["sha256"] if scope and "web_search" in document["policy"]["capabilities"]["task_mcp"]["tools"] else None
+        with search_host.host(search_digest, env) as child_env:
+            invoked = agents.invoke(document["binding"], document["role"], saved["prompt"], working, output,
+                timeout, schema, codex_config=codex_config, mode=mode, task_mcp=native_mcp, env=child_env, codex_bin=codex_bin,
+                supervised=supervised, leaf_clock=clock, **invoke_kwargs)
         start = invoked.pop('direct_child_start', None)
         document.update(invoked)
         if start is not None:

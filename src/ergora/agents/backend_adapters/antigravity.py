@@ -74,7 +74,7 @@ def _task_notice(tools: list[str]) -> str:
             "Responses are bounded to fit CLI output limits; paginate with start_line=next_line "
             "(or next_offset / next_cursor), "
             "and use short selectors like operator-evidence/0001 when reading operator evidence. "
-            "Do not attempt host, shell, filesystem, network, or subagent tools.")
+            "Do not attempt built-in host, shell, filesystem, network, or subagent tools.")
 
 
 _AGY_TASK_AGENT = "ergora-task-mcp"
@@ -123,7 +123,7 @@ def _workspace_task_notice(tools: list[str]) -> str:
     return (
         f"Ergora workspace-task-mcp mode. You may inspect/edit files and run local shell, test, "
         f"and benchmark commands in the granted workspace directory, and use {names} for scoped "
-        "read-only skills, instructions, and operator evidence (paginate bounded responses; never "
+        "read-only access (paginate bounded responses; never "
         "call built-in list_resources or read_resource). Remote git push and PR/MR merge commands are blocked."
     )
 

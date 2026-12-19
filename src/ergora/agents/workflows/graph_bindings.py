@@ -13,7 +13,7 @@ from ergora.configuration import catalog as components
 from ergora.configuration import routing as model_routing
 from ergora.configuration import validation as contracts
 from ergora.definitions import bundles, workflows
-from ergora.definitions.graph_contracts import RouteBlocked, fixed_check_review
+from ergora.definitions.graph_contracts import RouteBlocked, fixed_check_review, is_search_reader
 from ergora.evidence import agent_sources
 from ergora.graph import kernel
 from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
@@ -177,11 +177,11 @@ def _graph_inputs(composition, inputs, max_prompt_bytes, *, recoverable=False, l
         if any(node['kind'] == 'verify-fixed-check' for node in composition['instances']):
             fixed_check_review(composition)
     for leaf in (item for item in composition['instances'] if item['kind'] == 'agent'):
-        if any(leaf['permissions'][name] for name in ('write', 'shell', 'network')):
+        if any(leaf['permissions'][name] for name in ('write', 'shell', 'network')) and not is_search_reader(leaf):
             raise RouteBlocked(leaf['path'], 'Standalone workflow requires a read-only leaf')
         try:
             effective_mode = graph_inputs._leaf_mode(leaf['path'], leaf_bindings, mode)
-            run_admission.check_restricted_permissions(leaf['permissions'], effective_mode)
+            run_admission.check_restricted_permissions(leaf['permissions'], effective_mode, leaf=leaf)
         except ValueError as error:
             raise RouteBlocked(leaf['path'], str(error)) from error
         tool = graph_inputs._expected_leaf_binding(leaf, leaf_bindings)['tool']

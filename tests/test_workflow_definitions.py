@@ -14,6 +14,7 @@ import pytest
 from fixtures.workflow_support import (
     EXAMPLES,
     READ,
+    analysis_agent,
     child,
     definition,
     grant,
@@ -908,9 +909,10 @@ def test_illegal_definition_scopes_and_network_origins_rejected_for_definition_a
 
 
 def test_exact_version_scopes_dns_and_ip_origins_remain_supported(base):
-    state, agent, _ = base
-    doc = definition("strict", [leaf("review", agent)])
-    permissions = {**READ, "read": ["workspace/src", "definitions/agent/architecture-reviewer/1.0.0"],
+    state, _, stage = base
+    agent = analysis_agent(state, stage, "planner")
+    doc = definition("strict", [{**leaf("plan", agent), "role": "planner"}])
+    permissions = {**READ, "read": ["workspace/src", "definitions/agent/test-planner/1.0.0"],
                    "network": ["https://api.example.com", "http://localhost:8765", "http://127.0.0.1", "https://[::1]:8443"]}
     doc["permissions"] = deepcopy(permissions)
     doc["nodes"][0]["permissions"] = deepcopy(permissions)

@@ -477,7 +477,7 @@ class CodexBackend(AgentBackend):
                 "Codex inference provider environment credentials; not checked",
                 {"status": "advisory", "requested": "current-container", "effective": "current-container",
                  "scope": "Explicit trusted current-user execution; no inter-agent OS isolation"})
-            policy.update(mode=mode, model_tools="explicit workspace shell/file tools and fixed task MCP list/read",
+            policy.update(mode=mode, model_tools="explicit workspace shell/file tools and frozen Task MCP tools",
                 resources="complete inherited material and fixed Skill resources; original approved workspace checkout")
             policy['capabilities'].update(
                 workspace_read={"status": "advisory", "effective": "declared read ceilings; current user can access other files"},

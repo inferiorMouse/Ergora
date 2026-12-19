@@ -18,7 +18,7 @@ goal: 在保持数值一致的前提下降低训练单步耗时
 ergora workflow autopilot start autopilot.yaml --workspace-dir "$WORKTREE"
 ```
 
-如需绘制训练流图，在启动命令中添加 `--leaf-skill root/execute=ergora-training-flow-map`。
+两个优化预设都向执行节点提供 `ergora-training-flow-map`，用于核对不确定的执行顺序与资源生命周期。
 
 内置分析、规划与监管叶默认绑定 `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: "xhigh"`），执行叶（`ergora-optimization-executor`、`ergora-dev-implementer`）默认绑定 `codex`（`gpt-6.3-astra`、`reasoning_effort: "high"`、`sandbox: "current-container"`），`engineering-review` 默认采用 2× `gemini-4-neon-xhigh`（`architecture`、`code-quality`）+ 2× `codex` `gpt-6.3-astra` `xhigh`（`correctness`、`test-quality`）；在原生 Windows 或切换后端时，请在 `routing` 中显式指定目标后端、模型、满足下限的推理强度以及 `allow_provider_switch: true` 与 `backend_reason`。
 
@@ -108,7 +108,7 @@ leaf_skills:
 
 若只读叶节点需要查看来自 `--workspace-dir` 的基线或候选，请使用已注册的检出目录或其关联工作树。独立克隆即使指向同一提交，也无法通过该准入检查。显式指定 `inputs.repo_view` 时，初始视图来自已注册的仓库，下游评审仍需查看工作区候选。
 
-自定义工作流在根 `workflow.json` 声明 `"trial_roles":{"writer":"root/execute","reviewer":"root/review"}` 来启用试验台账。唯一写入者需要工作区写权限和无网络的命令执行权限。独立只读审查者必须依赖写入者且审查为必需。可另行指定上游 `planner`，它须能只读访问工作区和实验台账。执行仍需显式授权工作区。
+自定义工作流在根 `workflow.json` 声明 `"trial_roles":{"writer":"root/execute","reviewer":"root/review"}` 来启用试验台账。唯一写入者需要工作区写权限和命令执行权限，可选用任务 MCP 的 `web_search`。独立只读审查者必须依赖写入者且审查为必需。可另行指定上游 `planner`，它须能只读访问工作区和实验台账。执行仍需显式授权工作区。
 
 无工作区读取权限的盲提案不能根据当前保留提交规划。工作流声明的输入投影和修订起点决定它能看到哪些信息、哪些叶节点会重复执行。
 
@@ -172,6 +172,10 @@ routing:
 试验工作流通过顶层 `measurement_contract` 授权测量。指定正整数 `shot_limit`，在 `configurations` 下按名称提供非空 JSON 对象，并固定 `workload_digest`、`hardware_class`、`scoring_window_digest`、`comparison_policy_digest`、`metric`、`unit` 和 `direction`（`at_most` 或 `at_least`）。摘要使用小写 SHA-256。主机冻结配置内容与验证脚本。试验工作流不使用 `loop.feedback_node`。
 
 将 `acceptance_command.argv` 设为运行 Ergora 的 Python 绝对路径、`-I`、`-B` 和检出目录外无符号链接的 `.py` 脚本绝对路径。离线脚本读取 `ERGORA_MEASUREMENT_CONTRACT` 指向的冻结输入。默认的 `pinned_local_verifier` 在标准输出返回完整的测量 JSON。远端 `provider` 需要宿主注入同名 `MeasurementProvider`，由它按原作业 UID 采集。脚本另读 `ERGORA_MEASUREMENT_RECEIPT`，核验后输出 `{"measurement_ref":"<SHA-256>"}`。仅指定提供方名称不会创建远端作业。
+
+通过 `--measurement-provider "$PROVIDER_DIR/collector.py:build"` 加载可信的宿主 Python 代码。文件须为候选工作区外的绝对路径，不能有符号链接、符号链接祖先或硬链接。符号可以是实例或无参工厂。若指定 `--measurement-provider-config`，工厂接收一个 JSON 对象，可传入工作区外的普通文件或内联 JSON。不要把密钥放进命令行。实例的字符串 `provider` 必须匹配合同，且须实现 `submit`、`lookup`、`cancel` 和 `collect`。
+
+在 `start` 时指定提供方，并在后续的 `advance`（含 `--retry-failed`）、`decide`（含 `extend`）和 `stop` 命令中再次提供相同参数。运行记录不会保存加载参数。预览不加载宿主代码。
 
 检查回执中的 `requested_isolation` 和 `effective_isolation`。`pinned_offline_verifier` 仅读取已暂存的测量输入，无法访问候选工作树。[`read_only_detached` 打包脚本](../delivery/bundled-presets.md#模板工坊与宿主检查)可以检查独立快照。两种配置在 Linux 上都禁止套接字、写入和截断，包括使用 `landlock_v1_seccomp` 时。普通验收要求 Landlock ABI 4 或更高版本和 seccomp。
 
@@ -337,7 +341,7 @@ CLI 使用以下 `ergora.autopilot.handoff` API。
 
 - **配置与指标零密钥**：严禁在配置文件、已保存配置档或挂载的实测指标中写入密钥字段（如 `api_key`、`token`、`secret`、`password`、`authorization`）；同时拒绝 YAML 锚点/别名、非 JSON 原生类型、`NaN` / `Infinity` 非有限数值与符号链接路径。
 - **上下文文件限仓内读取**：`inputs.task_file` 与 `inputs.context_files` 必须为仓库内普通相对路径，禁止 `..` 越界与中间符号链接。内联材料的上限为每文件 64 KiB、总计 256 KiB。获准读取的上下文超出内联限额时使用本次运行的制品句柄。
-- **绝不静默扩权**：默认情况下，Autopilot 在只读叶准入下执行 Agent（优先 `task-mcp`，不支持时显式回退至 `text-only`）。若工作流进入申请工作区 `write`、`shell` 或 `network` 权限的叶节点而调用方未通过 `--workspace-dir` 在已批准的干净 Git 工作树上显式授权，Autopilot 会自动 fail-closed（`workspace_handoff_required`）并给出中止操作；仅在显式传入 `--workspace-dir` 后，才对声明的工作区执行叶授予 `workspace-task-mcp` 权限，同时保持规划与审查叶仍为只读。获授权的作业工具可以执行冻结的请求。包含 `choose-agent`、`verify-evidence` 或 `verify-fixed-check` 节点的图会在启动前拒收，需改用 `ergora workflow run`。
+- **绝不静默扩权**：默认情况下，Autopilot 在只读叶准入下执行 Agent（优先 `task-mcp`，不支持时显式回退至 `text-only`）。若工作流进入申请工作区 `write` 或 `shell` 权限的叶节点而调用方未通过 `--workspace-dir` 在已批准的干净 Git 工作树上显式授权，Autopilot 会自动 fail-closed（`workspace_handoff_required`）并给出中止操作；仅在显式传入 `--workspace-dir` 后，才对声明的工作区执行叶授予 `workspace-task-mcp` 权限，同时保持规划与审查叶仍为只读。搜索需要[单独授权](../definitions/workflows/permissions.md)和任务 MCP。审查与盲提案节点始终离线。获授权的作业工具可以执行冻结的请求。包含 `choose-agent`、`verify-evidence` 或 `verify-fixed-check` 节点的图会在启动前拒收，需改用 `ergora workflow run`。
 - **交接权限**。导出包记录 `execution_authorized: false`。接收项目依据自己的授权运行基准作业或候选检查。
 - Autopilot 与模板监管者执行冻结的逐叶超时、整图运行时间、并发、轮数和检查点有效期限制。
 - **运行中无阻塞控制与失联恢复**：`stop` 与 `checkpoint` 均在推进锁之外立即登记控制意图，不会被正在运行的叶进程阻塞；`stop` 通过 `stop_requested` 通知底层回收子进程（`stopping` → `stopped`）并永久禁止再次推进。每次派发后端前，Autopilot 会先持久化具体 `agent_run_id` 与 `input_digest`（`status: dispatched`）；若驱动进程异常失联，后续 `advance` 仅只读核验该原尝试，在状态未明时保留 `needs_reconciliation`，绝不盲目重复拉起第二个后端进程。

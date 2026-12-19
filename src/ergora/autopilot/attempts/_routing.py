@@ -123,7 +123,7 @@ def _packet_prompt_tools(run: dict, leaf: dict) -> list[str]:
     if context.get("review_packet", {}).get("inventory_sha256"):
         grants["packet/"] = True
     repo = "repo_view" in context or _agent_receipts.requires_candidate_repo_view(run, leaf)
-    return mcp_scope.scope_tools(grants, {} if repo else None)
+    return mcp_scope.scope_tools(grants, {} if repo else None, web_search=leaf.get("permissions", {}).get("network") == ["web_search"])
 
 
 def _leaf_by_path(run: dict[str, Any], path: str) -> dict[str, Any]:

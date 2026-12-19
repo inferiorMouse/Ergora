@@ -13,6 +13,7 @@ import ergora.agents.mcp.paging as mcp_paging
 import ergora.agents.mcp.resources as mcp_resources
 import ergora.agents.mcp.search as mcp_search
 import ergora.definitions.bundles as definition_bundles
+from ergora.agents.mcp import search_host, web_search
 from ergora.agents.mcp.artifact_query import QueryOptions, query_artifact
 from ergora.agents.repository import git_blobs, git_object_store, git_proxy, repo_views
 from ergora.configuration import validation as contracts
@@ -49,6 +50,7 @@ class ResourceView:
         self._repo_text_lines: dict[str, int] = {}
         self._git_store: git_object_store._GitObjectStore | git_proxy._RemoteGitObjectStore | None = None
         self._scope = scope
+        self._scope_digest: str | None = None
         self._query_slots = count()
         self.contents: dict[str, bytes | mcp_resources._SnapshotResource | mcp_resources._GitBlobResource] = {}
         self._read_spans: dict[str, list[tuple[int, int]]] = {}
@@ -171,7 +173,14 @@ class ResourceView:
 
     @classmethod
     def load(cls, path: Path, expected: str):
-        return cls(mcp_cleanup.read_scope(path, expected), scope=path)
+        view = cls(mcp_cleanup.read_scope(path, expected), scope=path)
+        view._scope_digest = expected
+        return view
+
+    def web_search(self, query: str, source: web_search.Source = "github") -> dict:
+        if self._scope_digest is None or self.document.get("network") != ["web_search"]:
+            raise ValueError("Public search requires an authenticated web_search grant")
+        return search_host.request(self._scope_digest, query, source, self.max_response_bytes)
 
     def _list_entry(self, name: str) -> dict:
         if name == "experiments":

@@ -17,7 +17,7 @@ from ergora.agents.attempts import run_delivery
 from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
 from ergora.configuration.bindings import validate_binding
-from ergora.definitions.graph_contracts import fixed_check_review
+from ergora.definitions.graph_contracts import fixed_check_review, web_search_granted
 from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
 from ergora.storage.assets import inventory_tree, is_link
 from ergora.storage.state import State
@@ -84,19 +84,20 @@ def _prepare_role(state, project_id, role, prompt, timeout, skill_names, recall,
 _RESTRICTED_MODES = ("text-only", "task-mcp", "workspace-task-mcp")
 
 
-def check_restricted_permissions(permissions: dict, mode: str) -> None:
+def check_restricted_permissions(permissions: dict, mode: str, *, leaf: dict | None = None) -> None:
     """Require the same declared authority for preview and execution."""
     contracts.validate(mode, {"enum": list(_RESTRICTED_MODES)}, "Composition call mode")
+    if permissions["network"] != [] and (mode == "text-only" or leaf is None
+            or leaf.get("permissions") != permissions or not web_search_granted(leaf)):
+        raise ValueError("Only explicitly authorized Task MCP leaves can request web_search network access")
     if mode == "workspace-task-mcp":
-        if permissions["network"]:
-            raise ValueError("Workspace Task MCP calls cannot satisfy network requests")
         write_scopes = permissions["write"]
         if not (isinstance(write_scopes, list) and "workspace" in write_scopes and permissions["shell"]):
             raise ValueError("Workspace Task MCP requires full workspace write ('workspace') and shell permissions")
         return
-    if any(permissions[name] for name in ("write", "shell", "network")):
+    if any(permissions[name] for name in ("write", "shell")):
         label = {"text-only": "Text-only", "task-mcp": "Task MCP"}[mode]
-        raise ValueError(f"{label} calls cannot satisfy write, shell or network requests; use a read-only leaf")
+        raise ValueError(f"{label} calls cannot satisfy write or shell requests; use a read-only leaf")
 
 
 def _admit_input(state: State, project_id: str, source: Path, *, backend: str | None,
@@ -117,7 +118,6 @@ def _admit_input(state: State, project_id: str, source: Path, *, backend: str | 
                 or request['input_origin'] != 'workflow-port' or input_digest is None):
             raise ValueError('Fixed-check review input requires its gated graph coordinator')
     leaf = next(item for item in prepared["composition"]["instances"] if item["path"] == request["instance"])
-    check_restricted_permissions(leaf["permissions"], mode if mode is not None else "text-only")
     if mode in (None, "task-mcp"):
         projections = workflow_definitions.preset_leaf_projections_for_root(
             prepared["composition"]["root"], leaves=[leaf],
@@ -208,22 +208,26 @@ def _composition_policy(leaf, binding, mode, policy_options, *, required, prompt
     codex_config, allow_provider_switch = (
         policy_options if isinstance(policy_options, tuple) else (policy_options, False)
     )
+    search = leaf["permissions"]["network"] == ["web_search"]
+    check_restricted_permissions(leaf["permissions"], mode or ("task-mcp" if search else "text-only"), leaf=leaf)
     agents.validate_binding(leaf['role'], binding, formal=True)
     _validate_leaf_minimum(leaf, binding, allow_provider_switch)
     adapter = agent_backends.for_binding(binding, {"codex": {"config": codex_config}})
     mode, diagnostic = agent_backends.scoped_mode(
-        mode, adapter=adapter, path=leaf["path"], required=required,
+        mode, adapter=adapter, path=leaf["path"], required=required or search,
         check_available=mcp_scope.check_available,
     )
     if prompt_bytes is not None:
         adapter.check_prompt_size(mode, prompt_bytes)
-    return adapter.composition_policy(mode), diagnostic
+    policy = adapter.composition_policy(mode)
+    if search:
+        policy["capabilities"]["task_mcp"]["tools"] = mcp_scope.scope_tools(None, None, web_search=True)
+    return policy, diagnostic
 
 
 def preflight_graph_leaf(leaf, codex_config, *, binding=None, allow_provider_switch=False,
                          mode=None, prompt_bytes: int | None = None, external_artifacts=None, repo_view=None):
     """Check the selected mode and any compiled prompt length before graph execution."""
-    check_restricted_permissions(leaf["permissions"], mode if mode is not None else "text-only")
     if repo_view is not None and "workspace" not in leaf["permissions"]["read"]:
         raise ValueError("Repository view requires an explicit workspace read grant")
     selected = binding if binding is not None else leaf['backend_request']

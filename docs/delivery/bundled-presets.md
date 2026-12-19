@@ -86,7 +86,7 @@ Two Task MCP cases initially failed on a long socket path and a captured stream 
 
 The catalog includes `dev-loop`, `troubleshoot-loop`, `engineering-review`, `training-optimization-loop`, `training-optimization-fork`, `evidence-report`, `ergora-design-council` and `template-forge`. Add a top-level preset only for a different graph topology, permission boundary or host projection or state-machine contract such as blind isolation or `revise_from`. When only domain instructions or templates differ, attach a shared Skill to the same graph.
 
-See [retired presets](retired-presets.md) for migration. Attach `--leaf-skill root/author=ergora-optimization-report` to `evidence-report` or `--leaf-skill root/execute=ergora-training-flow-map` to `training-optimization-loop`.
+See [retired presets](retired-presets.md) for migration. Attach `--leaf-skill root/author=ergora-optimization-report` to `evidence-report`. Both optimization executors already include `ergora-training-flow-map`.
 
 Source checks covered installation, per-leaf attachment, blind isolation, Job scoring, receipt recovery and handoff. Shared temporary directory cleanup hit busy filesystem entries. Separate scratch directories isolated the test groups. Checks covered the revised callers and simulated read delivery. Extended default deadlines now require their original frozen policy. An installed fork with an unbound blind proposer fails before dispatch.
 

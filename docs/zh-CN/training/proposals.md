@@ -31,7 +31,7 @@ JSON 输入输出与采用流程见[Skill 评价](../improvement/skills-and-eval
 ## 源码锚定流图
 
 ```bash
-ergora workflow autopilot start autopilot.yaml --workspace-dir "$WORKTREE" --leaf-skill root/execute=ergora-training-flow-map
+ergora workflow autopilot start autopilot.yaml --workspace-dir "$WORKTREE"
 ```
 
 配置档选择 `training-optimization-loop`。执行节点追踪算法、依赖和状态生命周期。正式流图端口仍要求两个原始摘要。

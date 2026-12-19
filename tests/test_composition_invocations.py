@@ -1655,7 +1655,7 @@ def test_inspect_graph_joins_original_attempts_after_a_lost_reply(parallel_graph
 
 @pytest.mark.parametrize('mode, permission, reason', [
     ('text-only', ('write', ['workspace']), 'requires a read-only leaf'),
-    ('text-only', ('network', ['https://example.com']), 'requires a read-only leaf'),
+    ('text-only', ('shell', True), 'requires a read-only leaf'),
 ])
 def test_standalone_graph_rejects_disallowed_leaf_before_reserving_any_effect(prepared, tmp_path, mode, permission, reason):
     from ergora.agents.workflows.graphs import run_graph
@@ -3540,7 +3540,14 @@ def test_selected_digest_rejects_a_different_valid_input_before_run_or_model(pre
     assert run_inspection.runs(state, "demo") == [] and not (state.root / "runs").exists()
 
 
-@pytest.mark.parametrize("permission", [("write", ["workspace"]), ("shell", True), ("network", ["https://example.com"])])
+@pytest.mark.parametrize("network", [["https://example.com"], ["web_search"]])
+def test_review_network_refused_before_exporting_any_input(prepared, tmp_path, network):
+    with pytest.raises(ValueError, match="offline"):
+        prepared(permission=("network", network))
+    assert not (tmp_path / "prepared").exists()
+
+
+@pytest.mark.parametrize("permission", [("write", ["workspace"]), ("shell", True)])
 def test_text_only_refuses_unsupported_permissions_before_creating_a_run(prepared, permission):
     state, _, source = prepared(permission=permission)
     for operation in (run_admission.check_input, agent_runs.run_input):

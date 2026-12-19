@@ -19,7 +19,7 @@ The preview grant file uses the schema's `$defs/grant`: `schema_version: 1` with
 |`read`|Array of readable logical subtrees, such as `workspace/src` and `definitions/agent/architecture-reviewer/1.0.0`; `definitions` represents the entire definition asset library.|
 |`write`|Array of writable workspace subtrees, such as `workspace/src`; definition-library writes cannot be declared, and write permission does not implicitly grant reads.|
 |`shell`|Whether subprocess execution is requested; a Skill script's presence does not grant this permission.|
-|`network`|Array of exact canonical HTTP(S) origins, such as `https://api.example.com`; hosts must be lowercase ASCII DNS names (punycode for international domains) or IP literals, IPv6 must be compressed, and default ports omitted. Paths, credentials, queries, fragments, whitespace and wildcards are refused.|
+|`network`|Use `["web_search"]` for scoped Task MCP search on eligible non-review leaves. Origin grants use exact canonical HTTP(S) origins, such as `https://api.example.com`; hosts must be lowercase ASCII DNS names (punycode for international domains) or IP literals, IPv6 must be compressed, and default ports omitted. Paths, credentials, queries, fragments, whitespace and wildcards are refused.|
 
 Paths use `/` and case-sensitive path-segment containment; `workspace/src` cannot grant `workspace/src-other`. `..`, host absolute paths and globs are refused. Logical `workspace` is reserved for the project workspace at execution time; `definitions/{agent,workflow}/ID/VERSION/path` represents exact package resources. These are not current OS mount points and preview neither creates nor enforces them automatically.
 

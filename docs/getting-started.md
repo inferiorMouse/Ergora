@@ -172,7 +172,7 @@ Check the expanded permissions before dispatch. [Inherited resources, permission
 
 ### 3.2 Execution roles and authority boundaries
 
-For iterative training optimization, use `training-optimization-loop` with a clean workspace. Attach `--leaf-skill root/execute=ergora-training-flow-map` for source and state lifetime analysis.
+For iterative training optimization, use `training-optimization-loop` with a clean workspace. The executor includes `ergora-training-flow-map` for source and state lifetime analysis.
 
 ### 3.3 Status states and verifiable evidence receipts
 

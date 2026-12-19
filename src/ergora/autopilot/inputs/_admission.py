@@ -430,7 +430,7 @@ def _is_admitted_membership_leaf(
     path = leaf["path"]
     state = node_states.get(path)
     return (
-        _leaf_readonly_from_permissions(leaf)
+        _leaf_readonly_from_permissions(leaf) or graph_contracts.is_search_reader(leaf)
         or ws_identity.workspace_authorized(config, leaf)
         or path in mode_paths
         or (isinstance(state, dict) and state.get("status") == "completed")

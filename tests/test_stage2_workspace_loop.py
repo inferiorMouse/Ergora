@@ -1513,7 +1513,7 @@ def _compose_forge(state, tmp_path, *, dev=False):
 
 def _install_composition(state, tmp_path, nodes):
     doc = wf.definition("composed-forge", nodes)
-    doc["permissions"].update(write=["workspace"], shell=True)
+    doc["permissions"].update(write=["workspace"], shell=True, network=["web_search"])
     doc["limits"]["concurrency"] = 1
     workflow_definitions.import_bundle(state, wf.write_bundle(tmp_path / "composed", doc))
     return doc["id"]

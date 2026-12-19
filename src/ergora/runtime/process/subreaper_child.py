@@ -34,7 +34,7 @@ _NON_TERMINATING_SIGNALS = frozenset({
 })
 
 
-def _set_pdeathsig(signum: int) -> None:
+def set_parent_death_signal(signum: int) -> None:
     """Deliver ``signum`` to the current Linux helper if its direct parent exits or is SIGKILLed."""
     if sys.platform != "linux":
         return
@@ -43,7 +43,7 @@ def _set_pdeathsig(signum: int) -> None:
     prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
     prctl.restype = ctypes.c_int
     if prctl(_PR_SET_PDEATHSIG, signum, 0, 0, 0) != 0:
-        raise OSError(ctypes.get_errno(), "Cannot bind parent-death notification for subreaper helper")
+        raise OSError(ctypes.get_errno(), "Cannot bind parent-death notification for child process")
 
 
 def _reap_ready_children(leader_pid: int) -> tuple[bool, int | None, bool]:
@@ -327,7 +327,7 @@ def _run_linux_subreaper_main(
                 signal.signal(signal.SIGCHLD, signal.SIG_DFL)
             signal.signal(signal.SIGTERM, _on_stop)
             signal.signal(signal.SIGINT, _on_stop)
-            _set_pdeathsig(int(signal.SIGTERM))
+            set_parent_death_signal(int(signal.SIGTERM))
             if os.getppid() != expected_ppid or stop_triggered or _control_fd_ready(control_fd):
                 _close_fd(req_fd)
                 _close_fd(startup_open)
@@ -388,7 +388,7 @@ def _run_linux_subreaper_main(
 
             def _bind_payload_to_wrapper() -> None:
                 os.setsid()
-                _set_pdeathsig(int(signal.SIGKILL))
+                set_parent_death_signal(int(signal.SIGKILL))
                 if os.getppid() != wrapper_pid:
                     os._exit(128 + int(signal.SIGKILL))
 

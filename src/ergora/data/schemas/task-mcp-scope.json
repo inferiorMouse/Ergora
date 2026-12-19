@@ -10,7 +10,25 @@
     "run_id": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
     "input_digest": {"$ref": "#/$defs/digest"},
     "instance": {"type": "string", "maxLength": 1100, "pattern": "^root(?:/[a-z0-9]+(?:-[a-z0-9]+)*)+$"},
-    "tools": {"enum": [["list", "read"], ["list", "query", "read"], ["list", "outline", "read"], ["list", "outline", "query", "read"], ["grep", "list", "read"], ["grep", "list", "query", "read"], ["grep", "list", "outline", "read"], ["grep", "list", "outline", "query", "read"]]},
+    "network": {"const": ["web_search"]},
+    "tools": {"enum": [
+      ["list", "read"],
+      ["list", "query", "read"],
+      ["list", "outline", "read"],
+      ["list", "outline", "query", "read"],
+      ["grep", "list", "read"],
+      ["grep", "list", "query", "read"],
+      ["grep", "list", "outline", "read"],
+      ["grep", "list", "outline", "query", "read"],
+      ["list", "read", "web_search"],
+      ["list", "query", "read", "web_search"],
+      ["list", "outline", "read", "web_search"],
+      ["list", "outline", "query", "read", "web_search"],
+      ["grep", "list", "read", "web_search"],
+      ["grep", "list", "query", "read", "web_search"],
+      ["grep", "list", "outline", "read", "web_search"],
+      ["grep", "list", "outline", "query", "read", "web_search"]
+    ]},
     "exhaustive_ingestion": {"type": "array", "uniqueItems": true, "maxItems": 628,
                              "items": {"type": "string", "minLength": 1, "maxLength": 1100}},
     "max_response_bytes": {"type": "integer", "minimum": 4096, "maximum": 65536},
@@ -108,6 +126,10 @@
     }
   },
   "allOf": [{
+    "if": {"required": ["network"]},
+    "then": {"properties": {"tools": {"contains": {"const": "web_search"}}}},
+    "else": {"properties": {"tools": {"not": {"contains": {"const": "web_search"}}}}}
+  }, {
     "if": {"required": ["external_artifacts"], "properties": {"external_artifacts": {"minProperties": 1}}},
     "then": {"properties": {"tools": {"contains": {"const": "query"}}}},
     "else": {"properties": {"tools": {"not": {"contains": {"const": "query"}}}}}

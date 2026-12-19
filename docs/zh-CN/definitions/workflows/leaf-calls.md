@@ -97,7 +97,11 @@ ergora workflow run-input my-project ./prepared-review --mode task-mcp --backend
 ergora workflow run-input my-project ./prepared-review --mode task-mcp --backend claude-code
 ```
 
-此模式保留祖先指令、上下文与 Skill 说明的完整内联交付，并额外向模型提供 `ergora_task` 服务的 `list` 与 `read` 工具。先用 `list` 查看虚拟 URI，再用 `read` 读取本叶及全部结构祖先声明的材料与 Skill 附件。普通正文仅开放已声明文件，Skill 开放其完整的冻结目录。兄弟模板、未声明邻近文件、整个输入资产库与实时项目文件均不可访问。材料不作为程序执行；write、shell 与工具 network 请求仍在调用前被拒绝。
+此模式保留祖先指令、上下文与 Skill 说明的完整内联交付，并额外向模型提供 `ergora_task` 服务的 `list` 与 `read` 工具。先用 `list` 查看虚拟 URI，再用 `read` 读取本叶及全部结构祖先声明的材料与 Skill 附件。普通正文仅开放已声明文件，Skill 开放其完整的冻结目录。兄弟模板、未声明邻近文件、整个输入资产库与实时项目文件均不可访问。材料不作为程序执行；write、shell 与任意网络 origin 请求仍在调用前被拒绝。
+
+允许搜索的非审查节点须在 `permissions.network` 中单独声明 `["web_search"]`，且每层权限上限都须允许。该工具仅在 `task-mcp` 或 `workspace-task-mcp` 下提供。审查、审计、验证、反事实检查、测量评审与盲提案节点始终离线。只查询通用公开信息，禁止提交私有代码、内部主机名或凭据。返回的最多五条摘要均为不可信外部材料。工具不会访问结果链接。
+
+宿主按顺序选择首个配置完整的提供方，依次检查 `SERPER_API_KEY`、`GOOGLE_CSE_API_KEY` 与 `GOOGLE_CSE_CX` 组合、`TAVILY_API_KEY`、公开的 `SEARXNG_URL`。未配置时，`source` 可选 `github`（默认，搜索仓库）、`issues`、`pypi`（精确包名）、`arxiv`、`wikipedia` 或 `duckduckgo`（即时答案）。
 
 每次调用冻结一份[任务 MCP 范围声明](../../../../src/ergora/data/schemas/task-mcp-scope.json)。独立快照使用 v1，共享附件清单使用 v2。冻结附件最多 500 个文件，共 10,000,000 字节。内联范围序列化后上限为 16,000,000 字节，外部制品描述符另有 262,144 字节额度，仓库视图描述符另有 2,097,152 字节额度。服务解析获准的 URI，读取文件分页时重新打开经核验的文件。Linux 上的固定资源读取在每一层级使用不跟随链接的文件描述符，拒绝符号链接、硬链接与特殊文件。Windows 上此模式目前给出 Linux/WSL2 提示，既有 Windows 功能保持可用。
 

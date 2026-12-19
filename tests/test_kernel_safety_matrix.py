@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from fixtures import autopilot_support as persistence
 from fixtures.review_support import make_restricted_composition_prepared
-from fixtures.workflow_support import EXAMPLES, child, definition, grant, imported, leaf, ref
+from fixtures.workflow_support import EXAMPLES, analysis_agent, child, definition, grant, imported, leaf, ref
 
 from ergora.agents import run_inspection, runs
 from ergora.agents.attempts import run_admission
@@ -170,17 +170,20 @@ def test_write_scope_narrows_at_every_boundary(
 
 @pytest.mark.parametrize(
     ("permission", "ceiling", "requested"),
-    [("shell", False, True), ("network", ["https://review.example"], ["https://review.example:8443"])],
+    [("shell", False, True), ("network", ["https://review.example"], ["https://review.example:8443"]),
+     ("network", [], ["web_search"])],
 )
 def test_shell_and_network_permissions_cannot_widen(
     base: tuple[State, dict, Path], permission: str, ceiling: bool | list[str], requested: bool | list[str]
 ) -> None:
     state, reviewer, _ = base
-    node = leaf("review", reviewer)
+    node = leaf("work", reviewer)
+    if permission == "network":
+        node.update(role="planner", ref=analysis_agent(state, base[2], "planner"))
     node["permissions"][permission] = requested
-    document = definition("scoped-review", [node])
+    document = definition("scoped-work", [node])
     document["permissions"][permission] = ceiling
-    with pytest.raises(ValueError, match=f"Permission exceeds ancestor/project at root/review: {permission}"):
+    with pytest.raises(ValueError, match=f"Permission exceeds ancestor/project at root/work: {permission}"):
         imported(base, document)
 
     document["permissions"][permission] = requested
@@ -188,7 +191,7 @@ def test_shell_and_network_permissions_cannot_widen(
     supplied = grant()
     supplied["permissions"][permission] = ceiling
     with pytest.raises(ValueError, match=f"Permission exceeds ancestor/project at root: {permission}"):
-        workflows.preview(state.root, "scoped-review", "1.0.0", supplied)
+        workflows.preview(state.root, "scoped-work", "1.0.0", supplied)
 
 
 @pytest.mark.parametrize("capability", ["kernel.generate", "review.hotspots"])

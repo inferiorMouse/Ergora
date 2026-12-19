@@ -11,6 +11,7 @@ from typing import Any, TypedDict, Unpack
 import ergora.agents.mcp.resources as mcp_resources
 import ergora.agents.mcp.view as mcp_view
 from ergora.definitions import workflows
+from ergora.definitions.graph_contracts import web_search_granted
 from ergora.definitions.workflows import operator_evidence_uri
 from ergora.evidence import mcp_cleanup
 from ergora.storage.assets import (
@@ -174,9 +175,11 @@ def _local_scope_entries(prepared: dict, leaf: dict, run_id: str, destination: P
     return entries
 
 
-def scope_tools(external_artifacts: dict | None, repo_view: dict | None) -> list[str]:
+def scope_tools(external_artifacts: dict | None, repo_view: dict | None, *, web_search: bool = False) -> list[str]:
     grants = external_artifacts or {}
     tools = set(mcp_cleanup.TOOLS)
+    if web_search:
+        tools.add("web_search")
     if any(not uri.startswith("packet/") for uri in grants):
         tools.add("query")
     if repo_view is not None:
@@ -227,8 +230,11 @@ def freeze(prepared: dict, run_id: str, destination: Path, *, reference_input: b
         check_available()
         entries = _local_scope_entries(prepared, leaf, run_id, destination, reference_input)
     document = {"schema_version": 2 if inventory is not None else 1, "kind": "task-mcp-scope", "run_id": run_id,
-                "input_digest": prepared["digest"], "instance": leaf["path"], "tools": scope_tools(external_artifacts, repo_view),
+                "input_digest": prepared["digest"], "instance": leaf["path"],
+                "tools": scope_tools(external_artifacts, repo_view, web_search=web_search_granted(leaf)),
                 "files": dict(sorted(entries.items()))}
+    if "web_search" in document["tools"]:
+        document["network"] = leaf["permissions"]["network"]
     if exhaustive := mounts.get("exhaustive_ingestion"):
         document["exhaustive_ingestion"] = sorted(exhaustive)
     if max_response_bytes is not None:
@@ -250,6 +256,8 @@ def freeze(prepared: dict, run_id: str, destination: Path, *, reference_input: b
 def verify_input_inventory(prepared: dict, scope: dict, path: Path) -> None:
     """Reconstruct the exact resource selection from the original admitted leaf."""
     leaf = next(item for item in prepared["composition"]["instances"] if item["path"] == prepared["request"]["instance"])
+    if ("web_search" in scope["tools"]) != web_search_granted(leaf):
+        raise ValueError("Task MCP search grant differs from the original input")
     inventory = prepared["request"].get("attachment_inventory")
     if inventory is None:
         expected = _local_scope_entries(prepared, leaf, scope["run_id"], path, True)

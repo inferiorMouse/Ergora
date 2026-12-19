@@ -105,6 +105,7 @@ __all__ = [
     "DecisionOptions",
     "EventCallback",
     "LeafRunner",
+    "MeasurementProvider",
     "StartOptions",
     "admitted_review_context",
     "advance_run",
@@ -513,7 +514,8 @@ def _round_options(config, leaves, opts, timeouts):
         max_concurrency=config["budget"]["max_concurrency"],
         leaf_routes={leaf["path"]: _routing.routing_for_leaf(config["routing"], leaf["role"], leaf_path=leaf["path"])
                      for leaf in leaves
-                     if leaf["readonly_safe"] or ws_identity.workspace_authorized(config, leaf) or leaf["path"] in mode_paths},
+                     if leaf["readonly_safe"] or graph_contracts.is_search_reader(leaf)
+                     or ws_identity.workspace_authorized(config, leaf) or leaf["path"] in mode_paths},
         resolved_timeouts=timeouts)
 
 
@@ -551,6 +553,9 @@ def _resolve_leaf_modes(project, previewed, options, stub_run, *, native):
                 raise ValueError(f"{path}: workspace-authorized leaf requires mode='workspace-task-mcp', got {explicit!r}")
             if explicit is None:
                 overrides.setdefault(path, {}).update(mode="workspace-task-mcp", mode_defaulted=True)
+        elif graph_contracts.is_search_reader(leaf):
+            if explicit is None and config.get("mode_defaulted"):
+                defaults[path] = "task-mcp"
         elif native and leaf["readonly_safe"] and config.get("mode_defaulted") and explicit is None:
             mode, diagnostic = _default_readonly_mode(
                 project, instances[path], options,
@@ -635,7 +640,7 @@ def _resource_modes(config, leaves, context, opts, *, admission_meta: dict[str, 
                 for item in _grants.spilled_context(context, leaf)
                 if _projections.attachment_entry_visible_for_leaf(stub_run, leaf, item)
             )
-        elif leaf["readonly_safe"]:
+        elif leaf["readonly_safe"] or graph_contracts.is_search_reader(leaf):
             claimed, uses_repo = _admit_readonly_resource_mode(
                 stub_run, leaf, opts, (has_workspace_peer, path in ws_dependents),
             )
@@ -973,6 +978,9 @@ def _prepare_start_admission(
         for path in leaf["permissions"]["read"]
     )
     skill_diagnostics, mandatory_skills, optional_skills = _admission.skill_attachment_requirements(state.root, previewed, routes)
+    skill_diagnostics.extend(_review_planning.skill_hints(
+        bundled.get("id"), initial_context, effective_leaves, config.get("leaf_skills", {}),
+    ))
     admission = _admission.admission_report(
         config,
         initial_context,
@@ -1029,7 +1037,7 @@ def _admit_repo_view_paths(run: dict, repo_paths: list[str], project: dict) -> l
     candidate = False
     for leaf in leaves:
         path = leaf["path"]
-        if path not in readers or not leaf["readonly_safe"]:
+        if path not in readers:
             continue
         if path in downstream or _agent_receipts.requires_candidate_repo_view(run, leaf):
             candidate = True
@@ -1135,6 +1143,14 @@ def preview_start(state: State, *, profile_name: str | None = None, config_path:
                                                    task_file=task) if offered else []}
 
 
+def _host_provider(admission, client, loader) -> MeasurementProvider | None:
+    if loader is None:
+        return client
+    if client is not None:
+        raise ValueError("Select one host measurement provider")
+    return loader(admission)
+
+
 def start_run(
     state: State,
     *,
@@ -1156,6 +1172,7 @@ def start_run(
         admitted = _prepare_start_admission(state, config, project, opts, staging)
         owner_clock = admitted["owner_clock"]
         admission = admitted["admission"]
+        provider = _host_provider(admission, opts.measurement_provider, opts.measurement_provider_loader)
 
         run_id = uuid.uuid4().hex[:16]
         run_dir = _store.run_dir(state, run_id, create=True)
@@ -1228,7 +1245,7 @@ def start_run(
         if not opts.auto_advance:
             return _after_transition(state, persisted)
         ctx = ExecContext(state, run_dir, opts.leaf_runner, opts.clock, opts.on_event, opts.heartbeat_interval_seconds,
-                          measurement_provider=opts.measurement_provider, counterfactual_provider=opts.counterfactual_provider)
+                          measurement_provider=provider, counterfactual_provider=opts.counterfactual_provider)
         return _after_transition(state, _scheduler.drive_run(ctx, run_id))
     except Exception:
         if run_dir is not None and not state_persisted:
@@ -1551,6 +1568,7 @@ def set_checkpoint(
 def stop_run(
     state: State, run_id: str, *, reason: str | None = None, clock: ClockFn | None = None,
     measurement_provider: MeasurementProvider | None = None,
+    measurement_provider_loader: Callable[[dict], MeasurementProvider] | None = None,
 ) -> dict[str, Any]:
     """Explicitly register human STOP without blocking on an in-flight leaf."""
     run_dir = _store.run_dir(state, run_id)
@@ -1585,10 +1603,20 @@ def stop_run(
             return completed
     # STOP is durable before a provider or workspace writer is contacted. Recovery addresses saved IDs only.
     observed = _scheduler.refresh_tool_attempts(state, run, cancel=True)
+    provider_error = None
+    if run.get("pending_measurement"):
+        try:
+            measurement_provider = _host_provider(run["admission"], measurement_provider, measurement_provider_loader)
+        except Exception as error:
+            # A missing collector cannot block local cleanup or lose the original reconciliation obligation.
+            measurement_provider, provider_error = None, error
     observed.update(_scheduler.refresh_workspace_attempts(state, run, cancel=True, measurement_provider=measurement_provider))
     if archive_error is not None:
         raise archive_error
-    return _finish_stop(state, run_dir, cleaned, observed)
+    stopped = _finish_stop(state, run_dir, cleaned, observed)
+    if provider_error:
+        raise provider_error
+    return stopped
 
 
 @_records.retry_stale_epoch

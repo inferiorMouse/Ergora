@@ -172,7 +172,7 @@ ergora run graph leaf demo-opt "$RUN_ID" > "$WORK_DIR/original-run.json"
 
 ### 3.2 运行角色与权限边界
 
-迭代训练优化时，使用干净工作区与 `training-optimization-loop`，再挂载 `--leaf-skill root/execute=ergora-training-flow-map` 分析源码和状态生命周期。
+迭代训练优化时，使用干净工作区与 `training-optimization-loop`。执行节点已包含 `ergora-training-flow-map`，用于分析源码与状态生命周期。
 
 ### 3.3 状态与可核验的证据回执
 

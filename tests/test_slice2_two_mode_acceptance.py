@@ -1,6 +1,7 @@
 """Integration checks for measurement custody and independent workspace review."""
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -33,6 +34,8 @@ from ergora.definitions import workflows
 from ergora.evidence import experiments, mcp_cleanup
 from ergora.identity import canonical_json_bytes, canonical_sha256
 from ergora.improvement import shared_cases
+from ergora.interfaces import cli
+from ergora.interfaces.terminal import measurement_provider
 from ergora.runtime import landlock
 from ergora.runtime.jobs import JobHandle
 from ergora.storage import blobs
@@ -754,8 +757,8 @@ class _Collector:
         return {"handle": asdict(handle), "operation_key": self.contract["op_id"], "receipt": shot}
 
 
-def _remote_run(sprint, monkeypatch, client, *, trial_clock=None):
-    state, repo, _, config = sprint
+def _remote_setup(sprint, monkeypatch, client, *, trial_clock=None):
+    _, repo, _, config = sprint
     config["measurement_contract"]["provider"] = client.provider
     Path(config["acceptance_command"]["argv"][-1]).write_text("""
 import hashlib, json, os
@@ -783,6 +786,12 @@ print(json.dumps({"measurement_ref":hashlib.sha256(raw).hexdigest()}))
         return workspace_reply(request, reply, read=False)
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
+    return calls
+
+
+def _remote_run(sprint, monkeypatch, client, *, trial_clock=None):
+    state, _, _, config = sprint
+    calls = _remote_setup(sprint, monkeypatch, client, trial_clock=trial_clock)
     admitted = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
     return admitted["run_id"], calls
 
@@ -949,7 +958,7 @@ def test_measurement_crash_recovery_never_reissues_a_reserved_shot(sprint, monke
 
 @pytest.mark.usefixtures("source_task_mcp")
 @pytest.mark.parametrize("phase", ["waiting", "lost_ack", "during_submit", "unreadable_observation"])
-def test_stop_reconciles_original_measurement_and_never_refunds(sprint, monkeypatch, phase):
+def test_stop_reconciles_original_measurement_and_never_refunds(sprint, monkeypatch, phase, capsys):
     state, repo, base, _ = sprint
     client = _Collector(state)
     run_id, calls = _remote_run(sprint, monkeypatch, client)
@@ -1000,6 +1009,13 @@ def test_stop_reconciles_original_measurement_and_never_refunds(sprint, monkeypa
         monkeypatch.setattr(client, "submit", request_stop)
     else:
         assert advance()["status"] == "waiting_external"
+        assert cli.main(["--home", str(state.root), "workflow", "autopilot", "stop", run_id,
+                         "--measurement-provider", f"{repo}/untrusted.py:build"]) == 2
+        assert "measurement provider" in capsys.readouterr().err and not client.cancelled
+        assert _store.stop_flag_present(_store.run_dir(state, run_id))
+        _, stopped = _store.load_run_state(State(state.root), run_id)
+        assert stopped["status"] == "stopping" and stopped["reconciliation"]
+        assert stopped["pending_measurement"]["op_id"] == key
     if phase != "during_submit":
         with pytest.raises(ValueError, match="original sprint"):
             external_ops.resolve_external_operation(state, key, action="abandon")
@@ -1656,3 +1672,115 @@ def test_same_project_fallback_log_reaches_writer_as_sibling_advice_only(sprint,
     sealed.chmod(0o400)
     with pytest.raises(ValueError, match="changed"):
         _agent_receipts.verify_agent_leaf(cold, run, writer)
+
+
+@pytest.mark.usefixtures("source_task_mcp")
+def test_cli_external_measurement_provider_settles_one_shot(sprint, tmp_path, monkeypatch, capsys):
+    state, repo, base, config = sprint
+    calls = _remote_setup(sprint, monkeypatch, _Collector(state))
+    script = tmp_path / "collector.py"
+    script.write_text("""
+import hashlib, json
+from dataclasses import asdict
+from pathlib import Path
+from ergora.autopilot.state import _store, external_ops
+from ergora.runtime.jobs import JobHandle
+from ergora.storage.state import State
+""" + inspect.getsource(_Collector) + """
+def build(settings):
+    return _Collector(State(Path(settings["root"])))
+""")
+    job = tmp_path / "trial.json"
+    job.write_text(json.dumps(config))
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"root": str(state.root), "marker": "private-collector-option"}))
+    prefix = ["--home", str(state.root), "workflow", "autopilot"]
+    flags = ["--measurement-provider", f"{script}:build", "--measurement-provider-config"]
+    for invalid in (["--preview", *flags, str(settings)], ["--measurement-provider-config", str(settings)],
+                    ["--measurement-provider", f"{repo}/untrusted.py:build"]):
+        assert cli.main([*prefix, "start", str(job), *invalid]) == 2
+        assert "measurement" in capsys.readouterr().err
+    assert cli.main([*prefix, "start", str(job), "--no-advance", *flags, str(settings)]) == 0
+    initial = json.loads(capsys.readouterr().out)
+    run_id = initial["run_id"]
+    for command in (["advance", run_id, "--retry-failed"], ["decide", run_id, "extend", "--max-rounds", "2"]):
+        assert cli.main([*prefix, *command, "--measurement-provider", f"{script}:missing"]) == 2
+        assert "MeasurementProvider" in capsys.readouterr().err
+    assert not calls
+    assert cli.main([*prefix, "advance", run_id, *flags, settings.read_text()]) == 0
+    output = capsys.readouterr()
+    assert "private-collector-option" not in output.out + output.err
+    directory, run = _store.load_run_state(State(state.root), run_id)
+    assert run["status"] == "completed", run.get("stop_reason")
+    assert run["shots_spent"] == 1 and not run.get("pending_measurement")
+    assert run["working_incumbent_head"] == identity.git_head(repo) != base
+    assert calls == ["implementer", "reviewer"]
+    row, = run["trial_measurements"]
+    assert row["op_id"] == f"measurement:{run_id}:1:1"
+    events = [e["event"] for e in _events._iter_events(directory)]
+    assert events.count("measurement_reserved") == events.count("measurement_settled") == 1
+    assert "needs_reconciliation" not in events
+    assert all(value not in json.dumps(run) for value in ("private-collector-option", str(script), str(settings)))
+
+
+@pytest.mark.parametrize("fault", ["workspace", "symlink", "ancestor", "loop", "hardlink", "relative", "suffix", "config", "import"])
+def test_measurement_provider_rejects_untrusted_paths_before_execution(tmp_path, fault, monkeypatch):
+    workspace = tmp_path / "candidate"
+    workspace.mkdir()
+    outside = tmp_path / "host"
+    outside.mkdir()
+    marker = tmp_path / "executed"
+    path = (workspace if fault == "workspace" else outside) / ("plugin.txt" if fault == "suffix" else "plugin.py")
+    path.write_text(f"open({str(marker)!r}, 'w').close()")
+    config = None
+    if fault == "symlink":
+        link = tmp_path / path.name
+        link.symlink_to(path)
+        path = link
+    if fault == "ancestor":
+        link = tmp_path / "linked"
+        link.symlink_to(outside, target_is_directory=True)
+        path = link / path.name
+    if fault == "hardlink":
+        (workspace / path.name).hardlink_to(path)
+    if fault == "loop":
+        path = outside / "cycle.py"
+        path.symlink_to(path)
+    if fault == "import":
+        monkeypatch.syspath_prepend(str(workspace))
+    if fault == "relative":
+        path = Path(path.name)
+    if fault == "config":
+        (workspace / "config.json").write_text("{}")
+        config = str(workspace / "config.json")
+    admission = {"workspace_dir": str(workspace), "measurement_contract": {"provider": "demo"}}
+    with pytest.raises(ValueError, match="provider"):
+        measurement_provider.load(f"{path}:client", config, admission)
+    assert not marker.exists()
+
+
+def test_measurement_provider_protocol_and_instances(tmp_path):
+    workspace = tmp_path / "candidate"
+    workspace.mkdir()
+    admission = {"workspace_dir": str(workspace), "measurement_contract": {"provider": "demo"}}
+    plugin = tmp_path / "provider.py"
+    plugin.write_text("""
+class Client:
+    provider = "demo"
+    def submit(self, *args): pass
+    lookup = collect = cancel = submit
+
+client = Client()
+incomplete = Client()
+incomplete.lookup = None
+wrong = Client()
+wrong.provider = "other"
+""")
+    for symbol in ("client", "Client"):
+        assert measurement_provider.load(f"{plugin}:{symbol}", None, admission).provider == "demo"
+    for symbol in ("missing", "incomplete", "wrong"):
+        with pytest.raises(ValueError, match="MeasurementProvider"):
+            measurement_provider.load(f"{plugin}:{symbol}", None, admission)
+    for config in ("[]", '{"key":1,"key":2}', '{"key":NaN}', '{"x":1}'):
+        with pytest.raises(ValueError):
+            measurement_provider.load(f"{plugin}:client", config, admission)
