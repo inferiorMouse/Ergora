@@ -1,7 +1,7 @@
 """Deterministic first-party Obsidian Dark terminal SVG renderer for Ergora docs.
 
 Renders sanitized ANSI/plain terminal transcripts into lightweight, XSS-safe,
-zero-binary vector SVG snapshots suitable for Markdown and MkDocs Material pages.
+zero-binary vector SVG snapshots suitable for Markdown and Zensical pages.
 Uses Python standard library only; emits no scripts, foreignObject, or external URLs.
 """
 

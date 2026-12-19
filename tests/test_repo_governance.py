@@ -1525,95 +1525,31 @@ _CORE_CONCEPT_SLUGS = (
 )
 
 
-class _MkDocsSafeLoader(yaml.SafeLoader):
-    """Safe YAML loader that ignores MkDocs Material ``!!python/`` tags."""
+def test_docs_concepts_and_zensical_navigation_integrity(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.syspath_prepend(str(ROOT))
+    from scripts.docs import publication as pub
 
+    publication = pub.Publication.load()
+    project = pub.BASE["project"]
+    theme = project["theme"]
+    assert theme["font"] is False and theme["variant"] == "classic"
+    assert {entry["scheme"] for entry in theme["palette"]} == {"default", "slate"}
+    assert {"repo_url", "repo_name"}.isdisjoint(project)
+    assert project["extra_javascript"] == [pub.MERMAID]
+    assert project["extra_css"] == ["assets/obsidian.css"]
+    assert theme["logo"] == theme["favicon"] == "assets/logo.svg"
+    assert {key: value["language"] for key, value in pub.BASE["locales"].items()} == {"en": "en", "zh-CN": "zh"}
+    assert (pub.HERE / "vendor/LICENSE").is_file()
+    monkeypatch.delenv("ERGORA_DOCS_MERMAID_JS", raising=False)
+    assert pub.mermaid_bytes()
+    assert len(publication.assets) == 6
+    for asset in publication.assets:
+        data = pub.read_input(ROOT / "docs" / asset).decode()
+        assert not _EXTERNAL_WEB_REF_RE.search(data), asset
+    assert len(publication.pages) == 142
+    for source in publication.pages:
+        assert pub.read_input(ROOT / source), source
 
-_MkDocsSafeLoader.add_multi_constructor(
-    "tag:yaml.org,2002:python/",
-    lambda _loader, _suffix, _node: None,
-)
-
-
-def _collect_mkdocs_nav_targets(node: Any) -> list[str]:
-    targets: list[str] = []
-    if isinstance(node, str) and node.endswith(".md") and not node.startswith(("http://", "https://")):
-        targets.append(node)
-    elif isinstance(node, list):
-        for item in node:
-            targets.extend(_collect_mkdocs_nav_targets(item))
-    elif isinstance(node, dict):
-        for value in node.values():
-            targets.extend(_collect_mkdocs_nav_targets(value))
-    return targets
-
-
-def _validate_mkdocs_assets_and_hooks(config: dict[str, Any], docs_dir: Path) -> None:
-    theme_raw = config.get("theme")
-    theme: dict[str, Any] = theme_raw if isinstance(theme_raw, dict) else {}
-    raw_assets: list[str] = []
-    for key in ("logo", "favicon"):
-        val = theme.get(key)
-        if isinstance(val, str):
-            raw_assets.append(val)
-    extra_css = config.get("extra_css")
-    if isinstance(extra_css, list):
-        raw_assets.extend(item for item in extra_css if isinstance(item, str))
-
-    for asset in raw_assets:
-        assert not asset.startswith(("http://", "https://", "//")), f"External docs site asset forbidden: {asset}"
-        asset_path = docs_dir / asset
-        assert asset_path.is_file(), f"mkdocs.yml references missing docs asset: {asset}"
-        if asset_path.suffix.lower() in {".css", ".svg"}:
-            assert not _EXTERNAL_WEB_REF_RE.search(asset_path.read_text(encoding="utf-8")), (
-                f"Docs site asset must not reference external CDNs: {asset}"
-            )
-
-    hooks = config.get("hooks")
-    if isinstance(hooks, list):
-        for hook in hooks:
-            if isinstance(hook, str):
-                assert (ROOT / hook).is_file(), f"mkdocs.yml references missing hook script: {hook}"
-
-
-def _load_mkdocs_yaml(mkdocs_path: Path) -> Any:
-    loader = _MkDocsSafeLoader(mkdocs_path.read_text(encoding="utf-8"))
-    try:
-        return loader.get_single_data()
-    finally:
-        loader.dispose()
-
-
-def _validate_mkdocs_config(mkdocs_path: Path, docs_dir: Path) -> None:
-    loaded = _load_mkdocs_yaml(mkdocs_path)
-    assert isinstance(loaded, dict), "mkdocs.yml must load as a YAML mapping"
-    nav_targets = _collect_mkdocs_nav_targets(loaded.get("nav"))
-    assert nav_targets, "mkdocs.yml nav must list Markdown documentation pages"
-
-    missing_en: list[str] = []
-    missing_zh: list[str] = []
-    for target in nav_targets:
-        if not (docs_dir / target).is_file():
-            missing_en.append(target)
-            continue
-        if target in {"README.md", "index.md"}:
-            if not (docs_dir / "README.zh-CN.md").is_file():
-                missing_zh.append("README.zh-CN.md")
-        elif (
-            not target.startswith("zh-CN/")
-            and target != "README.zh-CN.md"
-            and not (docs_dir / "zh-CN" / target).is_file()
-        ):
-            missing_zh.append(f"zh-CN/{target}")
-
-    assert not missing_en, f"mkdocs.yml nav points to missing EN pages: {missing_en}"
-    assert not missing_zh, f"mkdocs.yml nav pages missing ZH counterparts: {missing_zh}"
-    for slug in _CORE_CONCEPT_SLUGS:
-        assert f"concepts/{slug}.md" in nav_targets, f"mkdocs.yml nav missing concept page: concepts/{slug}.md"
-    _validate_mkdocs_assets_and_hooks(loaded, docs_dir)
-
-
-def test_docs_concepts_and_mkdocs_navigation_integrity():
     docs_dir = ROOT / "docs"
     en_index = (docs_dir / "README.md").read_text(encoding="utf-8")
     zh_index = (docs_dir / "README.zh-CN.md").read_text(encoding="utf-8")
@@ -1626,9 +1562,8 @@ def test_docs_concepts_and_mkdocs_navigation_integrity():
         assert en_rel in en_index, f"docs/README.md missing link to {en_rel}"
         assert zh_rel in zh_index, f"docs/README.zh-CN.md missing link to {zh_rel}"
 
-    mkdocs_path = ROOT / "mkdocs.yml"
-    if mkdocs_path.is_file():
-        _validate_mkdocs_config(mkdocs_path, docs_dir)
+        assert f"docs/{en_rel}" in publication.pages
+        assert f"docs/{zh_rel}" in publication.pages
 
 
 def _is_private_symbol(name: str) -> bool:

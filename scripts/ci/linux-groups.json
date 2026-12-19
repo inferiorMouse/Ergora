@@ -31,6 +31,7 @@
       "tests/test_mode_b_hardening.py",
       "tests/test_project_configuration.py",
       "tests/test_repo_governance.py",
+      "tests/test_stage_zensical.py",
       "tests/test_review_associations.py",
       "tests/test_review_packets.py",
       "tests/test_schema_contracts.py",

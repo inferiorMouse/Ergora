@@ -47,4 +47,4 @@ Use a fresh qualification directory and keep generated artifacts outside the tra
 
 ## Site and platform checks
 
-`mkdocs build --strict` builds both locales with the docs extra installed. Portability CI exercises the shared wheel on Linux and Windows. A local Linux run records only the platforms and services it actually exercised.
+`python scripts/docs/stage_zensical.py --output site` builds both locales with the docs extra installed. Portability CI exercises the shared wheel on Linux and Windows. A local Linux run records only the platforms and services it actually exercised.
