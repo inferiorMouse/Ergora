@@ -65,6 +65,8 @@ Backend availability, supported modes, authentication, actual execution and busi
 
 ## Understand and extend
 
+The [Engineering Chronicles](docs/chronicles/01-trusted-core.md) trace design decisions back to field experiments and failed attempts in eight essays.
+
 Start with the [design principles](docs/design/overview.md), [architecture](docs/architecture/current.md), [source ownership map](docs/architecture/module-map.md) and [component change protocols](docs/architecture/component-change-protocols.md). [Format contracts](docs/architecture/contracts/formats.md) and [content identities](docs/architecture/contracts/identities.md) describe distinct persisted inputs and digests. Contributors read the root [cooperation rules](AGENTS.md) and [current plan](docs/PLAN.md).
 
 The separate [editor comparison example](examples/editor-comparison/README.md) has its own Node build requirements. Use `ergora workflow plumbing candidate-check --help` for standalone fixed checks.

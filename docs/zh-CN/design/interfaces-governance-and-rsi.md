@@ -8,7 +8,7 @@
 
 [SWE-agent 的 Agent 与计算机交互界面](https://arxiv.org/abs/2405.15793)（2024 年，软件基准）和 Anthropic 的 [Writing tools for agents](https://www.anthropic.com/engineering/writing-tools-for-agents)（2025 年，工具设计与评估）启发了一种实用的检验方法。调用者能否在剩余预算内选对操作、理解输出，并从错误中恢复？
 
-CLI 第一轮整理补齐了命令帮助，让预设的详细技能列表按需显示。第二轮按意图归类操作。`ergora run` 控制已保存的运行，`ergora review` 准备和检查审查材料，`ergora workflow` 管理定义，`ergora workflow plumbing` 提供底层组合操作，`ergora exp` 用于调查经验记录。[帮助测试](../../../tests/test_cli_hygiene.py)检查解析器和管道边界的行为。具体命令见 [CLI 参考](../reference/cli.md)。
+CLI 按意图组织命令，按需显示预设的详细技能列表。`ergora run` 用于启动、检查和控制运行，`ergora review` 准备和检查审查材料，`ergora workflow` 管理定义，`ergora workflow plumbing` 提供底层组合操作，`ergora exp` 用于调查经验记录。[帮助测试](../../../tests/test_cli_hygiene.py)检查解析器和管道边界的行为。具体命令见 [CLI 参考](../reference/cli.md)。
 
 使用 Task MCP 时，审查者可以用 `outline` 定位声明、`grep` 查找调用者，再用 `read` 读取有限的行范围。大纲过大时，工具可以提示缩小搜索范围。所有工具都在准入视图内工作。升级模型或客户端后，应在相同任务上比较成功率、找到有效证据的时间、调用失败次数和读取字节数。过短的输出也可能漏掉关键线索。
 

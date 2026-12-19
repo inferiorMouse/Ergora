@@ -43,6 +43,10 @@
 
 从[设计概览](zh-CN/design/overview.md)了解[存储](zh-CN/design/storage-and-identity.md)、[组合](zh-CN/design/composition-and-definitions.md)、[协同与并行](zh-CN/design/coordination-and-parallelism.md)、[执行](zh-CN/design/execution-and-data-plane.md)、[证据](zh-CN/design/authority-evidence-and-handoff.md)和[治理](zh-CN/design/interfaces-governance-and-rsi.md)背后的取舍。
 
+## 工程演进纪事
+
+首篇是[从编排到信任](zh-CN/chronicles/01-trusted-core.md)。八篇现场复盘记录了影响设计决策的实验、失败和转折。
+
 ## 架构与决策
 
 先在[框架导览](zh-CN/architecture/framework-tour.md)中追踪一次运行，再查找[模块职责](zh-CN/architecture/module-map.md)、[接口](zh-CN/architecture/interfaces.md)与[变更协议](zh-CN/architecture/component-change-protocols.md)。阅读[历史决策](zh-CN/architecture/decisions/)时，对照[当前架构](zh-CN/architecture/current.md)和[实施计划](zh-CN/PLAN.md)。

@@ -65,6 +65,8 @@ Ergora `0.2.0` 适用于在单机上对可信项目进行小规模试用。Linux
 
 ## 理解与扩展
 
+[工程演进纪事](docs/zh-CN/chronicles/01-trusted-core.md)用八篇现场复盘追溯设计取舍背后的实验和失败。
+
 从[设计原理](docs/zh-CN/design/overview.md)、[架构](docs/zh-CN/architecture/current.md)、[源码所有权地图](docs/zh-CN/architecture/module-map.md)和[组件变更协议](docs/zh-CN/architecture/component-change-protocols.md)开始。[格式合同](docs/zh-CN/architecture/contracts/formats.md)和[内容身份](docs/zh-CN/architecture/contracts/identities.md)描述各自独立的持久输入与摘要。贡献者应阅读根[协作规则](AGENTS.md)和[当前计划](docs/zh-CN/PLAN.md)。
 
 独立的[编辑器比较示例](examples/editor-comparison/README.md)有自己的 Node 构建要求。通过 `ergora workflow plumbing candidate-check --help` 查看独立固定检查命令。

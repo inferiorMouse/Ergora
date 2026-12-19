@@ -43,6 +43,10 @@ Check [CLI commands](reference/cli.md), [contracts and receipts](reference/contr
 
 Read the [design overview](design/overview.md) for the reasoning behind [storage](design/storage-and-identity.md), [composition](design/composition-and-definitions.md), [coordination and parallelism](design/coordination-and-parallelism.md), [execution](design/execution-and-data-plane.md), [evidence](design/authority-evidence-and-handoff.md) and [governance](design/interfaces-governance-and-rsi.md).
 
+## Engineering Chronicles
+
+[From Orchestration to Trust](chronicles/01-trusted-core.md) opens eight field reports on the experiments, failures and reversals behind these decisions.
+
 ## Architecture and decisions
 
 Trace a run in the [framework tour](architecture/framework-tour.md), then find its [owner](architecture/module-map.md), [interfaces](architecture/interfaces.md) and [change protocol](architecture/component-change-protocols.md). Check the [current architecture](architecture/current.md) and [implementation plan](PLAN.md) when reading [historical decisions](architecture/decisions/).

@@ -59,4 +59,4 @@ sequenceDiagram
 
 [原生预算时钟](../../../src/ergora/runtime/budget_clock.py)在原启动标识下比较 UTC 与 Linux `CLOCK_BOOTTIME` 记录的已用时间。它取较大值，拒绝跨重启或时钟不连续的恢复。重启无法刷新预算。
 
-PID 可能被复用。可选的[本地 GPU 池](../architecture/decisions/0009-local-gpu-pool-ownership-and-subreaper-guard.md)记录独占租约，检查套接字对端，并通过守护进程追踪进程代次和后代。回复丢失时需要回读日志。STOP 发起清理，所有者还需取得实际释放的证据才能复用资源。该机制只协调配合协议的本地客户端。
+PID 可能被复用。可选的[本地 GPU 池](../architecture/decisions/0009-local-gpu-pool-ownership-and-subreaper-guard.md)记录独占租约，检查套接字对端，并通过每个作业的守护者追踪进程代次和后代。回复丢失时需要回读日志。STOP 发起清理，所有者还需取得实际释放的证据才能复用资源。该机制只协调配合协议的本地客户端。

@@ -84,6 +84,16 @@ navigation = [
     { en = "6. Evidence, authority and human decisions", zh = "6. 证据、权限与人工决策", path = "design/authority-evidence-and-handoff.md" },
     { en = "7. Interfaces, zero-sunk-cost governance and non-error RSI", zh = "7. 接口、零沉没成本治理与非错误型 RSI", path = "design/interfaces-governance-and-rsi.md" },
   ] },
+  { en = "Engineering Chronicles", zh = "工程演进纪事", children = [
+    { en = "1. From Orchestration to Trust", zh = "1. 从编排到信任", path = "chronicles/01-trusted-core.md" },
+    { en = "2. When Rules Accumulated", zh = "2. 当规则越积越多", path = "chronicles/02-rule-accumulation.md" },
+    { en = "3. Context and Large Reviews", zh = "3. 上下文与大型审查", path = "chronicles/03-context-and-review.md" },
+    { en = "4. Persistent Experimentation", zh = "4. 持续实验", path = "chronicles/04-persistent-experimentation.md" },
+    { en = "5. Measuring Real Hardware", zh = "5. 在真实硬件上测量", path = "chronicles/05-hardware-measurement.md" },
+    { en = "6. Recovery and Isolation", zh = "6. 恢复与隔离", path = "chronicles/06-recovery-and-isolation.md" },
+    { en = "7. Dependencies and Simplicity", zh = "7. 依赖与简化", path = "chronicles/07-dependency-decisions.md" },
+    { en = "8. Learning from Successful Runs", zh = "8. 从成功运行中学习", path = "chronicles/08-non-error-improvement.md" },
+  ] },
   { en = "Architecture & ADRs", zh = "架构与决策", children = [
     { en = "Framework Tour", zh = "框架导览", path = "architecture/framework-tour.md" },
     { en = "Current Architecture", zh = "当前架构", path = "architecture/current.md" },
