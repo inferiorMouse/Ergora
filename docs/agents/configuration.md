@@ -4,6 +4,8 @@ English · [简体中文](../zh-CN/agents/configuration.md) · [Documentation](.
 
 ## Install and authenticate Agent CLIs
 
+For the [first verified input](../getting-started.md), you can stop after the offline checks. To run the bundled report author, install [Antigravity CLI](backends.md#antigravity-cli) on Linux/WSL2. Make `agy` available on the launching shell’s PATH and complete its native login. For other tasks, check `ergora project role-bindings PROJECT_ID` and the selected definition before choosing a login.
+
 The control-plane installer does not install model CLIs. Default roles invoke `codex` from PATH; selecting Claude Code invokes `claude`. On Linux, you can save the official installer first and then execute it:
 
 ```bash
@@ -68,7 +70,7 @@ Authenticate using each tool's login or environment variables. Configuration sto
 
 ## Effective bindings and run snapshots
 
-`ergora project show --effective PROJECT_ID` and `GET /api/projects/PROJECT_ID/configuration` return the same read-only result. `ergora project show PROJECT_ID` returns both `raw` and `effective`. Use `--raw` for the saved document alone. Both views redact proxy credentials. A lightweight project's effective view uses `schema_version: 1`, `resolution_version: 1` and `scope: project-bindings`. A unified registered project uses `scope: registered-project` and includes the normalized definition, digest and publication status in `registration`, covering templates, execution directories and checks/policies. Template inputs, tool-internal defaults, authentication and service connections remain owned by their respective entry points. See [project definitions](../projects/registration.md) for unified registration, read-only preview/explicit import of legacy registrations and recovery commands.
+`ergora project show --effective PROJECT_ID` and `GET /api/projects/PROJECT_ID/configuration` return the same read-only result. `ergora project show PROJECT_ID` returns both `raw` and `effective`. Use `--raw` for the saved document alone. Both views redact proxy credentials. A lightweight project's effective view uses `schema_version: 1`, `resolution_version: 1` and `scope: project-bindings`. A unified registered project uses `scope: registered-project` and includes the normalized definition, digest and publication status in `registration`, covering templates, execution directories and checks/policies. Template inputs, tool-internal defaults, authentication and service connections remain owned by their respective entry points. See [project definitions](../projects/registration.md) for unified registration, publication checks and resuming the original registration intent.
 
 `project` contains ID, Git root and current revision. Each `layers` entry has `binding`, `source` and `validation`. Source `project` identifies a saved field. `inherited` means a project missing a role inherits `bindings.implementer`. `default` means a missing support layer uses a fixed default: memory=sqlite, research=urls, other support layers=manual. New projects still save the complete recommended bindings in effect at creation.
 

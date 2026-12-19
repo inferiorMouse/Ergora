@@ -20,7 +20,7 @@ The SQLite baseline retrieves by word containment; it provides neither embedding
 
 ## Memory expiry and retrieval
 
-Memory can have a timezone-qualified ISO 8601 expiry saved as UTC. Once the server's observation time reaches expiry, it leaves new retrievals. Expiry retains the body and history. By default `memory list`, dashboard and `memory search` return only valid current revisions. `memory catalog` or `GET /api/projects/PROJECT_ID/memory-catalog` explicitly reads all states, original records and `observed_at` for review; it is not automatic recall. The observation is a single instant, after which expiry may occur.
+Memory can have a timezone-qualified ISO 8601 expiry saved as UTC. Once the server's observation time reaches expiry, it leaves new retrievals. Expiry retains the body and history. By default `ergora project memory list`, dashboard and `ergora project memory search` return only valid current revisions. `ergora project memory catalog` or `GET /api/projects/PROJECT_ID/memory-catalog` explicitly reads all states, original records and `observed_at` for review; it is not automatic recall. The observation is a single instant, after which expiry may occur.
 
 ```bash
 ergora project memory save my-project --text observation.md --source git:docs/design.md --source-revision COMMIT_SHA --expires-at 2027-01-01T00:00:00+08:00

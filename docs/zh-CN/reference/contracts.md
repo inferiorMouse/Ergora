@@ -38,31 +38,9 @@ Ergora 通过显式 JSON 契约与内容寻址 SHA-256 回执协调多个 Agent 
 
 ## 2. 叶节点任务输入（`task.json`）
 
-在 `text-only` 模式（关闭文件系统工具）下运行叶节点时，`task.json` 必须携带精确的源码正文、Git 提交号与基线 SHA-256 摘要：
+任务正文取决于所选叶节点。[离线教程](../getting-started.md)中的 `source` 包含提交、路径、UTF-8 文本和源码字节的 SHA-256。`baseline` 包含解析后的文档和原始字节的 SHA-256。计时样本为空、质量标为 `NOT_EVALUATED`，表示尚无测量证据。这些字段只用于这份报告示例。
 
-```json
-{
-  "task": "Map this synthetic source with line anchors...",
-  "source": {
-    "path": "train.py",
-    "commit": "<40-char-git-sha>",
-    "source_sha256": "<64-char-sha256>",
-    "text": "<exact-source-bytes>"
-  },
-  "baseline": {
-    "raw_sha256": "<64-char-sha256>",
-    "document": {
-      "kind": "synthetic-source-only-baseline",
-      "entrypoint": "train.py:run_step",
-      "default_batch_size": 8,
-      "timing_samples": [],
-      "quality_assessment": "NOT_EVALUATED"
-    }
-  }
-}
-```
-
-改动 `task.json` 中的任意一个字节都会改变准备好的输入摘要，后续 `check-input` 与 `run-input` 会拒绝过期的 `--input-digest`。
+装配时会将任务字节复制到输入包。之后编辑源文件不会改变已保存的副本。任务有变化时，在新目录中重新装配并使用新摘要。
 
 ## 3. 组合与叶节点执行回执
 
@@ -79,20 +57,22 @@ flowchart LR
 
 | 阶段命令 | 关键输出字段 | 含义 |
 |---|---|---|
-| `ergora workflow preview` | `preview_sha256`、`instances`、`permissions` | 冻结前展开的静态工作流图与权限 |
+| `ergora workflow preview` | `preview_sha256`、`grant.permissions`、`instances[].path`、`instances[].permissions` | 冻结前展开的静态工作流图与权限 |
 | `ergora workflow plumbing freeze-manifest` | `path`、`digest`、`manifest.execution_authorized` | 绑定 `--preview-sha256` 的不可变清单（提案预设为 `execution_authorized: false`） |
 | `ergora workflow plumbing prepare-from-manifest` | `path`、`digest`、`request.prompt_bytes` | `path` 指向已准备的目录。`task.txt` 保存原始任务字节，`prompt.txt` 保存编译后的提示词。`request.prompt_bytes` 为该提示词的字节数。 |
-| `ergora workflow plumbing check-input` | `kind: "composition-admission"`、`role`、`policy.mode`、`formal_execution_authorized` | 不联网调用模型的静态准入核验 |
-| `ergora workflow plumbing run-input` | `id`、`kind`、`status`、`role`、`model`、`input_digest` | 单次叶节点调用回执（其中 `id` 传给 `ergora workflow plumbing graph leaf`） |
+| `ergora workflow plumbing check-input` | `kind: "composition-admission"`、`role`、`input_digest`、`policy.mode`、`formal_execution_authorized` | 不联网调用模型的静态准入核验 |
+| `ergora workflow plumbing run-input` | `id`、`kind`、`status`、`role`、`binding`、`input_digest` | 指定了模型时读取 `binding.model`。用 `id` 执行 `ergora workflow plumbing graph leaf` 回查。 |
 | `ergora workflow plumbing graph leaf` | `run.status`、`input.available`、`prompt.input_compared`、`result.available`、`result.document.artifacts.response` | 离线完整审计记录，核对原始输入、提示词与结构化输出 |
 
 对 `root/author`，将 `result.document.artifacts.response` 解析为 JSON，对照原始输入检查 `markdown`、`html`、`sources` 和 `limitations`。
 
-## 图轮次、作业与测量
+## 4. 图轮次、作业与测量
 
 有界 `LoopNode` 的 `max_rounds` 为正整数，可绑定具名指标、比较方向与有限目标值。结构化反馈包含 `experiment_cards`、`falsified_constraints` 和 `metrics`。原截止时间与 STOP 围栏跨轮次有效。
 
-获准的 `JobRunner` 提交返回对应 `local` 或 `k8s` 提供方的 `JobHandle`。通过此句柄观测、取消或读取产物。叶节点回执中的 `resource_meter` 包含 `elapsed_wall_ms`、`prompt_bytes`、`prompt_headroom_bytes` 与 `round_index`。历史测量缺失时保留 null。新运行冻结 `RENDER_POLICY_V3`，将共享提示词字节置于叶节点专属后缀之前。
+获准的 `JobRunner` 提交返回对应 `local` 或 `k8s` 提供方的 `JobHandle`。使用该句柄观测、取消或读取产物。
+
+对有测量记录的叶节点，读取独立图回执的 `resource_meter[instance_path]` 或 Autopilot 的 `leaf_completed` 事件中的 `details.resource_meter`。字段包括 `elapsed_wall_ms`、`prompt_bytes`、`prompt_headroom_bytes` 和 `round_index`。缺失的历史测量值仍为未知。新的图运行使用 `RENDER_POLICY = 3`，将共享提示词字节置于叶节点专属后缀之前。
 
 ## 5. 配对基准测量
 

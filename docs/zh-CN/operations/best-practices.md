@@ -36,7 +36,7 @@ ergora run start ./dev.json \
 
 ## 处理多轮审查意见
 
-1. 修复后为新候选准备新材料包，启动 `engineering-review` 时传入 `--prior-review PREVIOUS_RUN_ID`。保持项目、需求、基线和范围不变。符合条件的默认绑定会自动轮换模型家族。发生回退后检查 `rotation_achieved`，也可用 `--no-swap-review-models` 关闭轮换。
+1. 增量修复后准备新材料包，传入 `--prior-review PREVIOUS_RUN_ID`，保持项目、需求、基线和范围不变。架构转向、大规模删除或被审机制已移除时，省略该选项，独立审查现存设计。用 `rotation_achieved` 核对模型家族是否实际轮换。[复审流程](../review/invoke-and-aggregate.md)
 2. `re_review` 只复核未解决的阻塞项、修复引入的回归或决定性新证据。从第二轮起，对首轮以来未改动的行，不再新增结构性 P1。
 3. 对有争议的 P1，先查看 `ergora run status RUN_ID --format human`。最终批准时，用 `--adjudicate` 传入 JSON 对象，或用 `--adjudicate-file` 传入 JSON 数组。记录 `finding_id`、`disposition`（误报选 `dismissed`，接受已知风险选 `accepted-risk`）、`reason` 和 `evidence_ref`。裁决会批准本次运行并保留原始评审结论。有异议时，`all_reviews_approved` 仍为假。未列出的阻塞项保持开放。[操作示例](../review/invoke-and-aggregate.md#复核既有异议)
 

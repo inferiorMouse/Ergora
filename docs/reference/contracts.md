@@ -38,31 +38,9 @@ Read [Inherited resources, permissions and static budgets](../definitions/workfl
 
 ## 2. Leaf Task Payload (`task.json`)
 
-When running a leaf in `text-only` mode (with filesystem tools disabled), `task.json` supplies the exact source text, Git commit, and baseline SHA-256 hashes:
+The task body depends on the selected leaf. In the [offline tutorial](../getting-started.md), `source` carries the commit, path, UTF-8 text and SHA-256 of the source bytes. `baseline` carries a parsed document and the SHA-256 of its original bytes. Empty timing samples and `NOT_EVALUATED` record missing evidence. The example is specific to this report.
 
-```json
-{
-  "task": "Map this synthetic source with line anchors...",
-  "source": {
-    "path": "train.py",
-    "commit": "<40-char-git-sha>",
-    "source_sha256": "<64-char-sha256>",
-    "text": "<exact-source-bytes>"
-  },
-  "baseline": {
-    "raw_sha256": "<64-char-sha256>",
-    "document": {
-      "kind": "synthetic-source-only-baseline",
-      "entrypoint": "train.py:run_step",
-      "default_batch_size": 8,
-      "timing_samples": [],
-      "quality_assessment": "NOT_EVALUATED"
-    }
-  }
-}
-```
-
-Changing one byte in `task.json` changes the prepared input digest. Subsequent `check-input` and `run-input` calls reject the stale `--input-digest`.
+Preparation copies the task bytes into the input bundle. Editing the source file later leaves that copy unchanged. Prepare again in a fresh directory to bind a different task, then use the new digest.
 
 ## 3. Composition and Leaf Execution Receipts
 
@@ -79,20 +57,22 @@ flowchart LR
 
 | Stage Command | Key Output Fields | Meaning |
 |---|---|---|
-| `ergora workflow preview` | `preview_sha256`, `instances`, `permissions` | Resolved static graph before freezing |
+| `ergora workflow preview` | `preview_sha256`, `grant.permissions`, `instances[].path`, `instances[].permissions` | Resolved static graph before freezing |
 | `ergora workflow plumbing freeze-manifest` | `path`, `digest`, `manifest.execution_authorized` | Immutable manifest pinned to `--preview-sha256` (`execution_authorized: false` for proposal presets) |
 | `ergora workflow plumbing prepare-from-manifest` | `path`, `digest`, `request.prompt_bytes` | `path` names the prepared directory. It contains the original task bytes in `task.txt` and the compiled prompt in `prompt.txt`. `request.prompt_bytes` gives the compiled prompt size in bytes. |
-| `ergora workflow plumbing check-input` | `kind: "composition-admission"`, `role`, `policy.mode`, `formal_execution_authorized` | Static admission verification without calling a model API |
-| `ergora workflow plumbing run-input` | `id`, `kind`, `status`, `role`, `model`, `input_digest` | Single leaf invocation receipt (`id` feeds `ergora workflow plumbing graph leaf`) |
+| `ergora workflow plumbing check-input` | `kind: "composition-admission"`, `role`, `input_digest`, `policy.mode`, `formal_execution_authorized` | Static admission verification without calling a model API |
+| `ergora workflow plumbing run-input` | `id`, `kind`, `status`, `role`, `binding`, `input_digest` | Read `binding.model` when specified. Use `id` for `ergora workflow plumbing graph leaf`. |
 | `ergora workflow plumbing graph leaf` | `run.status`, `input.available`, `prompt.input_compared`, `result.available`, `result.document.artifacts.response` | Complete offline audit record comparing original input, prompt, and structured response |
 
 For `root/author`, decode `result.document.artifacts.response` as JSON and verify `markdown`, `html`, `sources` and `limitations` against the original inputs.
 
-## Graph rounds, jobs and measurements
+## 4. Graph rounds, jobs and measurements
 
 A bounded `LoopNode` has a positive `max_rounds` and can bind a named metric, comparison direction and finite target. Structured feedback contains `experiment_cards`, `falsified_constraints` and `metrics`. The original deadline and STOP fence apply across rounds.
 
-A granted `JobRunner` submission returns a `JobHandle` for the `local` or `k8s` provider. Observe, cancel and fetch artifacts using this handle. In a leaf receipt, `resource_meter` includes `elapsed_wall_ms`, `prompt_bytes`, `prompt_headroom_bytes` and `round_index`. A missing historical measurement remains null. New runs freeze `RENDER_POLICY_V3` to preserve shared prompt bytes before the leaf-specific suffix.
+A granted `JobRunner` submission returns a `JobHandle` for the `local` or `k8s` provider. Use the handle to observe, cancel or fetch artifacts.
+
+For measured leaves, read `resource_meter[instance_path]` on a standalone graph receipt or `details.resource_meter` on an Autopilot `leaf_completed` event. The fields are `elapsed_wall_ms`, `prompt_bytes`, `prompt_headroom_bytes` and `round_index`. A missing historical measurement remains unknown. New graph runs use `RENDER_POLICY = 3` to place shared prompt bytes before the leaf-specific suffix.
 
 ## 5. Paired benchmark measurements
 

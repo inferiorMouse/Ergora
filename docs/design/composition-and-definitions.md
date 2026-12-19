@@ -8,4 +8,4 @@ A workflow supplies its full ancestor instructions, context and Skills to its le
 
 ## Stable prompt prefixes
 
-New graph and Autopilot runs use `RENDER_POLICY_V3`. Root resources and shared task context precede the dispatch header and leaf-specific material. The prepared input records the header byte offset so verification can reproduce even prompts containing similar headings. Historical runs use their frozen render policy. Identical initial bytes can benefit from provider-side KV prefix caching. The receipt measures the compiled bytes and headroom. Cache hits, cost and latency require separate observations.
+New graph and Autopilot runs use `RENDER_POLICY = 3`. Root resources and shared task context precede the dispatch header and leaf-specific material. The prepared input records the header byte offset so verification can reproduce even prompts containing similar headings. Historical runs use their frozen render policy. Identical initial bytes can benefit from provider-side KV prefix caching. The receipt measures the compiled bytes and headroom. Cache hits, cost and latency require separate observations.

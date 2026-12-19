@@ -20,7 +20,7 @@ SQLite 基线按词项包含匹配检索，不提供向量嵌入或自动事实�
 
 ## 记忆有效期与检索
 
-记忆可设置带时区的 ISO 8601 到期时间，并以 UTC 存储。一旦服务端观察时间到达到期时刻，记忆即退出新检索，同时保留正文与历史。默认 `memory list`、仪表盘与 `memory search` 仅返回当前有效修订。`memory catalog` 或 `GET /api/projects/PROJECT_ID/memory-catalog` 显式读取全部状态、原记录与 `observed_at` 供审阅，不构成自动召回。该观察代表单一时刻，此后记录仍可能到期。
+记忆可设置带时区的 ISO 8601 到期时间，并以 UTC 存储。一旦服务端观察时间到达到期时刻，记忆即退出新检索，同时保留正文与历史。默认 `ergora project memory list`、仪表盘与 `ergora project memory search` 仅返回当前有效修订。`ergora project memory catalog` 或 `GET /api/projects/PROJECT_ID/memory-catalog` 显式读取全部状态、原记录与 `observed_at` 供审阅，不构成自动召回。该观察代表单一时刻，此后记录仍可能到期。
 
 ```bash
 ergora project memory save my-project --text observation.md --source git:docs/design.md --source-revision COMMIT_SHA --expires-at 2027-01-01T00:00:00+08:00

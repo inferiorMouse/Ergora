@@ -34,28 +34,27 @@
 
 - **现象**：叶节点的完整编译输入超过 `--max-prompt-bytes` 上限，`prepare-from-manifest` 失败。
 - **原因**：编译后的输入计入全部祖先及叶节点资源和完整任务正文。
-- **修复**：显式传入 `--max-prompt-bytes 65536`：
+
+提高上限前先检查任务和资源。以下示例使用教程中的叶节点、65,536 字节预算和新输出目录。
 
 ```bash
-ergora workflow plumbing prepare-from-manifest "$MANIFEST_PATH" root/map \
+ergora workflow plumbing prepare-from-manifest "$MANIFEST_PATH" root/author \
   --task "$WORK_DIR/task.json" --directory "$WORK_DIR/flow-input" --max-prompt-bytes 65536
 ```
 
 ### `freeze-manifest`、`check-input` 或 `run-input` 报告摘要不匹配
 
-- **现象**：修改 `grant.json` 或 `task.json` 后，Ergora 拒绝旧的 `--preview-sha256` 或 `--input-digest`。
-- **原因**：Ergora 将每个状态变更步骤严格绑定到前一步预览或装配产生的精确内容哈希，防止静默漂移。
-- **修复**：重新运行 `workflow preview`（更新 `PREVIEW_SHA`）或重新运行 `workflow plumbing prepare-from-manifest`（更新 `INPUT_DIGEST`）。
+授权变更后重新预览并冻结。任务变更后重新装配输入。修改包外文件不会改变已有冻结副本。重试前先验证包，并比对其自身回执的摘要。校验失败时保留原件。
 
-### 默认 Codex 路由失败但显式供应商配置成功
+### 静态准入通过但供应商调用失败
 
-- **现象**：`check-input` 通过，但使用默认 Codex 登录运行 `ergora workflow plumbing run-input` 时报路由或认证错误。
-- **原因**：`check-input` 仅离线核验静态契约与权限上限，不会请求模型接口。部分环境需要显式指定推理供应商 TOML 配置，而非默认工作区路由。
-- **修复**：先用 `ergora workflow plumbing graph leaf demo-opt "$RUN_ID"` 离线检查失败回执（读取命令的退出码为 `0`，字段显示 `run.status: "failed"`、`input.available: true`、`result.available: false`），再用 `--codex-config "$CODEX_CONFIG"` 指向你的私有供应商 TOML 文件重新执行。
+在准入回执中查看所选后端。教程的 `root/author` 默认使用 Antigravity CLI，按对应客户端检查[安装与认证](../agents/configuration.md)。显式 `--codex-config` 适用于 Codex 绑定。`check-input` 无法证明供应商可用。
+
+若本次尝试有运行 ID，再次调用前先查 `ergora workflow plumbing graph leaf demo-opt "$RUN_ID"`。成功读取的记录中也可能出现 `run.status: failed`。检查原始输入、错误和结果是否可用。
 
 ## 3. 状态备份与升级问题
 
-### `ergora ops state backup --offline` 因符号链接失败
+### `ergora ops state backup DIRECTORY --offline` 因符号链接失败
 
 - **现象**：命令输出 `ERROR: State backup does not follow symbolic links or reparse points: ...`。
 - **原因**：按安全设计，`ergora ops state backup` 拒绝跟随 `$ERGORA_HOME` 中的符号链接（例如误放在控制面目录内的 `.venv`），避免备份越界。
@@ -63,9 +62,9 @@ ergora workflow plumbing prepare-from-manifest "$MANIFEST_PATH" root/map \
 
 ### 切换 Ergora 版本后出现数据库结构版本不兼容
 
-- **现象**：Ergora 报错 `Unsupported database schema ...; this Ergora supports consolidated schema 3`。
-- **原因**：旧基线数据库与更高版本的数据库都会在不改写原文件和 WAL 旁挂文件的前提下被直接拒收。
-- **修复**：切勿用不兼容的程序直接打开原有数据库。请保留或备份现有主目录并为当前版本初始化新的主目录，或按 [状态库迁移](../architecture/state-migrations.md) 与 [备份与恢复](../operations/backup-recovery.md) 同时恢复匹配的应用版本与对应离线备份。
+可写打开前先运行 `ergora ops state info`，比较实际的 `database_schema_version` 与软件支持的 `current_schema_version`（3）。通过校验的版本 2 数据库支持只读检查和离线备份。先停止写入并[备份全栈](../operations/backup-recovery.md)。首次正常可写打开时，迁移会先备份，并要求 `kernel_runs` 和 `memory_mirrors` 均为空。
+
+任一表有数据时，用匹配的旧版检查并归档原记录。遇到不支持的版本或需要回滚时，一并恢复匹配的发行版和离线备份。[迁移与回滚](../architecture/state-migrations.md)
 
 ## 4. TUI 与快捷键问题
 

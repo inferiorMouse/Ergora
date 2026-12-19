@@ -6,7 +6,7 @@ Ergora 将你的业务代码仓库与控制平面状态、运行时工作区清�
 
 ## 三个独立存储位置
 
-每个项目涉及三处互不混淆的存储位置。
+轻量项目使用前两处存储。登记执行环境后还可以使用第三处。
 
 1. **业务 Git 仓库**：你的代码仓库（例如 `demo-opt` 对应的 `$WORK_DIR/demo-repo`）。Ergora 读取固定提交并导出独立候选分支，不会直接改写你当前检出的工作区。
 2. **控制主目录（`ERGORA_HOME`）**：本地 SQLite 状态、项目登记、Agent 与工作流定义、冻结清单以及保存的 `runs/` 运行回执。
@@ -35,11 +35,11 @@ Ergora 支持两级项目登记方式。
 ergora project add demo-opt --repo "$WORK_DIR/demo-repo"
 ```
 
-后续每份回执都会绑定 `project = "demo-opt"` 及其版本号（`revision = 1`）。在 `text-only` 模式下运行 `root/author` 时，Ergora 会在新建的空工作目录中执行，不会改动 `$WORK_DIR/demo-repo`。
+执行需要修订号的更新前，用 `ergora project show demo-opt` 读取当前修订号。静态工作流预览独立于项目，标识定义与授权。在 `text-only` 模式下运行 `root/author` 时，Ergora 会在新建的空工作目录中执行，不会改动 `$WORK_DIR/demo-repo`。
 
 ## 候选分支与备份边界
 
-正式开发任务会将可审查变更导出到独立本地分支，不会自动合并或推送到远端。控制主目录备份（`ergora ops state backup --offline`）仅覆盖 `$ERGORA_HOME`；要[恢复完整任务](../operations/backup-recovery.md)，须在同一离线窗口内一并归档外部执行配置 `CONFIG`、状态 `STATE`、执行环境和业务 Git 仓库。
+正式开发任务会将可审查变更导出到独立本地分支，不会自动合并或推送到远端。控制主目录备份（`ergora ops state backup "$BACKUP/control" --offline`）仅覆盖 `$ERGORA_HOME`；要[恢复完整任务](../operations/backup-recovery.md)，须在同一离线窗口内一并归档外部执行配置 `CONFIG`、状态 `STATE`、执行环境和业务 Git 仓库。
 
 ## 延伸阅读
 

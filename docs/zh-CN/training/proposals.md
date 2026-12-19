@@ -2,13 +2,15 @@
 
 [English](../../training/proposals.md) · 简体中文 · [文档索引](../../README.zh-CN.md)
 
+外部实验负责人需要正式提案时使用本指南。若直接开展工作区实验，先[选择常规循环或盲提案分支](specialists.md)。这两种预设的内置叶节点无需使用下文的外部专家模板。
+
 ## 交接已审查的提案
 
 保留冻结清单、叶节点输入、原始结果和实际后端记录。明确候选与基线提交、负载、正确性条件、资源预算和停止条件。将接受的提案导出为 `training-experiment` 交接包。测量时在目标环境中选择基准作业请求并授权相应工具。项目负责人依据配对样本与必需的质量检查决定是否采用。[自动驾驶交接与基准作业](../operations/autopilot.md)
 
 ## 记忆、Skill 与来源
 
-- 将经核验的项目约定保存为带出处和修订号的记忆。`ergora workflow plumbing agent run --recall QUERY` 会把选中的项目记忆作为可核验观察传入。
+- 将经核验的项目约定保存为带出处和修订号的记忆。`ergora workflow plumbing agent run PROJECT planner --prompt FILE --recall QUERY` 会把选中的项目记忆作为可核验观察传入。
 - 将操作性知识保存在标准 Skill 目录中。导入候选后，须在固定的 `train / validation / holdout` 切分上评估正确性、报告成本与泛化边界，再显式采用。这只优化文本资产，不更新模型权重。
 - 可为明确的官方文档或论文来源配置有界 URL 观察；内容变化会生成待审阅提案。
 

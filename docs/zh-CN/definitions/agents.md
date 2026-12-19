@@ -10,9 +10,7 @@ Agent 定义包保存一名专家的角色、专长、后端、初始指令、�
 
 定义导入、静态图预览与已保存 manifest 均不证明后端已安装、已认证、模型具备能力或获准执行。Skill 与上下文沿完整结构祖先链累积，同时每个子节点的权限必须保持在父节点与项目授权范围内。新定义或绑定不会改写任务已冻结的后端、资源或合同；恢复已有任务须沿用其原始身份。
 
-内置预设专家采用默认异构路由策略：负责思考方向、调研分析、方案设计与监管审查的叶节点（`ergora-blind-optimization-proposer`、`ergora-measurement-reviewer`、`ergora-dev-reviewer`、`ergora-architecture-reviewer`、`ergora-code-quality-reviewer`、领域专家与报告作者）默认选择 `antigravity-cli` `gemini-4-neon-xhigh`（`effort: "xhigh"`，默认要求 Linux 或 WSL2，除非显式授权切换后端）；负责代码修改与实验执行的叶节点（`ergora-optimization-executor`、`ergora-dev-implementer`）默认选择 `codex` `gpt-6.3-astra`（`reasoning_effort: "high"`，Linux `workspace-task-mcp` 默认配置 `sandbox: "current-container"`）；正交审查中的另外两轴（`ergora-correctness-quality-reviewer`、`ergora-test-quality-reviewer`）默认选择 `codex` `gpt-6.3-astra`（`reasoning_effort: "xhigh"`）。自定义或可复用开发 Agent 可在可选的 `invocation_minimum` 中声明所需后端工具（省略 `tool` 时默认为 `codex`）、模型与对应推理强度下限（`codex` 用 `reasoning_effort`，`claude-code`、`antigravity-cli` 与 `pi` 用 `effort`）——例如规划、契约设计与 kernel 候选设计使用 `max`（声明 planner 角色的可复用开发 Agent 在 inspector 和 implementer 角色上也沿用相同的 Agent 级 `max` 下限），不含 planner 角色的长程实现定义至少使用 `xhigh`，审查与纯文档定义至少使用 `high`。同后端同模型上调允许，低于下限、缺少强度或模型，或切换后端/模型会在调用及正式任务校验时失败（除非通过 `--allow-provider-switch` 或正式任务 `backend_overrides` 的 `allow_provider_switch: true` 并附明确原因授权切换，且仍须满足映射后的推理强度下限）。明确限定范围的短程实现定义可声明 `medium`；当前没有独立的短程内置模板。通用自定义定义可省略下限。请求值与实际原生行为仍作为独立证据核验；planner/automatic 选型尚未实现。
-
-内置的 `ergora-evidence-report-author` 与 `ergora-review-triage-reviewer` 最低要求均为 `xhigh`。仅覆盖思考强度时，会在同一 Antigravity 模型系列中选择匹配的固定档位。显式指定的模型与思考强度必须一致。
+用 `ergora workflow agents show ID VERSION --material` 查看已安装的精确定义。定义中的后端是默认请求。可选 `invocation_minimum` 约束工具、模型和推理力度。切换受保护的供应商需要显式授权并提供原因，仍须满足映射后的力度下限。支持的组合见[后端模式与力度映射](../agents/backends.md)。
 
 受限组合调用会忽略环境中的用户配置。若使用自定义 provider，通过 `--codex-config ./inference.toml` 提供原始推理配置并保留环境变量凭据引用；模板不保存 provider 或私有路径。显式模型/强度会覆盖该配置中的对应项，同时保留 provider 配置。省略 `--backend` 时继承模板 binding；选择同一后端时保留模板中未指定的字段。
 
@@ -20,7 +18,7 @@ Agent 定义包保存一名专家的角色、专长、后端、初始指令、�
 
 ## 内置专家
 
-`ergora workflow install-preset engineering-review` 导入四名独立审查者及其工作流。参阅[随包目录](workflows/compose.md#使用内置领域组合)。每个实例固定 Agent 的准确版本，按需选择后端。修订资源后沿父引用发布新版本。
+`ergora workflow install-preset engineering-review` 导入审查工作流及对应专家。参阅[随包目录](workflows/compose.md#使用内置领域组合)。每个实例固定 Agent 的准确版本，按需选择后端。修订资源后沿父引用发布新版本。
 
 Web 控制台的“Agent 与组合库”可在未注册项目时导入这些组合，选择精确 Agent 版本并查看标准正文、自身完整资源与包文件身份；操作见[在页面浏览与预览定义](workflows/compose.md#在页面浏览与预览定义)。默认后端仅是请求；导入成功不证明认证通过。下载定义 JSON 只保存 `agent.json` 正文；包含 Skill 附件的完整可移植包仍使用下文的 `export`。当子工作流引用该 Agent 时，选择并预览对应工作流可查看该实例的全部祖先资源和装配后的指令。
 

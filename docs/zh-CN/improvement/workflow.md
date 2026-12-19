@@ -2,6 +2,8 @@
 
 [English](../../improvement/workflow.md) · 简体中文 · [文档索引](../../README.zh-CN.md)
 
+用 `ergora exp trajectories --project my-project` 查找已完成的运行，包括值得复现的成功案例。将 `ergora exp telemetry` 和 `ergora exp audit` 与原始回执对照。若要检验更简单的工作流能否保留成果，在明确预算下[观察并回放验证](retrospectives.md#观察已完成的运行并验证工作流提案)。
+
 Ergora 将复盘产出分为三类相互独立的候选：项目记忆、标准 Skill 以及工作流版本。你可以只采用其中任意一类。候选生成、模型审查与导出都不会自动采用任何内容；每份产出都保留各自的原始记录，正式任务仍需重新显式选择并冻结它们。
 
 开始前，请先按[安装与配置](../install/linux.md#选择安装-profile)准备好环境、登记项目并配置实际使用的后端。命令中的 `my-project` 为项目 ID；相对文件路径相对于运行 CLI 的当前目录。网页端填写的路径则指控制台所在机器可读的目录。
@@ -29,8 +31,8 @@ flowchart TD
 
 | 候选类型 | 操作指南 | 显式采用的原接口 |
 |---|---|---|
-| Skill | [完整 Skill 候选](retrospectives.md#生成来源绑定的-skill-复盘候选) | 导入目录；固定同一可信套件；分别评价两侧并比较；`skill adopt` |
-| 项目记忆 | [记忆候选](retrospectives.md#生成来源绑定的记忆复盘候选) | 使用完整 `memory.txt`、原始来源与原始修订号执行 `memory save` |
+| Skill | [完整 Skill 候选](retrospectives.md#生成来源绑定的-skill-复盘候选) | 导入目录；固定同一可信套件；分别评价两侧并比较；`ergora project skill adopt` |
+| 项目记忆 | [记忆候选](retrospectives.md#生成来源绑定的记忆复盘候选) | 使用完整 `memory.txt`、原始来源与原始修订号执行 `ergora project memory save` |
 | 工作流 | [完整根工作流候选](retrospectives.md#生成来源绑定的工作流复盘候选) | 使用 `ergora workflow import` 导入新版本；预览原始权限；显式 freeze-manifest |
 
 ## 分别采用各类产出

@@ -29,7 +29,7 @@ Ergora 将专家角色定义和后端 CLI 绑定分为两个独立层次。
 | 层次 | 定义内容 | `demo-opt` 示例 |
 |---|---|---|
 | 专家 Agent | 领域角色、说明、Skill 与输出契约 | `ergora-evidence-report-author`（`role: inspector`） |
-| 后端绑定 | CLI 可执行文件、模型 ID、推理力度与认证路径 | `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: xhigh`），或通过 `--allow-provider-switch` 显式切换 |
+| 后端绑定 | 可执行文件、模型、推理力度与认证路径 | 报告作者使用 `antigravity-cli`。可用覆盖项见[后端设置](../agents/backends.md)。 |
 
 切换后端时必须重新选择目标后端支持的模型。任一后端失败时，Ergora 不会静默回退到其他供应商。
 

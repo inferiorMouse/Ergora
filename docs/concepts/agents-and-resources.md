@@ -29,7 +29,7 @@ Ergora treats specialist role definitions and backend CLI bindings as separate l
 | Layer | What it defines | Example from `demo-opt` |
 |---|---|---|
 | Specialist Agent | Domain role, instructions, Skills, and output contract | `ergora-evidence-report-author` (`role: inspector`) |
-| Backend binding | CLI executable, model ID, reasoning effort, and auth route | `antigravity-cli` (`gemini-4-neon-xhigh`, `effort: xhigh`), or explicit override via `--allow-provider-switch` |
+| Backend binding | Executable, model, effort and authentication route | `antigravity-cli` for the report author. Inspect the [backend settings](../agents/backends.md) for supported overrides. |
 
 Switching backends requires selecting a model supported by the new backend. A backend failure does not silently fall back to another provider.
 

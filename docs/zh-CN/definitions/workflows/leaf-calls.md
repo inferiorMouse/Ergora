@@ -44,7 +44,7 @@ ergora workflow plumbing agent output my-project RUN_ID
 
 `text-only` 运行使用全新空工作目录、原生 CLI 规则/工具禁用选项与独立会话。这些限制约束模型可用工具，但不提供操作系统或网络隔离，也不隔离用户进程或模型服务本身的通信。缺少必要选项的后端会显式失败。Codex 受限调用始终传入 `--ignore-user-config`，使用自定义 `model_provider` 的环境必须通过 `--codex-config` 显式提供推理路由：仅消费模型、provider、推理强度、`model_context_window`、服务层级及 provider 传输字段（含 `base_url`、`wire_api`、`supports_websockets` 与凭据环境变量引用），其中的工具、MCP、Skill、审批与 sandbox 设置不会覆盖此模式。使用 Codex 原生登录时可省略该文件；Claude 使用原生认证或对应环境变量。勿将密钥写入定义或任务正文。
 
-每次运行会在 State 的 `runs/` 下保存经完整核验的输入副本、完整 prompt、实际 argv、stdout/stderr 及结构化结果，复用既有 Agent 运行列表/输出与完整备份。记录绑定输入摘要、项目修订、请求/实际绑定及覆盖原因。运行列表仅包含资源身份与来源；如需查看完整正文，可对返回的 `input_path` 运行 `ergora workflow plumbing verify-input --material`。读取返回的 `result` 文件可获得 `summary` 与 `artifacts.response`，审查者另提供 `approve`/`request-changes`。进程成功与审查批准需分别判断。
+每次运行会在 State 的 `runs/` 下保存经完整核验的输入副本、完整 prompt、实际 argv、stdout/stderr 及结构化结果，复用既有 Agent 运行列表/输出与完整备份。记录绑定输入摘要、项目修订、请求/实际绑定及覆盖原因。运行列表仅包含资源身份与来源；如需查看完整正文，可对返回的 `input_path` 运行 `ergora workflow plumbing verify-input INPUT_DIRECTORY --material`。读取返回的 `result` 文件可获得 `summary` 与 `artifacts.response`，审查者另提供 `approve`/`request-changes`。进程成功与审查批准需分别判断。
 
 单叶调用的任务由操作员提供，图前驱与端口不会执行。原输入保持 `execution_authorized: false`，本次调用不创建正式候选或批准。正式串并行调度、候选与批准请使用[正式审查端口](https://github.com/inferiorMouse/Ergora/blob/1dc652ec/docs/zh-CN/definitions/workflows/contracts.md#正式只读审查的数据端口)与[专长写者合同](https://github.com/inferiorMouse/Ergora/blob/1dc652ec/docs/zh-CN/definitions/workflows/contracts.md#专长写者与原工作单元)。
 

@@ -6,7 +6,7 @@ Ergora separates your business repository from control-plane state and runtime w
 
 ## Three separate locations
 
-Every project uses three distinct storage locations.
+A lightweight project uses the first two locations. A registered execution environment can add a third.
 
 1. **Business Git repository**: Your code repository (such as `$WORK_DIR/demo-repo` for `demo-opt`). Ergora reads pinned commits and exports candidate branches without editing your active checkout.
 2. **Control home (`ERGORA_HOME`)**: Local SQLite state, project registrations, Agent and Workflow definitions, frozen manifests, and saved `runs/` receipts.
@@ -35,11 +35,11 @@ In the [Getting Started guide](../getting-started.md), one command registers `de
 ergora project add demo-opt --repo "$WORK_DIR/demo-repo"
 ```
 
-Every later receipt binds `project = "demo-opt"` and its revision number (`revision = 1`). When `root/author` runs in `text-only` mode, Ergora executes inside a new empty working directory and leaves `$WORK_DIR/demo-repo` untouched.
+Read the current revision with `ergora project show demo-opt` before a revision-checked update. A static workflow preview identifies the definition and grant independently of the project. When `root/author` runs in `text-only` mode, Ergora executes inside a new empty working directory and leaves `$WORK_DIR/demo-repo` untouched.
 
 ## Candidate branches and backup boundaries
 
-Formal development tasks export reviewable changes to a separate local branch rather than pushing or merging upstream. Control-home backups (`ergora ops state backup --offline`) cover only `$ERGORA_HOME`. For [full task recovery](../operations/backup-recovery.md), archive the execution configuration (`CONFIG`), state (`STATE`), installation and business Git repositories in the same offline window.
+Formal development tasks export reviewable changes to a separate local branch rather than pushing or merging upstream. Control-home backups (`ergora ops state backup "$BACKUP/control" --offline`) cover only `$ERGORA_HOME`. For [full task recovery](../operations/backup-recovery.md), archive the execution configuration (`CONFIG`), state (`STATE`), installation and business Git repositories in the same offline window.
 
 ## Next reading
 

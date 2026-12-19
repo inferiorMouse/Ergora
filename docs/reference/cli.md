@@ -4,6 +4,18 @@ English · [简体中文](../zh-CN/reference/cli.md) · [Documentation](../READM
 
 Use the installed parser to inspect each operation, for example `ergora run start --help`.
 
+| Group | Start here |
+|---|---|
+| `ergora run` | [Start, pause, decide or recover](../operations/autopilot.md) |
+| `ergora review` | [Prepare and inspect exact review materials](../review/materials.md) |
+| `ergora project` | [Register, configure or resume publication](../projects/registration.md) |
+| `ergora workflow` | [Find presets, import definitions and preview](../definitions/workflows/compose.md). Use `ergora workflow plumbing` for individual operations. |
+| `ergora tools` | Inspect components with `list` or `show` and installation recipes with `profiles` |
+| `ergora ui` | Open the [console](../operations/console.md) or [terminal](../operations/tui-and-themes.md) |
+| `ergora ops` | Inspect state, resources and GitHub, or [restore a backup](../operations/backup-recovery.md) |
+| `ergora exp` | [Observe runs and verify improvements](../improvement/workflow.md) |
+| `ergora doctor` | [Check local prerequisites or opt into bounded probes](#diagnose-and-repair) |
+
 ## 1. Global Options and Output Contracts
 
 Every `ergora` invocation accepts these top-level options before the subcommand:
@@ -20,7 +32,7 @@ For a complete command list, start with `ergora --help` and follow the help for 
 Output and exit-code rules:
 
 1. **Clean non-TTY output**: When stdout is not a TTY, `ergora` emits zero ANSI escape codes.
-2. **Structured JSON receipts**: Machine-oriented commands write a JSON value to stdout and diagnostics to stderr.
+2. **Structured JSON receipts**: JSON commands write receipts to stdout and diagnostics to stderr. Some reports default to YAML. Select `--json` where supported.
 3. **Explicit exit codes**:
    - `0`: Command completed (note that read-only inspection commands such as `ergora workflow plumbing graph leaf` return `0` even when the inspected historical run has `run.status: "failed"`).
    - `2`: Usage error, missing subcommand on non-TTY bare `ergora`, or rejected static validation.
@@ -35,13 +47,16 @@ Output and exit-code rules:
 | `ergora tools list` | List built-in agent and support component definitions | — |
 | `ergora tools profiles` | Show installation profile recipes (`control`, `development`, `research`) | — |
 | `ergora doctor --project PROJECT` | Include tool readiness. Active checks require `--probe` and never call a model. | `--probe`, `--timeout 5`, `--json` |
-| `ergora ops github` | Read GitHub repositories, issues, pull requests or exact branch refs | `--repo` on the selected action |
+| `ergora ops aggregate-evidence` | Summarize an archive | `--archive-dir`, `--out-dir` |
+| `ergora ops github` | Read-only GitHub operations | `diagnostics`, `repo`, `issue`, `pr`, `refs` |
 | `ergora ops cluster` | Inspect cluster jobs, resource release and capacity | `list`, `probe`, `job-release`, `quota` |
-| `ergora ops state info` | Inspect database schema version (`2`) without mutating state | — |
+| `ergora ops state info` | Inspect database versions without migration | `supported` and `upgrade_required` in the result |
 | `ergora ops state backup` | Create an offline checked backup of `$ERGORA_HOME` | `--offline` |
 | `ergora ops state verify-backup` | Check an offline backup directory digest and structure | Backup path |
-| `ergora ops state restore` | Restore a checked backup into an empty original `$ERGORA_HOME` | `--offline` |
+| `ergora ops state restore` | Move the original home aside. Restore requires the original path to be absent, even if the directory is empty. | `--offline` |
 | `ergora ops state recovery-scope` | Inspect recovery scope for a Development Task | `--task`, `--expected` |
+
+`ergora ops state info` reports the stored `database_schema_version` separately from the installed `current_schema_version` (3). A validated schema 2 database supports inspection and offline backup. Before a normal writable open, stop writers and follow [migration and rollback](../architecture/state-migrations.md). The upgrade requires both retired tables to be empty.
 
 See [Backup and recovery](../operations/backup-recovery.md).
 
@@ -68,6 +83,9 @@ Read [Interactive TUI, Console Shortcuts, and Themes](../operations/tui-and-them
 | Command | Purpose | Key Flags |
 |---|---|---|
 | `ergora project add` | Register a Git repository as an Ergora project | `--repo` |
+| `ergora project register FILE --revision REVISION` | Publish a unified definition | `--revision 0` for creation, current revision for updates |
+| `ergora project registration PROJECT` | Inspect publication status and file consistency | — |
+| `ergora project resume-registration PROJECT --revision REVISION` | Resume the original saved publication intent | `--revision CURRENT_REVISION` |
 | `ergora project list` | List projects | — |
 | `ergora project show PROJECT` | Show stored settings under `raw` and resolved bindings under `effective`. Select either view for its document alone. Proxy credentials stay redacted. | `--raw` or `--effective` |
 | `ergora project bind` | Save a typed tool or issue-tracker binding for one revision | `--binding`, `--revision` |
@@ -79,6 +97,7 @@ Read [Interactive TUI, Console Shortcuts, and Themes](../operations/tui-and-them
 | `ergora project issue snapshot` | Read a saved snapshot | PROJECT SHA256 |
 | `ergora project issue link-task` | Link a saved snapshot to a task | `--creation-sha256`, `--revision`, `--reason` |
 | `ergora project issue links` | Page through saved links | `--snapshot`, `--task`, `--limit`, `--after` |
+| `ergora project issue` | [Record and reconcile candidate actions](../projects/candidate-actions.md) | `candidate-observe`, `review-link`, `review-link-show`, `writeback-prepare`, `writeback-label-prepare`, `writeback-send`, `writeback-status`, `writeback-observe` |
 
 Read [Register a project](../projects/registration.md) and [Project issues](../projects/issues.md).
 
@@ -88,12 +107,16 @@ Read [Register a project](../projects/registration.md) and [Project issues](../p
 |---|---|---|
 | `ergora run` | Control Autopilot runs and human checkpoints | `start`, `advance`, `status`, `list`, `show`, `events`, `decide`, `pause`, `stop`, `resolve`, `profile`, `distill`, `init`, `checkpoint`, `note`, `chat`, `handoff` |
 | `ergora run init` | Write starter YAML to stdout or a new file | `--workflow PRESET`, `--out FILE` |
+| `ergora run start CONFIG` | Start a checkpointed workflow. Freeze before advancing with `--no-advance`. | `--workspace-dir`, `--leaf-skill` |
+| `ergora run advance RUN_ID` | Continue the saved run under its remaining budget | `--retry-failed`, `--stream` |
 | `ergora run list` | List recorded runs | `--project PROJECT` |
 | `ergora run show RUN_ID` | Read the verified run record as JSON | — |
 | `ergora run status RUN_ID` | Inspect the current decision, handoffs and optional events | `--events`, `--format human` |
 | `ergora run pause RUN_ID` | Arm a human checkpoint without cancelling work in progress | `--format human` |
-| `ergora run resolve OP_ID` | Reconcile the original external Job or Agent wait | `--attach`, `--confirm-absent`, `--abandon`, `--complete` |
+| `ergora run resolve` | Supply the original `OP_ID` and one resolution for an external Job or Agent wait | `--attach`, `--confirm-absent`, `--abandon`, `--complete` |
 | `ergora run decide` | Record evidence-backed decisions at final approval | `--adjudicate` JSON, `--adjudicate-file` FILE |
+| `ergora run stop RUN_ID` | Request STOP and inspect outstanding cleanup | `--reason` |
+| `ergora run handoff` | Manage evidence for an accepted handoff | `export`, `list`, `inspect`, `attach-evidence`, `verify` |
 | `ergora workflow` | Manage workflow and Agent definitions | `presets`, `install-preset`, `list`, `show`, `preview`, `agents`, `import`, `export` |
 | `ergora workflow plumbing` | Validate packages, freeze manifests and run standalone graphs | `check`, `file`, `prepare`, `prepare-manifest`, `show-manifest`, `run`, `graph` |
 | `ergora workflow agents list` | List stored Agent definitions | `--role`, `--specialty` |
@@ -124,8 +147,9 @@ Use `ergora workflow plumbing run` or `ergora run start` to dispatch a graph. Bo
 
 | Command Group | Primary Commands | Purpose |
 |---|---|---|
+| `ergora workflow plumbing graph` | `inspect`, `leaf`, `recover` | Inspect a saved graph or leaf and recover the original graph. |
 | `ergora workflow plumbing candidate-check` | `authorize`, `status`, `stop`, `worker` | Authorize a fixed check for an exported candidate, read its original receipt, or stop the job. |
-| `ergora workflow plumbing agent` | `run`, `sessions`, `session`, `continuation-receipt`, `continue`, `stop`, `runs`, `output` | Invoke registered backends (`--prompt FILE`) and inspect Agent runs and sessions |
+| `ergora workflow plumbing agent` | `run`, `sessions`, `session`, `continuation-receipt`, `continue`, `stop`, `runs`, `output` | Invoke a registered backend or inspect original runs and sessions. |
 | `ergora ops gpu-pool` | `inspect`, `request`, `cancel`, `release`, `reconcile`, `close` | Manage explicit local GPU leases with subreaper protection |
 
 [Registered candidate checks](../development/run-and-recover.md)
@@ -134,17 +158,21 @@ Use `ergora workflow plumbing run` or `ergora run start` to dispatch a graph. Bo
 
 | Command Group | Primary Commands | Purpose |
 |---|---|---|
-| `ergora review` | `prepare`, `plan`, `bundle-slices`, `compaction-index`, `repo-health`, `collect`, `import-preflight`, `hotspots`, `inspect`, `report`, `manual` | Import existing `preflight` reports with `import-preflight`. Use `report` to `aggregate` original reviewer results. |
+| `ergora review plan` | `--base`, `--head`, `--directory` | Plan slices for pinned local commits. Use `compaction-index`, `repo-health` and `hotspots` to inspect context. |
+| `ergora review collect` | `--binding`, `--number`, `--requirements`, `--directory` | Collect external PR or MR evidence. |
+| `ergora review import-preflight` | [Review materials](../review/materials.md) | Import an existing `preflight` report. |
+| `ergora review report` | `--source-kind`, `--source-sha256`, `--manifest`, `--manifest-digest`, `--runs` | Use the [original reviewer results](../review/invoke-and-aggregate.md) to `aggregate` findings. |
 | `ergora review inspect DIR` | `--sha256`, `--full` | Verify a local packet or external bundle offline. Pin the outer digest. Request full material with `--full`. |
 | `ergora review manual` | `prepare-input`, `verify-input`, `run-input`, `prepare-graph-task`, `prepare-finding` | Bind individual reviewer inputs to verified sources and prepare finding validation. |
-| `ergora review prepare PROJECT_DIR` | `--from-plan DIR --slice s0001 [--plan-sha256 SHA256] --requirements FILE --directory NEW_DIR` | Verify the plan against local commits and freeze one slice with a shared map. |
+| `ergora review prepare` | `PROJECT_DIR --from-plan DIR --slice s0001 [--plan-sha256 SHA256] --requirements FILE --directory NEW_DIR` | Verify the plan against local commits and freeze one slice with a shared map. |
 | `ergora review bundle-slices` | `--plan DIR --slice-result FILE --output NEW_DIR` | Repeat `--slice-result` per result. Check missing slices before an independent [`ergora-subsystem-audit`](../review/materials.md#cross-slice-audit). |
 | `ergora workflow plumbing handoff` | `verify`, `read` | Check and inspect structured handoff packets by SHA-256 |
-| `ergora workflow plumbing retrospective` | `prepare`, `prepare-memory`, `prepare-workflow`, `check*`, `export*` | Convert checked findings into source-bound Skill, memory or workflow candidates |
+| `ergora workflow plumbing retrospective` | `prepare`, `check`, `export` | Use these names for Skill candidates. Append `-memory` or `-workflow` to each verb for other candidates. |
 | `ergora workflow plumbing retrospective observe` | `PROJECT --run ID --snapshot DIGEST --suite FILE --endpoint URL --wall-share FRACTION --cost-share FRACTION` | Request one bounded hypothesis from a completed run. |
 | `ergora workflow plumbing retrospective verify` | `PROJECT --proposal DIGEST --suite FILE --expected-best DIGEST` | Replay both immutable workflows and record the selection. [Observer and replay](../improvement/retrospectives.md) |
+| `ergora workflow plumbing retrospective ablate` | `--suite FILE --archive FILE --archive-sha256 DIGEST` | Grade a pinned paired replay archive offline. |
 | `ergora project memory` | `list`, `catalog`, `search`, `save`, `history`, `delete`, `restore`, `shared` | Store and retrieve project memory in SQLite |
-| `ergora project skill` | `import`, `list`, `export`, `adopt`, `rollback` | Manage versioned Skills and list bundled shared Skill IDs |
+| `ergora project skill` | `import`, `list`, `export`, `adopt`, `activate`, `deactivate`, `rollback` | [Manage project Skills](../improvement/skills-and-evaluation.md). Activation changes selection of the current head. Adoption uses compared evaluation runs. |
 | `ergora workflow plumbing evaluation` | `register`, `run`, `list`, `show`, `compare` | Run paired evaluation suites and compare candidate metrics |
 | `ergora project research` | `run`, `query`, `list`, `show`, `cancel`, `proposal`, `review` | Collect bounded explicit-URL source snapshots and review proposals |
 
@@ -169,6 +197,17 @@ ergora exp trajectories --project demo --window 5 --json
 A missing measurement appears as `null`. A grant can go unobserved when a branch never ran or a receipt is incomplete. If the report shows `truncated: true`, narrow the selection.
 
 ## 9. Experiment feedback and verification
+
+| Decision | Commands |
+|---|---|
+| Locate the run and compare evidence | `ergora exp list`, `show`, `failures`, `diff`, `read`, `inspect` |
+| Attribute a result and check recurrence | `ergora exp feedback`, `dismiss`, `triage`, `assess` |
+| Inspect a proposed change | `ergora exp decisions`, `history` |
+| Verify and recover evidence | `ergora exp verify`, `receipt`, `reconcile` |
+| Change local selection | `ergora exp adopt`, `revert` |
+| Follow an evaluation | `ergora exp eval` with `schedule`, `observe`, `adjudicate` or `summary` |
+
+For adoption, supply `--id`, `--expected-revision`, `--selected-digest` and `--verification` to `ergora exp adopt`. Inspect the verdict before explicitly approving with `--approve`. Recover a signed receipt with `ergora exp receipt` before considering a retry.
 
 Choose a target with a stable `kind` and `id`. The kinds are `workflow`, `agent`, `skill` and `file`. For a bundle, use the incumbent tree digest from the admitted witnesses. Supply directories to `exp verify` and repeat `--dep DIR` for unpublished dependencies. Each phase receives a fresh copy, exact dependency pins under `ERGORA_VERIFY_DEPS_DIR` and a writable output directory. The signed inventory preserves empty directories and executable bits. Verification requires Linux Landlock. The verifier must be independent and trusted. Approval and rollback change local custody only. Check the returned activation instructions before selecting a new definition.
 
@@ -200,9 +239,9 @@ ergora workflow plumbing agent continuation-receipt my-project SESSION_ID --pare
 ergora workflow plumbing agent stop my-project SESSION_ID --run EXACT_RUN_ID --intent STOP_INTENT
 ```
 
-Choose a stable, unique intent for each explicit operation. List and inspect pages accept `--after` and `--limit`; follow their `next_after` manually. After a lost response, retain the original intent and inspect the exact original session/turn before submitting any new work. `ergora workflow plumbing agent sessions --intent` observes the original birth intent without invoking an Agent. The console retains unresolved requests in this browser tab's session storage and offers “Inspect original operation”; it never automatically resends them. `stop_requested`, notification delivery and confirmed process cleanup are separate facts. A turn can continue only when the domain reports `can_continue`; changed configuration or missing cleanup evidence remains visibly blocked. Normal source and HEAD edits are part of development.
+Choose a stable, unique intent for each explicit operation. List and inspect pages accept `--after` and `--limit`; follow their `next_after` manually. After a lost response, retain the original intent and inspect the exact original session/turn before submitting any new work. `ergora workflow plumbing agent sessions PROJECT --intent BIRTH_INTENT` observes the original birth intent without invoking an Agent. The console retains unresolved requests in this browser tab's session storage and offers “Inspect original operation”; it never automatically resends them. `stop_requested`, notification delivery and confirmed process cleanup are separate facts. A turn can continue only when the domain reports `can_continue`; changed configuration or missing cleanup evidence remains visibly blocked. Normal source and HEAD edits are part of development.
 
-Use `ergora workflow plumbing agent continue --wait-for-slot --timeout SECONDS` to wait in the foreground when the selected parent still holds the session slot. The wait and the new turn share the timeout. The command reconciles an already reserved intent at entry and after acquiring the slot. Supply the current project revision for a new turn. The original session retains its frozen context across updates to unrelated bindings. An effective change to its role binding or project registration requires a new session, including when a changed setting is later restored. Each admitted turn records its selected project revision. Keep the caller running for the wait, and use the exact continuation receipt to reconcile an interrupted call or inspect a concurrent reservation.
+Use `--wait-for-slot --timeout SECONDS` on `ergora workflow plumbing agent continue` to wait in the foreground when the selected parent still holds the session slot. The wait and the new turn share the timeout. The command reconciles an already reserved intent at entry and after acquiring the slot. Supply the current project revision for a new turn. The original session retains its frozen context across updates to unrelated bindings. An effective change to its role binding or project registration requires a new session, including when a changed setting is later restored. Each admitted turn records its selected project revision. Keep the caller running for the wait, and use the exact continuation receipt to reconcile an interrupted call or inspect a concurrent reservation.
 
 For a continuation, the receipt command and Console read one exact original turn using its session, parent and intent. `dispatch` reports `unrecorded` when neither the request packet nor the reservation is visible, `reserved` when the original reservation exists, `attempted` when the original dispatch attempt exists, and `accepted` when its supervision process has accepted the request. An accepted receipt can be read after the process exits. Missing or damaged dispatch evidence is reported as `incomplete` with its reason. An original request packet with no verified reservation reports `incomplete` and `run: null`. The Console keeps that intent pending. Further submission of that intent is refused while the partial evidence persists. A recorded `run` independently reports live or final outcome evidence, or an unknown outcome. An `unrecorded` response can race the original request, so retain the original intent and observe again. The read-only endpoint is `GET /api/projects/ID/agent-sessions/SESSION_ID/continuations/TURN_INTENT?parent_run_id=LATEST_RUN_ID`.
 

@@ -16,10 +16,10 @@ Ergora divides multi-agent work into three separate authorities: proposing chang
 
 ## Five distinct evidence tiers
 
-The `demo-opt` walkthrough reaches the advisory model receipt. The fifth tier requires a separately authorized measurement and a project decision.
+The offline tutorial stops at tier 3. An optional successful invocation adds tier 4. Tier 5 needs authorized measurement and a project decision.
 
 1. **Input specification** records the intended workload, resources and acceptance requirements.
-2. **Frozen proposal contract**: Immutable manifest digest (`624aca99...`, `execution_authorized: false`).
+2. **Frozen proposal contract** binds the digest from your own manifest receipt (`execution_authorized: false`).
 3. **Static admission receipt**: `check-input` checks prompt size and permission ceilings without running a model.
 4. **Advisory model receipt** records the evidence report and its source identities.
 5. **Measured evidence and adoption**. Inspect paired observations and quality checks from the original Jobs. The project owner decides whether the candidate meets the acceptance criteria.

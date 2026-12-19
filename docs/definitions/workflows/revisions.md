@@ -19,7 +19,7 @@ HTTP `POST /api/workflow-definitions/{id}/{version}/revisions/check` and `/api/w
 
 ### Measure a draft against its selected roots
 
-Add `--impact ./selected-roots.json` to `ergora workflow plumbing revise --check` or `--preview-resources` before publishing a shared Workflow revision. Pass the same selection as `impact` on the Workflow HTTP check or resource-preview route. Supply up to 16 exact published root references and the grant for each. For example, use the root returned from the cross-end publisher or selected MoE publisher and the grant you intend to check.
+Before publishing a shared workflow revision, use `ergora workflow plumbing revise` with `--check` or `--preview-resources` and add `--impact ./selected-roots.json`. Pass the same selection as `impact` on the Workflow HTTP check or resource-preview route. Supply up to 16 exact published root references and the grant for each. For example, use the root returned from the cross-end publisher or selected MoE publisher and the grant you intend to check.
 
 ```json
 {
@@ -140,6 +140,6 @@ Object-key order creates no differences; arrays retain order, without inferring 
 
 Select an exact subworkflow version in “Agent and composition library” and use “Resource and attachment editing”. Complete reads/binary uploads, explicit write/delete/mkdir, diff previews and digest acceptance share the [Agent resource steps](../resources.md#edit-resources-and-attachments-in-the-console) session contract. Apply the document with a higher version and resource declarations first, then stage file operations, preview/accept, check and explicitly publish. Continue later additions from the complete accepted operation set; original packages and old manifests remain unchanged.
 
-Document, operations and acceptance identity undo/redo together; unapplied drafts remain separate. Unapplied content or stale digest acceptance prevents publishing an old snapshot. Recheck after refreshing; damaged/quota-exceeding buffers can download complete working bytes, excluding unedited original packages. HTTP's total limit including base64 is 4,000,000 bytes; use CLI `ergora workflow plumbing revise --resources` for larger changes. This creates no separate server draft store or automatic upload session. The current page revises only the selected definition; joint parent/child permission increases and new-root references still require explicit new versions. Adding Skills/context expands no execution permissions.
+Document, operations and acceptance identity undo/redo together; unapplied drafts remain separate. Unapplied content or stale digest acceptance prevents publishing an old snapshot. Recheck after refreshing; damaged/quota-exceeding buffers can download complete working bytes, excluding unedited original packages. HTTP's total limit including base64 is 4,000,000 bytes; for larger changes, pass `--resources ./resource-changes` to `ergora workflow plumbing revise`. This creates no separate server draft store or automatic upload session. The current page revises only the selected definition; joint parent/child permission increases and new-root references still require explicit new versions. Adding Skills/context expands no execution permissions.
 
 Continue: [Revise and read complete definition resources](../resources.md) · [Compose and freeze a workflow](compose.md).

@@ -8,4 +8,4 @@ The [module map](../architecture/module-map.md) lists the 14 responsibility pack
 
 ## Adopting a change
 
-A retrospective can prepare a candidate Skill, workflow, memory or documentation change using original evidence. Check the candidate against the selected input, inspect the result, and explicitly adopt it where supported. Future runs freeze the new resource identities. Recover an existing run with its original inputs and budget. [Improvement workflow](../improvement/workflow.md)
+A retrospective can prepare a candidate Skill, workflow or memory entry using original evidence. Check the candidate against the selected input, inspect the result, and explicitly adopt it where supported. Future runs freeze the new resource identities. Recover an existing run with its original inputs and budget. [Improvement workflow](../improvement/workflow.md)

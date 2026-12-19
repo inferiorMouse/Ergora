@@ -33,7 +33,7 @@ Why draw such an unforgiving line?
 
 Ergora splits persistent state into two storage shapes with distinct responsibilities:
 
-- **SQLite control-plane state (`storage/state.py`)**: Stores indexed metadata—registered projects, run records, lease tables, and pointers—under a single clean `schema_version: 1` baseline. Queries are fast and transactional.
+- **SQLite control-plane state (`storage/state.py`)** stores projects, run records, leases and pointers in transactional tables. New homes use schema 3. Follow the [migration procedure](../architecture/state-migrations.md) before writing to a schema 2 database.
 - **Immutable content-addressed files (`storage/assets.py`)**: Stores Skill trees, Agent/Workflow definitions, frozen manifests, leaf inputs, and receipts as canonical files indexed by SHA-256.
 
 Why not put everything into SQLite, or everything into plain JSON files? Putting large multi-file Skill trees and evidence snapshots into SQLite bloats the control database and makes offline inspection opaque. Conversely, relying only on flat directories makes concurrent listing and state queries slow and race-prone. Splitting **mutable index (SQLite)** from **immutable payload (SHA-256 files)** gives both fast indexing and verifiable offline artifacts.
@@ -70,12 +70,6 @@ On shared multi-GPU hosts, plain lockfiles cannot guarantee that a killed traini
 - **Local GPU Session daemon (`gpu_pool.py`)**: Grants exclusive GPU leases over a Unix domain socket verified via `SO_PEERCRED`, backed by atomic `O_EXCL`/`O_NOFOLLOW` journals and uncertain-write readback recovery.
 - **GPU process ownership** binds the guard and the Linux supervision files listed in `gpu_pool.GUARD_SOURCES`. The guard identifies descendants across threads, verifies each process generation before signaling and confirms GPU release before clearing a lease.
 
-### Short metadata locks versus OS capability-fence locks
+### Short metadata locks
 
-One of the most important concurrency lessons in Ergora is that **not all file locks serve the same purpose**:
-
-| Lock class | Example | Correct lifetime | Why |
-|---|---|---|---|
-| **Short metadata lock** | SQLite run transactions and local intent or receipt locks around HTTP calls | Acquire -> read/write local intent -> **release lock before any `await` or network RPC** -> re-acquire briefly to CAS-commit receipt | Holding a blocking lock across a 15-second HTTP request starves concurrent `status` reads and blocks urgent operator `STOP` commands (`BlockingIOError`). |
-
-Distinguishing these two lock classes explicitly prevents both deadlocks from over-broad locking and race conditions from over-eager lock shrinking.
+Save the intent in a short transaction before sending a request. Release the metadata lock before the network call so readers and STOP requests can proceed. When the response arrives, check the original operation identity and revision before committing the receipt. If the outcome is uncertain, reconcile the original attempt.

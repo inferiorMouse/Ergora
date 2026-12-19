@@ -25,12 +25,13 @@ Ergora `0.2.0` 提供原生 Windows CLI 与本地图形控制台，与 Linux 共
 
 ## 安装控制平面
 
-在已安装 Python 3.11+ 和 Git 的普通 PowerShell 会话中运行以下命令。本指南安装 `v0.2.0` 标签。在已有克隆中，请先选择该标签，再运行安装器。历史发布标签保持其原始打包定义。如需安装某份验收记录或[新手入门](../getting-started.md)对应的构建，请先克隆仓库并执行 `git checkout --detach FULL_COMMIT_SHA`，再运行 `scripts\install.ps1`。
+在 PowerShell 中准备 Python 3.11 及以上版本和 Git。记录源码提交。复现指定运行时，先用 `git checkout --detach FULL_COMMIT_SHA` 切换到对应提交，再调用安装器。历史标签附带的预设与命令可能不同。
 
 ```powershell
 New-Item -ItemType Directory -Force "$HOME\source" | Out-Null
-git clone --branch v0.2.0 https://github.com/inferiorMouse/Ergora.git "$HOME\source\Ergora"
+git clone https://github.com/inferiorMouse/Ergora.git "$HOME\source\Ergora"
 Set-Location "$HOME\source\Ergora"
+git rev-parse HEAD
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -AddToPath
 & "$env:LOCALAPPDATA\Ergora\bin\ergora.exe" --version
 & "$env:LOCALAPPDATA\Ergora\bin\ergora.exe" ui web
@@ -38,7 +39,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -A
 
 登录本地控制台。控制台资源已随包提供，无需 Node 或前端构建。`-AddToPath` 将命令目录加入当前用户 PATH，新终端可直接使用 `ergora`，已有终端可使用上方绝对路径。此命令中的 ExecutionPolicy 仅作用于该 PowerShell 进程；组织策略仍可能要求签名脚本或管理员部署。详见[控制台登录](../operations/console.md#登录本地控制台)。
 
-在空环境中，先下载[v0.2.0 标签的源码 ZIP](https://github.com/inferiorMouse/Ergora/archive/refs/tags/v0.2.0.zip)，解压到持久用户目录，并在包含 `pyproject.toml` 的目录打开 PowerShell：
+尚未安装 Git 或 Python 时，在[源码仓库](https://github.com/inferiorMouse/Ergora)选择与指南匹配的修订，下载该版本的 ZIP，解压到持久用户目录。在包含 `pyproject.toml` 的目录打开 PowerShell，运行带前提依赖安装选项的安装器。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -InstallPrerequisites -AddToPath
@@ -64,7 +65,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -I
 |原生命令与安装归属记录|`%LOCALAPPDATA%\Ergora\bin\ergora.exe`、`ergora-install.json`|
 |项目配置、SQLite、记忆、候选与运行归档|`%LOCALAPPDATA%\Ergora\data`|
 
-`ERGORA_INSTALL_ROOT`、`ERGORA_BIN_DIR` 与 `ERGORA_PYTHON` 可替代对应安装参数。运行数据独立于安装路径，可在启动前设置 `$env:ERGORA_HOME = "$HOME\ErgoraData"`，或使用 `ergora --home PATH ...`。安装器不启动后台服务、不登录 Agent、不调用模型，也不运行训练。
+`ERGORA_INSTALL_ROOT`、`ERGORA_BIN_DIR` 与 `ERGORA_PYTHON` 可替代对应安装参数。运行数据独立于安装路径，可在启动前设置 `$env:ERGORA_HOME = "$HOME\ErgoraData"`，或使用 `ergora --home PATH doctor`。安装器不启动后台服务、不登录 Agent、不调用模型，也不运行训练。
 
 开发者也可自行使用 `py -3 -m venv .venv`，随后执行 `.\.venv\Scripts\python.exe -m pip install '.[dev,web]'` 和 `.\.venv\Scripts\ergora.exe ui web`，无需激活脚本。
 
@@ -105,8 +106,8 @@ ergora ui web
 ```powershell
 '{"tool":"codex"}' | Set-Content -Encoding UTF8 reviewer.json
 'Review the repository and summarize risks.' | Set-Content -Encoding UTF8 review-request.md
-ergora project show my-project --raw
-ergora project bind my-project reviewer --binding reviewer.json --revision 1
+$project = ergora project show my-project --raw | ConvertFrom-Json
+ergora project bind my-project reviewer --binding reviewer.json --revision $project.revision
 ergora workflow plumbing agent run my-project reviewer --prompt review-request.md --timeout 300
 ergora workflow plumbing agent runs my-project
 ```
@@ -149,7 +150,7 @@ ergora ops state backup "$HOME\Ergora-backups\snapshot-001" --offline
 ergora ops state verify-backup "$HOME\Ergora-backups\snapshot-001"
 ```
 
-恢复前先按 `state info` 显示的路径将当前目录移至另一持久位置留存，再运行 `ergora ops state restore "$HOME\Ergora-backups\snapshot-001" --offline`（自定义目录使用 `ergora --home ORIGINAL_HOME ops state restore ...`）。目标目录必须尚不存在，且须匹配清单中记录的原 Windows 主目录；工具不会改写绝对路径或跨 Windows/WSL2 转换 Skill 身份。完整文件清单、数据库版本与恢复边界见[数据库迁移与离线备份](../architecture/state-migrations.md#完整离线备份与恢复)。
+恢复前先按 `ergora ops state info` 显示的路径将当前目录移至另一持久位置留存，再运行 `ergora ops state restore "$HOME\Ergora-backups\snapshot-001" --offline`（自定义目录使用 `ergora --home ORIGINAL_HOME ops state restore BACKUP_DIRECTORY --offline`）。目标目录必须尚不存在，且须匹配清单中记录的原 Windows 主目录；工具不会改写绝对路径或跨 Windows/WSL2 转换 Skill 身份。完整文件清单、数据库版本与恢复边界见[数据库迁移与离线备份](../architecture/state-migrations.md#完整离线备份与恢复)。
 
 卸载时先停止前台进程，删除应用目录以及属于该安装的 `ergora.exe` 和 `ergora-install.json`，并从用户 PATH 中移除对应 bin 目录。数据目录属于独立资产，须显式决定是否保留其历史，切勿把整个 `%LOCALAPPDATA%\Ergora` 当作仅含可重建程序文件的目录直接删除。
 

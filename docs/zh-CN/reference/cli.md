@@ -4,6 +4,18 @@
 
 可通过安装版本的解析器查看具体操作，例如 `ergora run start --help`。
 
+| 分组 | 从这里开始 |
+|---|---|
+| `ergora run` | [启动、暂停、决策或恢复](../operations/autopilot.md) |
+| `ergora review` | [准备并检查精确的审查材料](../review/materials.md) |
+| `ergora project` | [登记、配置或恢复发布](../projects/registration.md) |
+| `ergora workflow` | [查找预设、导入定义并预览](../definitions/workflows/compose.md)。单步操作使用 `ergora workflow plumbing`。 |
+| `ergora tools` | 用 `list` 和 `show` 检查组件，用 `profiles` 查看安装方案 |
+| `ergora ui` | 打开[控制台](../operations/console.md)或[终端](../operations/tui-and-themes.md) |
+| `ergora ops` | 检查状态、资源和 GitHub，或[恢复备份](../operations/backup-recovery.md) |
+| `ergora exp` | [观察运行并核验改进](../improvement/workflow.md) |
+| `ergora doctor` | [检查本地前提条件或显式启用有界探测](#诊断与修复) |
+
 ## 1. 全局参数与输出契约
 
 每次调用 `ergora` 均可在子命令之前传入以下顶层参数：
@@ -20,7 +32,7 @@ ergora --help
 输出与退出码规则：
 
 1. **非 TTY 洁净输出**：当标准输出不是 TTY 时，`ergora` 输出零条 ANSI 转义序列。
-2. **结构化 JSON 回执**：面向机器解析的命令向 stdout 输出一个 JSON 值，并将诊断信息写入 stderr。
+2. **结构化 JSON 回执**：JSON 命令向 stdout 输出回执，向 stderr 输出诊断信息。部分报告默认使用 YAML，支持时可用 `--json` 切换。
 3. **显式退出码**：
    - `0`：命令执行完成（注意 `ergora workflow plumbing graph leaf` 等只读回查命令即使在被检查的历史运行为 `run.status: "failed"` 时仍返回 `0`）。
    - `2`：用法错误、非 TTY 下直接运行无参数的 `ergora` 或静态校验不通过。
@@ -35,13 +47,16 @@ ergora --help
 | `ergora tools list` | 列出内置 Agent 与支撑组件定义 | — |
 | `ergora tools profiles` | 查看安装配置档配方（`control`、`development`、`research`） | — |
 | `ergora doctor --project PROJECT` | 加查工具就绪状态。显式指定 `--probe` 才会主动探测，不调用模型。 | `--probe`、`--timeout 5`、`--json` |
-| `ergora ops github` | 读取 GitHub 仓库、Issue、Pull Request 或精确分支引用 | 在所选操作中指定 `--repo` |
+| `ergora ops aggregate-evidence` | 汇总归档证据 | `--archive-dir`、`--out-dir` |
+| `ergora ops github` | 只读访问 GitHub | `diagnostics`、`repo`、`issue`、`pr`、`refs` |
 | `ergora ops cluster` | 查询集群作业、资源释放和容量 | `list`、`probe`、`job-release`、`quota` |
-| `ergora ops state info` | 在不修改状态前提下查看数据库结构版本（`2`） | — |
+| `ergora ops state info` | 检查数据库版本，不执行迁移 | 结果含 `supported` 和 `upgrade_required` |
 | `ergora ops state backup` | 对 `$ERGORA_HOME` 执行停写后的离线可校验备份 | `--offline` |
 | `ergora ops state verify-backup` | 校验离线备份目录的摘要与结构完整性 | 备份路径 |
-| `ergora ops state restore` | 将已校验备份恢复到空的原始 `$ERGORA_HOME` | `--offline` |
+| `ergora ops state restore` | 先移走原主目录，再按原路径恢复。目标路径不能已存在，空目录也不行。 | `--offline` |
 | `ergora ops state recovery-scope` | 查看某项开发任务的完整恢复范围 | `--task`、`--expected` |
+
+`ergora ops state info` 分别报告数据库实际版本 `database_schema_version` 与安装版本支持的 `current_schema_version`（3）。通过校验的 schema 2 支持检查和离线备份。正常可写打开前先停止写入，按[迁移与回滚](../architecture/state-migrations.md)操作。升级要求两张退役表均为空。
 
 参阅[备份与恢复](../operations/backup-recovery.md)。
 
@@ -68,6 +83,9 @@ ergora --help
 | 命令 | 用途 | 关键参数 |
 |---|---|---|
 | `ergora project add` | 将本地 Git 仓库注册为 Ergora 项目 | `--repo` |
+| `ergora project register FILE --revision REVISION` | 发布统一项目定义 | 创建时传 `--revision 0`，更新时使用当前修订号 |
+| `ergora project registration PROJECT` | 检查发布状态和文件一致性 | — |
+| `ergora project resume-registration PROJECT --revision REVISION` | 恢复原始发布意图 | `--revision CURRENT_REVISION` |
 | `ergora project list` | 列出项目 | — |
 | `ergora project show PROJECT` | 默认返回保存的配置 `raw` 和生效的绑定 `effective`。可单独输出其中一份文档。代理凭证始终脱敏。 | `--raw` 或 `--effective` |
 | `ergora project bind` | 为指定项目修订号保存类型化工具或工单来源绑定 | `--binding`、`--revision` |
@@ -79,6 +97,7 @@ ergora --help
 | `ergora project issue snapshot` | 读取已保存快照 | PROJECT SHA256 |
 | `ergora project issue link-task` | 将快照关联到任务 | `--creation-sha256`, `--revision`, `--reason` |
 | `ergora project issue links` | 分页读取已存关联 | `--snapshot`, `--task`, `--limit`, `--after` |
+| `ergora project issue` | [记录候选操作并对账](../projects/candidate-actions.md) | `candidate-observe`、`review-link`、`review-link-show`、`writeback-prepare`、`writeback-label-prepare`、`writeback-send`、`writeback-status`、`writeback-observe` |
 
 详见 [注册项目](../projects/registration.md) 与 [项目工单](../projects/issues.md)。
 
@@ -88,12 +107,16 @@ ergora --help
 |---|---|---|
 | `ergora run` | 管理自动驾驶运行与人工检查点 | `start`、`advance`、`status`、`list`、`show`、`events`、`decide`、`pause`、`stop`、`resolve`、`profile`、`distill`、`init`、`checkpoint`、`note`、`chat`、`handoff` |
 | `ergora run init` | 将起始 YAML 写到标准输出或新文件 | `--workflow PRESET`、`--out FILE` |
+| `ergora run start CONFIG` | 启动带检查点的工作流。加 `--no-advance` 可先冻结，暂不推进。 | `--workspace-dir`、`--leaf-skill` |
+| `ergora run advance RUN_ID` | 在剩余预算内继续原运行 | `--retry-failed`、`--stream` |
 | `ergora run list` | 列出运行记录 | `--project PROJECT` |
 | `ergora run show RUN_ID` | 读取核验后的运行记录，输出 JSON | — |
 | `ergora run status RUN_ID` | 查看当前决策、交接和近期事件 | `--events`、`--format human` |
 | `ergora run pause RUN_ID` | 设置人工检查点，保留正在执行的任务 | `--format human` |
-| `ergora run resolve OP_ID` | 核实并处理原外部作业或 Agent 等待 | `--attach`、`--confirm-absent`、`--abandon`、`--complete` |
+| `ergora run resolve` | 提供原 `OP_ID` 并选一种方式处理外部作业或 Agent 等待 | `--attach`、`--confirm-absent`、`--abandon`、`--complete` |
 | `ergora run decide` | 最终批准时记录有证据的裁决 | `--adjudicate` JSON、`--adjudicate-file` FILE |
+| `ergora run stop RUN_ID` | 请求 STOP 并核对待清理的资源 | `--reason` |
+| `ergora run handoff` | 管理已验收交接的证据 | `export`、`list`、`inspect`、`attach-evidence`、`verify` |
 | `ergora workflow` | 管理工作流与 Agent 定义 | `presets`、`install-preset`、`list`、`show`、`preview`、`agents`、`import`、`export` |
 | `ergora workflow plumbing` | 校验包、冻结清单并运行独立图 | `check`、`file`、`prepare`、`prepare-manifest`、`show-manifest`、`run`、`graph` |
 | `ergora workflow agents list` | 列出已保存的 Agent 定义 | `--role`、`--specialty` |
@@ -124,8 +147,9 @@ Autopilot 的 `start`、`advance`、`status` 与 `decide` 默认输出 JSON。�
 
 | 命令分组 | 主要子命令 | 用途 |
 |---|---|---|
+| `ergora workflow plumbing graph` | `inspect`、`leaf`、`recover` | 检查已保存的图或叶节点，恢复原图。 |
 | `ergora workflow plumbing candidate-check` | `authorize`, `status`, `stop`, `worker` | 授权已导出候选的固定检查、读取原始回执或停止原始作业。 |
-| `ergora workflow plumbing agent` | `run`、`sessions`、`session`、`continuation-receipt`、`continue`、`stop`、`runs`、`output` | 按项目绑定调用后端（`--prompt FILE`），查看 Agent 运行与会话 |
+| `ergora workflow plumbing agent` | `run`、`sessions`、`session`、`continuation-receipt`、`continue`、`stop`、`runs`、`output` | 调用已登记后端或检查原运行和会话。 |
 | `ergora ops gpu-pool` | `inspect`、`request`、`cancel`、`release`、`reconcile`、`close` | 管理带子进程收割保护的显式本地 GPU 租约 |
 
 [登记候选检查](../development/run-and-recover.md)
@@ -134,17 +158,21 @@ Autopilot 的 `start`、`advance`、`status` 与 `decide` 默认输出 JSON。�
 
 | 命令分组 | 主要子命令 | 用途 |
 |---|---|---|
-| `ergora review` | `prepare`、`plan`、`bundle-slices`、`compaction-index`、`repo-health`、`collect`、`import-preflight`、`hotspots`、`inspect`、`report`、`manual` | 预检（`preflight`）用 `import-preflight` 导入已有报告，汇总（`aggregate`）用 `report` 读取原始评审结果。 |
+| `ergora review plan` | `--base`、`--head`、`--directory` | 按固定的本地提交规划切片。可通过 `compaction-index`、`repo-health` 和 `hotspots` 查看上下文。 |
+| `ergora review collect` | `--binding`、`--number`、`--requirements`、`--directory` | 采集外部 PR 或 MR 证据。 |
+| `ergora review import-preflight` | [审查材料](../review/materials.md) | 导入已有的预检（`preflight`）报告。 |
+| `ergora review report` | `--source-kind`、`--source-sha256`、`--manifest`、`--manifest-digest`、`--runs` | [汇总原始审查结果](../review/invoke-and-aggregate.md)，完成聚合（`aggregate`）。 |
 | `ergora review inspect DIR` | `--sha256`、`--full` | 离线核验本地材料包或外部来源包。可指定最外层摘要，用 `--full` 输出完整材料。 |
 | `ergora review manual` | `prepare-input`、`verify-input`、`run-input`、`prepare-graph-task`、`prepare-finding` | 将单叶评审输入绑定到已核验的来源，并准备问题验证。 |
-| `ergora review prepare PROJECT_DIR` | `--from-plan DIR --slice s0001 [--plan-sha256 SHA256] --requirements FILE --directory NEW_DIR` | 核对计划和本地提交，冻结指定分片并附上跨分片索引。 |
+| `ergora review prepare` | `PROJECT_DIR --from-plan DIR --slice s0001 [--plan-sha256 SHA256] --requirements FILE --directory NEW_DIR` | 核对计划和本地提交，冻结指定分片并附上跨分片索引。 |
 | `ergora review bundle-slices` | `--plan DIR --slice-result FILE --output NEW_DIR` | 每个结果重复一次 `--slice-result`。查看缺失分片并交给 [`ergora-subsystem-audit`](../review/materials.md#跨分片审查) 独立复核。 |
 | `ergora workflow plumbing handoff` | `verify`、`read` | 按 SHA-256 校验并读取结构化交接包 |
-| `ergora workflow plumbing retrospective` | `prepare`、`prepare-memory`、`prepare-workflow`、`check*`、`export*` | 将经核验的结论转化为来源绑定的 Skill、记忆或工作流候选 |
+| `ergora workflow plumbing retrospective` | `prepare`、`check`、`export` | 以上命令用于 Skill 候选。处理其他候选时，为每个动词添加 `-memory` 或 `-workflow`。 |
 | `ergora workflow plumbing retrospective observe` | `PROJECT --run ID --snapshot DIGEST --suite FILE --endpoint URL --wall-share FRACTION --cost-share FRACTION` | 在指定预算内根据已完成的运行生成一项提案。 |
 | `ergora workflow plumbing retrospective verify` | `PROJECT --proposal DIGEST --suite FILE --expected-best DIGEST` | 回放两个不可变工作流并记录选择结果。[观察与回放](../improvement/retrospectives.md) |
+| `ergora workflow plumbing retrospective ablate` | `--suite FILE --archive FILE --archive-sha256 DIGEST` | 离线评估已固定的配对回放归档。 |
 | `ergora project memory` | `list`、`catalog`、`search`、`save`、`history`、`delete`、`restore`、`shared` | 在 SQLite 中存取与检索项目记忆 |
-| `ergora project skill` | `import`、`list`、`export`、`adopt`、`rollback` | 管理版本化 Skill 并列出内置共享 Skill ID |
+| `ergora project skill` | `import`、`list`、`export`、`adopt`、`activate`、`deactivate`、`rollback` | [管理项目 Skill](../improvement/skills-and-evaluation.md)。启停调整当前版本的选择状态，采用依赖已比较的评测记录。 |
 | `ergora workflow plumbing evaluation` | `register`、`run`、`list`、`show`、`compare` | 运行配对评测套件并对比候选指标 |
 | `ergora project research` | `run`、`query`、`list`、`show`、`cancel`、`proposal`、`review` | 采集显式 URL 的有界资料快照并评审研究提案 |
 
@@ -169,6 +197,17 @@ ergora exp trajectories --project demo --window 5 --json
 缺失的测量值显示为 `null`。分支未执行或回执不完整都可能导致授权缺少使用记录。如果报告显示 `truncated: true`，请缩小查询范围。
 
 ## 9. 实验反馈与核验
+
+| 决策 | 命令 |
+|---|---|
+| 定位运行并比较证据 | `ergora exp list`、`show`、`failures`、`diff`、`read`、`inspect` |
+| 记录归因并检查复发 | `ergora exp feedback`、`dismiss`、`triage`、`assess` |
+| 查看改进提案 | `ergora exp decisions`、`history` |
+| 核验并恢复证据 | `ergora exp verify`、`receipt`、`reconcile` |
+| 更改本地选择 | `ergora exp adopt`、`revert` |
+| 跟踪评测 | `ergora exp eval` 下的 `schedule`、`observe`、`adjudicate` 或 `summary` |
+
+采纳时为 `ergora exp adopt` 提供 `--id`、`--expected-revision`、`--selected-digest` 和 `--verification`。检查结论后再用 `--approve` 显式确认。考虑重试前先用 `ergora exp receipt` 恢复签名回执。
 
 用稳定的 `kind` 和 `id` 选择目标。支持 `workflow`、`agent`、`skill` 和 `file`。资源包的原始树摘要须来自已准入的运行证据。将目录传给 `exp verify`，用多个 `--dep DIR` 提供尚未安装的依赖。每个阶段使用全新副本、`ERGORA_VERIFY_DEPS_DIR` 下的精确依赖和可写输出目录。签名清单保留空目录和可执行位。核验要求 Linux Landlock，核验程序应独立可信。批准和回退只更新本地托管记录。选择新定义前请查看返回的启用说明。
 
@@ -200,9 +239,9 @@ ergora workflow plumbing agent continuation-receipt my-project SESSION_ID --pare
 ergora workflow plumbing agent stop my-project SESSION_ID --run EXACT_RUN_ID --intent STOP_INTENT
 ```
 
-为每次显式操作选用稳定唯一的 intent。列表与详情分页支持 `--after` 与 `--limit`，须手动沿 `next_after` 翻页。回复丢失后保留原 intent，先核查精确原会话/轮次再提交新工作。`ergora workflow plumbing agent sessions --intent` 观察原出生 intent 而不调用 Agent。控制台将未决请求暂存于当前标签页会话存储并提供“检查原操作”，绝不自动重发。`stop_requested`、通知投递与已确认进程清理是独立事实。仅当领域层报告 `can_continue` 时才可续接，配置漂移或清理证据缺失会显式阻塞。常规源码与 HEAD 编辑属于正常开发行为。
+为每次显式操作选用稳定唯一的 intent。列表与详情分页支持 `--after` 与 `--limit`，须手动沿 `next_after` 翻页。回复丢失后保留原 intent，先核查精确原会话/轮次再提交新工作。`ergora workflow plumbing agent sessions PROJECT --intent BIRTH_INTENT` 观察原出生 intent 而不调用 Agent。控制台将未决请求暂存于当前标签页会话存储并提供“检查原操作”，绝不自动重发。`stop_requested`、通知投递与已确认进程清理是独立事实。仅当领域层报告 `can_continue` 时才可续接，配置漂移或清理证据缺失会显式阻塞。常规源码与 HEAD 编辑属于正常开发行为。
 
-当所选父轮次仍占用会话槽位时，可用 `ergora workflow plumbing agent continue --wait-for-slot --timeout SECONDS` 在前台等待，等待与新轮次共享超时。命令在入口处及取得槽位后都会对账已预留的 intent。新轮次须提供当前项目修订。原会话在无关绑定更新时保持冻结上下文；若其角色绑定或项目登记发生实质变化（即使随后改回），则必须新建会话。每个准入轮次都会记录所选项目修订。等待期间保持调用进程存活，并用精确续接回执对账中断调用或检查并发预留。
+当所选父轮次仍占用会话槽位时，可用 `ergora workflow plumbing agent continue` 的 `--wait-for-slot --timeout SECONDS` 选项在前台等待，等待与新轮次共享超时。命令在入口处及取得槽位后都会对账已预留的 intent。新轮次须提供当前项目修订。原会话在无关绑定更新时保持冻结上下文；若其角色绑定或项目登记发生实质变化（即使随后改回），则必须新建会话。每个准入轮次都会记录所选项目修订。等待期间保持调用进程存活，并用精确续接回执对账中断调用或检查并发预留。
 
 对续接轮次，回执命令与控制台按 session、parent 与 intent 读取精确原轮次：`dispatch` 为 `unrecorded` 表示请求包与预留均不可见，`reserved` 表示存在原预留，`attempted` 表示存在原派发尝试，`accepted` 表示监督进程已接受请求（进程退出后仍可读）。缺失或损坏的派发证据报告 `incomplete` 并附原因；存在原请求包但无已核验预留时报告 `incomplete` 且 `run: null`，控制台保持该 intent 待决并在部分证据存在期间拒绝再次提交。已记录的 `run` 独立报告运行中/终态或未知结果。`unrecorded` 可能与原请求竞态，应保留原 intent 再次观察。只读接口为 `GET /api/projects/ID/agent-sessions/SESSION_ID/continuations/TURN_INTENT?parent_run_id=LATEST_RUN_ID`。
 

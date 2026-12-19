@@ -25,12 +25,13 @@ Definitions, manifests and grants can be inspected on either platform. Use Linux
 
 ## Install the control plane
 
-Use an ordinary PowerShell session with Python 3.11+ and Git installed. These instructions install the `v0.2.0` tag. In an existing clone, select that tag before running the installer. Historical release tags retain their original packaged definitions. If you need a build from a specific acceptance record or the [Getting Started](../getting-started.md) guide, clone the repository and run `git checkout --detach FULL_COMMIT_SHA` before running `scripts\install.ps1`.
+Use PowerShell with Python 3.11+ and Git. Record the source commit. To reproduce a specific run, select its exact commit with `git checkout --detach FULL_COMMIT_SHA` before invoking the installer. Historical tags may ship different presets and commands.
 
 ```powershell
 New-Item -ItemType Directory -Force "$HOME\source" | Out-Null
-git clone --branch v0.2.0 https://github.com/inferiorMouse/Ergora.git "$HOME\source\Ergora"
+git clone https://github.com/inferiorMouse/Ergora.git "$HOME\source\Ergora"
 Set-Location "$HOME\source\Ergora"
+git rev-parse HEAD
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -AddToPath
 & "$env:LOCALAPPDATA\Ergora\bin\ergora.exe" --version
 & "$env:LOCALAPPDATA\Ergora\bin\ergora.exe" ui web
@@ -38,7 +39,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -A
 
 Sign in to the local console. The console assets ship in the package; Node and a frontend build are unnecessary. `-AddToPath` adds the command directory to the current user's PATH. New terminals can use `ergora` directly; existing terminals can use the absolute path above. ExecutionPolicy in this command applies only to that PowerShell process. Organization policies may still require signed scripts or administrator deployment. [Console sign-in](../operations/console.md#sign-in-to-the-local-console)
 
-In an empty environment, download the [source ZIP for the v0.2.0 tag](https://github.com/inferiorMouse/Ergora/archive/refs/tags/v0.2.0.zip), extract it to a persistent user directory, and open PowerShell in the directory containing `pyproject.toml`:
+Without Git or Python, select the matching source revision in the [repository](https://github.com/inferiorMouse/Ergora), download its ZIP and extract it to a persistent user directory. Open PowerShell in the directory containing `pyproject.toml` and run the installer with prerequisite installation enabled.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -InstallPrerequisites -AddToPath
@@ -64,7 +65,7 @@ Default directories:
 |Native command and installation ownership record|`%LOCALAPPDATA%\Ergora\bin\ergora.exe`, `ergora-install.json`|
 |Project configuration, SQLite, memory, candidates and run archives|`%LOCALAPPDATA%\Ergora\data`|
 
-`ERGORA_INSTALL_ROOT`, `ERGORA_BIN_DIR` and `ERGORA_PYTHON` can replace the corresponding installer arguments. Runtime data has a location independent of the installation. Set `$env:ERGORA_HOME = "$HOME\ErgoraData"` before starting, or use `ergora --home PATH ...`. The installer does not start background services, log in to Agents, invoke models or run training.
+`ERGORA_INSTALL_ROOT`, `ERGORA_BIN_DIR` and `ERGORA_PYTHON` can replace the corresponding installer arguments. Runtime data has a location independent of the installation. Set `$env:ERGORA_HOME = "$HOME\ErgoraData"` before starting, or use `ergora --home PATH doctor`. The installer does not start background services, log in to Agents, invoke models or run training.
 
 Developers can instead create an environment with `py -3 -m venv .venv`, then use `.\.venv\Scripts\python.exe -m pip install '.[dev,web]'` and `.\.venv\Scripts\ergora.exe ui web`. Activating a script is unnecessary.
 
@@ -105,8 +106,8 @@ In the web console, select tools by role, save memory with provenance, import Sk
 ```powershell
 '{"tool":"codex"}' | Set-Content -Encoding UTF8 reviewer.json
 'Review the repository and summarize risks.' | Set-Content -Encoding UTF8 review-request.md
-ergora project show my-project --raw
-ergora project bind my-project reviewer --binding reviewer.json --revision 1
+$project = ergora project show my-project --raw | ConvertFrom-Json
+ergora project bind my-project reviewer --binding reviewer.json --revision $project.revision
 ergora workflow plumbing agent run my-project reviewer --prompt review-request.md --timeout 300
 ergora workflow plumbing agent runs my-project
 ```
@@ -149,7 +150,7 @@ ergora ops state backup "$HOME\Ergora-backups\snapshot-001" --offline
 ergora ops state verify-backup "$HOME\Ergora-backups\snapshot-001"
 ```
 
-To restore, first use the home path from `state info` to move the current directory to another persistent location and preserve it. Then run `ergora ops state restore "$HOME\Ergora-backups\snapshot-001" --offline`. With a custom home, use `ergora --home ORIGINAL_HOME ops state restore ...`. The destination must not exist and must match the original Windows home recorded in the manifest. The tool does not rewrite absolute paths or convert Skill identities between Windows and WSL2. See [offline backup and recovery](../architecture/state-migrations.md#complete-offline-backup-and-restore) for the full file list, database versions and restore boundaries.
+To restore, first use the home path from `ergora ops state info` to move the current directory to another persistent location and preserve it. Then run `ergora ops state restore "$HOME\Ergora-backups\snapshot-001" --offline`. With a custom home, use `ergora --home ORIGINAL_HOME ops state restore BACKUP_DIRECTORY --offline`. The destination must not exist and must match the original Windows home recorded in the manifest. The tool does not rewrite absolute paths or convert Skill identities between Windows and WSL2. See [offline backup and recovery](../architecture/state-migrations.md#complete-offline-backup-and-restore) for the full file list, database versions and restore boundaries.
 
 To uninstall, stop foreground processes and delete the application directory and this installation's `ergora.exe` / `ergora-install.json`. Remove the corresponding bin entry from the user PATH. The data directory is a separate asset; decide explicitly whether to retain its history. Do not delete the entire `%LOCALAPPDATA%\Ergora` as though it contained only reproducible program files.
 

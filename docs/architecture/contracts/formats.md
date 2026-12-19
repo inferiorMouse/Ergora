@@ -2,7 +2,7 @@
 
 English · [简体中文](../../zh-CN/architecture/contracts/formats.md) · [Documentation](../../README.md)
 
-Shared structures use JSON Schema Draft 2020-12, validated in core by `ergora.configuration.validation` using `jsonschema==4.24.0`. Business APIs accept and preserve ordinary Python JSON values; validation neither coerces types, inserts schema defaults nor reencodes through Pydantic dump. See [architecture navigation](../current.md) for current calls. Format versions, definition semantic versions, project revisions and content digests identify different facts and cannot substitute for one another.
+Shared structures use JSON Schema Draft 2020-12, validated in core by `ergora.configuration.validation` using `jsonschema>=4.24.0,<5`. Business APIs accept and preserve ordinary Python JSON values; validation neither coerces types, inserts schema defaults nor reencodes through Pydantic dump. See [architecture navigation](../current.md) for current calls. Format versions, definition semantic versions, project revisions and content digests identify different facts and cannot substitute for one another.
 
 ## Current formats and responsibilities
 

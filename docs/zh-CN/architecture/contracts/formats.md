@@ -2,7 +2,7 @@
 
 [English](../../../architecture/contracts/formats.md) · 简体中文 · [文档索引](../../../README.zh-CN.md)
 
-共享结构采用 JSON Schema Draft 2020-12，核心结构校验由 `ergora.configuration.validation` 基于 `jsonschema==4.24.0` 完成。业务 API 接收并保留普通 Python JSON 值；校验过程不做类型强转、不自动注入 schema 默认值，也不通过 Pydantic dump 重新编码。当前调用链路参见[架构概览](../current.md)。格式版本、定义语义版本、项目修订号与内容摘要分别标识不同事实，不可互相替代。
+共享结构采用 JSON Schema Draft 2020-12，核心结构校验由 `ergora.configuration.validation` 基于 `jsonschema>=4.24.0,<5` 完成。业务 API 接收并保留普通 Python JSON 值；校验过程不做类型强转、不自动注入 schema 默认值，也不通过 Pydantic dump 重新编码。当前调用链路参见[架构概览](../current.md)。格式版本、定义语义版本、项目修订号与内容摘要分别标识不同事实，不可互相替代。
 
 ## 当前格式与职责
 

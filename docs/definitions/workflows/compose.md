@@ -4,13 +4,107 @@ English · [简体中文](../../zh-CN/definitions/workflows/compose.md) · [Docu
 
 Workflow packages compose exact versions of specialists or subworkflows into a bounded DAG. A structure-review template can stand alone, or structure, correctness and test-value templates can run in parallel and be chained with an execution template. The structural parent chain determines inheritance; work dependencies pass data only through named ports.
 
+## Run the example
+
+Install basic Ergora first using the [installation guide](../../install/linux.md); these commands require no model credentials, Web or issue service. Example files are in the repository's [examples/composition](../../../examples/composition/README.md). From the repository root, import dependencies before the workflows that reference them:
+
+```bash
+ergora workflow agents import examples/agents/kernel-implementer
+ergora workflow agents import examples/agents/architecture-reviewer
+ergora workflow agents import examples/composition/agents/correctness-reviewer
+ergora workflow agents import examples/composition/agents/test-value-reviewer
+ergora workflow plumbing check examples/composition/parallel-review --material
+ergora workflow import examples/composition/structure-review
+ergora workflow import examples/composition/correctness-review
+ergora workflow import examples/composition/test-value-review
+ergora workflow import examples/composition/parallel-review
+ergora workflow import examples/composition/kernel-delivery
+ergora workflow list
+ergora workflow show kernel-delivery 1.0.0 --material
+ergora workflow preview kernel-delivery 1.0.0 --grant examples/composition/preview-grant.json
+ergora workflow export kernel-delivery 1.0.0 ./shared-kernel-delivery
+```
+
+`check` validates one package's schema, resources, paths and local graph without resolving library dependencies or creating State. `import` also resolves the entire dependency tree and checks ports, inheritance, permissions and this definition's budgets; missing references or digest drift fail. `preview` additionally applies explicitly supplied project authorization ceilings, reading the library without creating or migrating State. `show` displays this package's materials; leaf `resources` and `prompt` in the preview contain the complete static materials from the entire ancestor chain.
+
+The example expands to 10 instances: a root, an implementation Agent, an overall review workflow, three review subworkflows, three reviewer Agents and an all-join. `root/implement` precedes `root/review`; the three ready branches inside the overall review can run in parallel, and `root/review/gather` waits for all three. Repeated references to the same subworkflow create instances with distinct paths.
+
+The example Agents use Codex and Claude Code. Preview shows only the requested backend, without checking installation or authentication or promising model quality or independent errors. To change a backend persistently, create a new Agent version and update references along the chain; single-leaf calls also support an explicitly recorded per-call override. See [Agent entry points](../../agents/backends.md) for project-role calls.
+
+## Use bundled domain compositions
+
+Run `ergora workflow presets` to retrieve the exact roots and versions in your installation. `install-preset` imports full packages in dependency order. Repeating an identical import preserves its identity. Save the installation receipt's `root.id`, `root.version`, and `root.digest`.
+
+| Preset | Workflow root ID | Purpose |
+|---|---|---|
+| `evidence-report` | `ergora-evidence-report` | Read-only report author |
+| `engineering-review` | `ergora-orthogonal-review` | Four independent review axes |
+| `template-forge` | `ergora-template-forge` | Template authoring and audit |
+| `ergora-design-council` | `ergora-design-council` | [Independent design proposals](../../operations/autopilot.md#optional-design-council) |
+| `training-optimization-loop` | `ergora-training-optimization-loop` | Workspace experiment and independent review |
+| `training-optimization-fork` | `ergora-training-optimization-fork` | Blind proposal, calibration and review |
+| `dev-loop` | `ergora-dev-loop` | Development |
+| `troubleshoot-loop` | `ergora-troubleshoot-loop` | Diagnosis before development |
+
+Replace each `<version>` separately. Use `ergora workflow presets` or the installation receipt’s `root.version` for the workflow. For the Agent, read `version` from the matching ID in the receipt’s `agents` list.
+
+```bash
+ergora workflow presets
+ergora workflow install-preset engineering-review
+ergora workflow show ergora-orthogonal-review '<version>' --material
+ergora workflow agents show ergora-architecture-reviewer '<version>' --material
+```
+
+Preview and freeze the selected root using the [complete-manifest procedure](#save-and-share-a-complete-composition), or use `workflow plumbing lock --preset` and `workflow plumbing sync` to share the exact dependency closure. `evidence-report` has one author, `root/author`, with the `ergora-evidence-report` Skill. For optimization evidence, [select an additional report Skill](../../operations/autopilot.md) with `--leaf-skill root/author=ergora-optimization-report`. Inspect the frozen resources and digests. Attach pretraining and posttraining Skills to [custom domain reviewers](../../review/training.md) when needed.
+
+## Save and share a complete composition
+
+After importing the examples, save the root workflow together with every recursive dependency:
+
+```bash
+ergora workflow plumbing prepare-manifest kernel-delivery 1.0.0 --grant examples/composition/preview-grant.json --directory ./kernel-delivery-manifest
+ergora workflow plumbing verify-manifest ./kernel-delivery-manifest
+ergora workflow plumbing verify-manifest ./kernel-delivery-manifest --material
+```
+
+Share the entire output directory. A recipient with basic Ergora installed can run `verify-manifest` without first importing the same definitions, creating a project or starting services. The bundle's `manifest.json` records the exact root version, supplied grant and complete graph digest; `composition.json` preserves all stable instances, named ports, dependency/join relationships, ancestor resource provenance, complete static prompts, permissions and budgets; `assets/` carries every exactly referenced definition, Skill directory and context. Repeated references copy a definition once, while instance state remains distinct by path.
+
+Verification rebuilds the complete graph from bundled resources and checks identity byte for byte, refusing missing, modified or extra files and unreferenced definitions; it does not depend on the original library location or current backend catalog. New preparation still checks current definition admission and does not overwrite an existing directory. It shares complete asset/capacity checks and atomic publication with single-leaf inputs, explicitly refusing complete bundles exceeding 10 MB or 500 files.
+
+To use a leaf, prepare a UTF-8 task file and generate its input directly from the complete bundle:
+
+```bash
+ergora workflow plumbing prepare-from-manifest ./kernel-delivery-manifest root/review/structure/review --task ./review-task.txt --directory ./prepared-review --max-prompt-bytes 30000
+```
+
+This rechecks current definition admission and the entire graph identity; a verifiable old bundle is not necessarily callable today. Use the generated input through [explicit check-input/run-input](leaf-calls.md#call-a-prepared-leaf). It neither executes graph predecessors or ports nor creates State or depends on the recipient's original definition library.
+
+The static manifest records `execution_authorized: false`. Subsequent admission checks the task, its binding and the selected operation.
+
+### Freeze the current preview into the persistent control directory
+
+In the page's “Agent and composition library”, preview the exact workflow and explicit ceilings, then click “Save current preview as complete manifest”. This saves the currently selected root, excluding editor buffers and the comparison target. Success returns the complete bundle's absolute path, `digest` and original `preview_sha256`; Development Task definitions use this `path` and `digest`. The page's “Download composition-preview.json” remains a reading aid and cannot replace the complete directory.
+
+The CLI uses the same use case and requires explicitly submitting the reviewed preview digest:
+
+```bash
+ergora workflow preview kernel-delivery 1.0.0 --grant examples/composition/preview-grant.json
+# Insert the actual preview_sha256 returned above; do not create a task with the example placeholder.
+ergora workflow plumbing freeze-manifest kernel-delivery 1.0.0 --grant examples/composition/preview-grant.json --preview-sha256 PREVIEW_SHA256
+ergora workflow plumbing show-manifest PREVIEW_SHA256 --material
+```
+
+The complete bundle lives at `composition-manifests/PREVIEW_SHA256/` under the current control directory, following `--home`/`ERGORA_HOME` and the platform's default persistent directory; a complete control-directory backup includes it. The first save reruns original admission and checks the preview digest; changes to ceilings or definition identity require another review. Retrying the same digest verifies the original complete bundle without overwriting an existing directory; file/definition/material identity that fails complete verification is explicitly refused. Empty directories are copied and retained but excluded from the digest under the existing contract; stable additions/removals of empty directories do not change identity.
+
+If the save response is lost, retain the original digest and query “Read saved bundle by current digest” or `show-manifest`; after a refresh, preview the same exact version and ceilings again before reading. Reading requires neither the source library nor a currently available backend; independently use `show-manifest` or `verify-manifest`, without equating historical readability with current executability. HTTP uses `POST /api/composition/manifests` (the original preview request plus `preview_sha256`) and `GET /api/composition/manifests/PREVIEW_SHA256?material=true`; writes still require local same-origin access and the original request headers. Saving creates no project, task, approval or Agent call.
+
+## Inspect a selected execution route
+
 Compile the graph and inspect the selected execution route before running a workflow. For historical Development Tasks, retain the receipts and contracts from the original installation.
 
 Within each dependency level, the compiler orders nodes by ID by default. Set `"ready_order": "declared"` on a workflow to use the order of its `nodes` array within each level. The frozen preview records this order. Dependencies and concurrency limits still determine when each node can start.
 
-The Web console's “Agent and composition library” reuses the same version library, import and preview use cases without requiring project registration. Select an exact workflow version, inspect the static ceilings initialized from its root declaration, and explicitly preview it to see every instance's structural parent chain, predecessor dependencies, named ports, complete resource provenance and assembled prompt; see [page operations](#browse-and-preview-definitions-in-the-page). Static ceilings do not authorize a project, and backend fields are requests. Downloaded definition JSON and preview JSON support reading and comparison; share complete resources and exact dependencies through `export`, `prepare-manifest` below or [freeze the current preview](#freeze-the-current-preview-into-the-persistent-control-directory). [Explicitly revise](revisions.md#revise-workflows-on-the-page) the standard document on the page; see the [workflow guide](revisions.md#view-published-nested-relationships) for the nested canvas and formal handoff.
-
-## Inspect a selected execution route
+The Web console's “Agent and composition library” reuses the same version library, import and preview use cases without requiring project registration. Select an exact workflow version, inspect the static ceilings initialized from its root declaration, and explicitly preview it to see every instance's structural parent chain, predecessor dependencies, named ports, complete resource provenance and assembled prompt; see [page operations](#browse-and-preview-definitions-in-the-page). Static ceilings do not authorize a project, and backend fields are requests. Downloaded definition JSON and preview JSON support reading and comparison; share complete resources and exact dependencies through `export`, `prepare-manifest` or [freeze the current preview](#freeze-the-current-preview-into-the-persistent-control-directory). [Explicitly revise](revisions.md#revise-workflows-on-the-page) the standard document on the page; see the [workflow guide](revisions.md#view-published-nested-relationships) for the nested canvas and formal handoff.
 
 Use the optional **Inspect specific execution route** field in the definition Console or pass `--admission execution.json` to the existing preview command. The file below selects a standalone graph and supplies the actual root port value and prompt capacity.
 
@@ -116,7 +210,7 @@ The command refuses an active coordinator, a terminal or explicitly stopped grap
 
 ### Decide on a recommended follow-up
 
-On Linux/WSL2, add `--pause-before-route root/choose` to the original `ergora workflow plumbing run --recoverable` command. Use the exact instance path of one frozen `choose-agent` node. When its analyzer recommends a specialist, the graph holds that route and continues independent work under the original permissions, concurrency and deadline. After runnable work settles, it returns `awaiting_route_decision` with exit status zero. The analyzer's `none` recommendation completes the selector automatically.
+On Linux/WSL2, pass both `--recoverable` and `--pause-before-route root/choose` to `ergora workflow plumbing run` when starting the graph. Use the exact instance path of one frozen `choose-agent` node. When its analyzer recommends a specialist, the graph holds that route and continues independent work under the original permissions, concurrency and deadline. After runnable work settles, it returns `awaiting_route_decision` with exit status zero. The analyzer's `none` recommendation completes the selector automatically.
 
 Use `workflow plumbing graph inspect` to get `recovery.route_checkpoint.sha256` and the original recommendation. Read the analyzer by its original run ID, then record the decision in the original graph:
 
@@ -182,7 +276,7 @@ For an already authorized check in `queued` or `attempted` state, use the waitin
 }
 ```
 
-The registered executor watcher runs the original Job. The gate observes it until the earlier of the original graph deadline and the requested wait window. The Job retains its original authorization, attempt and clock. To stop that Job, explicitly use `task candidate-check-stop` with its original operation ID, Job digest and `--confirm`.
+The registered executor watcher runs the original Job. The gate observes it until the earlier of the graph deadline and the requested wait window. The Job retains its original authorization, attempt and clock. To stop it, use the original operation ID and Job digest with `ergora workflow plumbing candidate-check stop PROJECT OPERATION_ID --job-sha256 JOB_SHA256 --confirm`. [Check cleanup](../../development/run-and-recover.md)
 
 ```bash
 ergora workflow plumbing run PROJECT ./gated-review-manifest --manifest-digest MANIFEST_DIGEST \
@@ -261,102 +355,6 @@ ergora workflow plumbing run my-project ./conditional-review-manifest --manifest
 ```
 
 Read `route_decisions` and the joined `findings` in the original `run.json`. A `none` decision marks both branches skipped. Use the standalone graph route for this operation. [Routing and evidence contract](contracts.md#conditional-agent-routing)
-
-## Use bundled domain compositions
-
-Run `ergora workflow presets` to retrieve the exact roots and versions in your installation. `install-preset` imports full packages in dependency order. Repeating an identical import preserves its identity. Save the installation receipt's `root.id`, `root.version`, and `root.digest`.
-
-| Preset | Workflow root ID | Purpose |
-|---|---|---|
-| `evidence-report` | `ergora-evidence-report` | Read-only report author |
-| `engineering-review` | `ergora-orthogonal-review` | Four independent review axes |
-| `template-forge` | `ergora-template-forge` | Template authoring and audit |
-| `ergora-design-council` | `ergora-design-council` | [Independent design proposals](../../operations/autopilot.md#optional-design-council) |
-| `training-optimization-loop` | `ergora-training-optimization-loop` | Plan, experiment and review |
-| `training-optimization-fork` | `ergora-training-optimization-fork` | Blind proposal and calibration |
-| `dev-loop` | `ergora-dev-loop` | Development |
-| `troubleshoot-loop` | `ergora-troubleshoot-loop` | Diagnosis before development |
-
-Replace each `<version>` separately. Use `ergora workflow presets` or the installation receipt’s `root.version` for the workflow. For the Agent, read `version` from the matching ID in the receipt’s `agents` list.
-
-```bash
-ergora workflow presets
-ergora workflow install-preset engineering-review
-ergora workflow show ergora-orthogonal-review '<version>' --material
-ergora workflow agents show ergora-architecture-reviewer '<version>' --material
-```
-
-Preview and freeze the selected root using the [complete-manifest procedure](#save-and-share-a-complete-composition), or use `workflow plumbing lock --preset` and `workflow plumbing sync` to share the exact dependency closure. Both report authors consume the same Skill from the shared library. Each frozen bundle includes the complete resources and digests. Attach pretraining and posttraining Skills to [custom domain reviewers](../../review/training.md) when needed.
-
-List the installable workflow definitions with `ergora workflow presets`.
-
-## Run the example
-
-Install basic Ergora first using the [installation guide](../../install/linux.md); these commands require no model credentials, Web or issue service. Example files are in the repository's [examples/composition](../../../examples/composition/README.md). From the repository root, import dependencies before the workflows that reference them:
-
-```bash
-ergora workflow agents import examples/agents/kernel-implementer
-ergora workflow agents import examples/agents/architecture-reviewer
-ergora workflow agents import examples/composition/agents/correctness-reviewer
-ergora workflow agents import examples/composition/agents/test-value-reviewer
-ergora workflow plumbing check examples/composition/parallel-review --material
-ergora workflow import examples/composition/structure-review
-ergora workflow import examples/composition/correctness-review
-ergora workflow import examples/composition/test-value-review
-ergora workflow import examples/composition/parallel-review
-ergora workflow import examples/composition/kernel-delivery
-ergora workflow list
-ergora workflow show kernel-delivery 1.0.0 --material
-ergora workflow preview kernel-delivery 1.0.0 --grant examples/composition/preview-grant.json
-ergora workflow export kernel-delivery 1.0.0 ./shared-kernel-delivery
-```
-
-`check` validates one package's schema, resources, paths and local graph without resolving library dependencies or creating State. `import` also resolves the entire dependency tree and checks ports, inheritance, permissions and this definition's budgets; missing references or digest drift fail. `preview` additionally applies explicitly supplied project authorization ceilings, reading the library without creating or migrating State. `show` displays this package's materials; leaf `resources` and `prompt` in the preview contain the complete static materials from the entire ancestor chain.
-
-The example expands to 10 instances: a root, an implementation Agent, an overall review workflow, three review subworkflows, three reviewer Agents and an all-join. `root/implement` precedes `root/review`; the three ready branches inside the overall review can run in parallel, and `root/review/gather` waits for all three. Repeated references to the same subworkflow create instances with distinct paths.
-
-The example Agents use Codex and Claude Code. Preview shows only the requested backend, without checking installation or authentication or promising model quality or independent errors. To change a backend persistently, create a new Agent version and update references along the chain; single-leaf calls also support an explicitly recorded per-call override. See [Agent entry points](../../agents/backends.md) for project-role calls.
-
-## Save and share a complete composition
-
-After importing the examples, save the root workflow together with every recursive dependency:
-
-```bash
-ergora workflow plumbing prepare-manifest kernel-delivery 1.0.0 --grant examples/composition/preview-grant.json --directory ./kernel-delivery-manifest
-ergora workflow plumbing verify-manifest ./kernel-delivery-manifest
-ergora workflow plumbing verify-manifest ./kernel-delivery-manifest --material
-```
-
-Share the entire output directory. A recipient with basic Ergora installed can run `verify-manifest` without first importing the same definitions, creating a project or starting services. The bundle's `manifest.json` records the exact root version, supplied grant and complete graph digest; `composition.json` preserves all stable instances, named ports, dependency/join relationships, ancestor resource provenance, complete static prompts, permissions and budgets; `assets/` carries every exactly referenced definition, Skill directory and context. Repeated references copy a definition once, while instance state remains distinct by path.
-
-Verification rebuilds the complete graph from bundled resources and checks identity byte for byte, refusing missing, modified or extra files and unreferenced definitions; it does not depend on the original library location or current backend catalog. New preparation still checks current definition admission and does not overwrite an existing directory. It shares complete asset/capacity checks and atomic publication with single-leaf inputs, explicitly refusing complete bundles exceeding 10 MB or 500 files.
-
-To use a leaf, prepare a UTF-8 task file and generate its input directly from the complete bundle:
-
-```bash
-ergora workflow plumbing prepare-from-manifest ./kernel-delivery-manifest root/review/structure/review --task ./review-task.txt --directory ./prepared-review --max-prompt-bytes 30000
-```
-
-This rechecks current definition admission and the entire graph identity; a verifiable old bundle is not necessarily callable today. Use the generated input through [explicit check-input/run-input](leaf-calls.md#call-a-prepared-leaf). It neither executes graph predecessors or ports nor creates State or depends on the recipient's original definition library.
-
-The static manifest records `execution_authorized: false`. Subsequent admission checks the task, its binding and the selected operation.
-
-### Freeze the current preview into the persistent control directory
-
-In the page's “Agent and composition library”, preview the exact workflow and explicit ceilings, then click “Save current preview as complete manifest”. This saves the currently selected root, excluding editor buffers and the comparison target. Success returns the complete bundle's absolute path, `digest` and original `preview_sha256`; Development Task definitions use this `path` and `digest`. The page's “Download composition-preview.json” remains a reading aid and cannot replace the complete directory.
-
-The CLI uses the same use case and requires explicitly submitting the reviewed preview digest:
-
-```bash
-ergora workflow preview kernel-delivery 1.0.0 --grant examples/composition/preview-grant.json
-# Insert the actual preview_sha256 returned above; do not create a task with the example placeholder.
-ergora workflow plumbing freeze-manifest kernel-delivery 1.0.0 --grant examples/composition/preview-grant.json --preview-sha256 PREVIEW_SHA256
-ergora workflow plumbing show-manifest PREVIEW_SHA256 --material
-```
-
-The complete bundle lives at `composition-manifests/PREVIEW_SHA256/` under the current control directory, following `--home`/`ERGORA_HOME` and the platform's default persistent directory; a complete control-directory backup includes it. The first save reruns original admission and checks the preview digest; changes to ceilings or definition identity require another review. Retrying the same digest verifies the original complete bundle without overwriting an existing directory; file/definition/material identity that fails complete verification is explicitly refused. Empty directories are copied and retained but excluded from the digest under the existing contract; stable additions/removals of empty directories do not change identity.
-
-If the save response is lost, retain the original digest and query “Read saved bundle by current digest” or `show-manifest`; after a refresh, preview the same exact version and ceilings again before reading. Reading requires neither the source library nor a currently available backend; independently use `show-manifest` or `verify-manifest`, without equating historical readability with current executability. HTTP uses `POST /api/composition/manifests` (the original preview request plus `preview_sha256`) and `GET /api/composition/manifests/PREVIEW_SHA256?material=true`; writes still require local same-origin access and the original request headers. Saving creates no project, task, approval or Agent call.
 
 ## Nested workflow definitions
 

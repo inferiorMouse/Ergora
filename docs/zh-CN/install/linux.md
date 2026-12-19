@@ -12,13 +12,14 @@ Ergora 提供 CLI 和本地控制台。安装控制平面后，再配置项目�
 
 基础依赖为 Linux、Git、Python 3.11+ 和 venv / pip。在 Ubuntu 24.04 上可先安装系统基础包：
 
-本指南安装 `v0.2.0` 标签。在已有克隆中，请先选择该标签，再运行安装器。历史发布标签保持其原始打包定义。如需安装某份验收记录或[新手入门](../getting-started.md)对应的构建，请先克隆仓库并执行 `git checkout --detach FULL_COMMIT_SHA`，再运行 `scripts/install.sh`。
+请从与指南对应的源码修订安装。复现指定运行时，在执行安装器前用 `git checkout --detach FULL_COMMIT_SHA` 切换到对应提交。历史发布标签的命令和预设可能不同。
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y ca-certificates curl git python3 python3-venv
-git clone --branch v0.2.0 https://github.com/inferiorMouse/Ergora.git
+git clone https://github.com/inferiorMouse/Ergora.git
 cd Ergora
+git rev-parse HEAD
 bash scripts/install.sh
 export PATH="$HOME/.local/bin:$PATH"
 ergora ui web

@@ -2,6 +2,8 @@
 
 [English](../../improvement/retrospectives.md) · 简体中文 · [文档目录](../../README.zh-CN.md)
 
+诊断时对照 `ergora exp audit` 和原运行。从成功运行中学习时，用 `observe` 请求假设，用 `verify` 对照当前版本回放验证。用 `ablate` 离线评估已有配对归档。若要起草具体的 Skill、记忆或工作流改动，从[选择离线证据](#完整选择离线证据用于复盘)开始。
+
 ## 运行边界上的本地经验
 
 启动时，自动驾驶按所选项目、提交和适用工作流检索本地有效的经验版本。系统冻结最多三个匹配句柄、整包摘要以及带有 `historical-advisory` 标题的文本。4,096 字节上限仅计入渲染文本的 UTF-8 字节。每个叶节点接收工作流通用卡片和匹配其准入后端的卡片。编译后的提示空间不足时可省略这些建议。无匹配时不向提示添加文字。重新打开运行时使用冻结的选择。
@@ -86,7 +88,7 @@ ergora workflow plumbing handoff read ./task-handoff.zip --selection ./selection
 
 最多选择 32 项。每项返回完整 UTF-8 正文、原作业/回执/产物身份及字节数，并保留完整原索引、包/manifest/索引摘要以及原失败、取消与未知成本；不同作业的同名产物需分别选择。省略 selection 仅读取索引而不预取正文。完整包仍先核验，正文直接取自同一份已核验字节，不重开源路径、不解压也不执行 ZIP。非文本、NUL、缺失/重复选择或最终规范 JSON 超过 1 MiB 均显式拒绝，绝不截断或返回部分成功；常规缩进 CLI 输出可能更大，完整 Agent 输入仍受原容量准入约束。
 
-输出为版本 1 纯 JSON（类型 `ergora-handoff-selection`），`sha256` 对其余字段按排序键、无多余空格的规范 UTF-8 JSON 计算，可作为原 `ergora workflow plumbing prepare --task` 的显式材料输入。原 `execution_success: null`、`origin_authenticated: false` 与包校验范围保持不变。该操作不更新记忆或活动 Skill；复盘提案、独立评价与显式采用属于后续操作。
+输出为版本 1 纯 JSON（类型 `ergora-handoff-selection`），`sha256` 对其余字段按排序键、无多余空格的规范 UTF-8 JSON 计算，可为 `ergora workflow plumbing prepare` 传入 `--task ./retrospective-evidence.json`，将选定材料作为输入。原 `execution_success: null`、`origin_authenticated: false` 与包校验范围保持不变。该操作不更新记忆或活动 Skill；复盘提案、独立评价与显式采用属于后续操作。
 
 在控制台选择“复盘改进”，输入控制台机器上的交接包路径及下载时核对的整包 SHA，点击“读取交接包目录”。其项目 ID 须与当前项目一致，默认不勾选；按原作业/材料名选择后点击“读取选中完整材料”，展示全部原文、来源与选择身份，并可下载 CLI 兼容的 `selected-artifacts.json` 与完整 `retrospective-evidence.json`（后者内部 `sha256` 为上述规范身份，区别于 JSON 文件字节摘要）。更换来源或重读目录使旧选择失效；重读成功清空勾选，失败保留输入与失败状态。原所有者拒绝二进制、NUL 与超容量结果，无法通过分页或截断绕过。候选准备、只读模型调用与结果导出均须显式提交，随后单独进行[可信评价与显式采用](skills-and-evaluation.md)。
 
@@ -189,7 +191,7 @@ ergora workflow plumbing run-input my-project ./memory-review-input --codex-conf
 ergora workflow plumbing retrospective export-memory ./memory-author-input AUTHOR_RESULT ./candidates/project-memory --result-sha256 AUTHOR_RESULT_SHA --candidate-digest CANDIDATE_DIGEST
 ```
 
-新目录包含完整 UTF-8 原字节 `memory.txt` 与 `receipt.json`（命令同步输出回执）。将回执中的 `save.source.uri`、`save.source.revision`、`save.memory_id` 与 `save.expected_revision` 填入下方原保存命令，项目须与 `receipt.project` 一致。`memory save --text` 保留原始换行与全部 Unicode 字符（含开头 U+FEFF），手工输入也不会自动剥离该字符。目录发布拒绝已存在目标或冻结输入内部位置，不自动保存，不改原记忆。回复丢失时先核对原目录/回执与文本 SHA，切勿覆盖或重复导出。
+新目录包含完整 UTF-8 原字节 `memory.txt` 与 `receipt.json`（命令同步输出回执）。将回执中的 `save.source.uri`、`save.source.revision`、`save.memory_id` 与 `save.expected_revision` 填入下方原保存命令，项目须与 `receipt.project` 一致。`ergora project memory save` 的 `--text` 选项 保留原始换行与全部 Unicode 字符（含开头 U+FEFF），手工输入也不会自动剥离该字符。目录发布拒绝已存在目标或冻结输入内部位置，不自动保存，不改原记忆。回复丢失时先核对原目录/回执与文本 SHA，切勿覆盖或重复导出。
 
 也可在控制台为同一项目打开“长期记忆”：新建候选点“新增记忆”，更正候选先核对回执中的原 ID/修订再在对应记录上点“更正”。在“正文 UTF-8 文件”中选择导出的 `memory.txt`（优先于文本框并保留完整 BOM 与换行），按回执填写来源 URI 与来源版本，显式核对到期时间后保存。非法 UTF-8 保持表单打开并报错；手工编辑文本框采用浏览器换行，未编辑的现有正文保留原字符串。
 

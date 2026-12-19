@@ -6,10 +6,10 @@
 
 ## 两步锁定契约
 
-Ergora 所有会产生状态变更的操作都遵循同一模式：**先预览计算精确摘要，再凭该摘要显式确认**。
+部分操作用摘要将预览与后续确认绑定，其他操作使用修订号或操作意图。
 
 - 静态清单通过 `--preview-sha256` 锁定。
-- 叶节点准入与调用通过 `--input-digest` 锁定。
+- 为准入或调用传入 `--input-digest`，锁定已核验的输入。
 - 正式开发计划在编码启动前按精确计划 SHA 锁定。
 - 候选检查启动前绑定已登记的验证配置与确切的导出记录。
 
@@ -27,7 +27,9 @@ flowchart LR
 
 ## 原身份恢复
 
-当运行超时、崩溃或返回不确定外部状态时，Ergora 会在 `$ERGORA_HOME` 中保留原始任务 ID、运行 ID、`intent_sha256` 与保存的 `runs/` 文件。
+发生中断时，按对应操作保存的标识检查。响应丢失时，结果仍不确定。
+
+- **项目会话**由 `ergora workflow plumbing agent run` 配合 `--session-intent` 启动。通过 `ergora workflow plumbing agent sessions PROJECT --intent BIRTH_INTENT` 查询创建意图。续接时使用 `ergora workflow plumbing agent continuation-receipt PROJECT SESSION_ID --parent PARENT_ID --intent TURN_INTENT`，对账期间保留同一意图。
 
 - **单叶运行**：离线执行 `ergora workflow plumbing graph leaf PROJECT RUN_ID`。即使 `run.status` 为 `failed`，`workflow plumbing graph leaf` 仍返回退出码 `0`，便于核查 `input.available`、`prompt.available` 与 `result.available`。
 - **作业和固定检查恢复**使用原操作标识、后端句柄、截止时间与清理状态。请求结果未知时，先核对原提交再决定后续操作。

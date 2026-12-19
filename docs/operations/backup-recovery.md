@@ -23,7 +23,7 @@ BACKUP="$HOME/ergora-backups/snapshot-001"
 
 |Location|Required recovery content|
 |---|---|
-|Control home|Control SQLite, project registration/history, Skill/Agent/Workflow assets, source and invocation snapshots; `state backup` checks its manifest and domain identities|
+|Control home|Control SQLite, project registration/history, Skill/Agent/Workflow assets, source and invocation snapshots; `ergora ops state backup` checks its manifest and domain identities|
 |`CONFIG`|Complete project, adapter, permission, backend and service configuration; preserve private configuration and authentication references|
 |`STATE`|`tasks/`, `ergora/task-*` intents/attempts/receipts/reconciliation, original request roots/receipts/artifacts/approvals/fences, all ledgers, workspaces, mirrors, process records and logs|
 |Business Git repository|Complete `.git` and working tree, including uncommitted files; a remote or `git bundle --all` alone cannot preserve all runtime workspaces|

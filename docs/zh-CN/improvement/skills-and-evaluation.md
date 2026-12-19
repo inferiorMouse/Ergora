@@ -90,6 +90,18 @@ ergora project skill rollback my-project my-skill BASELINE_DIGEST --revision 2 -
 
 通用方法保留在通用 Skill 中，仓库或硬件特定的实战策略当前通过操作者筛选的 `--evidence-file` 或显式挂载的带版本案例笔记传入（Autopilot 自动经验召回目前要求精确匹配项目、`repo_identity`、提交与工作流版本，且仅召回已核验的原子经验正文，普通带版本案例笔记不会跨提交自动召回）。若简化后仍存在无法解释的顽固失手，操作者可委托发起 1 份有界外部调研单：从具体失败决策出发，在隔离步骤中挑选一手资料 URL 并用 `ergora project research` 钉死快照，将原始网页隔离在高权限作者与打分器上下文之外，明确记录负向证据与适用边界，最后向独立的回放与采用所有者提交最多 1 项可证伪改动（包括删除）。
 
+### 启用或停用当前 Skill
+
+用 `ergora project skill list my-project` 查看当前摘要、修订号和 `active` 标志。每次启停都会推进该 Skill 的修订号，摘要保持不变。每次操作都使用刚读到的修订号。
+
+```bash
+ergora project skill deactivate my-project my-skill --expected-revision CURRENT_REVISION --reason "暂停自动选择"
+ergora project skill list my-project
+ergora project skill activate my-project my-skill --expected-revision NEW_REVISION --reason "恢复选择"
+```
+
+启停影响[自动选择](../operations/autopilot.md)资格。仅限手动选择的 Skill 仍需显式指定。更换版本请使用采用或回退。已冻结输入保留原有身份。
+
 ### 在后续工具调用中使用
 
 ```bash

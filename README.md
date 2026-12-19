@@ -10,11 +10,11 @@ Ergora connects project goals, roles, permitted changes, trusted checks and inde
 
 The CLI and local console manage definitions, workflow runs and their receipts. [Documentation](docs/README.md) · [Current implementation](docs/PLAN.md)
 
-The package includes six presets and the Shared Skill Library in `src/ergora/data/presets/skills/`. Standalone graphs and checkpointed Autopilot runs share the `graph/` kernel. A bounded `LoopNode` governs repeated rounds. Granted jobs use the `local` or `k8s` runner. Registered experiments preserve their baseline, runner and original evidence. `RENDER_POLICY_V3` puts common prompt bytes first for KV prefix caching. Each measured attempt records elapsed time, prompt bytes, headroom and round in its `resource_meter`. [Framework tour](docs/architecture/framework-tour.md)
+Choose from [eight bundled workflows](docs/definitions/workflows/compose.md#use-bundled-domain-compositions) or compose your own. Standalone graphs and checkpointed Autopilot runs share an execution engine. The [framework tour](docs/architecture/framework-tour.md) traces a run from frozen definitions to original receipts.
 
 ## Quick start
 
-Follow the [Getting Started guide](docs/getting-started.md) to install the current source, map synthetic training source with `evidence-report`, and verify the saved input and run.
+Follow [Verify your first workflow input](docs/getting-started.md) to freeze `evidence-report` and check a synthetic input offline. Generating a report is optional and requires an authenticated backend.
 
 Use Git, Python 3.11+ and venv/pip on Linux. Clone the current source into a new directory.
 
@@ -24,18 +24,18 @@ cd "$HOME/Ergora"
 bash scripts/install.sh
 export PATH="$HOME/.local/bin:$PATH"
 
+ergora doctor
 ergora workflow presets
-ergora workflow install-preset engineering-review
-ergora run --help
-ergora review --help
-ergora ui web
+ergora --help
 ```
 
-Read the login token from the file shown by `ergora ui web`, then sign in to the console. The packaged console needs no Node build or runtime CDN. Registered candidate checks require Linux/WSL2 and an explicitly trusted container. [Console sign-in](docs/operations/console.md#sign-in-to-the-local-console) · [Windows installation](docs/install/windows.md)
+To open the optional console, run `ergora ui web`. Read the login token from the file shown by `ergora ui web`, then sign in to the console. The packaged console needs no Node build or runtime CDN. Registered candidate checks require Linux/WSL2 and an explicitly trusted container. [Console sign-in](docs/operations/console.md#sign-in-to-the-local-console) · [Windows installation](docs/install/windows.md)
 
 The `control` (default), `development` and `research` profiles install the web control plane. [Installation](docs/install/linux.md) covers profiles and offline wheels. Profiles do not authenticate Agents, start services or run training. Pin a complete Git commit when reproducing an acceptance record; the package version alone does not identify equivalent source.
 
 ## Choose a task
+
+[Choose a workflow](docs/operations/best-practices.md) · [CLI reference](docs/reference/cli.md) · [Agent environment and Skill hygiene](docs/operations/agent-environment-reference.md)
 
 |Goal|Start here|
 |---|---|

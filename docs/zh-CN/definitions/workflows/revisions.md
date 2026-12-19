@@ -19,7 +19,7 @@ HTTP 接口 `POST /api/workflow-definitions/{id}/{version}/revisions/check` 与 
 
 ### 针对所选根评估草稿影响
 
-在发布共享工作流修订前，可向 `ergora workflow plumbing revise --check` 或 `--preview-resources` 传入 `--impact ./selected-roots.json`（HTTP 检查或资源预览路由中传入 `impact` 字段）。提供最多 16 个已发布的精确根引用及各自授权；例如使用跨端发布器或所选 MoE 发布器返回的根与待核验授权：
+发布共享工作流修订前，在 `ergora workflow plumbing revise` 的 `--check` 或 `--preview-resources` 模式下传入 `--impact ./selected-roots.json`（HTTP 检查或资源预览路由中传入 `impact` 字段）。提供最多 16 个已发布的精确根引用及各自授权；例如使用跨端发布器或所选 MoE 发布器返回的根与待核验授权：
 
 ```json
 {
@@ -140,6 +140,6 @@ ergora workflow plumbing file kernel-delivery 1.0.0 instructions.md --base-diges
 
 在“Agent 与组合库”中选择精确子工作流版本，使用“资源与附件编辑”。完整读取/二进制上传、显式 write/delete/mkdir、差异预览与摘要接受共享[在页面编辑资源与附件](../resources.md#在页面编辑资源与附件)的会话合同。先应用带更高版本和资源声明的正文，再暂存文件操作、预览/接受、检查并显式发布；后续追加从已接受的完整操作集继续，原包与旧 manifest 保持不变。
 
-正文、操作与接受身份共同撤销/重做，未应用草稿独立保留；存在未应用内容或过期摘要接受时禁止发布旧快照。刷新后须重新校验；损坏或超配额缓冲可下载完整工作字节（不含未编辑原包）。HTTP 总请求上限为 4,000,000 字节（含 base64），更大变更请使用 CLI `ergora workflow plumbing revise --resources`。此流程不建立独立服务端草稿库或自动上传会话。当前页面仅修订所选定义；父子联合提权与新根引用仍须各自发布显式新版本。添加 Skill/上下文不会扩大执行权限。
+正文、操作与接受身份共同撤销/重做，未应用草稿独立保留；存在未应用内容或过期摘要接受时禁止发布旧快照。刷新后须重新校验；损坏或超配额缓冲可下载完整工作字节（不含未编辑原包）。HTTP 总请求上限为 4,000,000 字节（含 base64），更大变更请为 `ergora workflow plumbing revise` 传入 `--resources ./resource-changes`。此流程不建立独立服务端草稿库或自动上传会话。当前页面仅修订所选定义；父子联合提权与新根引用仍须各自发布显式新版本。添加 Skill/上下文不会扩大执行权限。
 
 继续阅读：[修订与读取完整定义资源](../resources.md) · [组合与冻结工作流](compose.md)。

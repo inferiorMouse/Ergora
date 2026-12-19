@@ -10,11 +10,11 @@ Ergora 将项目目标、角色、允许的变更、可信检查与独立审查�
 
 通过 CLI 和本地控制台管理定义、工作流运行及其回执。[文档](docs/README.zh-CN.md) · [当前实现](docs/zh-CN/PLAN.md)
 
-软件包内含六个预设，并提供位于 `src/ergora/data/presets/skills/` 中的共享 Skill 库。独立运行图与带检查点的 Autopilot 共用 `graph/` 内核，重复轮次受有界 `LoopNode` 控制。获得授权的作业使用 `local` 或 `k8s` 运行器。登记实验保留基线、运行器与原始证据。`RENDER_POLICY_V3` 将共享字节放在提示词开头，可供 KV 前缀缓存复用。每次测量通过 `resource_meter` 记录耗时、提示词字节数、剩余容量与轮次。[框架导览](docs/zh-CN/architecture/framework-tour.md)
+从[八个内置预设](docs/zh-CN/definitions/workflows/compose.md#使用内置领域组合)中选择工作流，或自行组合。独立图与带检查点的 Autopilot 共用执行引擎。[框架导览](docs/zh-CN/architecture/framework-tour.md)从冻结定义追踪到原始回执。
 
 ## 快速开始
 
-阅读[新手入门指南](docs/zh-CN/getting-started.md)，从当前源码安装 Ergora，用 `evidence-report` 分析合成源码，并核验保存的输入与运行回执。
+按[首次验证工作流输入](docs/zh-CN/getting-started.md)冻结 `evidence-report`，离线核验合成输入。生成报告是可选步骤，需要已认证的后端。
 
 在 Linux 上使用 Git、Python 3.11+ 和 venv/pip。将当前源码克隆到新目录。
 
@@ -24,18 +24,18 @@ cd "$HOME/Ergora"
 bash scripts/install.sh
 export PATH="$HOME/.local/bin:$PATH"
 
+ergora doctor
 ergora workflow presets
-ergora workflow install-preset engineering-review
-ergora run --help
-ergora review --help
-ergora ui web
+ergora --help
 ```
 
-从 `ergora ui web` 显示的文件路径读取本地登录令牌，再打开控制台。随包控制台无需 Node 构建或运行时 CDN。已登记候选检查需要 Linux/WSL2 和明确受信任的容器。[控制台登录](docs/zh-CN/operations/console.md#登录本地控制台) · [Windows 安装](docs/zh-CN/install/windows.md)
+如需打开控制台，运行 `ergora ui web`。从 `ergora ui web` 显示的文件路径读取本地登录令牌，再打开控制台。随包控制台无需 Node 构建或运行时 CDN。已登记候选检查需要 Linux/WSL2 和明确受信任的容器。[控制台登录](docs/zh-CN/operations/console.md#登录本地控制台) · [Windows 安装](docs/zh-CN/install/windows.md)
 
 `control`（默认）、`development` 和 `research` 三种 profile 均安装 Web 控制平面。[安装指南](docs/zh-CN/install/linux.md)介绍各 profile 和离线 wheel。Profile 不会认证 Agent、启动服务或运行训练。复现验收记录时应固定完整 Git 提交；仅凭包版本不能确定源码等价。
 
 ## 选择任务
+
+[选择工作流](docs/zh-CN/operations/best-practices.md) · [CLI 参考](docs/zh-CN/reference/cli.md) · [Agent 外围环境与 Skill 精简](docs/zh-CN/operations/agent-environment-reference.md)
 
 |目标|从这里开始|
 |---|---|

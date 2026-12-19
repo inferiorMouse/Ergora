@@ -2,13 +2,15 @@
 
 English · [简体中文](../zh-CN/training/proposals.md) · [Documentation](../README.md)
 
+Use this guide when an external experiment owner needs a formal proposal. For a workspace experiment, [choose the loop or blind fork](specialists.md) first. Their built-in leaves do not require the external specialist template described below.
+
 ## Hand off a reviewed proposal
 
 Preserve the frozen manifest, leaf inputs, original results and actual backend records. Name the candidate commit, baseline commit, workload, correctness criteria, resource budget and stop conditions. Export the accepted proposal as a `training-experiment` handoff. To measure it, select the benchmark Job request and authorize its tool in the target environment. Inspect paired samples and required quality checks before the project owner decides on adoption. [Autopilot handoffs and benchmark Jobs](../operations/autopilot.md)
 
 ## Memory, Skills and sources
 
-- Save verified project conventions as memory with provenance and revisions. `ergora workflow plumbing agent run --recall QUERY` passes selected project memories as checkable observations.
+- Save verified project conventions as memory with provenance and revisions. `ergora workflow plumbing agent run PROJECT planner --prompt FILE --recall QUERY` passes selected project memories as checkable observations.
 - Save operational knowledge in standard Skill directories. Evaluate candidate Skills on fixed train / validation / holdout splits, checking correctness, reported costs and generalization limits before explicit adoption. This optimizes text assets, without updating model weights.
 - Configure bounded URL observations for explicit official documentation/paper sources. Changes generate proposals awaiting review.
 

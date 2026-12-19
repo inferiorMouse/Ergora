@@ -2,6 +2,8 @@
 
 [English](../../training/controllers.md) · 简体中文 · [文档索引](../../README.zh-CN.md)
 
+内置 `training-optimization-loop` 只有 `root/execute` 和 `root/review`。该预设使用[优化试验设置](../operations/autopilot.md#优化试验)。下例针对自定义图，需要自行定义名为 `feedback` 的反馈节点。
+
 在工作流中定义提案智能体、工具与反馈智能体，在自动驾驶配置中设置 `budget.max_rounds`。每轮运行同一份已冻结的有向无环图。操作人可在叶节点执行前后暂停并核对原始回执。
 
 ```yaml

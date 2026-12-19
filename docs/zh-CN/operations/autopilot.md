@@ -2,7 +2,7 @@
 
 [English](../../operations/autopilot.md) · 简体中文 · [文档目录](../../README.zh-CN.md)
 
-`ergora run` 支持通过 3–5 行 YAML、TOML 或 JSON 配置（或保存后的可复用配置档）一键启动工作流：在冻结清单与预算上限内**默认自动提出并自动独立审查**，允许在运行前或运行中为编译后的 Agent 叶节点或 `final_accept` 设置 `human` 人工检查点，支持在 CLI、TUI 与 Web 控制台实时观测运行进度，支持将验收通过的提案安全交接给正式训练或开发准备链路，并提供中英双语持久化**模板监管者**对话入口。
+用 `ergora run start CONFIG` 冻结并启动工作流。加 `--no-advance` 可先检查。继续执行 `ergora run advance RUN_ID` 前，先读 `ergora run status RUN_ID`。暂停请求设置检查点，STOP 请求取消。若提交结果不确定，保留操作 ID，按[分离作业恢复流程](#分离执行与作业恢复)对账后再发送新任务。
 
 ## 1. 快速上手
 
@@ -20,7 +20,7 @@ ergora run start autopilot.yaml --workspace-dir "$WORKTREE"
 
 两个优化预设都向执行节点提供 `ergora-training-flow-map`，用于核对不确定的执行顺序与资源生命周期。
 
-内置分析、规划与监管叶默认绑定 `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: "xhigh"`），执行叶（`ergora-optimization-executor`、`ergora-dev-implementer`）默认绑定 `codex`（`gpt-6.3-astra`、`reasoning_effort: "high"`、`sandbox: "current-container"`），`engineering-review` 默认采用 2× `gemini-4-neon-xhigh`（`architecture`、`code-quality`）+ 2× `codex` `gpt-6.3-astra` `xhigh`（`correctness`、`test-quality`）；在原生 Windows 或切换后端时，请在 `routing` 中显式指定目标后端、模型、满足下限的推理强度以及 `allow_provider_switch: true` 与 `backend_reason`。
+分派前检查本机预设和[后端要求](../agents/backends.md)。切换受保护的供应商时，在路由覆盖中提供 `allow_provider_switch: true` 和 `backend_reason`。
 
 保存可复用的只读报告配置档。派发前提供任务和原始材料。Linux 原始回执要求受支持的只读工作流和人工最终验收。
 
@@ -45,7 +45,7 @@ ergora run start --profile opt-train --evidence-file ./baseline.json --no-advanc
 
 每个本地 UTF-8 证据文件可用一次 `--evidence-file` 指定。自动驾驶拒绝含 NUL 的文本和符号链接（包括上级目录链接），冻结原始字节、字节数和 SHA-256。准入记录显示可移植文件名、字节数和摘要。只要有 Agent 叶节点将证据内联到提示词，单文件就须在 64 KiB 以内，内联上下文合计须在 256 KiB 以内。所有 Agent 叶节点都使用任务 MCP 时，每个叶节点收到最多 32 个附件的索引，每个附件至多 64 KiB。较大文件按 UTF-8 字符边界分成有序的部分。原始证据文件、材料包条目、上下文文件和源码摘录合计最多 32 项。`inputs.context_files` 使用仓库相对路径，执行后的证据可通过 `ergora run handoff attach-evidence` 回传。
 
-`ergora run` 的全部子命令均支持唯一前缀补全（例如 `ergora ru pr l` 等价于 `ergora run profile list`）。
+脚本中使用 `ergora run profile list` 等完整命令名。CLI 也能解析唯一的命令前缀。
 
 ### 各叶节点的冻结资源
 

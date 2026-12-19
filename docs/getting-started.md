@@ -1,18 +1,12 @@
-# Getting Started With Ergora
+# Verify your first workflow input
 
 English · [简体中文](zh-CN/getting-started.md) · [Documentation](README.md)
 
-Map a small synthetic training source file with the packaged `evidence-report` workflow. You can install the preset, preview it, and verify the saved input offline. Running the leaf additionally requires an authenticated [Antigravity CLI](agents/configuration.md#install-and-authenticate-agent-clis).
+Register a disposable Git project, freeze one `evidence-report` workflow and verify the input for its report author. After installation, the walkthrough through step 4 runs locally without model credentials. The optional last step sends synthetic material to a model.
 
-## 1. Install the current source
+## 1. Install and check the CLI
 
-### Prerequisites
-
-Install Git, Python 3.11 or newer, `venv` and `pip` on Linux or WSL2. Follow the [Windows guide](install/windows.md) for native PowerShell installation. Before invoking a leaf, install and authenticate the Antigravity CLI used by the bundled inspector.
-
-### Install and record the source revision
-
-Record `git rev-parse HEAD` to reproduce the installed preset roots and digests. Release tags can ship different preset versions from the current source.
+Use Bash on Linux or WSL2 with Git, Python 3.11+, `venv` and `pip`. Skip installation if you already have the CLI. Record the source commit for reproducibility. [Offline wheels](install/linux.md) · [Native Windows](install/windows.md)
 
 ```bash
 git clone https://github.com/inferiorMouse/Ergora.git
@@ -21,24 +15,19 @@ git rev-parse HEAD
 bash scripts/install.sh
 export PATH="$HOME/.local/bin:$PATH"
 ergora --version
-ergora workflow presets
 ```
 
-Use the versions listed in the local catalog. [Choose a bundled composition](definitions/workflows/compose.md#use-bundled-domain-compositions).
-
-The default `control` profile creates a virtual environment at `~/.local/share/ergora-app/venv`, installs the `web` extra and writes the launcher to `~/.local/bin/ergora`.
-
-### Check the installation
-
-Check the installed version with `ergora --version` and the catalog with `ergora workflow presets`. [Linux/WSL2 installation](install/linux.md)
-
-## 2. Freeze a training flow map
-
-Create an isolated control directory and a synthetic Git repository. Keep this shell open to reuse its `WORK_DIR` and `ERGORA_HOME`.
+Keep one shell open. Use a temporary control home so these commands leave existing projects alone. `doctor` checks local prerequisites. Missing optional clients can wait until step 5.
 
 ```bash
 export WORK_DIR="$(mktemp -d)"
 export ERGORA_HOME="$WORK_DIR/ergora-home"
+ergora doctor
+```
+
+## 2. Register a synthetic training file
+
+```bash
 mkdir -p "$WORK_DIR/demo-repo"
 
 cat > "$WORK_DIR/demo-repo/train.py" <<'EOF'
@@ -53,9 +42,12 @@ git -C "$WORK_DIR/demo-repo" add train.py
 git -C "$WORK_DIR/demo-repo" -c user.name="Demo User" -c user.email=demo@example.invalid \
   commit -qm "Add synthetic training workload"
 ergora project add demo-opt --repo "$WORK_DIR/demo-repo"
+ergora workflow presets
 ```
 
-Install the preset and save a grant that allows workspace and definition reads with no write, shell, or network tools.
+Find `evidence-report` in the catalog. Save its installation receipt and read the root version from that receipt. The grant allows workspace and definition reads and gives the leaf no write, shell or network tools.
+
+## 3. Preview and freeze the exact workflow
 
 ```bash
 ergora workflow install-preset evidence-report > "$WORK_DIR/preset.json"
@@ -69,9 +61,10 @@ cat > "$WORK_DIR/grant.json" <<'EOF'
 EOF
 ergora workflow preview ergora-evidence-report "$REPORT_VERSION" --grant "$WORK_DIR/grant.json" \
   > "$WORK_DIR/preview.json"
+cat "$WORK_DIR/preview.json"
 ```
 
-Read the preview to confirm `root/author` and its permissions, then freeze that exact preview.
+Find `root/author` in `instances` and check its `permissions`. If they match your grant, freeze that `preview_sha256` and verify the saved manifest. Expect `manifest.execution_authorized` to be `false`.
 
 ```bash
 read_receipt_field() {
@@ -85,9 +78,9 @@ MANIFEST_PATH="$(read_receipt_field "$WORK_DIR/manifest-receipt.json" path)"
 ergora workflow plumbing verify-manifest "$MANIFEST_PATH"
 ```
 
-### Prepare the source-bound leaf
+## 4. Prepare and verify the input
 
-In `text-only` mode the model receives the exact source and baseline in the task body. The synthetic baseline contains no timing or quality measurements.
+Include the source text, commit and original hashes in the task. The baseline has no timing or quality measurements. The author can read these materials in `text-only` mode.
 
 ```bash
 cat > "$WORK_DIR/source-only-baseline.json" <<'EOF'
@@ -99,9 +92,6 @@ cat > "$WORK_DIR/source-only-baseline.json" <<'EOF'
   "quality_assessment": "NOT_EVALUATED"
 }
 EOF
-```
-
-```bash
 python3 - "$WORK_DIR" <<'PY'
 import hashlib, json, subprocess, sys
 from pathlib import Path
@@ -146,143 +136,34 @@ ergora workflow plumbing verify-input "$WORK_DIR/flow-input"
 ergora workflow plumbing check-input demo-opt "$WORK_DIR/flow-input" --input-digest "$INPUT_DIGEST" --mode text-only
 ```
 
-### Run and read the saved map
+**The offline walkthrough is complete** when both checks exit successfully and the `composition-admission` receipt shows your `input_digest`, `role: inspector`, `policy.mode: text-only` and `formal_execution_authorized: false`. Keep the prepared directory and digest together. No model has run.
 
-With Antigravity CLI authenticated, run the prepared inspector leaf.
+```mermaid
+flowchart LR
+  P["Reviewed preview"] -->|preview_sha256| M["Frozen manifest"]
+  M -->|root/author + task| I["Prepared input"]
+  I -->|input_digest| A["Static admission"]
+  A -. optional .-> R["Model call and original receipt"]
+```
+
+## 5. Optionally run the author and inspect its receipt
+
+First [install and authenticate Antigravity CLI](agents/configuration.md) for the default binding. The provider receives the task and prompt. The grant limits model tools while the host retains its operating system permissions.
 
 ```bash
 ergora workflow plumbing run-input demo-opt "$WORK_DIR/flow-input" \
   --input-digest "$INPUT_DIGEST" --mode text-only --timeout 120 > "$WORK_DIR/flow-run.json"
 RUN_ID="$(read_receipt_field "$WORK_DIR/flow-run.json" id)"
 ergora workflow plumbing graph leaf demo-opt "$RUN_ID" > "$WORK_DIR/original-run.json"
+cat "$WORK_DIR/original-run.json"
 ```
 
-Check that `run.status` is `succeeded` and `input.available`, `result.available` and `prompt.input_compared` are true. Decode `result.document.artifacts.response` as JSON. Compare the identities in `sources` against the task, then read `markdown` and `limitations`.
+Read `run.status` even if inspection exits successfully. For a successful run, check `input.available`, `prompt.input_compared` and `result.available`. Decode `result.document.artifacts.response` as JSON and compare `sources` with the task before using the report. [Receipt fields](reference/contracts.md) · [Troubleshooting](reference/troubleshooting.md)
 
-Use the saved map to [prepare a specialist proposal](training/proposals.md) or [review a candidate](development/run-and-recover.md).
+## Choose your next task
 
-## 3. Core Capabilities: Task Input, Roles, Status, and Evidence
-
-The first leaf demonstrates task inputs, read-only grants, frozen manifests and original run receipts.
-
-### 3.1 Task inputs and permission grants
-
-`$WORK_DIR/task.json` holds the source body, commit SHA and baseline hashes. `$WORK_DIR/grant.json` sets workspace and definition read permissions and caps depth, instances, concurrency and material bytes. In `text-only` mode, the frozen material enters the prompt and the project file, shell and network tools are disabled. The backend still contacts its model provider, and the host process retains its operating system permissions.
-
-Check the expanded permissions before dispatch. [Inherited resources, permissions and static budgets](definitions/workflows/permissions.md)
-
-### 3.2 Execution roles and authority boundaries
-
-For iterative training optimization, use `training-optimization-loop` with a clean workspace. The executor includes `ergora-training-flow-map` for source and state lifetime analysis.
-
-### 3.3 Status states and verifiable evidence receipts
-
-The commands save status and digest receipts for each step.
-
-```text
-# demo-opt proposal and first-leaf receipt chain
-preview_sha256
-  -> manifest digest (execution_authorized: false)
-  -> leaf input_digest (pins task.json + prompt + Skills, formal_execution_authorized: false)
-  -> workflow plumbing graph leaf (run.status: succeeded, input.available: true, result.available: true)
-```
-
-If the run succeeds, read the original result and compare its source and baseline hashes with the prepared task.
-
-## 4. Key Features That Protect Real Runs
-
-Ergora enforces the same safety rules on `demo-opt` and on production repositories.
-
-### 4.1 Content-addressed identity and explicit confirmation
-
-This tutorial pins exact content digests between steps so each command checks the frozen inputs that you reviewed.
-
-- `ergora workflow plumbing freeze-manifest` requires `--preview-sha256 "$PREVIEW_SHA"`.
-- This tutorial passes the optional `--input-digest "$INPUT_DIGEST"` to `check-input` and `run-input`. They check the frozen input against that digest.
-
-Edits to the source grant or task leave the frozen copies intact. If the grant changes, preview and freeze the manifest again. Prepare a new input bundle after either change. Use the digest from each step you repeat.
-
-### 4.2 Local console and offline operation
-
-The control plane stores project metadata, definitions, and run receipts in `$ERGORA_HOME`. Run `ergora ui web` to open the local console against the same `demo-opt` state directory.
-
-```bash
-ergora ui web
-```
-
-If you installed without `scripts/install.sh` (for example, bare `pip install .`), install the `web` extra (`pip install '.[web]'`) before you run `ergora ui web`. `scripts/install.sh` installs `web` by default.
-
-The console uses first-party assets with no Node build and no external CDN. Opening the console does not authenticate a model backend or start a training run. Read [Use the local console](operations/console.md) for sign-in steps.
-
-### 4.3 Separation of proposal, execution, and promotion
-
-Ergora keeps three decisions separate so an agent message never grants approval.
-
-1. **Proposal** uses `evidence-report` to summarize the supplied evidence under read-only permissions.
-2. **Execution** requires an explicit grant for the selected Job request.
-3. **Adoption** requires the project owner to review the measured results and correctness checks for the exact candidate.
-
-## 5. System Structure: Composition, Training, and Recovery
-
-The `demo-opt` workflow shows how Ergora organizes static definitions, execution control, and recovery.
-
-### 5.1 Composition inheritance, dependencies, and named ports
-
-- **Structural inheritance** supplies complete parent instructions, Skills and context and narrows permissions.
-- **Control dependencies** order the graph. Execution waits for planning.
-- **Named data ports** pass originals. The reviewer receives the execution result.
-
-Read [Compose and freeze a workflow](definitions/workflows/compose.md) and [Workflow data and execution contracts](definitions/workflows/contracts.md) for custom graphs.
-
-### 5.2 Measure a proposal in bounded rounds
-
-Select a benchmark command, candidate and baseline for the same workload. Set the round limit and deadline, grant the tool and inspect the original Job receipts before comparing paired samples. [Bounded rounds](training/controllers.md) · [Benchmark Jobs](operations/autopilot.md)
-
-### 5.3 Original-identity recovery and offline backup
-
-The control home retains definitions, original run IDs and receipts. Back up external execution state and the business repository alongside it.
-
-- **Interrupted operations**: Recover with the original recorded ID or `intent_sha256` instead of creating a duplicate run.
-- **Failed leaves** retain their input and available results. Read the original run with `ergora workflow plumbing graph leaf PROJECT RUN_ID`.
-- **Offline backups**: Stop writers first. Run `ergora ops state backup "$BACKUP/control" --offline` and `ergora ops state verify-backup "$BACKUP/control"` to back up `$ERGORA_HOME`. For [full task recovery](operations/backup-recovery.md), archive the execution configuration (`CONFIG`), state (`STATE`), installation and business Git repositories in the same offline window.
-
-```mermaid
-flowchart LR
-  subgraph ControlHome["Local Control Plane (ERGORA_HOME)"]
-    Defs["Static Definitions + Frozen Manifests"] --> Prep["Leaf Inputs + Saved runs/ Receipts"]
-    Prep --> State["SQLite State + Original Intent IDs"]
-  end
-
-  subgraph External["External Project and Runner Boundary"]
-    Repo["Project Git Repo (demo-opt)"]
-    Run["Trusted Runner / Real Hardware"]
-  end
-
-  State -->|"Explicit confirmation + digest"| Run
-  Repo -->|"Pinned commit + workload"| Run
-  Run -->|"Job handle and observations"| Audit["Check paired samples and correctness"]
-  Audit -->|"Original ID reconciliation / backup"| State
-```
-
-Read [Back up and restore the local task stack](operations/backup-recovery.md) and [Ergora framework tour](architecture/framework-tour.md) for the complete system map.
-
-## 6. Next Steps and Deep References
-
-Choose the next guide based on your target workflow.
-
-| Goal | Reference guide |
-|---|---|
-| Install offline wheels or run on native Windows | [Linux/WSL2 install](install/linux.md) · [Windows install](install/windows.md) |
-| Authenticate Codex, Claude Code, or Antigravity CLI backends | [Configure and authenticate Agents](agents/configuration.md) · [Single-leaf calls](definitions/workflows/leaf-calls.md) |
-| Register a real repository with trusted checks | [Register a project](projects/registration.md) |
-| Measure a specialist proposal | [Specialist selection](training/specialists.md) · [Bounded rounds](training/controllers.md) |
-| Collect PR/MR review evidence or run retrospectives | [Review materials](review/materials.md) · [Improvement workflow](improvement/workflow.md) |
-
-<details>
-<summary>Evidence report manifest example</summary>
-
-The illustration shows selected fields from the current commands. See the [earlier five-leaf tutorial](https://github.com/inferiorMouse/Ergora/blob/8077f92070bcb5cf2de975a42fe3bf1c0d6275ae/docs/getting-started.md) for the original workflow.
-
-![Ergora quickstart terminal session](assets/demos/quickstart-flow.svg)
-
-</details>
+- `ergora run` manages [checkpointed workflows](operations/autopilot.md).
+- `ergora review` prepares [review materials for exact commits](review/materials.md).
+- `ergora project` manages [registration and bindings](projects/registration.md).
+- `ergora exp` helps [investigate and improve runs](improvement/workflow.md).
+- `ergora workflow plumbing` exposes [individual leaf operations](definitions/workflows/leaf-calls.md).

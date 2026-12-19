@@ -4,6 +4,8 @@
 
 ## 安装与认证 Agent CLI
 
+[首次验证输入](../getting-started.md)可在离线检查后结束。运行内置报告作者时，请在 Linux/WSL2 上安装 [Antigravity CLI](backends.md#antigravity-cli)，确认启动终端的 PATH 包含 `agy`，并完成原生登录。执行其他任务前，先用 `ergora project role-bindings PROJECT_ID` 并结合所选定义确认登录方式。
+
 控制面安装器不安装模型 CLI。默认角色调用 PATH 中的 `codex`；选择 Claude Code 时调用 `claude`。在 Linux 上可先保存官方安装器，再执行：
 
 ```bash
@@ -68,7 +70,7 @@ python3 "/PATH/TO/CURRENT_NATIVE/bootstrap/configure-model.py" \
 
 ## 有效绑定与运行快照
 
-`ergora project show --effective PROJECT_ID` 与 `GET /api/projects/PROJECT_ID/configuration` 返回同一份只读结果，`ergora project show PROJECT_ID` 同时返回 `raw` 和 `effective`。只需已保存的文档时加 `--raw`。两个视图都会隐藏代理凭证。轻量项目的有效视图使用 `schema_version: 1`、`resolution_version: 1` 和 `scope: project-bindings`。统一注册项目使用 `scope: registered-project`，并在 `registration` 中包含规范化定义、摘要与发布状态，涵盖模板、执行目录及检查/策略。模板输入、工具内部默认值、认证和服务连接仍由各自入口负责。统一注册、旧注册只读预览/显式导入及恢复命令见[项目登记](../projects/registration.md)。
+`ergora project show --effective PROJECT_ID` 与 `GET /api/projects/PROJECT_ID/configuration` 返回同一份只读结果，`ergora project show PROJECT_ID` 同时返回 `raw` 和 `effective`。只需已保存的文档时加 `--raw`。两个视图都会隐藏代理凭证。轻量项目的有效视图使用 `schema_version: 1`、`resolution_version: 1` 和 `scope: project-bindings`。统一注册项目使用 `scope: registered-project`，并在 `registration` 中包含规范化定义、摘要与发布状态，涵盖模板、执行目录及检查/策略。模板输入、工具内部默认值、认证和服务连接仍由各自入口负责。统一注册、发布一致性检查和恢复原始发布意图见[项目登记](../projects/registration.md)。
 
 `project` 包含 ID、Git 根目录和当前 revision；`layers` 中每项含 `binding`、`source` 与 `validation`。来源 `project` 标识已保存字段；`inherited` 表示项目缺少角色时继承 `bindings.implementer`；`default` 表示缺少支持层时采用固定默认值：memory=sqlite、research=urls，其余支持层=manual。新建项目仍保存创建当时生效的完整推荐绑定。
 

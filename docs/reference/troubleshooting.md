@@ -34,28 +34,27 @@ Use this guide to diagnose installation and runtime failures in Ergora `0.2.0`.
 
 - **Symptom**. `prepare-from-manifest` rejects a complete compiled input over the `--max-prompt-bytes` limit.
 - **Cause**. The cap covers the complete task plus all inherited and leaf resources.
-- **Fix**: Pass `--max-prompt-bytes 65536`:
+
+Inspect the task and resources before raising the cap. This example uses the tutorial leaf with a 65,536-byte budget and a new output directory.
 
 ```bash
-ergora workflow plumbing prepare-from-manifest "$MANIFEST_PATH" root/map \
+ergora workflow plumbing prepare-from-manifest "$MANIFEST_PATH" root/author \
   --task "$WORK_DIR/task.json" --directory "$WORK_DIR/flow-input" --max-prompt-bytes 65536
 ```
 
 ### Digest mismatch on `freeze-manifest`, `check-input`, or `run-input`
 
-- **Symptom**: Ergora rejects `--preview-sha256` or `--input-digest` after you edit `grant.json` or `task.json`.
-- **Cause**: Ergora pins every state-changing step to the exact content hash from the previous preview or prepare step to block silent drift.
-- **Fix**: Rerun `workflow preview` (then refresh `PREVIEW_SHA`) or rerun `workflow plumbing prepare-from-manifest` (then refresh `INPUT_DIGEST`).
+A changed grant requires a new preview and freeze. A changed task requires a newly prepared input. Edits outside an existing bundle leave its frozen copies intact. Verify the bundle and compare the digest from its own receipt before retrying. Keep the original if verification fails.
 
-### Default Codex route fails while explicit provider config works
+### Static admission passes but the provider fails
 
-- **Symptom**: `ergora workflow plumbing run-input` fails with a routing or authentication error using default Codex login, even though `check-input` passed.
-- **Cause**: `check-input` checks static contracts and permissions offline without contacting the model provider. Some environments require an explicit provider TOML config instead of default workspace routing.
-- **Fix**: Inspect the failed run offline with `ergora workflow plumbing graph leaf demo-opt "$RUN_ID"` (the reader returns exit `0` with `run.status: "failed"`, `input.available: true`, `result.available: false`), then rerun with `--codex-config "$CODEX_CONFIG"` pointing to your private provider TOML file.
+Check the selected backend in the admission receipt. The tutorial's `root/author` defaults to Antigravity CLI. Check [installation and authentication](../agents/configuration.md) for that client. An explicit `--codex-config` applies to a Codex binding. `check-input` cannot establish provider readiness.
+
+If the attempt has a run ID, inspect `ergora workflow plumbing graph leaf demo-opt "$RUN_ID"` before invoking again. A successful read can show `run.status: failed`. Check the original input, error and result availability.
 
 ## 3. State Backup and Upgrade Issues
 
-### `ergora ops state backup --offline` fails on a symbolic link
+### `ergora ops state backup DIRECTORY --offline` fails on a symbolic link
 
 - **Symptom**: `ERROR: State backup does not follow symbolic links or reparse points: ...`
 - **Cause**: By design, `ergora ops state backup` rejects symlinks inside `$ERGORA_HOME` (for example, a `.venv` placed inside the control home) so backups never leak outside paths.
@@ -63,9 +62,9 @@ ergora workflow plumbing prepare-from-manifest "$MANIFEST_PATH" root/map \
 
 ### Database schema mismatch after switching Ergora builds
 
-- **Symptom**: Ergora reports `Unsupported database schema ...; this Ergora supports consolidated schema 3`.
-- **Cause**: Both legacy pre-consolidation databases and newer schema versions are refused without mutating existing files or WAL sidecars.
-- **Fix**: Never downgrade an application directly against an incompatible database. Keep or back up the existing home directory, initialize a fresh home for this release, or restore both the matching Ergora release and its corresponding offline backup from [State migrations](../architecture/state-migrations.md) and [Backup and recovery](../operations/backup-recovery.md).
+Run `ergora ops state info` before opening the home for writing. Compare `database_schema_version` with `current_schema_version` (3). A validated version 2 database can be inspected and backed up offline. Stop writers and [back up the full stack](../operations/backup-recovery.md) first. The first normal writable open takes a migration backup and requires both `kernel_runs` and `memory_mirrors` to be empty.
+
+If either contains data, use the matching release to inspect and archive those records. For an unsupported schema or rollback, restore the matching release and offline backup together. [Migration and rollback](../architecture/state-migrations.md)
 
 ## 4. TUI and Keybindings
 

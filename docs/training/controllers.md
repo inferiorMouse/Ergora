@@ -2,6 +2,8 @@
 
 English · [简体中文](../zh-CN/training/controllers.md) · [Documentation](../README.md)
 
+The bundled `training-optimization-loop` has `root/execute` and `root/review`. Use the [optimization trial settings](../operations/autopilot.md#optimization-trials) for that preset. The following example is a custom graph where you define a feedback node named `feedback`.
+
 Define a workflow with a proposal Agent, a tool and a feedback Agent. Set `budget.max_rounds` in the Autopilot configuration. Each round runs the frozen DAG. The operator can pause before or after a leaf and inspect its original receipt.
 
 ```yaml

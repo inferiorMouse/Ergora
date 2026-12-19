@@ -23,7 +23,7 @@ BACKUP="$HOME/ergora-backups/snapshot-001"
 
 |位置|恢复必需内容|
 |---|---|
-|控制目录|控制 SQLite、项目登记与历史、Skill/Agent/Workflow 资产、来源与调用快照；由 `state backup` 核验清单与领域身份|
+|控制目录|控制 SQLite、项目登记与历史、Skill/Agent/Workflow 资产、来源与调用快照；由 `ergora ops state backup` 核验清单与领域身份|
 |`CONFIG`|完整项目、适配器、权限、后端与服务配置；保留私密配置与认证引用|
 |`STATE`|`tasks/`、`ergora/task-*` 意图/尝试/回执/对账、原请求根/回执/产物/批准/围栏、全部账本、workspaces、镜像、进程记录与日志|
 |业务 Git 仓库|完整 `.git` 与工作树（含未提交文件）；仅靠远端或 `git bundle --all` 无法保留全部运行时工作区|

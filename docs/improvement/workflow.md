@@ -2,6 +2,8 @@
 
 English · [简体中文](../zh-CN/improvement/workflow.md) · [Documentation](../README.md)
 
+Start with `ergora exp trajectories --project my-project` to find a completed run, including a success worth repeating. Compare `ergora exp telemetry` and `ergora exp audit` with its original receipts. To test whether a simpler workflow retains that result, [observe and replay](retrospectives.md#observe-a-completed-run-and-verify-a-proposed-workflow) under an explicit budget.
+
 Ergora separates retrospective outputs into three independent candidates: project memory, a standard Skill, and a workflow version. You can adopt any one of them. Candidate generation, model review, and export do not adopt anything automatically; each output retains its own original record, and Development Tasks explicitly select and freeze them again.
 
 Before starting, prepare the environment using [installation and configuration](../install/linux.md#choose-an-installation-profile), register your project, and configure the backend you will actually use. `my-project` in the commands is the project ID; relative file paths are relative to the directory running the CLI. Web paths refer to directories readable by the machine hosting the console.
@@ -29,8 +31,8 @@ In the console's “Retrospective improvement”, select the project and candida
 
 |Candidate|Instructions|Original interface for explicit adoption|
 |---|---|---|
-|Skill|[Complete Skill candidate](retrospectives.md#generate-a-provenance-bound-skill-retrospective-candidate)|Import the directory; fix the same trusted suite; evaluate both sides and compare; `skill adopt`|
-|Project memory|[Memory candidate](retrospectives.md#generate-a-provenance-bound-memory-retrospective-candidate)|Run `memory save` with the complete `memory.txt`, original sources, and original revision|
+|Skill|[Complete Skill candidate](retrospectives.md#generate-a-provenance-bound-skill-retrospective-candidate)|Import the directory; fix the same trusted suite; evaluate both sides and compare; `ergora project skill adopt`|
+|Project memory|[Memory candidate](retrospectives.md#generate-a-provenance-bound-memory-retrospective-candidate)|Run `ergora project memory save` with the complete `memory.txt`, original sources, and original revision|
 |Workflow|[Complete root candidate](retrospectives.md#generate-a-provenance-bound-workflow-retrospective-candidate)|`ergora workflow import` a new version; preview original permissions; explicitly freeze-manifest|
 
 ## Adopt each output separately

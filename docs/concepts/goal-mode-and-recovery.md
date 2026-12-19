@@ -6,10 +6,10 @@ Long-running multi-agent tasks need two safeguards: explicit confirmation before
 
 ## Two-step lock contracts
 
-Across Ergora, state-changing actions follow one pattern: **preview first, confirm by exact digest second**.
+Some operations bind a preview to a later confirmation. Others use a revision or an operation intent.
 
 - Static manifests lock on `--preview-sha256`.
-- Leaf admission and runs lock on `--input-digest`.
+- Pass `--input-digest` to pin admission or invocation to the input you verified.
 - Formal development plans lock on exact plan SHA before implementation starts.
 - Candidate checks bind the registered verification settings and exact export before launch.
 
@@ -27,7 +27,9 @@ In the terminal, `/goal <objective>` drafts a session goal and `/goal confirm` l
 
 ## Original-identity recovery
 
-When a run times out, crashes, or returns an uncertain external status, Ergora preserves the original task ID, run ID, `intent_sha256`, and saved `runs/` files in `$ERGORA_HOME`.
+After an interruption, inspect the identifier saved for that operation. A lost response leaves the outcome uncertain.
+
+- **Project sessions** start with `ergora workflow plumbing agent run` and `--session-intent`. To check whether creation was recorded, run `ergora workflow plumbing agent sessions PROJECT --intent BIRTH_INTENT`. For a continuation, use `ergora workflow plumbing agent continuation-receipt PROJECT SESSION_ID --parent PARENT_ID --intent TURN_INTENT`. Keep the same intent while reconciling.
 
 - **Leaf runs**: Run `ergora workflow plumbing graph leaf PROJECT RUN_ID` offline. Even when `run.status` is `failed`, `workflow plumbing graph leaf` returns exit `0` so you can read `input.available`, `prompt.available`, and `result.available`.
 - **Job and fixed-check recovery** uses the recorded operation ID, provider handle, deadline and cleanup state. Reconcile an unknown submission before sending another request.

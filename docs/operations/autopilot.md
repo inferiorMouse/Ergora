@@ -2,7 +2,7 @@
 
 English · [简体中文](../zh-CN/operations/autopilot.md) · [Documentation](../README.md)
 
-`ergora run` lets you start a workflow from a 3–5 line YAML, TOML, or JSON file (or a saved reusable profile), run proposal and independent review nodes automatically under frozen budgets and manifests, insert manual `human` checkpoints on compiled Agent leaves or at `final_accept` before or during a run, observe live execution progress across CLI, TUI, and Web Console, hand accepted proposals to explicit training or development preparation, and converse with a persistent Template Supervisor.
+Use `ergora run start CONFIG` to freeze a workflow and start execution. Add `--no-advance` to inspect it first. Read `ergora run status RUN_ID` before using `ergora run advance RUN_ID` to continue. A pause requests a checkpoint. STOP requests cancellation. For an uncertain submission, keep the operation ID and follow [detached Job recovery](#detached-jobs-and-recovery) before sending more work.
 
 ## 1. Quick start
 
@@ -20,7 +20,7 @@ ergora run start autopilot.yaml --workspace-dir "$WORKTREE"
 
 Both optimization presets include `ergora-training-flow-map` for the executor to trace uncertain execution order and resource lifetimes.
 
-Bundled analysis, planning, and supervision leaves default to `antigravity-cli` (`gemini-4-neon-xhigh`, `effort: "xhigh"`), execution leaves (`ergora-optimization-executor`, `ergora-dev-implementer`) default to `codex` (`gpt-6.3-astra`, `reasoning_effort: "high"`, `sandbox: "current-container"`), and `engineering-review` defaults to 2× `gemini-4-neon-xhigh` (`architecture`, `code-quality`) + 2× `codex` `gpt-6.3-astra` `xhigh` (`correctness`, `test-quality`); on native Windows or when switching providers, set explicit `routing` overrides with `allow_provider_switch: true` and `backend_reason`.
+Inspect the installed preset and its [backend requirements](../agents/backends.md) before dispatch. A protected provider switch needs `allow_provider_switch: true` and a `backend_reason` in the routing override.
 
 Save a reusable profile for read-only reporting. Supply the task and original material before dispatch. Linux owner receipts require a supported read-only workflow and manual final acceptance.
 
@@ -45,7 +45,7 @@ ergora run start --profile opt-train --evidence-file ./baseline.json --no-advanc
 
 Use `--evidence-file` once per local UTF-8 evidence file. Autopilot rejects NUL bytes and symlinks, including symlinked parent directories. It freezes the original bytes, size and SHA-256. Admission displays the portable filename, size and digest. If any Agent leaf inlines evidence, each file must fit 64 KiB and the combined inline context must fit 256 KiB. When every Agent leaf uses Task MCP, it receives an index of up to 32 attachments of at most 64 KiB each. Larger files span ordered UTF-8 parts. The original evidence, packet entries, context files and source excerpts together must fit the 32-input limit. Use repository-relative paths for `inputs.context_files` and use `ergora run handoff attach-evidence` for post-execution evidence.
 
-All `ergora run` subcommands support unique prefix completion (for example, `ergora ru pr l` runs `ergora run profile list`).
+Use full command names such as `ergora run profile list` in scripts. The CLI also resolves unique command prefixes.
 
 ### Frozen resources for each leaf
 

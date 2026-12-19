@@ -90,6 +90,18 @@ Synthetic `pairs` checks catch prompt regressions quickly, but certifying a bund
 
 Keep reusable method inside generic Skills and pass repository- or hardware-specific tactics through operator-curated `--evidence-file` inputs or explicitly attached versioned case notes (Autopilot automatic lesson recall currently binds exact project, `repo_identity`, commit, and workflow-version verified atomic-lesson bodies, so ordinary versioned notes are not recalled automatically across commits). For a persistent unexplained failure surviving simplification, an operator may commission one bounded research note: start from the failed decision, discover primary URLs in an isolated step, pin snapshots with `ergora project research`, quarantine raw web pages outside privileged author and grader prompts, record negative evidence and applicability limits, and hand at most one falsifiable change (including deletion) to an independent replay and adoption owner.
 
+### Enable or disable the current Skill
+
+Use `ergora project skill list my-project` to read the head digest, revision and `active` flag. Each activation change advances the Skill head revision while retaining its digest. Substitute the reported revision each time.
+
+```bash
+ergora project skill deactivate my-project my-skill --expected-revision CURRENT_REVISION --reason "Suspend automatic selection"
+ergora project skill list my-project
+ergora project skill activate my-project my-skill --expected-revision NEW_REVISION --reason "Resume selection"
+```
+
+Activation governs eligibility for [automatic selection](../operations/autopilot.md). Manual-only Skills still need an explicit selector. To change the version, use adoption or rollback. Existing frozen inputs retain their original identities.
+
 ### Use in later tool calls
 
 ```bash

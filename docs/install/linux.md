@@ -12,13 +12,14 @@ If you already have a local candidate, you can start with an [exact PR/MR review
 
 The basic requirements are Linux, Git, Python 3.11+ and venv / pip. On Ubuntu 24.04, you can install the system prerequisites first:
 
-This guide installs the `v0.2.0` tag. In an existing clone, select that tag before running the installer. Historical release tags retain their original packaged definitions. If you need a build from a specific acceptance record or the [Getting Started](../getting-started.md) guide, clone the repository and run `git checkout --detach FULL_COMMIT_SHA` before running `scripts/install.sh`.
+Install from the same source revision as the guides you are following. For a specific run, use `git checkout --detach FULL_COMMIT_SHA` before running the installer. Historical release tags may ship different commands and presets.
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y ca-certificates curl git python3 python3-venv
-git clone --branch v0.2.0 https://github.com/inferiorMouse/Ergora.git
+git clone https://github.com/inferiorMouse/Ergora.git
 cd Ergora
+git rev-parse HEAD
 bash scripts/install.sh
 export PATH="$HOME/.local/bin:$PATH"
 ergora ui web
