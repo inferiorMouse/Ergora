@@ -666,6 +666,8 @@ def command(code, text, command="python PRIVATE_SENTINEL"):
                                                       "command":command,"aggregated_output":text}}))
 command(1, "No module named 'PRIVATE_SENTINEL'")
 command(1, "No module named 'PRIVATE_SENTINEL'")
+command(1, "Unsafe output entry 'PRIVATE_SENTINEL': expected a regular file")
+command(1, "Output directory contains unrelated or unsafe entries")
 command(1, "", "/bin/bash -lc 'rg missing file'")
 command(1, "", "grep absent file")
 command(1, "0\\n", "grep -c absent file")
@@ -681,15 +683,18 @@ sys.exit(1)
     failures = experience.cluster_failures(state)
     assert _files(state.root) == before
     assert audit["permission_denials"][0]["status"] == "failed"
-    assert audit["tool_error_bursts"][0]["errors"] == 3
+    assert audit["tool_error_bursts"][0]["errors"] == 5
     for result in (audit, failures):
         assert "PRIVATE_SENTINEL" not in json.dumps(result)
         provider, = result["provider_rejections"]
-        assert (provider["category"], provider["line"]) == ("content_policy", 9)
-        missing, sandbox = result["command_failures"]
-        assert (missing["signature"], missing["count"], missing["exit_code"]) == ("missing_module", 2, 1)
+        assert (provider["category"], provider["line"]) == ("content_policy", 11)
+        by_sig = {row["signature"]: row for row in result["command_failures"]}
+        missing, unsafe, sandbox = by_sig["missing_module"], by_sig["unsafe_output_directory"], by_sig["sandbox_denied"]
+        assert (missing["count"], missing["exit_code"]) == (2, 1)
         assert [r["line"] for r in missing["stdout_refs"]] == [3, 4]
-        assert sandbox["signature"] == "sandbox_denied" and sandbox["exit_code"] == 0
+        assert (unsafe["count"], unsafe["exit_code"]) == (2, 1)
+        assert [r["line"] for r in unsafe["stdout_refs"]] == [5, 6]
+        assert sandbox["exit_code"] == 0
     assert any(g.get("provider_categories") == ["content_policy"] for g in failures["clusters"])
     (state.root / "runs" / provider["attempt_id"] / "stdout.txt").write_bytes(b"{}\n")
     for result in (passive_affordance_audit(state), experience.cluster_failures(state)):

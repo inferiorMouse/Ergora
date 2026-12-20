@@ -512,11 +512,12 @@ def history_touches(reader: GitMaterials, revision: str, days: int, coverage: di
         limitations.append("History traversal did not start at the requested commit.")
         return touches
     anchor = history["anchor_timestamp"] = int(commits[0][2])
-    if len(commits) > _COMMITS:
+    cutoff = anchor - days * 86400
+    if len(commits) > _COMMITS and int(commits[_COMMITS][2]) >= cutoff:
         history["status"] = "partial"
         limitations.append("History traversal reached commit limit.")
     for i, match in enumerate(commits[:_COMMITS]):
-        if anchor - days * 86400 <= int(match[2]) <= anchor:
+        if cutoff <= int(match[2]) <= anchor:
             end = commits[i + 1].start() if i + 1 < len(commits) else len(raw)
             names = raw[match.end():end].removeprefix(b"\n").split(b"\0")
             touches.update({git_path(p) for p in names if p})

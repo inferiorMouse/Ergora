@@ -21,6 +21,7 @@ _SEARCH = re.compile(r"^(?:(?:\S*/)?(?:ba|z)?sh\s+-[a-z]*c\s+['\"]?)?(?:\S*/)?(?
 _BWRAP = re.compile(r"(?m)^bwrap: [^\n]*(?:Permission denied|Operation not permitted)\s*$")
 _COMMAND_ERRORS = (
     ("unsafe_output_directory", "output directory contains unrelated or unsafe entries"),
+    ("unsafe_output_directory", "unsafe output entry"),
     ("missing_module", "no module named"),
     ("missing_shared_library", "cannot open shared object file"),
     ("import_error", "importerror:"),

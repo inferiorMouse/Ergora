@@ -704,6 +704,28 @@ def test_churn_distinguishes_resource_limits_from_invalid_history(tmp_path, monk
     assert coverage["status"] == "ok" and coverage["churn"]["status"] == status
 
 
+def test_history_commit_limit_is_only_partial_when_boundary_falls_within_window(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z")
+    init_git_repo(repo, {"code.py": "a = 1"})
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2001-01-10T00:00:00Z")
+    commit_files(repo, "recent1", {"code.py": "a = 2"})
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2001-01-11T00:00:00Z")
+    revision = commit_files(repo, "recent2", {"code.py": "a = 3"})
+    monkeypatch.setattr(topology, "_COMMITS", 2)
+
+    ok_coverage: dict = {"limitations": []}
+    ok_touches = topology.history_touches(GitMaterials(repo), revision, 5, ok_coverage)
+    assert ok_coverage["churn"]["status"] == "ok"
+    assert ok_touches["code.py"] == 2
+
+    partial_coverage: dict = {"limitations": []}
+    partial_touches = topology.history_touches(GitMaterials(repo), revision, 15, partial_coverage)
+    assert partial_coverage["churn"]["status"] == "partial"
+    assert any("commit limit" in reason.lower() for reason in partial_coverage["limitations"])
+    assert partial_touches["code.py"] == 2
+
+
 def test_summary_preserves_totals_and_binds_details_without_overwriting(tmp_path, capsys, monkeypatch):
     repo, out = tmp_path / "repo", tmp_path / "out"
     # Exact membership of this cycle alone exceeds the summary budget.
