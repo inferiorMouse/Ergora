@@ -610,7 +610,7 @@ def _check_projections(after, old, new, policy):
     for leaf in new.leaves:
         path = leaf["path"]
         if path in blind and (leaf.get("ref") != previous[path].get("ref") or new.ancestry[path] - old.ancestry[path]
-                              or graph_contracts.has_workspace_permission(leaf["permissions"]["read"])
+                              or graph_contracts.blind_permissions_forbidden(leaf["permissions"])
                               or graph_contracts.has_context_resource(current[path]) or path in after.get("leaf_skills", {})):
             raise ValueError("Workflow weakens blind isolation")
         if path not in blind and any(leaf.get("ref") == previous[p].get("ref") for p in blind):

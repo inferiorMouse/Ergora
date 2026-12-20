@@ -48,6 +48,36 @@ def test_aggregate_rank_telemetry_and_logs_is_compact_and_deterministic(tmp_path
     assert main(args) == 0 and {p.name: p.read_bytes() for p in out.iterdir()} == bundle
 
 
+def test_publish_and_refresh_alongside_round_evidence(tmp_path):
+    archive, out = tmp_path / "raw", tmp_path / "round"
+    archive.mkdir()
+    out.mkdir()
+    receipt = out / "receipt.json"
+    receipt.write_bytes(b"original")
+    for value in (1, 2):
+        (archive / "steps.csv").write_text(f"ms\n{value}\n")
+        result = evidence.aggregate_evidence(archive, out)
+        assert receipt.read_bytes() == b"original" and receipt.name not in result["files"]
+        assert json.loads((out / "telemetry_summary.json").read_bytes())["metrics"]["ms"]["max"] == value
+
+
+@pytest.mark.parametrize("name", ["nested", "logs_summary.md"])
+def test_unsafe_round_entry_named_before_publication(tmp_path, name):
+    archive, out = tmp_path / "raw", tmp_path / "round"
+    archive.mkdir()
+    out.mkdir()
+    if name == "nested":
+        (out / name).mkdir()
+    elif os.name == "posix":
+        (out / name).symlink_to(archive / "escape")
+    else:
+        pytest.skip("Symlink creation requires privileges on Windows")
+    with pytest.raises(ValueError, match=name):
+        evidence.aggregate_evidence(archive, out)
+    assert not (out / "telemetry_summary.json").exists()
+    assert not (archive / "escape").exists()
+
+
 def test_archive_rejects_overlap_unsafe_destination_and_bounds_metric_output(tmp_path):
     archive, out = tmp_path / "raw", tmp_path / "out"
     archive.mkdir()

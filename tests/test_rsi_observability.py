@@ -18,10 +18,12 @@ from ergora.autopilot.prompts import _task_context
 from ergora.autopilot.prompts._patch_history import patch_history_notice
 from ergora.autopilot.state import _projections
 from ergora.configuration import projects
-from ergora.identity import sha256_bytes
+from ergora.definitions import workflows
+from ergora.identity import canonical_json_bytes, sha256_bytes
 from ergora.interfaces import cli
 from ergora.operations import experience, rsi_observability
 from ergora.operations.rsi_observability import bucketed_telemetry, passive_affordance_audit, trajectory_view
+from ergora.storage.assets import digest_tree
 from ergora.storage.state import State, now
 
 _WRITER = "root/author"
@@ -190,7 +192,8 @@ def test_retries_cumulative_heartbeats_and_privileges_across_runs(tmp_path):
     report = passive_affordance_audit(state)
     assert not report["execution_authorized"]
     assert [(s["status"], s["errors"]) for s in report["tool_error_bursts"]] == [("failed", 2), ("completed", 3)]
-    denial, = report["permission_denials"]
+    failed, denial = report["permission_denials"]
+    assert (failed["status"], failed["leaf"], failed["count"]) == ("failed", _WRITER, 1)
     assert (denial["run_id"], denial["leaf"], denial["count"]) == (rid, _WRITER, 1)
     slack = report["unobserved_in_window"]
     assert {s["grant"] for s in slack} == {"network:web_search", "shell"}
@@ -380,6 +383,7 @@ def test_native_mcp_server_and_audit_digest(base, review, monkeypatch, source_ta
     (state.root / "runs" / f"{attempt}.mcp-native.jsonl").write_bytes(b"{}\n")
     damaged, = trajectory_view(state)["trajectories"]
     assert damaged["incomplete_attempts"] == 1 and damaged["mcp_read_bytes"] is None
+    assert damaged["reconstruction_warnings"] == 0
 
 
 def test_provider_denials_exclude_prose_and_successful_output(tmp_path):
@@ -420,6 +424,8 @@ def test_denied_hook_does_not_prove_shell_usage(tmp_path):
     signals = rsi_observability._Leaf()
     rsi_observability._native_tools(state, telemetry, signals)
     assert signals.denials == signals.other_errors == 1 and not signals.used
+    denial, = signals.diagnostics.failures()
+    assert (denial["signature"], denial["count"], denial["stdout_refs"][0]["line"]) == ("permission_denied", 1, 1)
 
 
 def _round(number, stat="src/core.py | 4 +++-", note="BLOCKER src/core.py:31"):
@@ -570,3 +576,146 @@ def test_blind_brief_never_consults_archived_feedback(base, review, monkeypatch)
     monkeypatch.setattr(_task_context, "patch_history_notice", lambda *_: pytest.fail("opened history for blind leaf"))
     run.update(round=3, round_history=[_round(1), _round(2)])
     assert _task_context.shared_task_prefix(run, _REVIEW) == before
+
+
+def test_extra_homes_share_one_read_only_window_without_counting_copies(tmp_path, capsys):
+    primary, extra = State(tmp_path / "primary"), State(tmp_path / "extra")
+    leaf = [{"path": _WRITER, "permissions": {"shell": True}}]
+    _seed(primary, 1, leaves=leaf)
+    copied = _seed(primary, 2, leaves=leaf)
+    _seed(extra, 2, leaves=leaf)
+    latest = _seed(extra, 3, "failed", leaves=leaf)
+    _seed(extra, 4, project="other")
+    before = _files(tmp_path)
+
+    def read(view, window):
+        args = ["--home", str(primary.root), "exp", view, "--project", "demo", "--json", "--limit", str(window)]
+        for home in (primary.root, extra.root, extra.root):
+            args += ["--extra-home", str(home)]
+        assert cli.main(args) == 0
+        return json.loads(capsys.readouterr().out)
+
+    assert [r["run_id"] for r in read("trajectories", 2)["trajectories"]] == [latest, copied]
+    bucket, = read("telemetry", 10)["buckets"]
+    assert (bucket["total"], bucket["failed"]) == (3, 1)
+    grant, = read("audit", 10)["unobserved_in_window"]
+    assert grant["declared_runs"] == 3
+    absent = tmp_path / "absent"
+    assert cli.main(["--home", str(primary.root), "exp", "audit", "--extra-home", str(absent)]) == 2
+    assert "No existing Ergora state" in capsys.readouterr().err and not absent.exists()
+    assert _files(tmp_path) == before
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executable POSIX provider fixture")
+def test_obsolete_input_retains_only_authenticated_observations(base, review, monkeypatch):
+    state, _, folder = base
+    support.write_stub_cli(folder, "codex", """
+import json, pathlib, sys
+sys.stdin.read()
+print(json.dumps({"type":"turn.completed","usage":{"input_tokens":43,"output_tokens":7}}))
+reply = {"summary":"Checked","decision":"approve","artifacts":{"response":"Good"}}
+pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(json.dumps(reply))
+""")
+    monkeypatch.setenv("PATH", str(folder) + os.pathsep + os.environ["PATH"])
+    rid = _finish(state, engine.start_run(state, raw_config=review))
+    with state.transaction() as db:
+        seq, raw = db.execute("SELECT seq,document FROM autopilot_events WHERE run_id=? AND event='leaf_dispatched'",
+                              (rid,)).fetchone()
+        dispatch = json.loads(raw)
+        aid = dispatch["details"]["agent_run_id"]
+        original = json.loads(db.execute("SELECT document FROM agent_runs WHERE id=?", (aid,)).fetchone()[0])
+        source = state.root / "runs" / (aid + ".input")
+        original["input_request"]["host_port_scope"] = {}
+        (source / "request.json").write_bytes(canonical_json_bytes(original["input_request"]))
+        digest, _ = digest_tree(source)
+        original["input_digest"] = dispatch["details"]["input_digest"] = digest
+        dispatch["details"].pop("task_sha256")
+        db.execute("UPDATE agent_runs SET document=? WHERE id=?", (json.dumps(original), aid))
+        db.execute("UPDATE autopilot_events SET document=? WHERE run_id=? AND seq=?", (json.dumps(dispatch), rid, seq))
+
+    with pytest.raises(ValueError, match="host_port_scope"):
+        workflows.inspect_input(source)
+    before = _files(state.root)
+    for row in (trajectory_view(state)["trajectories"][0], bucketed_telemetry(state)["buckets"][0]):
+        assert row["tokens"] == {"input_tokens": 43, "output_tokens": 7}
+        assert row["reconstruction_warnings"] == row["incomplete_attempts"] == 1
+    warning, = passive_affordance_audit(state)["incomplete_receipts"]
+    assert warning["reconstruction_warnings"] == 1
+    assert experience.cluster_failures(state)["reconstruction_warnings"] == 1
+    assert _files(state.root) == before
+    with state.transaction() as db:
+        db.execute("UPDATE agent_runs SET document=? WHERE id=?",
+                   (json.dumps({**original, "prompt_sha256": "0" * 64}), aid))
+    assert trajectory_view(state)["trajectories"][0]["tokens"]["input_tokens"] is None
+    with state.transaction() as db:
+        db.execute("UPDATE agent_runs SET document=? WHERE id=?", (json.dumps(original), aid))
+    (source / "task.txt").write_bytes(b"foreign")
+    assert trajectory_view(state)["trajectories"][0]["tokens"]["input_tokens"] is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executable POSIX provider fixture")
+def test_audit_and_failures_share_redacted_terminal_signatures(base, review, monkeypatch):
+    state, _, folder = base
+    support.write_stub_cli(folder, "codex", """
+import json, sys
+sys.stdin.read()
+print(json.dumps({"type":"thread.started","thread_id":"demo"}))
+print()
+def command(code, text, command="python PRIVATE_SENTINEL"):
+    print(json.dumps({"type":"item.completed","item":{"type":"command_execution","exit_code":code,
+                                                      "command":command,"aggregated_output":text}}))
+command(1, "No module named 'PRIVATE_SENTINEL'")
+command(1, "No module named 'PRIVATE_SENTINEL'")
+command(1, "", "/bin/bash -lc 'rg missing file'")
+command(1, "", "grep absent file")
+command(1, "0\\n", "grep -c absent file")
+command(0, "bwrap: Failed to make / slave: Permission denied")
+print(json.dumps({"type":"turn.failed","error":{"message":"This content was flagged for possible risk."}}))
+sys.exit(1)
+""")
+    monkeypatch.setenv("PATH", str(folder) + os.pathsep + os.environ["PATH"])
+    run = engine.start_run(state, raw_config=review)
+    assert run["status"] == "failed"
+    before = _files(state.root)
+    audit = passive_affordance_audit(state)
+    failures = experience.cluster_failures(state)
+    assert _files(state.root) == before
+    assert audit["permission_denials"][0]["status"] == "failed"
+    assert audit["tool_error_bursts"][0]["errors"] == 3
+    for result in (audit, failures):
+        assert "PRIVATE_SENTINEL" not in json.dumps(result)
+        provider, = result["provider_rejections"]
+        assert (provider["category"], provider["line"]) == ("content_policy", 9)
+        missing, sandbox = result["command_failures"]
+        assert (missing["signature"], missing["count"], missing["exit_code"]) == ("missing_module", 2, 1)
+        assert [r["line"] for r in missing["stdout_refs"]] == [3, 4]
+        assert sandbox["signature"] == "sandbox_denied" and sandbox["exit_code"] == 0
+    assert any(g.get("provider_categories") == ["content_policy"] for g in failures["clusters"])
+    (state.root / "runs" / provider["attempt_id"] / "stdout.txt").write_bytes(b"{}\n")
+    for result in (passive_affordance_audit(state), experience.cluster_failures(state)):
+        assert not result["provider_rejections"] and not result["command_failures"]
+
+
+@pytest.mark.parametrize("source,failure,success,expected", [
+    ("codex", {"type": "turn.failed", "error": {"status": 401}}, {"type": "turn.completed"}, "auth"),
+    ("codex", {"type": "turn.failed", "error": {"code": "rate_limit_exceeded"}}, {"type": "turn.completed"}, "rate_limit"),
+    ("codex", {"type": "turn.failed", "error": {"message": "content_policy_violation"}}, {"type": "turn.completed"}, "content_policy"),
+    ("claude-code", {"type": "result", "is_error": True, "errors": [{"status": 403}]}, {"type": "result"}, "auth"),
+    ("pi", {"type": "message_end", "message": {"role": "assistant", "stopReason": "error",
+                                               "errorMessage": "429 Too Many Requests"}},
+     {"type": "auto_retry_end", "success": True}, "rate_limit"),
+])
+def test_only_terminal_provider_rejections_are_attributed(tmp_path, source, failure, success, expected):
+    state = State(tmp_path / "home")
+    folder = state.root / "runs" / ("f" * 32)
+    folder.mkdir(parents=True)
+    events = [{"type": "auto_retry_start", "errorMessage": "429 Too Many Requests"}, failure]
+    for recovered in (False, True):
+        if recovered:
+            events.append(success)
+        raw = b"".join(json.dumps(event).encode() + b"\n" for event in events)
+        (folder / "stdout.txt").write_bytes(raw)
+        signal = rsi_observability._Leaf()
+        rsi_observability._native_tools(state, {"source": source, "attempt_id": folder.name,
+            "source_artifact": "stdout.txt", "source_sha256": sha256_bytes(raw)}, signal)
+        assert [(r["category"], r["line"]) for r in signal.diagnostics.rejections] == ([] if recovered else [(expected, 2)])

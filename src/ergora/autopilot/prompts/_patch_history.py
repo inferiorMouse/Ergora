@@ -1,10 +1,24 @@
-"""Factual writer advice from consecutive, already archived workspace rounds."""
+"""Factual patch history from frozen review candidates and archived workspace rounds."""
 
 import json
 import re
+from pathlib import Path
+
+from ergora.review.topology import history_touches
+from ergora.storage.git import GitMaterials
 
 _STAT = re.compile(r" *(.+?) +\| +(\d{1,9}) +([+-]+) *")
 _SUMMARY = re.compile(r" *(\d+) files? changed, (\d{1,9}) insertions?\(\+\)(?:, (\d{1,9}) deletions?\(-\))? *")
+
+
+def review_churn(repo: Path, packet: dict) -> dict | None:
+    """Freeze only the most frequently touched changed paths at the packet head."""
+    coverage: dict = {"limitations": []}
+    touches = history_touches(GitMaterials(repo), packet["repository"]["head"], 30, coverage)
+    if coverage["churn"]["status"] != "ok":
+        return None
+    paths = sorted((p for p in packet["changed_paths"] if touches[p] >= 5), key=lambda p: (-touches[p], p))
+    return {p: touches[p] for p in paths[:3]} or None
 
 
 def _growth(stat: str):

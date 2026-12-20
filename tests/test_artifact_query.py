@@ -294,7 +294,7 @@ def test_limits_and_deadline(tmp_path, database):
     with pytest.raises(ValueError, match="512"):
         query(tmp_path, handle, "structured_filter", {"mode": "regex", "pattern": "x" * 513})
     start = time.monotonic()
-    with pytest.raises(ValueError, match="timed out"):
+    with pytest.raises(ValueError, match="timed out.*Narrow pattern/fields or reduce max_rows"):
         query(tmp_path, handle, "structured_filter", {"mode": "regex", "pattern": "(a+)+$"}, timeout_seconds=1)
     assert time.monotonic() - start < 3
     (tmp_path / "log").write_bytes(b"x" * 65537)

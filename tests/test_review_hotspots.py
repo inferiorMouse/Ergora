@@ -1146,6 +1146,38 @@ def test_automatic_limits_charge_both_sides_and_disclose_incomplete_analysis():
     assert "bare_raises" not in unavailable
 
 
+def test_review_churn_is_frozen_at_packet_head_and_respects_visibility(tmp_path):
+    from ergora.autopilot.coordination import engine
+    from ergora.autopilot.policy import profiles
+    from ergora.autopilot.state import _projections
+
+    repo = tmp_path / "repo"
+    base = init_git_repo(repo)
+    for version in range(2, 5):
+        commit_files(repo, "update", {"model.py": f"VALUE = {version}\n"})
+    head = commit_files(repo, "update", {"model.py": "VALUE = 5\n", "rare.py": "FLAG = True\n"})
+    requirements = tmp_path / "requirements.md"
+    requirements.write_text("Review the change.")
+    directory = tmp_path / "packet"
+    packets.prepare(repo, repository_id="demo", base=base, head=head, requirements=requirements, destination=directory)
+    commit_files(repo, "later", {"model.py": "VALUE = 6\n"})
+    leaf = {"path": "root/review", "role": "reviewer", "depends_on": []}
+    config = profiles.normalize_config({"project": "demo", "workflow": "engineering-review", "goal": "Review"})
+    options = engine.StartOptions(review_packet=directory)
+    run = {"projection_policy": _projections.PROJECTION_POLICY_V1, "leaves": [leaf]}
+    context = engine._freeze_start_context(config, {"repo": repo}, run, options, None).context
+    run["initial_context"] = context
+    manifest = _projections.project_reviewer_factual_manifest(
+        run, leaf, workspace_receipts=[], host_check_receipts=[], dispatch_round=1)
+    assert manifest["subject"]["commits_last_30_days"] == {"model.py": 5}
+    context["extra"] = {"leaf_projections": {leaf["path"]: "blind_problem_brief"}}
+    assert not _projections.reviewer_packet_facts(run, leaf, [])
+    other = tmp_path / "other"
+    other.mkdir()
+    missing = engine._freeze_start_context(config, {"repo": other}, run, options, None).context
+    assert "commits_last_30_days" not in missing["review_packet"]
+
+
 def test_reviewer_tail_only_projects_hygiene_for_the_visible_clean_candidate():
     from ergora.autopilot.prompts import _task_context
     from ergora.autopilot.state import _projections

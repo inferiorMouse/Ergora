@@ -46,7 +46,7 @@ from ergora.autopilot.policy._types import (
     MeasurementProvider,
     StartOptions,
 )
-from ergora.autopilot.prompts import _capacity, _feedback, _premise, _project_skills, _tasks
+from ergora.autopilot.prompts import _capacity, _feedback, _patch_history, _premise, _project_skills, _tasks
 from ergora.autopilot.settlement import _acceptance, _decisions, _preverify, _progression
 from ergora.autopilot.state import (
     _checkpoints,
@@ -762,6 +762,8 @@ def _freeze_start_context(config, project, stub_run, opts, artifacts):
         paged_evidence=lambda context: _paged_evidence_admitted(config, (stub_run["leaves"], admission_meta), context),
     )
     initial_context = frozen.context
+    if (packet := initial_context.get("review_packet")) and (counts := _patch_history.review_churn(Path(project["repo"]), packet)):
+        packet["commits_last_30_days"] = counts
     view = config["inputs"].get("repo_view")
     if admission_meta is not None and "problem_brief" in initial_context:
         admission_meta["problem_brief_sha256"] = canonical_sha256(initial_context["problem_brief"])

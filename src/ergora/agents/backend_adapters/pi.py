@@ -192,15 +192,15 @@ def _audit_tools(events: Iterable[dict], allowed: tuple[str, ...]) -> None:
         raise ValueError("Incomplete pi tool execution")
 
 
-def _outcome(events: Iterable[dict]) -> tuple[dict | None, list[dict], list[dict]]:
-    """Separate the final assistant response from terminal failures and retry diagnostics."""
+def outcome(events: Iterable[tuple[int, dict]]) -> tuple[dict | None, tuple[int, dict] | None, list[dict]]:
+    """Keep the source position of the terminal failure, excluding recovered retries."""
     final = None
     failure = None
     truncated = False
     terminal = None
     warnings = []
     settled = False
-    for event in events:
+    for position, event in events:
         kind = event.get("type")
         if kind in ("agent_start", "turn_start"):
             final = None
@@ -208,12 +208,12 @@ def _outcome(events: Iterable[dict]) -> tuple[dict | None, list[dict], list[dict
             reason = message.get("stopReason")
             final = message if reason == "stop" else None
             if reason in ("error", "length"):
-                failure = {"message": message.get("errorMessage") or reason}
+                failure = position, {"message": message.get("errorMessage") or reason}
                 truncated = reason == "length"
             elif reason in ("stop", "toolUse"):
                 truncated = False
             else:
-                terminal = {"message": reason or "unknown stop reason"}
+                terminal = position, {"message": reason or "unknown stop reason"}
         elif kind == "auto_retry_start":
             final = None
             truncated = False
@@ -223,7 +223,7 @@ def _outcome(events: Iterable[dict]) -> tuple[dict | None, list[dict], list[dict
                 if not truncated:
                     failure = None
             else:
-                failure = {"message": event.get("finalError")}
+                failure = position, {"message": event.get("finalError")}
         elif kind == "compaction_end" and event.get("willRetry") is True:
             # An overflow retry does not emit auto_retry_end. Require a fresh stop.
             final = None
@@ -232,17 +232,17 @@ def _outcome(events: Iterable[dict]) -> tuple[dict | None, list[dict], list[dict
                 failure = None
                 truncated = False
             else:
-                terminal = {"message": "compaction failed"}
+                terminal = position, {"message": "compaction failed"}
         elif kind in ("error", "extension_error"):
-            terminal = {"error": event.get("error") or event.get("message")}
+            terminal = position, {"error": event.get("error") or event.get("message")}
         elif kind == "agent_end" and event.get("willRetry"):
             final = None
         elif kind == "agent_settled":
             settled = event.get("aborted") is False
             if not settled and not failure:
-                failure = {"message": "aborted"}
+                failure = position, {"message": "aborted"}
     error = terminal or failure
-    return final if settled and not error else None, [error] if error else [], warnings
+    return final if settled and not error else None, error, warnings
 
 
 class PiBackend(AgentBackend):
@@ -391,7 +391,7 @@ class PiBackend(AgentBackend):
         allowed = _allowed_tools(request)
         if allowed is not None:
             _audit_tools(events, allowed)
-        final, _, _ = _outcome(events)
+        final, _, _ = outcome(enumerate(events))
         if not final:
             raise ValueError("pi did not complete a terminal assistant response")
         # pi can silently clamp an unsupported --thinking level. Verify every model turn.
@@ -443,7 +443,8 @@ class PiBackend(AgentBackend):
     def _diagnostics(cls, output: Path) -> tuple[dict | None, list[dict], list[dict]]:
         path = output / "stdout.txt"
         raw = read_bounded_file(path, cls.telemetry_byte_limit) or read_bounded_tail(path)
-        return _outcome(iter_json_lines(raw or b""))
+        final, error, warnings = outcome(enumerate(iter_json_lines(raw or b"")))
+        return final, [error[1]] if error else [], warnings
 
     def provider_completed_turn(self, output: Path, request: Invocation) -> bool:
         return self._diagnostics(output)[0] is not None

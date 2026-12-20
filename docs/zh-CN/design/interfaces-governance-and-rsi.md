@@ -31,7 +31,7 @@ Stage B 展示了如何原子化退役。过时的入口、实现、打包内容
 
 ## 也从成功运行中学习
 
-非错误型递归自我改进（RSI）从[只读观察](../../../src/ergora/operations/rsi_observability.py)开始。`ergora exp telemetry` 按工作流和规模分组。完成率的分母包括待完成的运行，耗时分位数采用可用样本。提供方的词元计数保留各自的缓存语义。`ergora exp audit` 展示集中出现的工具错误、已完成运行中的权限拒绝、未观察到使用的授权以及不完整回执。`ergora exp trajectories` 追踪单次运行，包括成功案例。三者均返回 `execution_authorized: false`。
+非错误型递归自我改进（RSI）从[只读观察](../../../src/ergora/operations/rsi_observability.py)开始。`ergora exp telemetry` 按工作流和规模分组。完成率的分母包括待完成的运行，耗时分位数采用可用样本。提供方的词元计数保留各自的缓存语义。`ergora exp audit` 展示集中出现的工具错误、各种运行状态下的权限拒绝、未观察到使用的授权以及不完整回执。`ergora exp trajectories` 追踪单次运行，包括成功案例。三者均返回 `execution_authorized: false`。
 
 调查轨迹时可用以下六个问题检验假设。报告将诊断留给读者。
 

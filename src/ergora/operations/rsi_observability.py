@@ -8,32 +8,24 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 from statistics import median
 
-from ergora.agents import run_inspection
 from ergora.agents.attempts import run_delivery
-from ergora.agents.backend_adapters import registry
 from ergora.agents.mcp import audit
 from ergora.agents.tools import workflow_tools
 from ergora.autopilot.coordination import engine
-from ergora.evidence import agent_sources, mcp_cleanup
-from ergora.identity import sha256_bytes
+from ergora.evidence import mcp_cleanup
 from ergora.improvement import incident_clusters, rsi_feedback
 from ergora.operations import experience
+from ergora.operations._attempt_diagnostics import DENIED, RECEIPT_ERRORS, SHELL_TOOLS, Diagnostics, inspect_attempt
 from ergora.storage import assets
 from ergora.storage.artifact_query import MAX_ROWS
 from ergora.storage.state import State
 
-_DENIED = re.compile(
-    r"\b(?:EACCES|EPERM|operation not permitted|read-only file system|tool call denied by pre-tool hook|"
-    r"(?:permission|access|sandbox|isolation|policy)[ _-](?:denied|denial|blocked|violation|rejected))\b", re.I
-)
 _TOKENS = ("input_tokens", "output_tokens")
-_RECEIPT_ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError)
 
 
 def _scale(run):
@@ -66,6 +58,7 @@ class _Leaf:
     mcp_errors: int = 0
     other_errors: int = 0
     denials: int = 0
+    diagnostics: Diagnostics = field(default_factory=Diagnostics)
     tools: set[str] = field(default_factory=set)
     used: set[str] = field(default_factory=set)
 
@@ -81,59 +74,13 @@ def _grants(leaf):
         yield f"capability:{capability}"
 
 
-def _provider_tools(events):
-    """Only terminal tool records. Never search task text, model prose or successful output for errors."""
-    names = {}
-    finished = set()
-    for event in events:
-        kind = event.get("type")
-        if kind == "item.completed":
-            item = event["item"]
-            tool = item["type"]
-            if tool not in ("command_execution", "file_change", "mcp_tool_call", "web_search"):
-                continue
-            result = item["result"] if isinstance(item.get("result"), dict) else {}
-            failed = (item.get("status") == "failed" or item.get("error") is not None or bool(item.get("exit_code"))
-                      or result.get("isError") or result.get("is_error"))
-            yield item.get("tool", tool), failed, item.get("error") or item.get("aggregated_output") or result
-        elif event.get("event") == "step_update":
-            step = event["step_update"]
-            if step.get("step_type") == "tool" and step.get("state") in ("DONE", "ERROR"):
-                index = step.get("step_index")
-                if index is not None:
-                    if index in finished:
-                        continue
-                    finished.add(index)
-                info = step.get("tool_info") or {}
-                failed = step["state"] == "ERROR" or bool(info.get("error"))
-                yield step["tool_name"].removeprefix("mcp_ergora_task_"), failed, info.get("error") or info.get("output")
-        elif kind == "tool_execution_end":
-            yield event["toolName"].removeprefix("mcp__ergora_task__"), event.get("isError"), event.get("result")
-        elif kind in ("assistant", "user"):
-            content = (event.get("message") or {}).get("content")
-            if not isinstance(content, list):
-                continue
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                if block.get("type") == "tool_use":
-                    names[block["id"]] = block["name"].removeprefix("mcp__ergora_task__")
-                elif block.get("type") == "tool_result" and block["tool_use_id"] in names:
-                    yield names.pop(block["tool_use_id"]), block.get("is_error"), block.get("content")
-
-
 def _native_tools(state, telemetry, leaf):
     errors = Counter()
-    if telemetry.get("source_artifact") != "stdout.txt" or not telemetry.get("source_sha256"):
-        return errors
-    adapter = registry.for_binding({"tool": telemetry["source"]})
-    raw = agent_sources.artifact(state.root / "runs" / telemetry["attempt_id"], "stdout.txt", adapter.telemetry_byte_limit)
-    if sha256_bytes(raw) != telemetry["source_sha256"]:
-        raise ValueError("Tool events differ from the original provider receipt")
-    for name, failed, diagnostic in _provider_tools(adapter.stdout_events(raw)):
-        denied = bool(failed and _DENIED.search(str(diagnostic)))
+
+    def on_tool(name, failed, diagnostic):
+        denied = bool(failed and DENIED.search(str(diagnostic)))
         leaf.denials += int(denied)
-        if name in ("command_execution", "run_command", "Bash", "bash"):
+        if name in SHELL_TOOLS:
             if not denied:
                 leaf.used.add("shell")
             leaf.other_errors += int(bool(failed))
@@ -146,6 +93,8 @@ def _native_tools(state, telemetry, leaf):
             errors[key] += 1
         elif name == "web_search":
             leaf.used.add("network:web_search")
+
+    leaf.diagnostics.observe(state, telemetry, on_tool)
     return errors
 
 
@@ -180,32 +129,24 @@ def _mcp_calls(state, original, prepared, dispatch, leaf):
 
 
 def _attempt(state, snap, dispatch, leaf, meters, errors):
-    aid = dispatch["agent_run_id"]
-    observed = run_inspection.inspect_run(state, snap["project"], aid)
+    observed = inspect_attempt(state, snap, dispatch, meters)
     prepared = observed["input"]
-    envelope = prepared.get("leaf_envelope") or {}
-    if (not prepared["available"] or prepared["digest"] != dispatch["input_digest"]
-            or prepared["request"]["instance"] != dispatch["node"]
-            or prepared["request"]["task_sha256"] != dispatch["task_sha256"]
-            or ((envelope or dispatch.get("mode") in ("task-mcp", "workspace-task-mcp"))
-                and (envelope.get("parent_run_id") != snap["run_id"] or envelope.get("dispatch_round") != dispatch["round"]))):
-        raise ValueError("Attempt differs from the frozen dispatch")
     telemetry = observed.get("telemetry") or {}
     timing = observed["stage_timing"]
     if timing["available"]:
         meters["failed_reads"] = timing["events"]["failed_reads"]
-    if not timing["available"] or not telemetry.get("available") or telemetry.get("attempt_id") != aid:
+    if not prepared["available"] or not timing["available"] or not telemetry.get("available"):
         meters["incomplete"] = 1
-    if telemetry.get("available") and telemetry.get("attempt_id") == aid:
+    if telemetry.get("available"):
         for key in _TOKENS:
             if (value := telemetry["usage"].get(key)) is not None:
                 meters[key] = value
         try:
             errors |= _native_tools(state, telemetry, leaf)
-        except _RECEIPT_ERRORS:
+        except RECEIPT_ERRORS:
             # The independently sealed server audit can still supply reads and failures.
             meters["incomplete"] = 1
-    if dispatch.get("mode") in ("task-mcp", "workspace-task-mcp"):
+    if prepared["available"] and dispatch.get("mode") in ("task-mcp", "workspace-task-mcp"):
         size, failures, clipped = _mcp_calls(state, observed["run"], prepared, dispatch, leaf)
         errors |= failures
         meters["mcp_read_bytes"] = size
@@ -248,7 +189,7 @@ def _events(state, snap, leaves, signals):
                 revisions.add(aid)
         elif name == "leaf_failed" and leaves.get(path, {}).get("capability"):
             leaf.other_errors += 1
-        if any(_DENIED.search(str(value).replace("_", " ")) for value in
+        if any(DENIED.search(str(value).replace("_", " ")) for value in
                (name, details.get("failure_kind"), details.get("error")) if value):
             leaf.denials += 1
 
@@ -261,7 +202,7 @@ def _events(state, snap, leaves, signals):
         if not dispatch.get("used_custom_runner") and "capability" not in leaves.get(path, {}):
             try:
                 _attempt(state, snap, dispatch, leaf, meters, errors)
-            except _RECEIPT_ERRORS:
+            except RECEIPT_ERRORS:
                 meters["incomplete"] = 1
         # Heartbeat counters are cumulative. The provider and MCP audit can witness the same failure.
         # Some providers include search and outline in the aggregate failed-read count.
@@ -291,7 +232,7 @@ def _run_document(state, snap):
             or (run.get("initial_context") or {}).get("evidence_blob_sha256")):
         try:
             return engine.inspect_run(state, snap["run_id"]), True
-        except _RECEIPT_ERRORS:
+        except RECEIPT_ERRORS:
             return run, False
     return run, True
 
@@ -311,8 +252,8 @@ def _workspace_write(receipt) -> bool | None:
     return bool(stat or status or paths)
 
 
-def _window(state, project, window_runs, workflow, *, include_success=True, audit_only=False):
-    for rid in experience._window(state, project, window_runs, workflow):
+def _window(primary, project, window_runs, workflow, *, extra_homes=(), include_success=True, audit_only=False):
+    for state, rid in experience.run_window(primary, project, window_runs, workflow, extra_homes):
         snap = experience._run_fence(state, rid, project)
         if not include_success and snap["status"] == "completed":
             continue
@@ -337,7 +278,7 @@ def _window(state, project, window_runs, workflow, *, include_success=True, audi
             try:
                 feedback.update(item["failure_kind"] for item in experience._quality_stream(state, rid, (), snap)
                                 if item["taxonomy"] == "quality_escape")
-            except _RECEIPT_ERRORS:
+            except RECEIPT_ERRORS:
                 # Feedback can reopen the same archive or a separate evidence run.
                 feedback = None
         review = engine.summarize_review_outcome(run) if complete else {}
@@ -349,13 +290,14 @@ def _window(state, project, window_runs, workflow, *, include_success=True, audi
             "scale_bucket": _scale(run), "rounds": run.get("round"), "wall_s": _wall_seconds(run),
             "tokens": {key: counts.get(key) for key in _TOKENS}, "retries": counts["retries"],
             "mcp_read_bytes": counts.get("mcp_read_bytes"), "mcp_errors": sum(s.mcp_errors for s in signals.values()),
+            "reconstruction_warnings": counts["reconstruction_warnings"],
             "incomplete_attempts": counts["incomplete"], "quality_escapes": feedback.total() if feedback is not None else None,
             "feedback": dict(feedback) if feedback is not None else None,
             "review_blockers": review["unresolved_blockers"] if review.get("review_outcome") else None,
             "review_requests": counts["review_requests"],
             "summary": {"manifest_digest": snap["manifest_digest"], "latest_seq": snap["latest_seq"],
                         "review_outcome": review.get("review_outcome"), "fencing_epoch": snap["fencing_epoch"]},
-        }, leaves, signals
+        }, leaves, signals, state
 
 
 def _total(values):
@@ -381,7 +323,7 @@ def _cohorts(state, groups):
             scope = {"project": project, "cohort_digest": digest}
             try:
                 summary = experience.evaluation_summary(state, **scope)
-            except _RECEIPT_ERRORS:
+            except RECEIPT_ERRORS:
                 # Never substitute the local window for an unverifiable cohort or oracle.
                 scope["incomplete"] = True
                 summary = None
@@ -407,7 +349,7 @@ def _bucket(key, rows, cohorts):
         "tokens": {k: _total(row["tokens"][k] for row in rows) for k in _TOKENS},
         **{k: _total(row[k] for row in rows) for k in (
             "retries", "mcp_read_bytes", "mcp_errors", "quality_escapes", "review_requests", "review_blockers",
-            "incomplete_attempts")},
+            "incomplete_attempts", "reconstruction_warnings")},
         "feedback": {kind: _total(row["feedback"].get(kind, 0) for row in rows if row["feedback"] is not None)
                      for kind in rsi_feedback.KINDS},
         "full_evaluation_cohorts": cohorts,
@@ -415,7 +357,7 @@ def _bucket(key, rows, cohorts):
 
 
 @assets.without_publication_recovery()
-def bucketed_telemetry(state: State, *, project=None, window_runs=50, workflow=None) -> dict:
+def bucketed_telemetry(state: State, *, project=None, window_runs=50, workflow=None, extra_homes=()) -> dict:
     """Group by packet paths or frozen input files (up to 10, 11–40, 41+).
 
     Completion uses all selected runs, including pending work. Expiry counts as
@@ -424,11 +366,18 @@ def bucketed_telemetry(state: State, *, project=None, window_runs=50, workflow=N
     Review requests span all rounds. Unresolved blockers refer to the final report.
     Incomplete attempts include one additional count per run with unverified run receipts.
     """
-    reader = experience._reader(state)
     groups = defaultdict(list)
-    for row, _, _ in _window(reader, project, window_runs, workflow):
-        groups[row["workflow_id"], row["scale_bucket"]].append(row)
-    links, clipped = _cohorts(reader, groups)
+    per_home = defaultdict(lambda: defaultdict(list))
+    for row, _, _, reader in _window(state, project, window_runs, workflow, extra_homes=extra_homes):
+        key = row["workflow_id"], row["scale_bucket"]
+        groups[key].append(row)
+        per_home[reader][key].append(row)
+    links, clipped = defaultdict(list), False
+    for reader, local in per_home.items():
+        cohorts, truncated = _cohorts(reader, local)
+        clipped |= truncated
+        for key, summaries in cohorts.items():
+            links[key].extend(summaries)
     return incident_clusters.bounded_lists({
         "execution_authorized": False, "cohort_links_truncated": clipped,
         "buckets": [_bucket(key, rows, links[key]) for key, rows in groups.items()],
@@ -436,14 +385,14 @@ def bucketed_telemetry(state: State, *, project=None, window_runs=50, workflow=N
 
 
 @assets.without_publication_recovery()
-def trajectory_view(state: State, *, project=None, window_runs=50, include_success=True, workflow=None) -> dict:
+def trajectory_view(state: State, *, project=None, window_runs=50, include_success=True, workflow=None, extra_homes=()) -> dict:
     """Return trace pointers for open-ended investigation of additions, simplifications or deletions."""
-    traces = _window(experience._reader(state), project, window_runs, workflow, include_success=include_success)
-    return incident_clusters.bounded_lists({"execution_authorized": False, "trajectories": (row for row, _, _ in traces)})
+    traces = _window(state, project, window_runs, workflow, include_success=include_success, extra_homes=extra_homes)
+    return incident_clusters.bounded_lists({"execution_authorized": False, "trajectories": (row for row, _, _, _ in traces)})
 
 
 @assets.without_publication_recovery()
-def passive_affordance_audit(state: State, *, project=None, window_runs=50, workflow=None) -> dict:
+def passive_affordance_audit(state: State, *, project=None, window_runs=50, workflow=None, extra_homes=()) -> dict:
     """Compare positive observations on the same project, workflow, leaf and grant.
 
     A burst is two or more observed failures in one run. Include each contributing leaf.
@@ -451,16 +400,19 @@ def passive_affordance_audit(state: State, *, project=None, window_runs=50, work
     """
     bursts, denials, incomplete = [], [], []
     permissions = {}
-    for row, leaves, signals in _window(experience._reader(state), project, window_runs, workflow, audit_only=True):
+    diagnostics = Diagnostics()
+    for row, leaves, signals, _ in _window(state, project, window_runs, workflow, audit_only=True, extra_homes=extra_homes):
         identity = {k: row[k] for k in ("project", "workflow_id", "run_id", "status")}
         if row["incomplete_attempts"]:
-            incomplete.append({**identity, "attempts": row["incomplete_attempts"]})
+            incomplete.append({**identity, "attempts": row["incomplete_attempts"],
+                               "reconstruction_warnings": row["reconstruction_warnings"]})
         errors = sum(s.mcp_errors + s.other_errors for s in signals.values())
         for path, signal in signals.items():
             count = signal.mcp_errors + signal.other_errors
             if count and errors >= 2:
                 bursts.append({**identity, "leaf": path, "errors": count, "run_errors": errors})
-            if signal.denials and row["status"] == "completed":
+            diagnostics.include({**identity, "leaf": path}, signal.diagnostics)
+            if signal.denials:
                 denials.append({**identity, "leaf": path, "count": signal.denials})
         for path, leaf in leaves.items():
             for grant in sorted(set(_grants(leaf)) | signals[path].tools):
@@ -471,7 +423,8 @@ def passive_affordance_audit(state: State, *, project=None, window_runs=50, work
                 counts["observed_runs"] += int(grant in signals[path].used)
     return incident_clusters.bounded_lists({
         "execution_authorized": False,
-        "tool_error_bursts": bursts, "permission_denials": denials,
+        "provider_rejections": diagnostics.rejections, "permission_denials": denials, "tool_error_bursts": bursts,
+        "command_failures": diagnostics.failures(),
         "unobserved_in_window": [
             {"project": owner, "workflow_id": wf, "leaf": path, "grant": grant, **counts}
             for (owner, wf, path, grant), counts in permissions.items() if not counts["observed_runs"]

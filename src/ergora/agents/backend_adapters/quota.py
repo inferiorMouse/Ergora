@@ -323,7 +323,7 @@ def has_diagnostic_payload(record: dict[str, Any]) -> bool:
     status = record.get("status")
     if type(status) is int:
         return True
-    return match_quota_record(record) is not None or _has_auth_error_record(record, 0)
+    return match_quota_record(record) is not None or has_auth_error_record(record)
 
 
 def _is_auth_error_record(record: dict[str, Any]) -> bool:
@@ -342,17 +342,17 @@ def _is_auth_error_record(record: dict[str, Any]) -> bool:
     )
 
 
-def _has_auth_error_record(record: object, depth: int) -> bool:
+def has_auth_error_record(record: object, depth: int = 0) -> bool:
     if depth > _MAX_JSON_DEPTH or record is None:
         return False
     if isinstance(record, list):
-        return any(_has_auth_error_record(item, depth + 1) for item in record)
+        return any(has_auth_error_record(item, depth + 1) for item in record)
     if not isinstance(record, dict):
         return False
     if _is_auth_error_record(record):
         return True
     return any(
-        _has_auth_error_record(record.get(key), depth + 1)
+        has_auth_error_record(record.get(key), depth + 1)
         for key in _NESTED_KEYS
         if isinstance(record.get(key), dict | list)
     )
@@ -373,7 +373,7 @@ def _match_structured_fields(record: dict[str, Any]) -> tuple[str, str] | None:
 
 
 def _match_dict_record(record: dict[str, Any], depth: int) -> tuple[str, str] | None:
-    if _has_auth_error_record(record, depth):
+    if has_auth_error_record(record, depth):
         return None
     direct = _match_structured_fields(record)
     if direct is not None:
@@ -443,7 +443,7 @@ def _classify_stderr(output: Path) -> tuple[str, str] | None:
 
 
 def _match_protocol_records(records: list[dict[str, Any]]) -> tuple[str, str] | None:
-    if any(_has_auth_error_record(record, 0) for record in records):
+    if any(has_auth_error_record(record) for record in records):
         return None
     for record in records:
         matched = match_quota_record(record)

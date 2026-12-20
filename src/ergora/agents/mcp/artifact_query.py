@@ -14,6 +14,8 @@ from ergora.runtime.process.windows_job import Job
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS, MAX_SECONDS, QUERY_ADAPTERS, bounded_integer
 from ergora.storage.assets import observation_bytes, parse_json
 
+QUERY_TIMEOUT = "Artifact query timed out. Narrow pattern/fields or reduce max_rows."
+
 
 class QueryOptions(TypedDict, total=False):
     target: str | None
@@ -64,18 +66,18 @@ def query_artifact(handle: dict[str, Any], *, grant_root: Path, block_table_dir:
         try:
             status, frame = _run_worker(argv, data, request["deadline"])
         except subprocess.TimeoutExpired:
-            raise ValueError("Artifact query timed out") from None
+            raise ValueError(QUERY_TIMEOUT) from None
         if sys.platform != "win32" and status == -signal.SIGALRM:
-            raise ValueError("Artifact query timed out")
+            raise ValueError(QUERY_TIMEOUT)
         if status:
             raise ValueError("Artifact query worker failed")
     if len(frame) > MAX_OUTPUT_BYTES:
         raise ValueError("Artifact query response exceeds transport limit")
     response = parse_json(frame.decode(), "Artifact query result")
-    if "error" in response:
-        raise ValueError(response["error"])
     elapsed = time.monotonic() - start
     if elapsed > timeout:
-        raise ValueError("Artifact query timed out")
+        raise ValueError(QUERY_TIMEOUT)
+    if "error" in response:
+        raise ValueError(response["error"])
     response["receipt"]["wall_ms"] = int(elapsed * 1000)
     return response

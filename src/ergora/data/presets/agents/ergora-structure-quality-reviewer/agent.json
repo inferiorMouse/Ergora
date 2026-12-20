@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-structure-quality-reviewer",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Check architecture and code quality together on small changes.",
   "roles": [
     "reviewer"
@@ -26,7 +26,7 @@
       "id": "ergora-structure-quality-reviewer-skill",
       "kind": "skill",
       "path": "skills/ergora-structure-quality-reviewer",
-      "digest": "b3012e78e0e122228123098d57da6d441a37778813c421fe636bd09d97d3dd82"
+      "digest": "b124e86aa12aaee4088bf2089093af7a5b6a7a623d01960617f0419d531daceb"
     }
   ],
   "invocation_minimum": {

@@ -183,10 +183,10 @@ Read [Review materials](../review/materials.md) and [Improvement workflow](../im
 | Command | What to look for |
 |---|---|
 | `ergora exp telemetry` | Compare completion rates, elapsed time, token use and retries by workflow and input size. |
-| `ergora exp audit` | Find tool error bursts, permission denials in completed runs, grants with no observed use and incomplete receipts. |
+| `ergora exp audit` | Find tool error bursts, permission denials across run statuses, grants with no observed use and incomplete receipts. |
 | `ergora exp trajectories` | Follow individual runs, including successes, by run ID, status, rounds, retries and review signals. |
 
-All three commands read existing state without starting work or changing permissions. Filter with `--project PROJECT` and `--workflow ID` before selecting the most recently updated runs. Set the run count with `--window N` or its alias `--limit N` (1–1000, default 50). The default output is YAML. Use `--json` for scripts.
+All three commands read existing state without starting work or changing permissions. Filter with `--project PROJECT` and `--workflow ID` before selecting the most recently updated runs. Set the run count with `--window N` or its alias `--limit N` (1–1000, default 50). Repeat `--extra-home PATH` to include other existing homes in the same window. Each project and run ID counts once, using the most recently updated copy. The default output is YAML. Use `--json` for scripts.
 
 ```bash
 ergora exp telemetry --project demo --workflow ergora-dev-loop --window 30
@@ -194,7 +194,7 @@ ergora exp audit --project demo --limit 10
 ergora exp trajectories --project demo --window 5 --json
 ```
 
-A missing measurement appears as `null`. A grant can go unobserved when a branch never ran or a receipt is incomplete. If the report shows `truncated: true`, narrow the selection.
+`exp audit` and `exp failures` report command signatures and terminal provider rejections with line numbers in the attempt’s `stdout.txt`. When a frozen input cannot be reconstructed, `reconstruction_warnings` counts affected attempts. Independently verified telemetry remains visible for observation only. A missing measurement appears as `null`. A grant can go unobserved when a branch never ran or a receipt is incomplete. If the report shows `truncated: true`, narrow the selection.
 
 ## 9. Experiment feedback and verification
 

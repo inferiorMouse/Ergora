@@ -486,7 +486,7 @@ _COMMITS = 4096
 _LOG_BYTES = 16 * _MIB
 
 
-def _history(reader: GitMaterials, revision: str, days: int, coverage: dict) -> Counter[str]:
+def history_touches(reader: GitMaterials, revision: str, days: int, coverage: dict) -> Counter[str]:
     limitations = coverage["limitations"]
     limitations.append("History follows current paths only, without rename tracking. Merges use first-parent diffs.")
     history: dict = dict(days=days, status="ok", commits=0)
@@ -637,7 +637,7 @@ def repo_health(repo: Path, rev: str = "HEAD", *, churn_days: int | None = None,
                   ast_nodes=_AST_NODES, ast_depth=hygiene.MAX_AST_DEPTH)
     if churn_days is not None:
         limits.update(history_commits=_COMMITS, history_bytes=_LOG_BYTES, history_timeout_seconds=60)
-        touches = _history(reader, revision, churn_days, coverage)
+        touches = history_touches(reader, revision, churn_days, coverage)
         tables["churn_hotspots"] = _hotspots(touches, files, shapes)
     counts: dict = {key: len(rows) for key, rows in tables.items() if isinstance(rows, list)}
     counts.update(files=len(files), dependency_components={k: len(v) for k, v in tables["dependency_components"].items()})

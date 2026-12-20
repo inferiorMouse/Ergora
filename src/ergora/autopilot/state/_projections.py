@@ -13,7 +13,7 @@ from typing import Any
 from ergora.autopilot.state import _counterfactual, _rounds
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import acceptance
-from ergora.definitions import evidence_report
+from ergora.definitions import evidence_report, graph_contracts
 from ergora.definitions import workflows as workflow_definitions
 from ergora.identity import canonical_sha256, sha256_bytes
 from ergora.review import ledger, preflight, tiering
@@ -697,21 +697,6 @@ def _merge_preset_and_explicit_mode(
     return explicit_mode
 
 
-def _leaf_has_blind_forbidden_permissions(leaf: dict[str, Any]) -> bool:
-    if "permissions" not in leaf:
-        return False
-    perms = leaf["permissions"]
-    if not isinstance(perms, dict):
-        return True
-    read_scopes = perms.get("read")
-    if isinstance(read_scopes, list) and any(
-        isinstance(item, str) and (item == "workspace" or item.startswith("workspace/"))
-        for item in read_scopes
-    ):
-        return True
-    return bool(perms.get("write")) or bool(perms.get("shell")) or bool(perms.get("network"))
-
-
 def _scope_targets_blind_leaf(rule: dict[str, Any], identities: set[str]) -> bool:
     audience = rule.get("audience")
     if isinstance(audience, str):
@@ -735,7 +720,7 @@ def _validate_preset_blind_leaf(
             raise ValueError(
                 f"Cannot grant mode {override_mode!r} to preset-locked blind leaf {path}; only 'text-only' is permitted"
             )
-    if _leaf_has_blind_forbidden_permissions(leaf):
+    if graph_contracts.blind_permissions_forbidden(leaf.get("permissions", {})):
         raise ValueError(f"Preset-locked blind leaf {path} cannot declare workspace, write, shell, or network permissions")
     scopes = extra.get("attachment_scopes")
     if isinstance(scopes, dict):
@@ -1782,16 +1767,15 @@ def _build_subject_section(
     return subject, candidate
 
 
-def reviewer_hygiene(run: dict, leaf: dict, workspace_receipts: list[dict]) -> dict | None:
+def reviewer_packet_facts(run: dict, leaf: dict, workspace_receipts: list[dict]) -> dict:
     packet = (run.get("initial_context") or {}).get("review_packet") or {}
     if workspace_receipts:
         candidate = _workspace_candidate_digest(workspace_receipts[-1])
         if not candidate or candidate != packet.get("repository", {}).get("head"):
-            return None
-    hints = packet.get("test_hygiene")
-    if hints and not has_attachment_exclusions(run, effective_run_projection(run, leaf)):
-        return hints
-    return None
+            return {}
+    if not packet or has_attachment_exclusions(run, effective_run_projection(run, leaf)):
+        return {}
+    return {key: packet[key] for key in ("test_hygiene", "commits_last_30_days") if packet.get(key)}
 
 
 def reviewer_preflight(run: dict, leaf: dict, workspace_receipts: list[dict]) -> dict | None:
@@ -1880,8 +1864,7 @@ def project_reviewer_factual_manifest(
                     or handle.get("provenance") != {"reviewer_instance": leaf["path"], "history_sha256": brief["history_sha256"]}):
                 raise ValueError("Paged review history differs from the assigned ledger")
         subject["re_review"] = brief
-    if hints := reviewer_hygiene(run, leaf, ws_list):
-        subject["test_hygiene"] = hints
+    subject.update(reviewer_packet_facts(run, leaf, ws_list))
     if bundle := reviewer_preflight(run, leaf, ws_list):
         subject["preflight"] = bundle
     visibility = (run, leaf, projection)
@@ -1934,9 +1917,12 @@ def render_reviewer_factual_manifest_lines(
 
 
 def leaf_inputs_extra(run: dict, leaf: dict) -> dict:
-    """Exclude actor recall settings from both the staged envelope and the visible task."""
+    """The blind brief is delivered in the task alone, with no side channel through the envelope."""
+    projection = effective_run_projection(run, leaf)
+    if projection.mode == PROJECTION_BLIND_PROBLEM_BRIEF:
+        return {}
     extra = run["initial_context"]["extra"]
-    if mode_b_actor(run, leaf):
+    if mode_b_actor(run, leaf, projection):
         return extra
     return _strip_keys(extra, _MODE_A_EXCLUDED_KEYS)
 

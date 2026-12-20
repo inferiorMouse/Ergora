@@ -31,7 +31,7 @@ Stage B illustrates atomic retirement. Remove obsolete entry points, implementat
 
 ## Learn from successful runs too
 
-Non-error recursive self-improvement (RSI) starts with [read-only observations](../../src/ergora/operations/rsi_observability.py). `ergora exp telemetry` groups by workflow and scale. Completion includes pending runs in its denominator. Wall-time percentiles use available samples. Provider token counters retain their own cache semantics. `ergora exp audit` surfaces tool error bursts, denials in completed runs, grants without observed use and incomplete receipts. `ergora exp trajectories` follows individual runs, including successes. All three return `execution_authorized: false`.
+Non-error recursive self-improvement (RSI) starts with [read-only observations](../../src/ergora/operations/rsi_observability.py). `ergora exp telemetry` groups by workflow and scale. Completion includes pending runs in its denominator. Wall-time percentiles use available samples. Provider token counters retain their own cache semantics. `ergora exp audit` surfaces tool error bursts, denials across run statuses, grants without observed use and incomplete receipts. `ergora exp trajectories` follows individual runs, including successes. All three return `execution_authorized: false`.
 
 These six questions help an investigator test hypotheses about a trajectory. The reports leave diagnosis to the reader.
 

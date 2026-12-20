@@ -284,10 +284,13 @@ def aggregate_evidence(archive_dir: Path, out_dir: Path, *, max_log_tail_bytes: 
     with (fixed_directory(archive, "Archive"), fixed_directory(output, "Output", create=True),
           tempfile.TemporaryDirectory(dir=output.parent) as scratch):
         bundle = _scan(archive, Path(scratch) / "values.csv", top_k, max_log_tail_bytes)
-        if any(p.name not in bundle or is_link(p) or not p.is_file() for p in output.iterdir()):
-            raise ValueError("Output directory contains unrelated or unsafe entries")
-        for name, body in bundle.items():
-            stage = Path(scratch) / name
-            stage.write_bytes(body.encode())
-            stage.replace(output / name)
+        with pinned_directory(output) as fd:
+            with os.scandir(output if fd is None else fd) as entries:
+                for entry in entries:
+                    if not entry.is_file(follow_symlinks=False) or (fd is None and is_link(output / entry.name)):
+                        raise ValueError(f"Unsafe output entry {entry.name!r}: expected a regular file")
+            for name, body in bundle.items():
+                stage = Path(scratch) / name
+                stage.write_bytes(body.encode())
+                os.replace(stage, output / name if fd is None else name, dst_dir_fd=fd)
     return {"files": sorted(bundle), "bytes": sum(len(body.encode()) for body in bundle.values())}

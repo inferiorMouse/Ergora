@@ -29,6 +29,7 @@ from fixtures.git_support import commit_files, init_git_repo
 import ergora.agents.mcp.audit as mcp_audit
 import ergora.agents.mcp.scope as mcp_scope
 import ergora.agents.mcp.view as mcp_view
+from ergora.agents.attempts import run_admission
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.agents.repository import repo_views
 from ergora.autopilot import handoff
@@ -3862,6 +3863,7 @@ def test_training_optimization_fork_preset_three_layer_isolation(projection_repo
         assert "author_notes.md" not in propose_task
         assert "model.py" not in propose_task
         assert "repo_view" not in propose_task
+        assert _projections.leaf_inputs_extra(run, propose_leaf) == {}
 
         # Layer 2 (Zero task-mcp attachment catalog / forced text-only even under run-wide mode='task-mcp').
         assert _agent_receipts.effective_leaf_mode(run["config"], "root/propose", run=run) == "text-only"
@@ -3930,9 +3932,11 @@ def _assert_fork_manifest_tampering_rejected(run_dir, run, expected_preset_proj)
         _projections.validate_manifest_projections(stripped_policy_fork, checked_manifest["composition"], manifest_root)
 
     # Arbitrary non-empty write permissions on a blind leaf fail closed.
-    assert _projections._leaf_has_blind_forbidden_permissions(
-        {"permissions": {"read": ["definitions"], "write": ["custom"], "shell": False, "network": []}},
-    ) is True
+    blind = next(leaf for leaf in run["leaves"] if leaf["path"] == "root/propose")
+    for grant in ({"write": ["custom"]}, {"read": ["workspace/private"]}, {"shell": True}, {"network": ["web_search"]}):
+        changed = {**blind, "permissions": {**blind["permissions"], **grant}}
+        with pytest.raises(ValueError, match="cannot declare workspace"):
+            _projections._validate_preset_blind_leaf(run["config"], {}, changed)
 
 
 def test_training_optimization_fork_rejects_weakened_projections_and_grants(projection_repo, monkeypatch):
@@ -4270,7 +4274,7 @@ def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff
             "acceptance_command": measurement_check(monkeypatch),
             "measurement_contract": measurement_contract(),
             "auto_accept": True,
-            "budget": {"max_rounds": 1},
+            "budget": {"max_rounds": 1, "wall_seconds": 4000},
             "routing": {
                 "backend": "antigravity-cli",
                 "model": "gemini-4-neon-xhigh",
@@ -4312,6 +4316,14 @@ def test_training_optimization_fork_native_e2e_three_layer_isolation_and_handoff
     assert "incumbent_metrics.txt" not in prop["prompt"]
     assert "author_notes.md" not in prop["prompt"]
     assert SENTINEL_HARD_CONSTRAINT in prop["prompt"]
+    _, frozen = _store.load_run_state(state, completed["run_id"])
+    blind = next(leaf for leaf in frozen["leaves"] if leaf["path"] == "root/propose")
+    original = _receipts.verify_leaf(state, frozen, blind)
+    assert original.supplied_input["leaf_envelope"]["inputs_extra"] == {}
+    source = state.root / "runs" / (original.receipt["agent_run_id"] + ".input")
+    assert run_admission.check_input(state, "demo", source, mode="task-mcp")["policy"]["mode"] == "text-only"
+    with pytest.raises(ValueError, match="text-only"):
+        run_admission.check_input(state, "demo", source, mode="workspace-task-mcp")
 
     # 2. Lead calibration: workspace-task-mcp + repo cwd + incumbent knob + blind peer proposal reference.
     cal = captured["calibrate"]

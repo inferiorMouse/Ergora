@@ -78,6 +78,8 @@ def register_exp_parser(commands):
         ("trajectories", "Show per-run outcomes, retries and review signals, including successful runs"),
     ):
         view = action(name, description)
+        view.add_argument("--extra-home", metavar="PATH", type=Path, action="append", dest="extra_homes", default=[],
+                          help="Include another existing Ergora home in the same read-only run window (repeatable)")
         view.add_argument("--workflow", help="Filter by workflow ID before selecting the run window")
         view.add_argument("--window", "--limit", dest="window_runs", metavar="N", type=int, default=50,
                           help="Inspect the N most recently updated matching runs (1 to 1000, default %(default)s)")

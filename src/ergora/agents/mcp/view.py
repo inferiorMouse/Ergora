@@ -14,7 +14,7 @@ import ergora.agents.mcp.resources as mcp_resources
 import ergora.agents.mcp.search as mcp_search
 import ergora.definitions.bundles as definition_bundles
 from ergora.agents.mcp import search_host, web_search
-from ergora.agents.mcp.artifact_query import QueryOptions, query_artifact
+from ergora.agents.mcp.artifact_query import QUERY_TIMEOUT, QueryOptions, query_artifact
 from ergora.agents.repository import git_blobs, git_object_store, git_proxy, repo_views
 from ergora.configuration import validation as contracts
 from ergora.evidence import mcp_cleanup
@@ -609,17 +609,13 @@ class ResourceView:
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
-                raise ValueError(
-                    "Artifact query timed out. Narrow pattern/fields or reduce max_rows."
-                )
+                raise ValueError(QUERY_TIMEOUT)
             bounded_options = cast(QueryOptions, {**options, "max_output_bytes": budget, "timeout_seconds": left})
             response = query_artifact(resource.handle, grant_root=resource.root, block_table_dir=resource.tables,
                                       adapter=adapter, query=query, **bounded_options)
             elapsed = time.monotonic() - start
             if elapsed > timeout:
-                raise ValueError(
-                    "Artifact query timed out. Narrow pattern/fields or reduce max_rows."
-                )
+                raise ValueError(QUERY_TIMEOUT)
             response.update(labels)
             response["receipt"]["uri"] = uri
             response["receipt"]["wall_ms"] = int(elapsed * 1000)

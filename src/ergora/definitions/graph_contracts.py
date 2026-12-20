@@ -46,6 +46,12 @@ def has_workspace_permission(scopes: Any) -> bool:
     )
 
 
+def blind_permissions_forbidden(permissions: Any) -> bool:
+    """A blind preset may only read non-workspace material, offline."""
+    return (not isinstance(permissions, dict) or has_workspace_permission(permissions.get("read"))
+            or any(permissions.get(key) for key in ("write", "shell", "network")))
+
+
 def has_context_resource(doc: dict[str, Any] | None) -> bool:
     if not isinstance(doc, dict):
         return False
@@ -434,7 +440,7 @@ def _verify_blind(leaves, paths, ancestry):
     writers = {item["path"] for item in leaves if is_workspace_writer_leaf(item)}
     for leaf in leaves:
         if leaf["path"] in paths and (not is_readonly_agent(leaf) or writers & ancestry[leaf["path"]]
-                                     or (writers and has_workspace_permission(leaf["permissions"]["read"]))):
+                                     or (writers and blind_permissions_forbidden(leaf["permissions"]))):
             raise ValueError("blind_problem_brief cannot access a workspace or writer evidence")
 
 

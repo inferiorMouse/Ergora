@@ -220,12 +220,7 @@ def _validate_preset_projection_leaf(
     if not isinstance(perms, dict):
         raise ValueError(f"{label} leaf {path} has invalid permissions")
     if mode == "blind_problem_brief":
-        if (
-            graph_contracts.has_workspace_permission(perms.get("read"))
-            or bool(perms.get("write"))
-            or bool(perms.get("shell"))
-            or bool(perms.get("network"))
-        ):
+        if graph_contracts.blind_permissions_forbidden(perms):
             raise ValueError(
                 f"{label} blind_problem_brief leaf {path} cannot declare workspace, write, shell, or network permissions"
             )
@@ -2206,6 +2201,16 @@ def _inspect_snapshot(source: Path, *, leaf_input: bool, material: bool,
             **({"leaf_envelope": envelope} if material and envelope is not None else {}),
             **({"prompt": prompt.decode(), "task": task.decode("utf-8-sig")}
                if material and prompt is not None and task is not None else {})}
+
+
+def archived_input_envelope(source: Path, request: dict, expected_digest: str) -> dict | None:
+    """Bind passive observations to archived bytes without compiling a runnable input."""
+    digest, files, directories = _bundle_inventory(source)
+    if (digest != expected_digest or files["request.json"]["sha256"] != canonical_sha256(request)
+            or files["task.txt"]["sha256"] != request["task_sha256"]
+            or files["prompt.txt"]["sha256"] != request["prompt_sha256"]):
+        raise InputDigestMismatch("Archived input identity mismatch")
+    return _input_envelope(source, files, directories, request, set())
 
 
 def inspect_input(source: Path, *, material: bool = False, expected_digest: str | None = None,

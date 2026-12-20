@@ -7,7 +7,7 @@ import re
 import sqlite3
 import subprocess
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
@@ -17,6 +17,7 @@ from ergora import __version__
 from ergora.agents.attempts import run_delivery
 from ergora.autopilot.coordination import engine, observer_input
 from ergora.improvement import eval_ledger, incident_clusters, rsi_custody, rsi_feedback, template_forge_eval
+from ergora.operations._attempt_diagnostics import RECEIPT_ERRORS, Diagnostics, inspect_attempt
 from ergora.storage import assets, blobs, verification_cache
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS, MAX_SECONDS
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
@@ -137,9 +138,15 @@ def _events(state, snap):
             yield event
 
 
-def _failure_stream(state, snap, *, feedback_only=False):
+def _failure_stream(state, snap, *, feedback_only=False, dispatches=None):
+    def events():
+        for event in _events(state, snap):
+            if dispatches is not None and event["event"] == "leaf_dispatched":
+                dispatches.append(event["details"])
+            yield event
+
     rid = snap["run_id"]
-    stream = () if feedback_only else incident_clusters.failures(_events(state, snap))
+    stream = () if feedback_only else incident_clusters.failures(events())
     for item in _quality_stream(state, rid, stream, snap):
         yield incident_clusters.attributed(item, snap)
     _recheck(state, snap)
@@ -170,25 +177,75 @@ def _advisory_streams(db, ids, deadline):
                     if item["taxonomy"] != "quality_non_convergence")
 
 
-def _window(state, project, limit, workflow=None):
-    return state.read_query(lambda db: [row[0] for row in db.execute(
-        """SELECT run_id FROM autopilot_runs WHERE (? IS NULL OR project=?)
-           AND (? IS NULL OR json_extract(document,'$.workflow.id')=?) ORDER BY updated_at DESC,run_id DESC LIMIT ?""",
-        (project, project, workflow, workflow, _limit(limit)),
-    )], timeout=0.03)
+def run_window(state, project, limit, workflow=None, extra_homes=()):
+    """One global window. The newest copy of each project run wins, preferring the primary on ties."""
+    primary = _reader(state)
+    readers = {primary.root: primary}
+    for home in extra_homes:
+        reader = State(home, read_only=True)
+        readers.setdefault(reader.root, reader)
+    selected = {}
+    for reader in readers.values():
+        rows = reader.read_query(lambda db: db.execute(
+            """SELECT project,run_id,updated_at FROM autopilot_runs WHERE (? IS NULL OR project=?)
+               AND (? IS NULL OR json_extract(document,'$.workflow.id')=?) ORDER BY updated_at DESC,run_id DESC LIMIT ?""",
+            (project, project, workflow, workflow, _limit(limit)),
+        ).fetchall(), timeout=0.03)
+        for owner, rid, stamp in rows:
+            if (owner, rid) not in selected or stamp > selected[owner, rid][0]:
+                selected[owner, rid] = stamp, rid, reader
+    ordered = sorted(selected.values(), key=lambda item: item[:2], reverse=True)
+    return [(reader, rid) for _, rid, reader in ordered[:limit]]
 
 
+@assets.without_publication_recovery()
 def cluster_failures(state, *, project=None, window_runs=30, group_by="signature", workflow=None) -> dict:
     state = _reader(state)
-    ids = _window(state, project, window_runs, workflow)
-    streams = ((rid, _failure_stream(state, _run_fence(state, rid, project))) for rid in ids)
-    groups = incident_clusters.clusters(streams, group_by)
+    diagnostics = Diagnostics()
+    meters = Counter()
+    causes = defaultdict(set)
+
+    def streams():
+        for reader, rid in run_window(state, project, window_runs, workflow):
+            snap = _run_fence(reader, rid, project)
+            dispatches = []
+            incidents = list(_failure_stream(reader, snap, dispatches=dispatches))
+            signals = defaultdict(Diagnostics)
+            for dispatch in dispatches:
+                if dispatch.get("used_custom_runner") or dispatch.get("role") == "tool" or not dispatch.get("agent_run_id"):
+                    continue
+                try:
+                    telemetry = inspect_attempt(reader, snap, dispatch, meters).get("telemetry") or {}
+                    if telemetry.get("available"):
+                        signals[dispatch["node"]].observe(reader, telemetry)
+                except RECEIPT_ERRORS:
+                    continue  # The original incident remains visible without provider attribution.
+            categories = {}
+            for path, signal in signals.items():
+                identity = {"project": snap["project"], "run_id": rid, "leaf": path, "status": snap["status"]}
+                diagnostics.include(identity, signal)
+                categories.update({(path, r["attempt_id"]): r["category"] for r in signal.rejections})
+            for item in incidents:
+                if item["taxonomy"] == "unknown":
+                    causes[incident_clusters.incident_key(item, group_by)].add(categories.get((item["node"], item["attempt"])))
+            _recheck(reader, snap)
+            yield rid, incidents
+
+    groups = incident_clusters.clusters(streams(), group_by)
 
     def annotate(db):
         for group in groups:
+            # Display attribution only. Dismissal and triage still bind the original event keys.
+            if (categories := causes.get(group["cluster_key"])) and None not in categories:
+                group.update(taxonomy="infra_external", provider_categories=sorted(categories))
+                if group_by == "signature":
+                    group["signature"] = "provider: " + ", ".join(sorted(categories))
             group["witness_run_id"] = group["run_ids"][0]
             group["dismissed"] = rsi_custody.is_advisory_dismissed(db, group["project"], group["cluster_key"])
         return incident_clusters.bounded_lists({"clusters": groups, "version_rollups": incident_clusters.version_rollups(groups),
+                                                "reconstruction_warnings": meters["reconstruction_warnings"],
+                                                "provider_rejections": diagnostics.rejections,
+                                                "command_failures": diagnostics.failures(),
                                                 "execution_authorized": False})
 
     return state.read_query(annotate)
@@ -197,7 +254,7 @@ def cluster_failures(state, *, project=None, window_runs=30, group_by="signature
 def find_observed_cluster(state, *, project, cluster_key, run_id=None, max_runs=MAX_ROWS):
     """Find an actual event or active feedback witness before any display limits."""
     state = _reader(state)
-    ids = [run_id] if run_id is not None else _window(state, project, max_runs)
+    ids = [run_id] if run_id is not None else [rid for _, rid in run_window(state, project, max_runs)]
     recent = set(ids)
     if run_id is None:
         ids.extend(rid for rid in rsi_feedback.run_ids(state, project) if rid not in recent)

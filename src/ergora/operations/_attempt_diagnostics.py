@@ -1,0 +1,191 @@
+"""Passive dispatch binding and allowlisted diagnostics from original provider bytes."""
+
+import io
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+
+from ergora.agents import run_inspection
+from ergora.agents.backend_adapters import pi, quota, registry
+from ergora.definitions import workflows
+from ergora.evidence import agent_sources
+from ergora.identity import canonical_sha256, sha256_bytes
+
+SHELL_TOOLS = ("command_execution", "run_command", "Bash", "bash")
+RECEIPT_ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError)
+DENIED = re.compile(
+    r"\b(?:EACCES|EPERM|operation not permitted|read-only file system|tool call denied by pre-tool hook|"
+    r"(?:permission|access|sandbox|isolation|policy)[ _-](?:denied|denial|blocked|violation|rejected))\b", re.I
+)
+_SEARCH = re.compile(r"^(?:(?:\S*/)?(?:ba|z)?sh\s+-[a-z]*c\s+['\"]?)?(?:\S*/)?(?:rg|(?:git\s+)?[ef]?grep)\b")
+_BWRAP = re.compile(r"(?m)^bwrap: [^\n]*(?:Permission denied|Operation not permitted)\s*$")
+_COMMAND_ERRORS = (
+    ("unsafe_output_directory", "output directory contains unrelated or unsafe entries"),
+    ("missing_module", "no module named"),
+    ("missing_shared_library", "cannot open shared object file"),
+    ("import_error", "importerror:"),
+    ("socket_path_too_long", "af_unix path too long"),
+    ("command_not_found", "command not found"),
+    ("file_not_found", "no such file or directory"),
+    ("out_of_memory", "out of memory"),
+)
+
+
+def inspect_attempt(state, snap, dispatch, meters):
+    aid = dispatch["agent_run_id"]
+    observed = run_inspection.inspect_run(state, snap["project"], aid)
+    original, prepared = observed["run"], observed["input"]
+    if prepared["available"]:
+        request, envelope = prepared["request"], prepared.get("leaf_envelope")
+        digest = prepared["digest"]
+    else:
+        # Authenticate identity without reinterpreting or authorizing an obsolete composition.
+        meters["reconstruction_warnings"] += 1
+        if (prepared.get("state") != "invalid"
+                or original["input_request"]["prompt_sha256"] != original["prompt_sha256"]):
+            raise ValueError("Missing or mismatched attempt input")
+        request = original["input_request"]
+        digest = original["input_digest"]
+        envelope = workflows.archived_input_envelope(state.root / "runs" / (aid + ".input"), request, digest)
+    if (digest != dispatch["input_digest"] or request["instance"] != dispatch["node"]
+            or ("task_sha256" in dispatch and request["task_sha256"] != dispatch["task_sha256"])
+            or ((envelope or dispatch.get("mode") in ("task-mcp", "workspace-task-mcp"))
+                and (not envelope or envelope["parent_run_id"] != snap["run_id"] or envelope["dispatch_round"] != dispatch["round"]))):
+        raise ValueError("Attempt differs from the frozen dispatch")
+    telemetry = observed.get("telemetry") or {}
+    if telemetry.get("available") and telemetry.get("attempt_id") != aid:
+        raise ValueError("Foreign telemetry receipt")
+    return observed
+
+
+def _rejection(record):
+    if not record:
+        return None
+    text = str(record).casefold()
+    if re.search(r"content[ _-](?:policy|filter)|content (?:was )?flagged|safety[ _-]policy", text):
+        return "content_policy"
+    if isinstance(record, str):
+        record = {"message": record}
+    if quota.has_auth_error_record(record) or re.search(r"unauthorized|invalid api key", text):
+        return "auth"
+    if quota.match_quota_record(record) or re.search(r"rate[ _-]limit", text):
+        return "rate_limit"
+    return None
+
+
+def _provider_tools(event, names, finished):
+    """Only terminal tool records. Never search task text or model prose for errors."""
+    kind = event.get("type")
+    if kind == "item.completed":
+        item = event["item"]
+        tool = item["type"]
+        if tool not in ("command_execution", "file_change", "mcp_tool_call", "web_search"):
+            return
+        result = item["result"] if isinstance(item.get("result"), dict) else {}
+        failed = (item.get("status") == "failed" or item.get("error") is not None or bool(item.get("exit_code"))
+                  or result.get("isError") or result.get("is_error"))
+        yield item.get("tool", tool), failed, item.get("error") or item.get("aggregated_output", result), item
+    elif event.get("event") == "step_update":
+        step = event["step_update"]
+        if step.get("step_type") == "tool" and step.get("state") in ("DONE", "ERROR"):
+            index = step.get("step_index")
+            if index is not None:
+                if index in finished:
+                    return
+                finished.add(index)
+            info = step.get("tool_info") or {}
+            failed = step["state"] == "ERROR" or bool(info.get("error"))
+            yield step["tool_name"].removeprefix("mcp_ergora_task_"), failed, info.get("error") or info.get("output"), info
+    elif kind == "tool_execution_end":
+        result = event.get("result")
+        yield event["toolName"].removeprefix("mcp__ergora_task__"), event.get("isError"), result, result
+    elif kind in ("assistant", "user"):
+        content = (event.get("message") or {}).get("content")
+        if not isinstance(content, list):
+            return
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "tool_use":
+                names[block["id"]] = block["name"].removeprefix("mcp__ergora_task__"), block.get("input") or {}
+            elif block.get("type") == "tool_result" and block["tool_use_id"] in names:
+                name, inputs = names.pop(block["tool_use_id"])
+                yield name, block.get("is_error"), block.get("content"), inputs
+
+
+@dataclass
+class Diagnostics:
+    counts: Counter = field(default_factory=Counter)
+    refs: dict = field(default_factory=lambda: defaultdict(list))
+    rejections: list = field(default_factory=list)
+
+    def command(self, item, failed, diagnostic, aid, line):
+        code = item.get("exit_code")
+        output = str(diagnostic or "")
+        if not code and _BWRAP.search(output):
+            signature = "sandbox_denied"
+        elif not code and not failed:
+            return False
+        elif DENIED.search(output):
+            signature = "permission_denied"
+        elif (code == 1 and _SEARCH.match(str(item.get("command", "")).strip())
+              and all(re.fullmatch(r"(?:.*:)?0", row) for row in output.strip().splitlines())):
+            return False
+        else:
+            text = output.casefold()
+            signature = next((key for key, marker in _COMMAND_ERRORS if marker in text), None)
+            if not signature:
+                # Separate unrelated exits without copying command arguments or output into a report.
+                signature = "shell_exit_" + canonical_sha256([item.get("command"), text])[:12]
+        key = (signature, code if type(code) is int else None)
+        self.counts[key] += 1
+        if len(self.refs[key]) < 3:
+            self.refs[key].append({"attempt_id": aid, "line": line})
+        return True
+
+    def include(self, identity, signal):
+        self.counts.update(signal.counts)
+        for key, refs in signal.refs.items():
+            self.refs[key].extend({**identity, **ref} for ref in refs[:3 - len(self.refs[key])])
+        self.rejections.extend({**identity, **r} for r in signal.rejections)
+
+    def failures(self):
+        return ({"signature": key[0], "exit_code": key[1], "count": count, "stdout_refs": self.refs[key]}
+                for key, count in self.counts.most_common())
+
+    def observe(self, state, telemetry, on_tool=None):
+        if telemetry.get("source_artifact") != "stdout.txt" or not telemetry.get("source_sha256"):
+            return
+        aid = telemetry["attempt_id"]
+        adapter = registry.for_binding({"tool": telemetry["source"]})
+        raw = agent_sources.artifact(state.root / "runs" / aid, "stdout.txt", adapter.telemetry_byte_limit)
+        if sha256_bytes(raw) != telemetry["source_sha256"]:
+            raise ValueError("Tool events differ from the original provider receipt")
+
+        def events():
+            lines = (i for i, row in enumerate(io.BytesIO(raw), 1) if row.strip())
+            names, finished = {}, set()
+            for event in adapter.stdout_events(raw):
+                line = next(lines)
+                for name, failed, diagnostic, item in _provider_tools(event, names, finished):
+                    if name in SHELL_TOOLS:
+                        failed = self.command(item if isinstance(item, dict) else {}, failed, diagnostic, aid, line)
+                    if on_tool:
+                        on_tool(name, failed, diagnostic)
+                yield line, event
+
+        terminal = None
+        if isinstance(adapter, pi.PiBackend):
+            _, terminal, _ = pi.outcome(events())
+        else:
+            for line, event in events():
+                kind = event.get("type")
+                if kind in ("turn.failed", "turn.completed"):
+                    terminal = (line, event.get("error")) if kind == "turn.failed" else None
+                elif kind == "result":
+                    terminal = (line, event) if event.get("is_error") else None
+                elif event.get("event") == "result":
+                    result = event.get("result") or {}
+                    terminal = (line, result) if result.get("status") != "SUCCESS" else None
+        if terminal and (category := _rejection(terminal[1])):
+            self.rejections.append({"attempt_id": aid, "line": terminal[0], "category": category})
