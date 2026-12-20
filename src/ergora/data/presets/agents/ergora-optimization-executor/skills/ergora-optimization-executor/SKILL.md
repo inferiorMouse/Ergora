@@ -28,6 +28,14 @@ the implicated mechanism, including coupled pieces. Pivot on contradictory
 evidence, remove defeated paths and keep raw observations. Distinguish untested
 options from demonstrated physical limits.
 
+When target-hardware traces are missing, consider capturing an isolated short
+profile (GPU busy interval union, exposed comm/idle gaps, top kernels, and
+peak-memory attribution) before editing hot paths. When hitting memory or
+throughput ceilings, consider structural alternatives—such as micro-batch,
+accumulation, or batch-size trade-offs permitted by the task, sharding/EP
+topology changes, or replacing/fusing third-party kernels—rather than only
+tuning existing config flags.
+
 | Observed symptom | Card | Discriminating probe |
 |---|---|---|
 | Busy GPU, poor step rate | `references/critical-path-profiling.md` | Align rank markers and interval unions, trace waits and launch gaps with Nsight Systems |

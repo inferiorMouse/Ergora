@@ -179,7 +179,10 @@ class ResourceView:
 
     def web_search(self, query: str, source: web_search.Source = "github") -> dict:
         if self._scope_digest is None or self.document.get("network") != ["web_search"]:
-            raise ValueError("Public search requires an authenticated web_search grant")
+            raise ValueError(
+                "Public search requires an authenticated web_search grant. "
+                "Do not retry; request host authorization or proceed with local workspace evidence."
+            )
         return search_host.request(self._scope_digest, query, source, self.max_response_bytes)
 
     def _list_entry(self, name: str) -> dict:
@@ -312,7 +315,9 @@ class ResourceView:
         if path and not names and not (path == "repo" and "repo_view" in self.document):
             if path in self.contents or path in self.external or path in self.packet_files:
                 raise ValueError(f"File supplied to list. Call read(path={path!r}) instead.")
-            raise ValueError("Unknown task resource directory")
+            raise ValueError(
+                "Unknown task resource directory. Call list() to inspect available root directories."
+            )
         if offset > len(names):
             raise ValueError("List offset exceeds the selected directory")
         def page(entries: list[dict], next_offset: int | None) -> dict:
@@ -562,7 +567,10 @@ class ResourceView:
         # Frozen scopes consume slots before execution, including across concurrent servers and restarts.
         for slot in self._query_slots:
             if slot >= _MAX_QUERIES:
-                raise ValueError("Task MCP query count limit reached")
+                fallback = "read/grep" if "repo_view" in self.document else "read"
+                raise ValueError(
+                    f"Task MCP query count limit reached. Switch to {fallback} or summarize collected evidence."
+                )
             if self._scope is None:
                 return
             budget = self._scope.with_name(self.document["run_id"] + ".queries")
@@ -601,18 +609,25 @@ class ResourceView:
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
-                raise ValueError("Artifact query timed out")
+                raise ValueError(
+                    "Artifact query timed out. Narrow pattern/fields or reduce max_rows."
+                )
             bounded_options = cast(QueryOptions, {**options, "max_output_bytes": budget, "timeout_seconds": left})
             response = query_artifact(resource.handle, grant_root=resource.root, block_table_dir=resource.tables,
                                       adapter=adapter, query=query, **bounded_options)
             elapsed = time.monotonic() - start
             if elapsed > timeout:
-                raise ValueError("Artifact query timed out")
+                raise ValueError(
+                    "Artifact query timed out. Narrow pattern/fields or reduce max_rows."
+                )
             response.update(labels)
             response["receipt"]["uri"] = uri
             response["receipt"]["wall_ms"] = int(elapsed * 1000)
             if mcp_paging._serialized_response_bytes(response) <= self.max_response_bytes:
                 return response
             if budget <= 256:
-                raise ValueError("External artifact query response exceeds response byte limit")
+                raise ValueError(
+                    "External artifact query response exceeds response byte limit. "
+                    "Project fewer fields, narrow pattern, or reduce max_rows."
+                )
             budget = max(256, budget // 2)
