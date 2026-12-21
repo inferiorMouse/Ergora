@@ -126,7 +126,7 @@
       "workflows": [
         "ergora-dev-loop"
       ],
-      "bundle_sha256": "e76c84e566ea32220fae68125505e79aaf234c70d92bd09c75a2b3495d1e4df8"
+      "bundle_sha256": "973c28a094fe996813d693a29f4f63cf1d974d5c87aa057f6d06301a90424262"
     },
     "troubleshoot-loop": {
       "revise_from": "root/develop",

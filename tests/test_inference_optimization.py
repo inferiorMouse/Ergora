@@ -47,6 +47,11 @@ def _load_contract() -> dict[str, Any]:
 
 def _passing_evidence() -> dict[str, Any]:
     return {
+        "candidate_commit": "b" * 40,
+        "comparator_commit": "c" * 40,
+        "workload_digest": "1" * 64,
+        "comparison_policy_digest": "3" * 64,
+        "scoring_window_digest": "2" * 64,
         "measurement_role": "final",
         "reused_screen": False,
         "warm_service_reused": False,
@@ -62,6 +67,10 @@ def _passing_evidence() -> dict[str, Any]:
         "buckets": {
             "short_text": {
                 "total_requests": 32,
+                "completed_requests": 32,
+                "failed_or_timed_out": 0,
+                "singleton_output_count": 0,
+                "tpot_defined_count": 32,
                 "goodput_rps": 10.3,
                 "ttft_p50_ms": 65.0,
                 "ttft_p95_ms": 140.0,
@@ -74,6 +83,10 @@ def _passing_evidence() -> dict[str, Any]:
             },
             "long_prefill_text": {
                 "total_requests": 16,
+                "completed_requests": 16,
+                "failed_or_timed_out": 0,
+                "singleton_output_count": 0,
+                "tpot_defined_count": 16,
                 "goodput_rps": 2.4,
                 "ttft_p50_ms": 380.0,
                 "ttft_p95_ms": 740.0,
@@ -421,11 +434,11 @@ def test_inference_verifier_handles_singleton_output_tpot_and_exact_median_ci():
 
     contract = _load_contract()
     evidence = _passing_evidence()
-    # Replace short_text with raw request records where every request emits exactly 1 token.
+    # Replace short_text with raw request records where 20 requests each emit 1 token in 0.08s
+    # (authoritative total_tokens_per_s == 20 / 0.08 == 250.0, no fake summary override!).
     evidence["buckets"]["short_text"] = {
-        "window_seconds": 2.0,
+        "window_seconds": 0.08,
         "peak_hbm_gib": 50.0,
-        "total_tokens_per_s": 250.0,
         "requests": [
             {"submit_ms": 0.0, "first_token_ms": 50.0 + i, "last_token_ms": 50.0 + i, "output_tokens": 1, "status": "ok"}
             for i in range(20)
@@ -436,8 +449,11 @@ def test_inference_verifier_handles_singleton_output_tpot_and_exact_median_ci():
     short_bucket = verdict["bucket_results"]["short_text"]
     assert short_bucket["passed"] is True
     assert short_bucket["tpot_status"] == "undefined_singleton_outputs"
+    assert short_bucket["itl_status"] == "undefined_singleton_outputs"
     assert short_bucket["metrics"]["tpot_p95_ms"] is None
+    assert short_bucket["metrics"]["itl_p99_ms"] is None
     assert short_bucket["metrics"]["singleton_output_count"] == 20
+    assert short_bucket["metrics"]["total_tokens_per_s"] == pytest.approx(250.0)
 
     # Exact paired order-statistic CI: None for N < 6, valid 96.875% CI at N = 6.
     assert verifier.exact_paired_median_ci([[10.0, 12.0]] * 5) is None
@@ -540,3 +556,317 @@ def test_mode_a_blind_review_presets_stay_pristine_and_four_family_contracts_hol
     assert "active=root/test-quality" in rendered
     assert "carried=root/architecture" in rendered
     assert "reason=test-only delta" in rendered
+
+    # P2-5: dev-loop instructions limit atomic commit requirement to repairs, leaving HEAD unchanged for diagnosis/no-change.
+    dev_loop_inst = (PRESETS_ROOT / "workflows" / "ergora-dev-loop" / "instructions.md").read_text(encoding="utf-8").lower()
+    assert "for repairs or code changes" in dev_loop_inst
+    assert "leave `head` unchanged for diagnosis-only or no-change outcomes" in dev_loop_inst
+
+
+def test_p1_1_raw_requests_are_authoritative_and_conflicting_summaries_are_rejected():
+    verifier = _load_verifier_module()
+    contract = _load_contract()
+
+    # Exact review counterexample: 32 timeouts in a 2s window plus a forged goodput_rps=10.3 summary.
+    evidence = _passing_evidence()
+    evidence["buckets"]["short_text"].update({
+        "window_seconds": 2.0,
+        "requests": [{"status": "timeout", "timed_out": True} for _ in range(32)],
+    })
+    verdict = verifier.evaluate_serving_run(contract, evidence, requested_role="final")
+    assert verdict["verdict"] == "rejected"
+    assert verdict["qualified"] is False
+    assert verdict["sla_passed"] is False
+    short = verdict["bucket_results"]["short_text"]
+    assert short["metrics"]["goodput_rps"] == 0.0
+    assert "zero_goodput_bucket" in short["failures"]
+    assert "conflicting_summary:goodput_rps" in short["failures"]
+
+    # Forged total_tokens_per_s=250.0 over 20 singleton requests in 2.0s (actual 10.0 tok/s) is also rejected.
+    ev2 = _passing_evidence()
+    ev2["buckets"]["short_text"] = {
+        "window_seconds": 2.0,
+        "peak_hbm_gib": 50.0,
+        "total_tokens_per_s": 250.0,
+        "requests": [
+            {"submit_ms": 0.0, "first_token_ms": 50.0, "last_token_ms": 50.0, "output_tokens": 1, "status": "ok"}
+            for _ in range(20)
+        ],
+    }
+    verdict2 = verifier.evaluate_serving_run(contract, ev2, requested_role="final")
+    assert verdict2["verdict"] == "rejected"
+    assert verdict2["bucket_results"]["short_text"]["metrics"]["total_tokens_per_s"] == pytest.approx(10.0)
+    assert "conflicting_summary:total_tokens_per_s" in verdict2["bucket_results"]["short_text"]["failures"]
+
+
+def test_p1_2_incomplete_itl_and_unreconciled_aggregate_singletons_are_rejected():
+    verifier = _load_verifier_module()
+    contract = _load_contract()
+
+    # Raw mode: 32 multi-token completions with ITL recorded for only one.
+    requests = [
+        {
+            "submit_ms": 0.0,
+            "first_token_ms": 50.0,
+            "last_token_ms": 200.0,
+            "output_tokens": 16,
+            "status": "ok",
+            **({"itl_ms": [10.0] * 15} if idx == 0 else {}),
+        }
+        for idx in range(32)
+    ]
+    evidence = _passing_evidence()
+    evidence["buckets"]["short_text"] = {"window_seconds": 1.0, "peak_hbm_gib": 50.0, "requests": requests}
+    verdict = verifier.evaluate_serving_run(contract, evidence, requested_role="final")
+    assert verdict["verdict"] == "rejected"
+    assert "incomplete_itl_evidence:31" in verdict["bucket_results"]["short_text"]["failures"]
+    assert verdict["bucket_results"]["short_text"]["metrics"]["good_requests"] == 1
+
+    # Raw mode: truncated itl_ms list (len != output_tokens - 1) is rejected.
+    bad_len_reqs = [
+        {"submit_ms": 0.0, "first_token_ms": 50.0, "last_token_ms": 200.0, "output_tokens": 16, "status": "ok", "itl_ms": [10.0] * 5}
+        for _ in range(32)
+    ]
+    ev_len = _passing_evidence()
+    ev_len["buckets"]["short_text"] = {"window_seconds": 1.0, "peak_hbm_gib": 50.0, "requests": bad_len_reqs}
+    verdict_len = verifier.evaluate_serving_run(contract, ev_len, requested_role="final")
+    assert verdict_len["verdict"] == "rejected"
+    assert "incomplete_itl_evidence:32" in verdict_len["bucket_results"]["short_text"]["failures"]
+
+    # Aggregate mode: 1 singleton among 32 completions with omitted tpot_defined_count must NOT exempt TPOT/ITL.
+    ev_agg = _passing_evidence()
+    ev_agg["buckets"]["short_text"].pop("tpot_defined_count")
+    ev_agg["buckets"]["short_text"]["singleton_output_count"] = 1
+    ev_agg["buckets"]["short_text"]["tpot_p95_ms"] = None
+    ev_agg["buckets"]["short_text"]["itl_p99_ms"] = None
+    verdict_agg = verifier.evaluate_serving_run(contract, ev_agg, requested_role="final")
+    assert verdict_agg["verdict"] == "rejected"
+    assert "missing_tpot_p95_ms" in verdict_agg["bucket_results"]["short_text"]["failures"]
+    assert "missing_itl_p99_ms" in verdict_agg["bucket_results"]["short_text"]["failures"]
+
+    # Aggregate mode: unreconciled counts (singleton + defined != completed) are rejected.
+    ev_bad_counts = _passing_evidence()
+    ev_bad_counts["buckets"]["short_text"]["singleton_output_count"] = 10
+    ev_bad_counts["buckets"]["short_text"]["tpot_defined_count"] = 10
+    verdict_bad_counts = verifier.evaluate_serving_run(contract, ev_bad_counts, requested_role="final")
+    assert verdict_bad_counts["verdict"] == "rejected"
+    assert "inconsistent_output_token_counts" in verdict_bad_counts["bucket_results"]["short_text"]["failures"]
+
+
+def test_p1_3_frozen_request_timeout_deadline_counts_late_responses_as_timeouts():
+    verifier = _load_verifier_module()
+    contract = _load_contract()
+
+    # Exact review counterexample: 160 responses taking 31.05s each (> 30s frozen request_timeout_s).
+    late_requests = [
+        {
+            "submit_ms": 0.0,
+            "first_token_ms": 50.0,
+            "last_token_ms": 31050.0,
+            "output_tokens": 1001,
+            "itl_ms": [31.0] * 1000,
+            "status": "ok",
+        }
+        for _ in range(160)
+    ]
+    evidence = _passing_evidence()
+    evidence["buckets"]["short_text"] = {"window_seconds": 32.0, "peak_hbm_gib": 50.0, "requests": late_requests}
+    verdict = verifier.evaluate_serving_run(contract, evidence, requested_role="final")
+    assert verdict["verdict"] == "rejected"
+    short = verdict["bucket_results"]["short_text"]
+    assert short["metrics"]["deadline_exceeded_count"] == 160
+    assert short["metrics"]["completed_requests"] == 0
+    assert short["metrics"]["goodput_rps"] == 0.0
+    assert short["metrics"]["error_timeout_rate"] == pytest.approx(1.0)
+
+
+def test_p1_4_build_ergora_receipt_rejects_mismatched_metric_or_operation_binding():
+    verifier = _load_verifier_module()
+    admitted = _sample_admitted_contract()
+
+    # Qualified tokens/s verdict submitted against goodput_rps req/s reservation MUST fail!
+    tok_contract = _load_contract()
+    tok_contract["primary_metric"] = {"name": "tokens_per_s", "unit": "tok/s", "direction": "at_least"}
+    tok_verdict = verifier.evaluate_serving_run(tok_contract, _passing_evidence(), requested_role="final")
+    assert tok_verdict["verdict"] == "qualified"
+    with pytest.raises(ValueError, match="does not match reserved metric"):
+        verifier.build_ergora_receipt(admitted, tok_verdict)
+
+    # Mismatched unit, direction, commit, workload, policy, or window binding MUST fail!
+    good_verdict = verifier.evaluate_serving_run(_load_contract(), _passing_evidence(), requested_role="final")
+    for mutation in (
+        lambda v: v["primary_metric"].update(unit="tok/s"),
+        lambda v: v["primary_metric"].update(direction="at_most"),
+        lambda v: v["binding"].update(candidate_commit="d" * 40),
+        lambda v: v["binding"].update(comparator_commit="e" * 40),
+        lambda v: v["binding"].update(workload_digest="9" * 64),
+        lambda v: v["binding"].update(comparison_policy_digest="8" * 64),
+        lambda v: v["binding"].update(scoring_window_digest="7" * 64),
+        lambda v: v["binding"].pop("candidate_commit"),
+    ):
+        mutated = deepcopy(good_verdict)
+        mutation(mutated)
+        with pytest.raises(ValueError):
+            verifier.build_ergora_receipt(admitted, mutated)
+
+
+def test_p1_5_cold_final_requires_complete_policy_and_strict_bool_false_reuse_flags():
+    verifier = _load_verifier_module()
+    contract = _load_contract()
+
+    # Numeric 1, numeric 0, or None for reuse flags must be rejected (strict bool False only).
+    for field in ("reused_screen", "warm_service_reused"):
+        for bad_val in (1, 0, None, "false"):
+            ev = _passing_evidence()
+            ev[field] = bad_val
+            verdict = verifier.evaluate_serving_run(contract, ev, requested_role="final")
+            assert verdict["verdict"] == "rejected", (field, bad_val)
+            assert verdict["qualified"] is False
+
+    # Missing or weakened execution_policy.final fails closed!
+    no_policy = _load_contract()
+    no_policy.pop("execution_policy")
+    verdict_no_pol = verifier.evaluate_serving_run(no_policy, _passing_evidence(), requested_role="final")
+    assert verdict_no_pol["verdict"] == "rejected"
+    assert "incomplete_cold_execution_policy" in verdict_no_pol["reasons"]
+
+    weak_policy = _load_contract()
+    weak_policy["execution_policy"]["final"]["allow_warm_service"] = True
+    verdict_weak = verifier.evaluate_serving_run(weak_policy, _passing_evidence(), requested_role="final")
+    assert verdict_weak["verdict"] == "rejected"
+    assert "incomplete_cold_execution_policy" in verdict_weak["reasons"]
+
+
+def test_p1_6_recovery_required_is_preserved_even_when_bucket_evidence_is_malformed():
+    verifier = _load_verifier_module()
+    contract = _load_contract()
+    evidence = _passing_evidence()
+    evidence.pop("teardown")
+    evidence["buckets"]["short_text"] = {"window_seconds": 2.0, "peak_hbm_gib": 50.0, "requests": []}
+
+    verdict = verifier.evaluate_serving_run(contract, evidence, requested_role="final")
+    assert verdict["verdict"] == "recovery_required"
+    assert verdict["recovery_required"] is True
+    assert verdict["cleanup_confirmed"] is False
+    assert verdict["qualified"] is False
+    assert "missing_teardown_evidence" in verdict["reasons"]
+    assert any("malformed_bucket_evidence" in r for r in verdict["reasons"])
+
+
+def test_p2_1_paired_sample_bounds_enforced_without_truncation():
+    verifier = _load_verifier_module()
+    contract = _load_contract()
+    admitted = _sample_admitted_contract()
+
+    # 129 pairs rejected without truncating!
+    ev_129 = _passing_evidence()
+    ev_129["paired_blocks"] = [{"block_id": f"b-{i}", "baseline": 8.0, "candidate": 10.0} for i in range(129)]
+    v_129 = verifier.evaluate_serving_run(contract, ev_129, requested_role="final")
+    assert v_129["verdict"] == "rejected"
+    assert v_129["qualified"] is False
+    assert any("too_many_independent_blocks" in r for r in v_129["reasons"])
+    receipt_129 = verifier.build_ergora_receipt(admitted, v_129)
+    assert "paired_samples" not in receipt_129
+    assert trial_custody.validate_measurement_receipt(receipt_129)["quality_passed"] is False
+
+    # Sample value == 2**53 rejected!
+    ev_big = _passing_evidence()
+    ev_big["paired_blocks"][0]["candidate"] = 2**53
+    v_big = verifier.evaluate_serving_run(contract, ev_big, requested_role="final")
+    assert v_big["verdict"] == "rejected"
+    assert v_big["qualified"] is False
+    assert any("sample_exceeds_safe_bound" in r for r in v_big["reasons"])
+    receipt_big = verifier.build_ergora_receipt(admitted, v_big)
+    assert trial_custody.validate_measurement_receipt(receipt_big)["quality_passed"] is False
+
+
+def test_p2_2_numeric_overflow_extreme_ratios_and_large_n_remain_json_safe():
+    verifier = _load_verifier_module()
+    contract = _load_contract()
+
+    # Extreme ratios producing inf (10 / 1e-310) -> exact_paired_median_ci returns None, JSON stays strict-valid.
+    assert verifier.exact_paired_median_ci([[1e-310, 10.0]] * 6) is None
+
+    # 1,024 pairs -> exact integer binomial tails avoid float(1 << 1024) OverflowError!
+    ci_large = verifier.exact_paired_median_ci([[10.0, 12.0 + (i % 5) * 0.1] for i in range(1024)])
+    assert ci_large is not None
+    assert ci_large["n_pairs"] == 1024
+    assert 0.95 <= ci_large["coverage"] < 1.0
+    json.dumps(ci_large, allow_nan=False)
+
+    # 401-digit integer in evidence never raises OverflowError and produces strict valid JSON.
+    huge_int = 10**400
+    ev_huge = _passing_evidence()
+    ev_huge["cold_start_ms"] = huge_int
+    ev_huge["paired_blocks"][0]["candidate"] = huge_int
+    verdict = verifier.evaluate_serving_run(contract, ev_huge, requested_role="final")
+    assert verdict["verdict"] == "rejected"
+    assert verdict["qualified"] is False
+    encoded = json.dumps(verdict, allow_nan=False)
+    assert json.loads(encoded)["verdict"] == "rejected"
+
+
+def test_p2_3_clean_non_improving_cold_run_remains_comparable_for_stagnation_tracking():
+    verifier = _load_verifier_module()
+    contract = _load_contract()
+    admitted = _sample_admitted_contract()
+
+    # Clean 7.0 req/s candidate vs [8.0, 8.1] baseline: passes SLA, oracles, cold-final, and cleanup.
+    ev_loss = _passing_evidence()
+    ev_loss["paired_blocks"] = [
+        {"block_id": "block-ab-1", "baseline": 8.0, "candidate": 7.0},
+        {"block_id": "block-ba-2", "baseline": 8.1, "candidate": 7.0},
+    ]
+    ev_loss["buckets"]["short_text"]["goodput_rps"] = 7.0
+    verdict = verifier.evaluate_serving_run(contract, ev_loss, requested_role="final")
+    assert verdict["verdict"] == "rejected"
+    assert verdict["qualified"] is False
+    assert verdict["improved"] is False
+    assert verdict["comparable_valid"] is True
+
+    receipt = verifier.build_ergora_receipt(admitted, verdict)
+    validated = trial_custody.validate_measurement_receipt(receipt)
+    bound = {**admitted, "authenticated_receipts": {validated["op_id"]: canonical_sha256(validated)}}
+    assert validated["status"] == "measured"
+    assert validated["quality_passed"] is True
+    assert validated["cleanup_confirmed"] is True
+    assert trial_custody.is_promotion_eligible_measurement(validated, admitted_contract=bound) is False
+    assert trial_custody.measurement_exclusions(validated, admitted_contract=bound) == {}
+
+
+def test_p2_4_cli_separates_serving_policy_contract_from_ergora_reservation(tmp_path):
+    admitted = _sample_admitted_contract()
+    ev_file = tmp_path / "evidence.json"
+    ev_file.write_text(json.dumps(_passing_evidence()), encoding="utf-8")
+    res_file = tmp_path / "reservation.json"
+    res_file.write_text(json.dumps(admitted), encoding="utf-8")
+
+    # Passing reservation via ERGORA_MEASUREMENT_CONTRACT alongside --contract emits a valid Ergora receipt!
+    import os
+
+    env = {**os.environ, "ERGORA_MEASUREMENT_CONTRACT": str(res_file)}
+    res = subprocess.run(
+        [sys.executable, str(VERIFIER_PATH), "--contract", str(CONTRACT_PATH), "--evidence", str(ev_file)],
+        capture_output=True, text=True, check=False, env=env,
+    )
+    assert res.returncode == 0, res.stderr
+    receipt = json.loads(res.stdout)
+    validated = trial_custody.validate_measurement_receipt(receipt)
+    bound = {**admitted, "authenticated_receipts": {validated["op_id"]: canonical_sha256(validated)}}
+    assert trial_custody.is_promotion_eligible_measurement(validated, admitted_contract=bound) is True
+
+    # Mismatched reservation metric fails closed with exit code 2!
+    bad_res = {**admitted, "metric": "tokens_per_s", "unit": "tok/s"}
+    bad_res_file = tmp_path / "bad_reservation.json"
+    bad_res_file.write_text(json.dumps(bad_res), encoding="utf-8")
+    fail = subprocess.run(
+        [
+            sys.executable, str(VERIFIER_PATH),
+            "--contract", str(CONTRACT_PATH),
+            "--evidence", str(ev_file),
+            "--reservation", str(bad_res_file),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert fail.returncode == 2
+    assert "does not match reserved metric" in fail.stderr

@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
   "id": "ergora-dev-loop",
-  "version": "1.0.18",
+  "version": "1.0.19",
   "description": "Closed-loop planning, development, and skill-composable troubleshooting pairing an autonomous workspace implementer with an independent host-evidence-bound read-only reviewer.",
   "resources": [
     {
       "id": "ergora-dev-loop-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "e652b8c951a7bfda90a0920e628dcf4e2c636e63f5622f3a44e9caa1ffa7e3e8"
+      "sha256": "dd91c6504fc09b3d0c45b1bd23f04687adabc1e1e260f865a5c0418dad539a12"
     }
   ],
   "permissions": {
