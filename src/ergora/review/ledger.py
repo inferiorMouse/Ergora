@@ -252,7 +252,6 @@ def colocated_blocker_groups(rounds: Sequence[dict], adjudications: Sequence[dic
             if kind == "symbol" and line > 0:
                 symbols[file, line].add(anchor)
 
-    claimed: set[str] = set()
     seen_members: set[tuple[str, ...]] = set()
     sortable: list[tuple[tuple, dict]] = []
 
@@ -269,6 +268,7 @@ def colocated_blocker_groups(rounds: Sequence[dict], adjudications: Sequence[dic
 
     # 1. Exact cross-line or unknown-line (line == 0) anchor clusters are claimed first so they
     # never drop line == 0 matches or transitively absorb unrelated findings on neighboring lines.
+    anchor_member_sets: list[frozenset[str]] = []
     for (file, kind, anchor), ids in sorted(anchor_buckets.items()):
         if not _has_cross_leaf_contributors(ids):
             continue
@@ -276,11 +276,11 @@ def colocated_blocker_groups(rounds: Sequence[dict], adjudications: Sequence[dic
         lines = {states[fid]["line"] for fid in ids if states[fid]["line"] > 0}
         if has_zero_line or len(lines) != 1 or len(symbols[file, next(iter(lines))]) > 1:
             _record(file, {"anchor_kind": kind, "anchor": anchor}, (file, 0, 0, kind, anchor, sorted(ids)), ids)
-            claimed.update(ids)
+            anchor_member_sets.append(frozenset(ids))
 
     # 2. Unify findings on the exact same (file, line) across heterogeneous anchor styles
     # (omitted anchor, symbol, hunk) unless two distinct explicit symbols conflict on that line
-    # or every member on that line was already claimed by an anchor cluster.
+    # or an existing anchor cluster already covers the entire line membership together.
     line_buckets: dict[tuple[str, int], list[str]] = defaultdict(list)
     for fid in active:
         row = states[fid]
@@ -291,7 +291,7 @@ def colocated_blocker_groups(rounds: Sequence[dict], adjudications: Sequence[dic
         if (
             len(symbols[file, line]) > 1
             or not _has_cross_leaf_contributors(ids)
-            or all(fid in claimed for fid in ids)
+            or any(frozenset(ids) <= group for group in anchor_member_sets)
         ):
             continue
         members = [states[fid] for fid in ids]

@@ -1063,6 +1063,30 @@ def _prepare_start_admission(
     }
 
 
+def _resolve_implicit_fact_rich_repo_source(
+    context: dict[str, Any], admission: dict[str, Any], project: dict[str, Any],
+) -> tuple[Path, str]:
+    """Resolve and verify the implicit (repo, commit) for a fact_rich_narrative_blind view."""
+    repo = Path(project["repo"])
+    packet = context.get("review_packet")
+    if isinstance(packet, dict):
+        packet_repo = packet.get("repository")
+        packet_head = packet_repo.get("head") if isinstance(packet_repo, dict) else None
+        if not isinstance(packet_head, str) or not packet_head:
+            raise ValueError("Admitted review packet lacks repository.head commit for fact_rich_narrative_blind")
+        ws_rollback.verify_commit_exists(repo, packet_head, label="review_packet.repository.head")
+        return repo, packet_head
+    ws_dir = admission.get("workspace_dir")
+    baseline = context.get("workspace_baseline_head")
+    if ws_dir and baseline:
+        require_same_git_repository(ws_dir, project["repo"])
+        return Path(ws_dir), baseline
+    head = ws_identity.git_head(repo)
+    if not head:
+        raise ValueError("Project repository lacks a HEAD commit for fact_rich_narrative_blind")
+    return repo, head
+
+
 def _admit_repo_view_paths(run: dict, repo_paths: list[str], project: dict) -> list[str]:
     """Check workspace-derived grants before dispatch and return the initial view recipients."""
     config, admission, leaves = run["config"], run["admission"], run["leaves"]
@@ -1093,17 +1117,18 @@ def _admit_repo_view_paths(run: dict, repo_paths: list[str], project: dict) -> l
                 initial.append(path)
         if candidate or (initial and not explicit):
             require_same_git_repository(admission["workspace_dir"], project["repo"])
+        if fact_rich and not explicit and isinstance(run["initial_context"].get("review_packet"), dict):
+            _, packet_head = _resolve_implicit_fact_rich_repo_source(run["initial_context"], admission, project)
+            baseline = run["initial_context"].get("workspace_baseline_head")
+            if isinstance(baseline, str) and baseline and baseline != packet_head:
+                raise ValueError(
+                    "fact_rich_narrative_blind with an admitted review packet conflicts with a workspace baseline "
+                    f"at a different commit ({baseline[:12]} vs {packet_head[:12]}); pass an explicit inputs.repo_view "
+                    "or align the workspace checkout"
+                )
     elif fact_rich and not explicit:
         initial.extend(path for path in fact_rich if path not in initial)
-        packet = run["initial_context"].get("review_packet")
-        if isinstance(packet, dict):
-            packet_repo = packet.get("repository")
-            packet_head = packet_repo.get("head") if isinstance(packet_repo, dict) else None
-            if not isinstance(packet_head, str) or not packet_head:
-                raise ValueError("Admitted review packet lacks repository.head commit for fact_rich_narrative_blind")
-            ws_rollback.verify_commit_exists(Path(project["repo"]), packet_head, label="review_packet.repository.head")
-        elif admission.get("workspace_dir") and run["initial_context"].get("workspace_baseline_head"):
-            require_same_git_repository(admission["workspace_dir"], project["repo"])
+        _resolve_implicit_fact_rich_repo_source(run["initial_context"], admission, project)
     return initial
 
 
@@ -1120,17 +1145,7 @@ def _publish_repo_view_grant(run_dir: Path, admitted: dict[str, Any], config: di
     ):
         repo, request = Path(ws_dir), {"commit": commit}
     elif paths := admitted["repo_paths"]:
-        repo = Path(project["repo"])
-        if isinstance(packet := context.get("review_packet"), dict):
-            packet_repo = packet.get("repository")
-            commit = packet_repo.get("head") if isinstance(packet_repo, dict) else None
-            if not isinstance(commit, str) or not commit:
-                raise ValueError("Admitted review packet lacks repository.head commit for fact_rich_narrative_blind")
-            ws_rollback.verify_commit_exists(repo, commit, label="review_packet.repository.head")
-        elif (ws_dir := admitted["admission"].get("workspace_dir")) and (commit := context.get("workspace_baseline_head")):
-            repo = Path(ws_dir)
-        else:
-            commit = ws_identity.git_head(repo)
+        repo, commit = _resolve_implicit_fact_rich_repo_source(context, admitted["admission"], project)
         request = {"commit": commit}
     else:
         return

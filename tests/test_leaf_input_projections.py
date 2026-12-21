@@ -4825,36 +4825,53 @@ def _install_fact_rich_workflow(
     *,
     workflow_id: str = "fact-rich-wf",
     backend: dict[str, Any] | None = None,
+    lead_write: list[str] | None = None,
+    proposer_context: bool = False,
 ) -> str:
     default_backend = backend or {"tool": "codex", "model": "gpt-5.4", "reasoning_effort": "xhigh"}
 
-    def readonly_agent(name: str, agent_id: str, role: str, text: bytes) -> dict[str, Any]:
+    def readonly_agent(
+        name: str, agent_id: str, role: str, text: bytes, *, write: list[str] | None = None, add_context: bool = False,
+    ) -> dict[str, Any]:
         folder = bundles / agent_id
         folder.mkdir(parents=True)
         (folder / "instructions.md").write_bytes(text)
+        resources = [{
+            "id": f"{agent_id}-instr", "kind": "instructions", "path": "instructions.md",
+            "sha256": hashlib.sha256(text).hexdigest(),
+        }]
+        if add_context:
+            ctx_bytes = b"prior notes\n"
+            (folder / "notes.md").write_bytes(ctx_bytes)
+            resources.append({
+                "id": f"{agent_id}-ctx", "kind": "context", "path": "notes.md",
+                "sha256": hashlib.sha256(ctx_bytes).hexdigest(),
+            })
         agent = {
             "schema_version": 1, "id": agent_id, "version": "1.0.0", "description": f"Test {name}",
             "roles": [role], "specialties": ["optimization"],
             "backend": dict(default_backend),
-            "resources": [{
-                "id": f"{agent_id}-instr", "kind": "instructions", "path": "instructions.md",
-                "sha256": hashlib.sha256(text).hexdigest(),
-            }],
+            "resources": resources,
         }
         (folder / "agent.json").write_text(json.dumps(agent), encoding="utf-8")
         ref = workflow_support.ref(agent_definitions.import_bundle(state, folder), "agent")
         leaf = {**workflow_support.leaf(name, ref), "role": role}
-        leaf["permissions"] = {"read": ["definitions", "workspace"], "write": [], "shell": False, "network": []}
+        has_write = bool(write)
+        leaf["permissions"] = {"read": ["definitions", "workspace"], "write": list(write or ()), "shell": has_write, "network": []}
         return leaf
 
-    proposer = readonly_agent("propose", f"{workflow_id}-proposer", "planner", b"Inspect repo/ facts and propose.\n")
-    lead = readonly_agent("lead", f"{workflow_id}-lead", "implementer", b"Synthesize proposal.\n")
+    proposer = readonly_agent(
+        "propose", f"{workflow_id}-proposer", "planner", b"Inspect repo/ facts and propose.\n", add_context=proposer_context,
+    )
+    lead = readonly_agent("lead", f"{workflow_id}-lead", "implementer", b"Synthesize proposal.\n", write=lead_write)
     lead["depends_on"] = ["propose"]
     lead["inputs"] = {"task": {"fields": {
         "task": {"input": "task"}, "propose": {"node": "propose", "output": "result"},
     }}}
     workflow = workflow_support.definition(workflow_id, [proposer, lead])
-    workflow["permissions"] = {"read": ["definitions", "workspace"], "write": [], "shell": False, "network": []}
+    workflow["permissions"] = {
+        "read": ["definitions", "workspace"], "write": list(lead_write or ()), "shell": bool(lead_write), "network": [],
+    }
     workflow["limits"].update(depth=4, instances=16, concurrency=2)
     wf_bundle = workflow_support.write_bundle(bundles / workflow_id, workflow, "Fact-rich blind proposer workflow.\n")
     workflow_definitions.import_bundle(state, wf_bundle)
@@ -5039,7 +5056,8 @@ def test_fact_rich_narrative_blind_projection_envelope_and_fail_closed_views(tmp
 def test_fact_rich_narrative_blind_admission_isolation_and_resource_view(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Opt-in fact_rich_narrative_blind enforces admission, sibling isolation, pre-open inventory check, and ResourceView."""
+    """Opt-in fact_rich_narrative_blind enforces portable admission, sibling isolation, and pre-open inventory check."""
+    patch_supported_task_mcp_preflight(monkeypatch)
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
     init_model(repo)
@@ -5116,20 +5134,13 @@ def test_fact_rich_narrative_blind_admission_isolation_and_resource_view(
     run_dir = _store.run_dir(state, run["run_id"])
     external, repo_view = _views.leaf_read_grants(run_dir, run, propose_leaf, verify=True)
     assert external is None and isinstance(repo_view, dict) and repo_view["commit"] == head
-    checked = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)
-    prepared_dir = tmp_path / "prepared-fact-rich"
-    workflow_definitions.stage_manifest_input(
-        checked, "root/propose", task.content, prepared_dir, 262_144, shared_task_bytes=task.shared_size,
-    )
-    prepared = workflow_definitions.inspect_input(prepared_dir, material=True)
-    scope_path = tmp_path / "fact-rich.scope.json"
-    scope = mcp_scope.freeze(prepared, "a" * 32, scope_path, repo_view=repo_view)
-    with mcp_view.ResourceView.load(scope_path, scope["sha256"]) as rv:
-        uris = {row["uri"] for row in rv.list("repo")["files"]}
-        assert "repo/src/kernel.py" in uris and "repo/model.py" in uris
-        assert not any(".git" in u or ".ergora" in u or "narrative_notes.md" in u for u in uris)
-        assert "return x * 2" in rv.read("repo/src/kernel.py", start_line=1, end_line=2)["content"]
-        assert rv.document["tools"] == ["grep", "list", "outline", "read"]
+    inv_paths = repo_views.repo_view_inventory_paths(repo_view)
+    assert "src/kernel.py" in inv_paths and "model.py" in inv_paths
+    assert not any(".git" in p or ".ergora" in p or "narrative_notes.md" in p for p in inv_paths)
+    # Explicit inputs.repo_view grants both propose and lead siblings their repo-ro route.
+    lead_leaf = next(item for item in run["leaves"] if item["path"] == "root/lead")
+    lead_ext, lead_rv = _views.leaf_read_grants(run_dir, run, lead_leaf, verify=True)
+    assert lead_ext is None and isinstance(lead_rv, dict) and lead_rv["commit"] == head
 
     # 4. Missing authenticated problem_brief fails closed at admission AND rendering.
     no_brief_cfg = {**scoped_cfg, "inputs": {k: v for k, v in scoped_cfg["inputs"].items() if k != "problem_brief"}}
@@ -5169,6 +5180,28 @@ def test_fact_rich_narrative_blind_admission_isolation_and_resource_view(
     iso_ext, iso_rv = _views.leaf_read_grants(iso_dir, isolated_run, iso_propose, verify=True)
     assert iso_ext is None and isinstance(iso_rv, dict) and iso_rv["commit"] == head
 
+    # 5b. Cold-resume tampering that injects config.inputs.repo_view onto an implicit fact-rich run
+    # while leaving original admission.routes untouched must STILL deny the ordinary sibling.
+    global_mcp_implicit_cfg = {
+        **config,
+        "inputs": {
+            "problem_brief": brief,
+            "extra": {"leaf_projections": {"root/propose": _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND}},
+        },
+    }
+    implicit_run = engine.start_run(
+        state,
+        raw_config={**global_mcp_implicit_cfg, "inputs": {**global_mcp_implicit_cfg["inputs"]}},
+        options=engine.StartOptions(auto_advance=False),
+    )
+    imp_dir = _store.run_dir(state, implicit_run["run_id"])
+    imp_lead = next(item for item in implicit_run["leaves"] if item["path"] == "root/lead")
+    assert _views.leaf_read_grants(imp_dir, implicit_run, imp_lead, verify=True) == (None, None)
+    tampered_cfg_run = json.loads(json.dumps(implicit_run))
+    tampered_cfg_run["config"]["inputs"]["repo_view"] = {"commit": head}
+    assert not _views.leaf_receives_initial_repo_view(tampered_cfg_run, imp_lead)
+    assert _views.leaf_read_grants(imp_dir, tampered_cfg_run, imp_lead, verify=True) == (None, None)
+
     # 6. Read-only graph with workspace_dir and NO writer still pins per-leaf repo_view, and missing grant fails at render.
     ro_ws_run = engine.start_run(
         state, raw_config={**scoped_override_cfg, "workspace_dir": str(repo)}, options=engine.StartOptions(auto_advance=False),
@@ -5192,6 +5225,7 @@ def test_fact_rich_narrative_blind_standalone_admission_enforces_envelope_eviden
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Standalone run_admission.check_input enforces envelope mode/digest, rejects operator/inlined evidence, and rejects committed .ergora/."""
+    patch_supported_task_mcp_preflight(monkeypatch)
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
     init_model(repo)
@@ -5313,12 +5347,49 @@ def test_fact_rich_narrative_blind_standalone_admission_enforces_envelope_eviden
     with pytest.raises(ValueError, match="cannot carry operator_evidence or inlined_evidence"):
         run_admission.check_input(state, "demo", inlined_ev_dir, mode="task-mcp", repo_view=clean_rv)
 
+    # 5. Preset-locked strict blind input without historical leaf_envelope still rejects sealed operator_evidence,
+    # and a fact_rich_narrative_blind input inheriting a context resource is rejected in run_admission._admit_input.
+    workflow_definitions.install_preset(state, "training-optimization-fork")
+    fork_cfg: dict[str, Any] = {
+        "project": "demo", "workflow": "training-optimization-fork", "goal": "Optimize",
+        "inputs": {"problem_brief": brief},
+    }
+    fork_run = engine.start_run(state, raw_config=fork_cfg, options=engine.StartOptions(auto_advance=False))
+    fork_manifest = workflow_definitions.inspect_manifest(
+        _store.run_dir(state, fork_run["run_id"]) / "manifest", material=True,
+    )
+    fork_ev_dir = tmp_path / "fork-strict-blind-ev"
+    workflow_definitions.stage_manifest_input(
+        fork_manifest, "root/propose", b"Optimize strictly", fork_ev_dir, 262_144,
+        operator_evidence=(workflow_definitions.OperatorEvidence("leak.txt", b"secret"),),
+    )
+    with pytest.raises(ValueError, match="cannot receive operator_evidence or inlined_evidence"):
+        run_admission.check_input(state, "demo", fork_ev_dir, mode="text-only")
+
+    _install_fact_rich_workflow(state, tmp_path / "ctx-bundles", workflow_id="fact-rich-ctx-wf", proposer_context=True)
+    ctx_run = engine.start_run(
+        state,
+        raw_config={"project": "demo", "workflow": "fact-rich-ctx-wf", "goal": "Stage ctx", "mode": "task-mcp"},
+        options=engine.StartOptions(auto_advance=False),
+    )
+    ctx_checked = workflow_definitions.inspect_manifest(
+        _store.run_dir(state, ctx_run["run_id"]) / "manifest", material=True,
+    )
+    ctx_dir = tmp_path / "staged-ctx-fact-rich"
+    workflow_definitions.stage_manifest_input(
+        ctx_checked, "root/propose", task.content, ctx_dir, 262_144,
+        leaf_envelope=clean_envelope, shared_task_bytes=task.shared_size,
+    )
+    with pytest.raises(ValueError, match="cannot declare or inherit context resources"):
+        run_admission.check_input(state, "demo", ctx_dir, mode="task-mcp", repo_view=clean_rv)
+
 
 @pytest.mark.skipif(os.name == "nt", reason="Executable POSIX provider fixture")
 def test_fact_rich_narrative_blind_uses_verified_review_packet_head_commit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When checkout HEAD is commit A and a verified review packet is commit B, implicit fact_rich_narrative_blind freezes commit B."""
+    patch_supported_task_mcp_preflight(monkeypatch, abi=3)
     state = State(tmp_path / "state")
     repo = tmp_path / "repo"
     init_model(repo)
@@ -5378,6 +5449,30 @@ def test_fact_rich_narrative_blind_uses_verified_review_packet_head_commit(
             options=engine.StartOptions(auto_advance=False, review_packet=foreign_packet),
         )
 
+    # On Linux, a mixed graph with a workspace writer at checkout HEAD A and a fact_rich proposer plus a review packet
+    # for commit B rejects the baseline conflict before opening the run when no explicit repo_view is supplied.
+    if sys.platform == "linux":
+        writer_bundles = tmp_path / "writer-bundles"
+        _install_fact_rich_workflow(
+            state,
+            writer_bundles,
+            workflow_id="fact-rich-writer-wf",
+            backend={"tool": "codex", "model": "gpt-5.4", "reasoning_effort": "xhigh", "sandbox": "current-container"},
+            lead_write=["workspace"],
+        )
+        mixed_cfg = {
+            **config,
+            "workflow": "fact-rich-writer-wf",
+            "workspace_dir": str(repo),
+            "routing": {"node_overrides": {"root/propose": {"mode": "task-mcp"}, "root/lead": {"mode": "workspace-task-mcp"}}},
+        }
+        with pytest.raises(ValueError, match="conflicts with a workspace baseline at a different commit"):
+            engine.start_run(
+                state,
+                raw_config=mixed_cfg,
+                options=engine.StartOptions(auto_advance=False, review_packet=packet_dir),
+            )
+
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native Task MCP dispatch requires Linux")
 @pytest.mark.usefixtures("source_task_mcp")
@@ -5429,6 +5524,24 @@ def test_fact_rich_narrative_blind_end_to_end_dispatch_and_receipt_verification(
 
     _, persisted = _store.load_run_state(state, done["run_id"])
     propose_leaf = next(item for item in persisted["leaves"] if item["path"] == "root/propose")
+    run_dir = _store.run_dir(state, done["run_id"])
+    _, rv_grant = _views.leaf_read_grants(run_dir, persisted, propose_leaf, verify=True)
+    assert isinstance(rv_grant, dict)
+    checked = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)
+    task_obj = _tasks.build_leaf_task(persisted, propose_leaf)
+    prepared_dir = tmp_path / "prepared-native-rv"
+    workflow_definitions.stage_manifest_input(
+        checked, "root/propose", task_obj.content, prepared_dir, 262_144, shared_task_bytes=task_obj.shared_size,
+    )
+    prepared = workflow_definitions.inspect_input(prepared_dir, material=True)
+    scope_path = tmp_path / "native-fact-rich.scope.json"
+    scope = mcp_scope.freeze(prepared, "a" * 32, scope_path, repo_view=rv_grant)
+    with mcp_view.ResourceView.load(scope_path, scope["sha256"]) as rv:
+        uris = {row["uri"] for row in rv.list("repo")["files"]}
+        assert "repo/src/kernel.py" in uris and "repo/model.py" in uris
+        assert not any(".git" in u or ".ergora" in u for u in uris)
+        assert "return x * 2" in rv.read("repo/src/kernel.py", start_line=1, end_line=2)["content"]
+        assert rv.document["tools"] == ["grep", "list", "outline", "read"]
     verified = _receipts.verify_leaf(state, persisted, propose_leaf)
     env = verified.supplied_input.get("leaf_envelope")
     assert isinstance(env, dict)

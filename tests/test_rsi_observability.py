@@ -863,12 +863,39 @@ def test_wall_time_includes_awaiting_acceptance_execution_span(tmp_path):
         created_at="2026-01-01T03:00:00+00:00",
         updated_at="2026-01-01T03:05:00+00:00",
     )
+    # Mixed naive/aware timestamps and out-of-range offset overflow (0001-01-01+01:00) never crash.
+    rid_mixed = _seed(
+        state, 4, "awaiting_acceptance",
+        finished_at=None,
+        created_at="2026-01-01T04:00:00+00:00",
+        updated_at="2026-01-01T04:01:00+00:00",
+    )
+    with state.transaction() as db:
+        db.execute(
+            "INSERT INTO autopilot_events VALUES (?, ?, ?, ?, ?)",
+            (rid_mixed, 1, "leaf_completed", "0001-01-01T00:00:00+01:00",
+             json.dumps({
+                 "seq": 1, "run_id": rid_mixed, "event": "leaf_completed",
+                 "timestamp": "0001-01-01T00:00:00+01:00",
+                 "details": {"node": _WRITER, "round": 1, "agent_run_id": "c" * 32},
+             })),
+        )
+        db.execute(
+            "INSERT INTO autopilot_events VALUES (?, ?, ?, ?, ?)",
+            (rid_mixed, 2, "leaf_completed", "2026-01-01T04:00:30",
+             json.dumps({
+                 "seq": 2, "run_id": rid_mixed, "event": "leaf_completed",
+                 "timestamp": "2026-01-01T04:00:30",
+                 "details": {"node": _WRITER, "round": 1, "agent_run_id": "d" * 32},
+             })),
+        )
     rows = {row["run_id"]: row for row in trajectory_view(state)["trajectories"]}
     assert rows[rid_fallback]["wall_s"] == 45.0
     assert rows[rid_events]["wall_s"] == 25.0
+    assert rows[rid_mixed]["wall_s"] == 30.0
     assert rows[rid_running]["wall_s"] is None
     bucket, = bucketed_telemetry(state)["buckets"]
-    assert bucket["wall_s"] == {"samples": 2, "median": 35.0, "p95": 45.0}
+    assert bucket["wall_s"] == {"samples": 3, "median": 30.0, "p95": 45.0}
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Executable POSIX provider fixture")

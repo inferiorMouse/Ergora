@@ -96,6 +96,18 @@ LEAF_PROJECTION_MODES = frozenset({
     "lead_calibration",
 })
 
+PRESET_ALLOWED_PROJECTION_OVERRIDES: dict[str, frozenset[str]] = {
+    "blind_problem_brief": frozenset({"blind_problem_brief"}),
+    "fact_rich_narrative_blind": frozenset({"fact_rich_narrative_blind", "blind_problem_brief"}),
+    "reviewer_factual_manifest": frozenset({
+        "reviewer_factual_manifest",
+        "fact_rich_narrative_blind",
+        "blind_problem_brief",
+    }),
+    "lead_calibration": frozenset({"lead_calibration"}),
+    "default": LEAF_PROJECTION_MODES,
+}
+
 
 def _preset_catalog() -> dict:
     catalog = definition_bundles.read_json(_PRESETS / "presets.json")
@@ -422,12 +434,10 @@ def resolve_prepared_projection(prepared: dict[str, Any]) -> tuple[str | None, s
     preset_mode = projections.get(leaf["path"]) if projections and leaf is not None else None
     envelope = prepared.get("leaf_envelope")
     envelope_mode = envelope.get("leaf_projection") if isinstance(envelope, dict) else None
-    if preset_mode == "blind_problem_brief" and envelope_mode not in (None, "blind_problem_brief"):
-        raise ValueError("Leaf envelope cannot widen preset-locked blind_problem_brief projection")
-    if preset_mode == "fact_rich_narrative_blind" and envelope_mode not in (
-        None, "fact_rich_narrative_blind", "blind_problem_brief",
-    ):
-        raise ValueError("Leaf envelope cannot widen preset-locked fact_rich_narrative_blind projection")
+    if preset_mode is not None and envelope_mode is not None:
+        allowed = PRESET_ALLOWED_PROJECTION_OVERRIDES.get(preset_mode, frozenset({preset_mode}))
+        if envelope_mode not in allowed:
+            raise ValueError(f"Leaf envelope cannot widen preset-locked {preset_mode} projection")
     return envelope_mode or preset_mode, preset_mode
 
 

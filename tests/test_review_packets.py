@@ -2055,6 +2055,75 @@ def test_colocation_never_self_clusters_same_leaf_and_unifies_heterogeneous_anch
     assert [g["line"] for g in groups[1:]] == [9, 10, 42]
     assert groups[3]["finding_ids"] == ["7" * 64, "8" * 64]
 
+    # 6. Two overlapping cross-line anchor groups (symbol S on lines 10+20, hunk H on lines 10+30)
+    # have distinct contributors at line 10 with no conflicting symbol; line 10 must still form its
+    # own exact-line co-location because no single anchor group covers both line-10 members together.
+    overlap_round = {
+        "round": 1,
+        "reviews": [
+            {
+                "reviewer_instance": "root/correctness",
+                "run_id": "run-o1",
+                "findings": [
+                    {
+                        "finding_id": "1" * 64, "severity": "P1", "file": "rl/train.py", "line": 10,
+                        "anchor_kind": "symbol", "anchor": "Trainer.step",
+                        "reviewer_instance": "root/correctness", "axis": "correctness",
+                        "summary": "S at 10", "trigger": "t1", "fix": "f1", "run_id": "run-o1",
+                    },
+                ],
+                "dispositions": [],
+                "evidence": ["run-o1"],
+            },
+            {
+                "reviewer_instance": "root/architecture",
+                "run_id": "run-o2",
+                "findings": [
+                    {
+                        "finding_id": "2" * 64, "severity": "P1", "file": "rl/train.py", "line": 20,
+                        "anchor_kind": "symbol", "anchor": "Trainer.step",
+                        "reviewer_instance": "root/architecture", "axis": "architecture",
+                        "summary": "S at 20", "trigger": "t2", "fix": "f2", "run_id": "run-o2",
+                    },
+                ],
+                "dispositions": [],
+                "evidence": ["run-o2"],
+            },
+            {
+                "reviewer_instance": "root/code-quality",
+                "run_id": "run-o3",
+                "findings": [
+                    {
+                        "finding_id": "3" * 64, "severity": "P1", "file": "rl/train.py", "line": 10,
+                        "anchor_kind": "hunk", "anchor": "@@ -8,6 +8,6 @@",
+                        "reviewer_instance": "root/code-quality", "axis": "code-quality",
+                        "summary": "H at 10", "trigger": "t3", "fix": "f3", "run_id": "run-o3",
+                    },
+                ],
+                "dispositions": [],
+                "evidence": ["run-o3"],
+            },
+            {
+                "reviewer_instance": "root/test-quality",
+                "run_id": "run-o4",
+                "findings": [
+                    {
+                        "finding_id": "4" * 64, "severity": "P1", "file": "rl/train.py", "line": 30,
+                        "anchor_kind": "hunk", "anchor": "@@ -8,6 +8,6 @@",
+                        "reviewer_instance": "root/test-quality", "axis": "test-quality",
+                        "summary": "H at 30", "trigger": "t4", "fix": "f4", "run_id": "run-o4",
+                    },
+                ],
+                "dispositions": [],
+                "evidence": ["run-o4"],
+            },
+        ],
+    }
+    overlap_groups = ledger.colocated_blocker_groups([overlap_round])
+    assert len(overlap_groups) == 3
+    line10 = next(g for g in overlap_groups if g.get("line") == 10)
+    assert line10["finding_ids"] == ["1" * 64, "3" * 64]
+
 
 @pytest.mark.parametrize(("updates", "error"), [
     ({"finding_id": "c" * 64}, "exclusively"), ({"finding_ids": "a" * 64}, "2 to 64"),

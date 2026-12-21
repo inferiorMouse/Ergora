@@ -64,6 +64,7 @@ class ProviderMetrics(_ReportedMetrics):
     cache_write_tokens: object = None
     total_excludes_cache: bool = False
     reasoning_tokens: object = None
+    cache_tokens_incomplete: bool = False
 
     def normalized_tokens(self) -> dict[str, int | None]:
         usage = self.usage
@@ -90,7 +91,7 @@ class ProviderMetrics(_ReportedMetrics):
         if usage.cache_included_in_input is True:
             total_input = inputs
         elif usage.cache_included_in_input is False:
-            if inputs is not None:
+            if inputs is not None and not self.cache_tokens_incomplete:
                 total_input = inputs + (reads or 0) + (write_count or 0)
         elif reads is None and write_count is None:
             total_input = inputs

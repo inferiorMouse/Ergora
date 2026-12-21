@@ -370,9 +370,15 @@ class PiBackend(AgentBackend):
         def summed(key: str) -> int | None:
             return complete_sum(token(sample.get(key)) for sample in samples)
 
-        usage = TokenUsage(summed("input"), summed("cacheRead"), summed("output"), False)
-        return ProviderMetrics(model, usage, summed("totalTokens"), cache_write_tokens=summed("cacheWrite"),
-                               reasoning_tokens=summed("reasoning"))
+        cache_read = summed("cacheRead")
+        cache_write = summed("cacheWrite")
+        cache_incomplete = (
+            (cache_read is None and any(sample.get("cacheRead") is not None for sample in samples))
+            or (cache_write is None and any(sample.get("cacheWrite") is not None for sample in samples))
+        )
+        usage = TokenUsage(summed("input"), cache_read, summed("output"), False)
+        return ProviderMetrics(model, usage, summed("totalTokens"), cache_write_tokens=cache_write,
+                               reasoning_tokens=summed("reasoning"), cache_tokens_incomplete=cache_incomplete)
 
     @classmethod
     def _transcript(cls, output: Path, *, interrupted: bool = False, expected_sha256: str | None = None) -> list[dict]:

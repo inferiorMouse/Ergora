@@ -579,6 +579,15 @@ def test_unreported_or_incomplete_usage_never_becomes_zero_or_a_partial_total(mi
     assert metrics.usage == TokenUsage() and metrics.total_tokens is None
     partial = PiBackend.provider_metrics(_lines(_assistant(usage={"input": 17})))
     assert partial.usage == TokenUsage(17, None, None, False) and partial.total_tokens is None
+    # Mixed-completeness cacheWrite across messages must never silently drop known cacheWrite tokens
+    # and publish an undercounted total_input_tokens.
+    mixed_cache = PiBackend.provider_metrics(_lines(
+        _assistant(reason="toolUse", usage={"input": 10, "cacheRead": 2, "cacheWrite": 3, "output": 5, "totalTokens": 20}),
+        _assistant(usage={"input": 7, "cacheRead": 20, "output": 9, "totalTokens": 36}),
+    ))
+    assert mixed_cache.cache_tokens_incomplete is True
+    assert mixed_cache.cache_write_tokens is None
+    assert mixed_cache.normalized_tokens()["total_input_tokens"] is None
     with pytest.raises(ValueError, match="counter"):
         PiBackend.provider_metrics(_lines(_assistant(usage={"input": False})))
 

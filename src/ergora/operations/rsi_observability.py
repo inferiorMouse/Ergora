@@ -56,12 +56,11 @@ def _wall_seconds(run, *, last_completed_at: str | None = None):
     end_ts = run.get("finished_at")
     if end_ts is None and run.get("status") == "awaiting_acceptance":
         end_ts = last_completed_at or run.get("updated_at")
-    if not isinstance(start_ts, str) or not isinstance(end_ts, str):
+    start_dt = _timestamp_order_key(start_ts)
+    end_dt = _timestamp_order_key(end_ts)
+    if start_dt is None or end_dt is None:
         return None
-    try:
-        elapsed = (datetime.fromisoformat(end_ts) - datetime.fromisoformat(start_ts)).total_seconds()
-    except (TypeError, ValueError, OverflowError):
-        return None
+    elapsed = (end_dt - start_dt).total_seconds()
     return elapsed if elapsed >= 0 else None
 
 
@@ -70,9 +69,9 @@ def _timestamp_order_key(value: object) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(value)
+        return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
     except (TypeError, ValueError, OverflowError):
         return None
-    return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 def _normalized_usage(telemetry: dict) -> dict[str, int]:

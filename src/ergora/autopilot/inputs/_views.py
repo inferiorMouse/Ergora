@@ -275,6 +275,20 @@ def _workspace_producers(run: dict, leaf: dict) -> dict:
                                               or _projections.is_workspace_producer_leaf(run, item, states.get(item["path"])))}
 
 
+def _has_readonly_fact_rich_leaf(run: dict[str, Any]) -> bool:
+    config = run.get("config") or {}
+    leaves = run.get("leaves") or ()
+    if any(isinstance(item, dict) and ws_identity.workspace_authorized(config, item) for item in leaves):
+        return False
+    return any(
+        isinstance(item, dict)
+        and "capability" not in item
+        and isinstance(item.get("path"), str)
+        and _projections.is_fact_rich_narrative_blind_leaf(config, item["path"], run=run)
+        for item in leaves
+    )
+
+
 def _initial_repo_view_restricted_to_fact_rich(run: dict[str, Any]) -> bool:
     """Return True when initial_context['repo_view'] was implicitly pinned solely for fact_rich_narrative_blind leaves."""
     config = run.get("config") or {}
@@ -286,18 +300,23 @@ def _initial_repo_view_restricted_to_fact_rich(run: dict[str, Any]) -> bool:
     admission = run.get("admission") or {}
     if "fact_rich_repo_view_paths" in admission:
         return True
-    return any(
-        isinstance(item, dict)
-        and "capability" not in item
-        and isinstance(item.get("path"), str)
-        and _projections.is_fact_rich_narrative_blind_leaf(config, item["path"], run=run)
-        for item in leaves
-    )
+    return _has_readonly_fact_rich_leaf(run)
+
+
+def _admitted_route_for_leaf(run: dict[str, Any], path: str) -> dict[str, Any] | None:
+    routes = (run.get("admission") or {}).get("routes")
+    if not isinstance(routes, list):
+        return None
+    return next((item for item in routes if isinstance(item, dict) and item.get("path") == path), None)
 
 
 def _eligible_for_initial_repo_view(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
     if "workspace" not in leaf["permissions"]["read"] or ws_identity.workspace_authorized(run["config"], leaf):
         return False
+    if _has_readonly_fact_rich_leaf(run):
+        route = _admitted_route_for_leaf(run, leaf["path"])
+        if route is not None and route.get("requested_mode") != "repo-ro" and route.get("repo_view_mode") != "repo-ro":
+            return False
     if _initial_repo_view_restricted_to_fact_rich(run):
         return _projections.is_fact_rich_narrative_blind_leaf(run["config"], leaf["path"], run=run)
     return True
