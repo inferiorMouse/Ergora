@@ -14,6 +14,7 @@ Use the installed parser to inspect each operation, for example `ergora run star
 | `ergora ui` | Open the [console](../operations/console.md) or [terminal](../operations/tui-and-themes.md) |
 | `ergora ops` | Inspect state, resources and GitHub, or [restore a backup](../operations/backup-recovery.md) |
 | `ergora exp` | [Observe runs and verify improvements](../improvement/workflow.md) |
+| `ergora session` | [Project live fence, pending gate, and next safe command for a run](../operations/autopilot.md#3-inspect-stream-progress-decide-adjust-checkpoints-and-stop) |
 | `ergora doctor` | [Check local prerequisites or opt into bounded probes](#diagnose-and-repair) |
 
 ## 1. Global Options and Output Contracts
@@ -182,17 +183,21 @@ Read [Review materials](../review/materials.md) and [Improvement workflow](../im
 
 | Command | What to look for |
 |---|---|
-| `ergora exp telemetry` | Compare completion rates, elapsed time, token use and retries by workflow and input size. |
+| `ergora exp telemetry` | Compare completion rates, elapsed time, token use, retries and automatic passive five-surface telemetry (`surfaces`) by workflow and input size. |
 | `ergora exp audit` | Find tool error bursts, permission denials across run statuses, grants with no observed use and incomplete receipts. |
-| `ergora exp trajectories` | Follow individual runs, including successes, by run ID, status, rounds, retries and review signals. |
+| `ergora exp trajectories` | Follow individual runs, including successes, with Search-Path lineage, alternatives, rejected candidates, waits, debits, review/landing outcomes, surface coverage and optional `--html FILE` static export. |
+| `ergora session next RUN_ID` | Project live run fence, phase, permitted actions, pending gate, original operation, remaining grants and safe `next_command` (read-only; supports `--json`). |
 
-All three commands read existing state without starting work or changing permissions. Filter with `--project PROJECT` and `--workflow ID` before selecting the most recently updated runs. Set the run count with `--window N` or its alias `--limit N` (1–1000, default 50). Repeat `--extra-home PATH` to include other existing homes in the same window. Each project and run ID counts once, using the most recently updated copy. The default output is YAML. Use `--json` for scripts.
+All three `ergora exp` report commands read existing state without starting work or changing permissions. Filter with `--project PROJECT` and `--workflow ID` before selecting the most recently updated runs. Set the run count with `--window N` or its alias `--limit N` (1–1000, default 50). Repeat `--extra-home PATH` to include other existing homes in the same window. Each project and run ID counts once, using the most recently updated copy. The default output is YAML. Use `--json` for scripts. Pass `--html FILE` to `ergora exp trajectories` (alone or with `--json`) to atomically write a self-contained static escaped HTML Search-Path dashboard under a strict script-free Content Security Policy (`default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'`); symlink targets and symlinked parent directories are rejected fail-closed.
 
 ```bash
-ergora exp telemetry --project demo --workflow ergora-dev-loop --window 30
+ergora session next RUN_ID --json
+ergora exp telemetry --project demo --workflow ergora-dev-loop --window 30 --json
 ergora exp audit --project demo --limit 10
-ergora exp trajectories --project demo --window 5 --json
+ergora exp trajectories --project demo --window 5 --json --html ./search-path.html
 ```
+
+`ergora session next RUN_ID` is strictly read-only and bound to the existing Autopilot run ID without creating a new session ID, SQLite table, or schema version (`SCHEMA_VERSION = 3`). For reproducible wheel builds and verified local or SSH deployment (`UV_LINK_MODE=copy`, `MULTI_NLINK=0`, `import ergora, mcp`, `ergora doctor`, and dynamic preset discovery from `ergora workflow presets`), use the stdlib-only helper `scripts/ci/release_deploy.py` (`--build`, `--install-local`, and optional `--ssh TARGET`).
 
 `exp telemetry` normalizes `input_tokens` / `total_input_tokens`, `uncached_input_tokens`, `cached_input_tokens`, and `cache_write_tokens` across providers using `cache_included_in_input`, and includes completed execution spans for `awaiting_acceptance` runs in `wall_s`. `exp audit` and `exp failures` report command signatures (including GPU OOMs and collective errors) and terminal provider rejections with line numbers in the attempt’s `stdout.txt`; `exp audit` also reports `compaction_events` per leaf and `active_runs` snapshots for non-terminal runs. `compaction_events` is provider-dependent: Pi emits `compaction_end` and Claude Code emits `system/compact_boundary`, while `codex exec --json` (v0.177.3) does not emit a JSON compaction event—so `0` on Codex indicates unobserved compaction telemetry rather than guaranteed zero compactions. When a frozen input cannot be reconstructed, `reconstruction_warnings` counts affected attempts. Independently verified telemetry remains visible for observation only. A missing measurement appears as `null`. A grant can go unobserved when a branch never ran or a receipt is incomplete. If the report shows `truncated: true`, narrow the selection.
 

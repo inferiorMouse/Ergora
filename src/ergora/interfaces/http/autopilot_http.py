@@ -16,6 +16,7 @@ from ergora.autopilot import supervisor
 from ergora.autopilot.coordination import engine
 from ergora.autopilot.policy import profiles
 from ergora.interfaces.http.http_models import Payload
+from ergora.operations import rsi_observability
 from ergora.review import ledger, packets
 from ergora.storage.state import State
 
@@ -238,6 +239,25 @@ def _register_run_routes(router: APIRouter, state: State) -> None:
         event_limit: Annotated[int, Query(ge=1, le=500)] = 100,
     ):
         return _run_route(lambda: _run_payload(state, engine.inspect_run(state, run_id), event_limit=event_limit))
+
+    @router.get("/api/autopilot/runs/{run_id}/trajectory")
+    def get_autopilot_run_trajectory(run_id: str):
+        return _run_route(lambda: rsi_observability.run_trajectory(state, run_id))
+
+    @router.get("/api/autopilot/trajectories")
+    def list_autopilot_trajectories(
+        project: str | None = None,
+        workflow: str | None = None,
+        window: Annotated[int, Query(ge=1, le=1000)] = 50,
+    ):
+        return _run_route(
+            lambda: rsi_observability.trajectory_view(
+                state,
+                project=project,
+                workflow=workflow,
+                window_runs=window,
+            )
+        )
 
     @router.post("/api/autopilot/runs")
     def create_autopilot_run(body: StartRunPayload):

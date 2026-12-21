@@ -57,3 +57,5 @@
 `agents.review_requests` 将源码材料包绑定到 Agent 运行。由 `evidence.agent_sources` 读取产物，`definitions.agents` 校验结果。自动驾驶通过 `autopilot.attempts._agent_receipts` 核对 Agent 回执，通过 `autopilot.policy.benchmark` 对作业证据评分。
 
 [agents/workflows/flow_map.py](../../../src/ergora/agents/workflows/flow_map.py) 解析原始流图生产者，核验源码与基线摘要。[agents/tools/workflow_tools.py](../../../src/ergora/agents/tools/workflow_tools.py) 在调度前将已安装工具绑定到显式授予的能力和唯一选定的根请求。[execution/process_monitor.py](../../../src/ergora/execution/process_monitor.py) 监控固定检查进程及其后代。
+
+[interfaces/terminal/session_cli.py](../../../src/ergora/interfaces/terminal/session_cli.py) 直接基于 `autopilot.coordination.engine` 提供只读的 `ergora session next` 运行态投影，不新增会话 ID 或数据表。[operations/rsi_observability.py](../../../src/ergora/operations/rsi_observability.py) 与 [operations/surface_telemetry.py](../../../src/ergora/operations/surface_telemetry.py) 提供五类被动遥测、统一探索路径轨迹视图，以及复用 `definitions.evidence_report.render_static_html_document` 的静态转义 HTML 导出。[scripts/ci/release_deploy.py](../../../scripts/ci/release_deploy.py) 负责在分离工作树中构建可复现 wheel 并校验复制模式的本地或 SSH 部署。

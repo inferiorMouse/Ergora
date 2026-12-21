@@ -14,6 +14,7 @@
 | `ergora ui` | 打开[控制台](../operations/console.md)或[终端](../operations/tui-and-themes.md) |
 | `ergora ops` | 检查状态、资源和 GitHub，或[恢复备份](../operations/backup-recovery.md) |
 | `ergora exp` | [观察运行并核验改进](../improvement/workflow.md) |
+| `ergora session` | [按运行 ID 投影当前围栏、待审批门禁与安全下一步命令](../operations/autopilot.md#3-查看状态实时流式进度决策调整检查点与停止) |
 | `ergora doctor` | [检查本地前提条件或显式启用有界探测](#诊断与修复) |
 
 ## 1. 全局参数与输出契约
@@ -182,17 +183,21 @@ Autopilot 的 `start`、`advance`、`status` 与 `decide` 默认输出 JSON。�
 
 | 命令 | 查看内容 |
 |---|---|
-| `ergora exp telemetry` | 按工作流和输入规模比较完成率、耗时、令牌用量和重试次数。 |
+| `ergora exp telemetry` | 按工作流和输入规模比较完成率、耗时、令牌用量、重试次数及五类被动遥测面（`surfaces`）。 |
 | `ergora exp audit` | 查找集中出现的工具错误、各种运行状态下的权限拒绝、未观察到使用记录的授权和不完整的回执。 |
-| `ergora exp trajectories` | 按运行 ID 查看状态、轮次、重试次数和审查结果，包括成功的运行。 |
+| `ergora exp trajectories` | 按运行 ID 查看探索路径谱系、备选方案、被拒候选、外部等待、预算扣减、审查落地结果与遥测覆盖率，并支持 `--html FILE` 静态导出。 |
+| `ergora session next RUN_ID` | 针对指定运行只读投影当前围栏、阶段、允许动作、待审批门禁、原操作、剩余授权与安全 `next_command`（支持 `--json`）。 |
 
-三个命令都只读取已有状态，不启动任务，也不改变权限。先用 `--project PROJECT` 和 `--workflow ID` 筛选，再按最近更新时间选取运行记录。用 `--window N` 或其别名 `--limit N` 指定运行次数（1–1000，默认 50）。可重复传入 `--extra-home PATH`，把其他已有目录中的运行合并到同一窗口。同一项目下相同的运行 ID 只统计一次，采用最近更新的副本。默认输出 YAML，脚本可用 `--json`。
+三条 `ergora exp` 报告命令都只读取已有状态，不启动任务，也不改变权限。先用 `--project PROJECT` 和 `--workflow ID` 筛选，再按最近更新时间选取运行记录。用 `--window N` 或其别名 `--limit N` 指定运行次数（1–1000，默认 50）。可重复传入 `--extra-home PATH`，把其他已有目录中的运行合并到同一窗口。同一项目下相同的运行 ID 只统计一次，采用最近更新的副本。默认输出 YAML，脚本可用 `--json`。为 `ergora exp trajectories` 传入 `--html FILE`（可单独使用或与 `--json` 并用）时，会按严格无脚本内容安全策略（`default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'`）原子导出完全转义的离线静态探索路径 HTML 面板，并拒绝符号链接目标或符号链接父目录。
 
 ```bash
-ergora exp telemetry --project demo --workflow ergora-dev-loop --window 30
+ergora session next RUN_ID --json
+ergora exp telemetry --project demo --workflow ergora-dev-loop --window 30 --json
 ergora exp audit --project demo --limit 10
-ergora exp trajectories --project demo --window 5 --json
+ergora exp trajectories --project demo --window 5 --json --html ./search-path.html
 ```
+
+`ergora session next RUN_ID` 完全只读且直接绑定既有 Autopilot 运行 ID，不创建新会话 ID、新 SQLite 表或新数据库模式版本（保持 `SCHEMA_VERSION = 3`）。如需在干净分离的 Git 工作树中执行可复现 wheel 构建并完成本地或 SSH 部署核验（`UV_LINK_MODE=copy`、`MULTI_NLINK=0`、`import ergora, mcp`、`ergora doctor` 以及基于 `ergora workflow presets` 的动态预设安装），可使用纯标准库脚本 `scripts/ci/release_deploy.py`（支持 `--build`、`--install-local` 与可选 `--ssh TARGET`）。
 
 `exp telemetry` 按提供方的 `cache_included_in_input` 语义统一归算 `input_tokens` / `total_input_tokens`、`uncached_input_tokens`、`cached_input_tokens` 与 `cache_write_tokens`，并在 `wall_s` 中计入 `awaiting_acceptance` 运行已完成的执行耗时。`exp audit` 和 `exp failures` 显示命令失败特征（含 GPU OOM 与集合通信错误）、提供方最终拒绝类别和对应尝试的 `stdout.txt` 行号；`exp audit` 同时按叶子统计 `compaction_events` 上下文压缩次数，并为未终结运行输出 `active_runs` 活体快照。`compaction_events` 取决于提供方埋点：Pi 上报 `compaction_end`，Claude Code 上报 `system/compact_boundary`，而 `codex exec --json`（v0.177.3）不输出 JSON 压缩事件，因此在 Codex 上显示 `0` 表示压缩事件不可观测，而非保证零压缩。若冻结输入无法重建，`reconstruction_warnings` 会统计受影响的尝试次数。通过独立核验的遥测数据仍可用于只读观察。缺失的测量值显示为 `null`。分支未执行或回执不完整都可能导致授权缺少使用记录。如果报告显示 `truncated: true`，请缩小查询范围。
 

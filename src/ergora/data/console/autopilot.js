@@ -41,6 +41,8 @@ const viewState = {
   sessions: [],
   selectedRunId: null,
   selectedRun: null,
+  selectedTrajectoryRunId: null,
+  selectedTrajectory: null,
   selectedSessionId: null,
   selectedSession: null,
   suggestedActions: [],
@@ -330,6 +332,95 @@ function renderAdmissionEvidenceTrust(admission) {
   );
 }
 
+export function renderSearchPathSection(run, trajectory = null) {
+  const sp =
+    trajectory && typeof trajectory === "object" && trajectory.search_path && typeof trajectory.search_path === "object"
+      ? trajectory.search_path
+      : run?.search_path;
+  if (!sp || typeof sp !== "object" || Array.isArray(sp)) return null;
+  const lineage = sp.lineage && typeof sp.lineage === "object" ? sp.lineage : {};
+  const rve = sp.retry_vs_exploration && typeof sp.retry_vs_exploration === "object" ? sp.retry_vs_exploration : {};
+  const debits = sp.debits && typeof sp.debits === "object" ? sp.debits : {};
+  const waits = sp.waits && typeof sp.waits === "object" ? sp.waits : {};
+  const outcomes = sp.outcomes && typeof sp.outcomes === "object" ? sp.outcomes : {};
+  const surf = sp.surface_coverage && typeof sp.surface_coverage === "object" ? sp.surface_coverage : {};
+  const miss = surf.missingness && typeof surf.missingness === "object" ? surf.missingness : {};
+  const rejected = Array.isArray(sp.rejected_candidates) ? sp.rejected_candidates : [];
+  const alternatives = Array.isArray(sp.alternatives) ? sp.alternatives : [];
+  const openAttempts = Array.isArray(sp.open_attempts) ? sp.open_attempts : [];
+  const openWaits = Array.isArray(waits.open_external_operations) ? waits.open_external_operations : [];
+
+  const summaryBadges = [
+    badge(`exploration: ${Number(rve.exploration || 0)}`, "gray"),
+    badge(`retries: ${Number(rve.retries || 0)}`, Number(rve.retries || 0) > 0 ? "amber" : "gray"),
+    badge(`rejected: ${rejected.length}`, rejected.length > 0 ? "amber" : "gray"),
+    badge(`open_attempts: ${openAttempts.length}`, openAttempts.length > 0 ? "amber" : "gray"),
+    badge(`open_waits: ${openWaits.length}`, openWaits.length > 0 ? "amber" : "gray"),
+    debits.shot_limit !== null && debits.shot_limit !== undefined
+      ? badge(`shots: ${Number(debits.shots_spent || 0)}/${debits.shot_limit}`, "gray")
+      : null,
+    lineage.parent_round !== null && lineage.parent_round !== undefined
+      ? badge(`parent_round: ${lineage.parent_round}`, "gray")
+      : null,
+    cleanText(lineage.parent_attempt) ? badge(`parent_attempt: ${short(lineage.parent_attempt)}`, "gray") : null,
+    cleanText(outcomes.review_outcome)
+      ? badge(`review: ${cleanText(outcomes.review_outcome)}`, autopilotStatusTone(outcomes.review_outcome))
+      : null,
+    badge(
+      miss.has_missing_data ? "surface_missingness: partial" : "surface_missingness: complete",
+      miss.has_missing_data ? "amber" : "green",
+    ),
+  ].filter(Boolean);
+
+  const surfaceMeta = [
+    `skills=${Number(surf.skills?.count || 0)}`,
+    `nodes=${Number(surf.nodes?.count || 0)}`,
+    `knowledge=${Number(surf.knowledge?.count || 0)}`,
+    `tools=${Number(surf.tools?.count || 0)}`,
+    `prompt_sections=${Number(surf.prompt_sections?.count || 0)}`,
+    `missing_sidecars=${Number(miss.sidecar_missing_attempts || 0)}`,
+  ].join(" · ");
+
+  const rejectedTable = rejected.length
+    ? table(
+        ["轮次 / Round", "候选 / Candidate", "结论 / Disposition", "原因 / Reason"],
+        rejected.slice(0, 12).map((item) => [
+          item.round !== null && item.round !== undefined ? String(item.round) : "—",
+          cleanText(item.candidate) || "—",
+          cleanText(item.disposition) || "—",
+          cleanText(item.reason) || "—",
+        ]),
+      )
+    : null;
+
+  const alternativesTable = alternatives.length
+    ? table(
+        ["来源 / Source", "轮次 / Round", "项 / Label", "说明 / Reason"],
+        alternatives.slice(0, 12).map((item) => [
+          cleanText(item.source) || "—",
+          item.round !== null && item.round !== undefined ? String(item.round) : "—",
+          cleanText(item.label) || "—",
+          cleanText(item.reason) || "—",
+        ]),
+      )
+    : null;
+
+  return node(
+    "div",
+    { className: "autopilot-admission-card", "data-autopilot-search-path": "1" },
+    node(
+      "div",
+      { className: "autopilot-card-head" },
+      node("strong", {}, "探索路径轨迹 / Search-Path Trajectory"),
+      node("div", { className: "autopilot-inline-badges" }, badge("execution_authorized: false", "gray")),
+    ),
+    node("div", { className: "autopilot-inline-badges" }, ...summaryBadges),
+    node("div", { className: "autopilot-meta mono" }, surfaceMeta),
+    rejectedTable,
+    alternativesTable,
+  );
+}
+
 export function renderAdvisoryBlockersSection(run) {
   const raw = run?.advisory_blocker_handoffs;
   if (!Array.isArray(raw)) return null;
@@ -493,6 +584,8 @@ function resetScopeIfNeeded() {
     viewState.sessions = [];
     viewState.selectedRunId = null;
     viewState.selectedRun = null;
+    viewState.selectedTrajectoryRunId = null;
+    viewState.selectedTrajectory = null;
     viewState.selectedSessionId = null;
     viewState.selectedSession = null;
     viewState.suggestedActions = [];
@@ -678,6 +771,10 @@ async function selectRun(container, expectedScope, runId, { preserveDraft = fals
     if (!isMountActive(container, expectedScope) || seq !== viewState.runSeq || viewState.selectedRunId !== runId)
       return;
     viewState.selectedRun = detail;
+    if (previousRunId !== runId) {
+      viewState.selectedTrajectoryRunId = null;
+      viewState.selectedTrajectory = null;
+    }
     if (!preserveDraft && previousRunId !== runId) {
       viewState.decisionNote = "";
     }
@@ -1544,6 +1641,31 @@ function renderRunDetail(container, expectedScope, run) {
     renderDecisionCard(container, expectedScope, run),
     renderAdmissionSection(run),
     renderAdvisoryBlockersSection(run),
+    renderSearchPathSection(
+      run,
+      viewState.selectedTrajectoryRunId === run.run_id ? viewState.selectedTrajectory : null,
+    ),
+    row(
+      button(
+        "探索路径轨迹 / Load Search-Path",
+        async () => {
+          const originRunId = run.run_id;
+          try {
+            const payload = await api(`/api/autopilot/runs/${encodeURIComponent(originRunId)}/trajectory`);
+            if (!isMountActive(container, expectedScope) || viewState.selectedRunId !== originRunId) return;
+            viewState.selectedTrajectoryRunId = originRunId;
+            viewState.selectedTrajectory = payload?.trajectory || null;
+            renderContainer(container, expectedScope);
+          } catch (error) {
+            if (!isMountActive(container, expectedScope)) return;
+            viewState.errorBanner = error.message || "无法读取探索路径轨迹";
+            renderContainer(container, expectedScope);
+          }
+        },
+        "secondary small",
+        { disabled: viewState.busy, "data-autopilot-load-trajectory": "1" },
+      ),
+    ),
     checkpointBar,
     node("h3", {}, "工作流叶子节点进度 / Leaf Progress"),
     table(

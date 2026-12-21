@@ -314,6 +314,9 @@ Every paused run emits a pending decision card with a unique `decision_id` and o
 Use `ergora run list --project PROJECT` to find the run ID and `ergora run show RUN_ID` for the verified record alone. `ergora run pause RUN_ID` sets a human checkpoint on the first unfinished leaf, before dispatch or after an approved or running leaf. If all leaves have finished, it gates final acceptance. An existing decision stays in place. The checkpoint takes effect when the scheduler reaches it and remains configured for later rounds. Use `advance` for an idle run, `status` to inspect the pending card and `decide` to continue. Use `checkpoint` to change the policy for a specific node.
 
 ```bash
+# Project live fence, pending gate, remaining grants, and safe next command (read-only)
+ergora session next RUN_ID --json
+
 # Inspect state, pending decision card, and leaf receipts (optionally with recent events)
 ergora run status RUN_ID --events
 
@@ -371,8 +374,9 @@ The local Web Console (`ergora ui web`, see [Web Console](console.md)) exposes t
 - **Checkpoint approval cards**: when a run pauses at a leaf checkpoint or `final_accept`, the dashboard renders the pending decision card with `approve`, `revise`, and `abort` actions bound to the exact `decision_id` compare-and-swap token (`POST /api/autopilot/runs/{run_id}/decide`).
 - **Live control**: advance runnable runs (`POST /api/autopilot/runs/{run_id}/advance`), toggle `human`/`auto` checkpoints for a leaf or `final_accept` under the original run identity (`POST /api/autopilot/runs/{run_id}/checkpoint`), and trigger immediate `STOP` (`POST /api/autopilot/runs/{run_id}/stop`) without waiting on an in-flight leaf. Submit `{"retry_failed":true}` to the advance endpoint to retry eligible failed leaves.
 - **Supervisor chat panel**: converse with persistent bilingual Supervisor sessions directly from the browser (`GET /api/autopilot/sessions`, `POST /api/autopilot/chat`) while sharing state with CLI and TUI sessions.
+- **Search-Path trajectory view**: inspect per-run lineage, rejected candidates, alternatives, waits, debits, retry-vs-exploration counts, and surface coverage on demand in the run detail panel via the read-only trajectory endpoints (`GET /api/autopilot/trajectories`, `GET /api/autopilot/runs/{run_id}/trajectory`). Export the same read-only dashboard offline with `ergora exp trajectories --html FILE`, and inspect five-surface passive telemetry with `ergora exp telemetry --window 50 --json`.
 
-All mutating `/api/autopilot/*` requests retain the Web Console's same-origin check and `X-Ergora-Request: 1` guard.
+All mutating `/api/autopilot/*` requests retain the Web Console's same-origin check and `X-Ergora-Request: 1` guard. For reproducible wheel builds and verified local or SSH rollouts without hard-linked site-packages (`UV_LINK_MODE=copy`, `MULTI_NLINK=0`, `ergora doctor`, and dynamic preset installation), run `python3 scripts/ci/release_deploy.py --build --install-local` (and optionally `--ssh TARGET`).
 
 ## 6. Proposal-to-Execution Handoff and Evidence Return
 

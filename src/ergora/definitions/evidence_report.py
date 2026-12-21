@@ -7,7 +7,7 @@ import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping
-from html import unescape
+from html import escape, unescape
 from typing import Any
 
 from ergora.definitions.agents import MAX_RESULT_BYTES, SUMMARY_FIELDS, response_text
@@ -127,6 +127,35 @@ _REPORT_STYLE = """body{max-width:72rem;margin:auto;padding:1rem;font:1rem/1.5 s
 pre{white-space:pre-wrap}table{display:block;overflow-x:auto;border-collapse:collapse}
 th,td{border:1px solid #888;padding:.4rem;text-align:left}summary{cursor:pointer}
 @media print{table{display:table;overflow:visible}tr,pre{break-inside:avoid}}"""
+STATIC_HTML_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
+_CLOSING_STYLE_RE = re.compile(r"</\s*style", re.I)
+
+
+def render_static_html_document(
+    title: str,
+    body_html: str,
+    *,
+    extra_css: str = "",
+    csp: str | None = None,
+) -> str:
+    """Wrap trusted or pre-escaped HTML body markup in a strict static-CSP HTML5 document."""
+    if "\x00" in title or "\x00" in body_html or "\x00" in extra_css:
+        raise ValueError("Static HTML document cannot contain NUL bytes")
+    if _CLOSING_STYLE_RE.search(extra_css):
+        raise ValueError("extra_css cannot contain a closing </style> tag")
+    style = f"{_REPORT_STYLE}\n{extra_css}" if extra_css else _REPORT_STYLE
+    policy = STATIC_HTML_CSP if csp is None else csp
+    if any(ch in policy for ch in ('"', "<", ">", "\r", "\n", "\x00")):
+        raise ValueError("Invalid Content-Security-Policy header value")
+    safe_title = escape(title, quote=True)
+    return f"""<!doctype html>
+<html><head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{policy}">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{safe_title}</title>
+<style>{style}</style>
+</head><body><main>{body_html}</main></body></html>"""
 
 
 def _render_html(fragment: str, public: bool) -> str:
@@ -147,14 +176,11 @@ def _render_html(fragment: str, public: bool) -> str:
     if not text.strip() or "<" in _REPORT_MARKUP.sub("", fragment) or "\x00" in fragment:
         raise InvalidEvidenceReportError("html", "expected_passive_fragment")
     digest = base64.b64encode(hashlib.sha256(_REPORT_STYLE.encode()).digest()).decode("ascii")
-    return f"""<!doctype html>
-<html><head>
-<meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'sha256-{digest}'">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Evidence report</title>
-<style>{_REPORT_STYLE}</style>
-</head><body><main>{body}</main></body></html>"""
+    return render_static_html_document(
+        "Evidence report",
+        body,
+        csp=f"default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'sha256-{digest}'",
+    )
 
 
 def _nonempty(value: Any) -> bool:

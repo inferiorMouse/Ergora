@@ -11,14 +11,16 @@ import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from statistics import median
+from typing import Any
 
 from ergora.agents.attempts import run_delivery
 from ergora.agents.mcp import audit
 from ergora.autopilot.coordination import engine
 from ergora.evidence import mcp_cleanup
 from ergora.improvement import incident_clusters, rsi_feedback
-from ergora.operations import experience, surface_telemetry
+from ergora.operations import _search_path, experience, surface_telemetry
 from ergora.operations._attempt_diagnostics import DENIED, RECEIPT_ERRORS, SHELL_TOOLS, Diagnostics, inspect_attempt
 from ergora.storage import assets
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS
@@ -300,70 +302,129 @@ def _workspace_write(receipt) -> bool | None:
     return bool(stat or status or paths)
 
 
-def _window(primary, project, window_runs, workflow, *, extra_homes=(), include_success=True, audit_only=False,
-            surface_fold: surface_telemetry.SurfaceFold | None = None):
-    for state, rid in experience.run_window(primary, project, window_runs, workflow, extra_homes):
-        snap = experience._run_fence(state, rid, project)
-        if not include_success and snap["status"] == "completed":
+def _external_ops_for_run(state: State, rid: str) -> list[dict[str, Any]]:
+    try:
+        rows = state.read_query(lambda db: db.execute(
+            "SELECT op_id, leaf_path, attempt_id, provider, state, fencing_epoch, updated_at "
+            "FROM external_operations WHERE run_id=? ORDER BY op_id LIMIT 64",
+            (rid,),
+        ).fetchall())
+    except Exception:
+        return []
+    return [dict(row) for row in rows]
+
+
+def _observe_run(
+    state: State,
+    rid: str,
+    project: str | None,
+    *,
+    include_success: bool = True,
+    audit_only: bool = False,
+    surface_fold: surface_telemetry.SurfaceFold | None = None,
+    include_search_path: bool = False,
+):
+    snap = experience._run_fence(state, rid, project)
+    if not include_success and snap["status"] == "completed":
+        return None
+    run, complete = _run_document(state, snap)
+    leaves = {leaf["path"]: leaf for leaf in run.get("leaves", ())}
+    signals = defaultdict(_Leaf)
+    need_capture = surface_fold is not None or include_search_path
+    capture: dict[str, Any] | None = {} if need_capture else None
+    counts, last_completed_at = _events(state, snap, leaves, signals, run=run, capture=capture)
+    history = run.get("round_history", ()) if complete else ()
+    for entry in (*history, run):
+        nodes = entry.get("node_states", {})
+        if not isinstance(nodes, dict):
+            complete = False
             continue
-        run, complete = _run_document(state, snap)
-        leaves = {leaf["path"]: leaf for leaf in run.get("leaves", ())}
-        signals = defaultdict(_Leaf)
-        capture = {} if surface_fold is not None else None
-        counts, last_completed_at = _events(state, snap, leaves, signals, run=run, capture=capture)
-        history = run.get("round_history", ()) if complete else ()
-        for entry in (*history, run):
-            nodes = entry.get("node_states", {})
-            if not isinstance(nodes, dict):
+        for path, node in nodes.items():
+            wrote = _workspace_write(node.get("workspace_receipt")) if isinstance(node, dict) else None
+            if wrote is None:
                 complete = False
-                continue
-            for path, node in nodes.items():
-                wrote = _workspace_write(node.get("workspace_receipt")) if isinstance(node, dict) else None
-                if wrote is None:
-                    complete = False
-                elif wrote:
-                    signals[path].used.add("write:workspace")
-        feedback = Counter()
-        if not audit_only:
-            try:
-                feedback.update(item["failure_kind"] for item in experience._quality_stream(state, rid, (), snap)
-                                if item["taxonomy"] == "quality_escape")
-            except RECEIPT_ERRORS:
-                # Feedback can reopen the same archive or a separate evidence run.
-                feedback = None
-        review = engine.summarize_review_outcome(run) if complete else {}
-        if not complete or feedback is None:
-            counts["incomplete"] += 1
-        experience._recheck(state, snap)
-        if surface_fold is not None and capture is not None:
-            surface_fold.observe_autopilot_run(
-                state,
-                snap,
-                run,
-                complete=complete,
-                leaves=leaves,
-                classification=capture["classification"],
-                observed_attempts=capture["observed_attempts"],
-                attempt_tokens=capture["attempt_tokens"],
-                attempt_incomplete=capture["attempt_incomplete"],
-            )
-        yield {
-            "run_id": rid, "project": snap["project"], "workflow_id": snap["workflow_id"], "status": snap["status"],
-            "scale_bucket": _scale(run), "rounds": run.get("round"),
-            "wall_s": _wall_seconds(run, last_completed_at=last_completed_at),
-            "tokens": {key: counts.get(key) for key in _TOKENS},
-            "retries": counts["retries"],
-            "raw_excess_dispatches": counts["raw_excess_dispatches"],
-            "dispatch_causes": {cause: counts[f"cause:{cause}"] for cause in surface_telemetry.DISPATCH_CAUSES},
-            "mcp_read_bytes": counts.get("mcp_read_bytes"), "mcp_errors": sum(s.mcp_errors for s in signals.values()),
-            "reconstruction_warnings": counts["reconstruction_warnings"],
-            "incomplete_attempts": counts["incomplete"], "quality_escapes": feedback.total() if feedback is not None else None,
-            "feedback": dict(feedback) if feedback is not None else None,
-            "review_blockers": review["unresolved_blockers"] if review.get("review_outcome") else None,
-            "review_requests": counts["review_requests"],
-            "summary": {"manifest_digest": snap["manifest_digest"], "latest_seq": snap["latest_seq"],
-                        "review_outcome": review.get("review_outcome"), "fencing_epoch": snap["fencing_epoch"]},
-        }, leaves, signals, state, snap["updated_at"]
+            elif wrote:
+                signals[path].used.add("write:workspace")
+    feedback = Counter()
+    if not audit_only:
+        try:
+            feedback.update(item["failure_kind"] for item in experience._quality_stream(state, rid, (), snap)
+                            if item["taxonomy"] == "quality_escape")
+        except RECEIPT_ERRORS:
+            # Feedback can reopen the same archive or a separate evidence run.
+            feedback = None
+    review = engine.summarize_review_outcome(run) if complete else {}
+    if not complete or feedback is None:
+        counts["incomplete"] += 1
+    experience._recheck(state, snap)
+    if surface_fold is not None and capture is not None:
+        surface_fold.observe_autopilot_run(
+            state,
+            snap,
+            run,
+            complete=complete,
+            leaves=leaves,
+            classification=capture["classification"],
+            observed_attempts=capture["observed_attempts"],
+            attempt_tokens=capture["attempt_tokens"],
+            attempt_incomplete=capture["attempt_incomplete"],
+        )
+    row: dict[str, Any] = {
+        "run_id": rid, "project": snap["project"], "workflow_id": snap["workflow_id"], "status": snap["status"],
+        "scale_bucket": _scale(run), "rounds": run.get("round"),
+        "wall_s": _wall_seconds(run, last_completed_at=last_completed_at),
+        "tokens": {key: counts.get(key) for key in _TOKENS},
+        "retries": counts["retries"],
+        "raw_excess_dispatches": counts["raw_excess_dispatches"],
+        "dispatch_causes": {cause: counts[f"cause:{cause}"] for cause in surface_telemetry.DISPATCH_CAUSES},
+        "mcp_read_bytes": counts.get("mcp_read_bytes"), "mcp_errors": sum(s.mcp_errors for s in signals.values()),
+        "reconstruction_warnings": counts["reconstruction_warnings"],
+        "incomplete_attempts": counts["incomplete"], "quality_escapes": feedback.total() if feedback is not None else None,
+        "feedback": dict(feedback) if feedback is not None else None,
+        "review_blockers": review["unresolved_blockers"] if review.get("review_outcome") else None,
+        "review_requests": counts["review_requests"],
+        "summary": {"manifest_digest": snap["manifest_digest"], "latest_seq": snap["latest_seq"],
+                    "review_outcome": review.get("review_outcome"), "fencing_epoch": snap["fencing_epoch"]},
+    }
+    if include_search_path and capture is not None:
+        run_fold = surface_telemetry.SurfaceFold()
+        run_fold.observe_autopilot_run(
+            state,
+            snap,
+            run,
+            complete=complete,
+            leaves=leaves,
+            classification=capture["classification"],
+            observed_attempts=capture["observed_attempts"],
+            attempt_tokens=capture["attempt_tokens"],
+            attempt_incomplete=capture["attempt_incomplete"],
+        )
+        row["search_path"] = _search_path.build_run_search_path(
+            run=run,
+            snap=snap,
+            classification=capture["classification"],
+            review=review,
+            counts=counts,
+            external_ops=_external_ops_for_run(state, rid),
+            surfaces=run_fold.summarize(),
+        )
+    return row, leaves, signals, state, snap["updated_at"]
+
+
+def _window(primary, project, window_runs, workflow, *, extra_homes=(), include_success=True, audit_only=False,
+            surface_fold: surface_telemetry.SurfaceFold | None = None, include_search_path: bool = False):
+    for state, rid in experience.run_window(primary, project, window_runs, workflow, extra_homes):
+        observed = _observe_run(
+            state,
+            rid,
+            project,
+            include_success=include_success,
+            audit_only=audit_only,
+            surface_fold=surface_fold,
+            include_search_path=include_search_path,
+        )
+        if observed is not None:
+            yield observed
 
 
 def _total(values):
@@ -472,9 +533,48 @@ def bucketed_telemetry(state: State, *, project=None, window_runs=50, workflow=N
 
 @assets.without_publication_recovery()
 def trajectory_view(state: State, *, project=None, window_runs=50, include_success=True, workflow=None, extra_homes=()) -> dict:
-    """Return trace pointers for open-ended investigation of additions, simplifications or deletions."""
-    traces = _window(state, project, window_runs, workflow, include_success=include_success, extra_homes=extra_homes)
+    """Return trace pointers and unified Search-Path facts for open-ended investigation."""
+    traces = _window(
+        state,
+        project,
+        window_runs,
+        workflow,
+        include_success=include_success,
+        extra_homes=extra_homes,
+        include_search_path=True,
+    )
     return incident_clusters.bounded_lists({"execution_authorized": False, "trajectories": (row for row, _, _, _, _ in traces)})
+
+
+@assets.without_publication_recovery()
+def run_trajectory(state: State, run_id: str) -> dict[str, Any]:
+    """Return the read-only Search-Path trajectory projection for one Autopilot run."""
+    reader = State(state.root, read_only=True)
+    exists = reader.read_query(lambda db: db.execute(
+        "SELECT 1 FROM autopilot_runs WHERE run_id=?",
+        (run_id,),
+    ).fetchone())
+    if not exists:
+        raise engine.AutopilotNotFoundError(f"Unknown Autopilot run: {run_id}")
+    observed = _observe_run(reader, run_id, None, include_success=True, include_search_path=True)
+    if observed is None:
+        raise engine.AutopilotNotFoundError(f"Unknown Autopilot run: {run_id}")
+    row, _, _, _, _ = observed
+    return {"execution_authorized": False, "trajectory": row}
+
+
+def render_trajectories_html(
+    payload: dict[str, Any],
+    *,
+    title: str = "Ergora Search-Path Trajectory Dashboard",
+) -> str:
+    """Render a self-contained strict-CSP static escaped HTML dashboard for trajectory_view()."""
+    return _search_path.render_trajectories_html(payload, title=title)
+
+
+def write_static_html(path: Path | str, html_content: str) -> Path:
+    """Atomically write static HTML while rejecting symlink targets or parent directories."""
+    return _search_path.write_static_html(path, html_content)
 
 
 @assets.without_publication_recovery()
