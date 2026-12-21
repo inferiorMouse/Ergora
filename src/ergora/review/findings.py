@@ -200,11 +200,37 @@ def interpret_leaf(run: dict, path: str, response: str | None, verdict: str | No
 CHECKLIST_GAP_KIND = "acceptance_checklist_incomplete"
 _CHECKLIST_STATUSES = frozenset({"passed", "failed", "unverified"})
 _CHECKLIST_RESULT_KEYS = frozenset({"id", "status", "evidence"})
+_MAX_CHECKLIST_RESULTS_ITEMS = 256
+_MAX_CHECKLIST_DIAG_ITEMS = 16
+_MAX_CHECKLIST_DIAG_ID_CHARS = 64
 
 
 def _leaf_role(run: dict, path: str) -> str | None:
     leaf = next((item for item in run.get("leaves", ()) if isinstance(item, dict) and item.get("path") == path), None)
     return leaf.get("role") if isinstance(leaf, dict) else None
+
+
+def _clip_checklist_id(value: str) -> str:
+    if len(value) <= _MAX_CHECKLIST_DIAG_ID_CHARS:
+        return value
+    return value[: _MAX_CHECKLIST_DIAG_ID_CHARS - 3] + "..."
+
+
+def _attach_bounded_list(
+    diagnostic: dict[str, Any],
+    field: str,
+    omitted_field: str,
+    values: Sequence[Any],
+    *,
+    clip_strings: bool = False,
+) -> None:
+    if not values:
+        return
+    sample = values[:_MAX_CHECKLIST_DIAG_ITEMS]
+    diagnostic[field] = [_clip_checklist_id(item) for item in sample] if clip_strings else list(sample)
+    omitted = len(values) - len(sample)
+    if omitted > 0:
+        diagnostic[omitted_field] = omitted
 
 
 def diagnose_acceptance_checklist(
@@ -219,27 +245,37 @@ def diagnose_acceptance_checklist(
     expected_set = set(expected_ids)
     document, parse_issue = _parse(response)
     if document is None:
-        return {
+        diagnostic: dict[str, Any] = {
             "kind": CHECKLIST_GAP_KIND,
             "reason": "missing_json_response",
             "parse_issue": (parse_issue or {}).get("kind", "not_json_object"),
-            "missing_ids": expected_ids,
         }
+        _attach_bounded_list(diagnostic, "missing_ids", "omitted_missing_count", expected_ids)
+        return diagnostic
     raw_results = document.get("checklist_results")
     if not isinstance(raw_results, list):
-        return {
+        diagnostic = {
             "kind": CHECKLIST_GAP_KIND,
             "reason": "missing_checklist_results",
-            "missing_ids": expected_ids,
+        }
+        _attach_bounded_list(diagnostic, "missing_ids", "omitted_missing_count", expected_ids)
+        return diagnostic
+    if len(raw_results) > _MAX_CHECKLIST_RESULTS_ITEMS:
+        return {
+            "kind": CHECKLIST_GAP_KIND,
+            "reason": "too_many_checklist_results",
+            "entry_count": len(raw_results),
+            "max_entries": _MAX_CHECKLIST_RESULTS_ITEMS,
         }
     try:
         json.dumps(raw_results, ensure_ascii=False).encode("utf-8")
     except (TypeError, ValueError, UnicodeEncodeError):
-        return {
+        diagnostic = {
             "kind": CHECKLIST_GAP_KIND,
             "reason": "invalid_checklist_utf8",
-            "missing_ids": expected_ids,
         }
+        _attach_bounded_list(diagnostic, "missing_ids", "omitted_missing_count", expected_ids)
+        return diagnostic
     seen: set[str] = set()
     duplicate_ids: list[str] = []
     unknown_ids: list[str] = []
@@ -275,19 +311,13 @@ def diagnose_acceptance_checklist(
     missing_ids = [item_id for item_id in expected_ids if item_id not in seen]
     if not (malformed_indices or duplicate_ids or unknown_ids or missing_ids or unpassed_ids or missing_evidence_ids):
         return None
-    diagnostic: dict[str, Any] = {"kind": CHECKLIST_GAP_KIND, "reason": "checklist_verification_failed"}
-    if malformed_indices:
-        diagnostic["malformed_indices"] = malformed_indices
-    if missing_ids:
-        diagnostic["missing_ids"] = missing_ids
-    if unknown_ids:
-        diagnostic["unknown_ids"] = unknown_ids
-    if duplicate_ids:
-        diagnostic["duplicate_ids"] = duplicate_ids
-    if unpassed_ids:
-        diagnostic["unpassed_ids"] = unpassed_ids
-    if missing_evidence_ids:
-        diagnostic["missing_evidence_ids"] = missing_evidence_ids
+    diagnostic = {"kind": CHECKLIST_GAP_KIND, "reason": "checklist_verification_failed"}
+    _attach_bounded_list(diagnostic, "malformed_indices", "omitted_malformed_count", malformed_indices)
+    _attach_bounded_list(diagnostic, "missing_ids", "omitted_missing_count", missing_ids)
+    _attach_bounded_list(diagnostic, "unknown_ids", "omitted_unknown_count", unknown_ids, clip_strings=True)
+    _attach_bounded_list(diagnostic, "duplicate_ids", "omitted_duplicate_count", duplicate_ids, clip_strings=True)
+    _attach_bounded_list(diagnostic, "unpassed_ids", "omitted_unpassed_count", unpassed_ids)
+    _attach_bounded_list(diagnostic, "missing_evidence_ids", "omitted_missing_evidence_count", missing_evidence_ids)
     return diagnostic
 
 

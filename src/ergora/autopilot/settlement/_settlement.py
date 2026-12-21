@@ -312,10 +312,12 @@ def finish_round_or_loop(
     if slots := trial_slots(run):
         try:
             review = next(row for row in report["leaf_results"] if row["node"] == slots.reviewer)
-            if hold := _challenges.hold(ctx, run, review):
-                return hold
-            intent_id = _settle_trial(ctx, run, report, preverified_captures, slots)
-            settled = run.get("settlement")
+            pure_review_gap = findings.contract_gap(review) and _acceptance._integrity_failure(report) is None
+            if not pure_review_gap:
+                if hold := _challenges.hold(ctx, run, review):
+                    return hold
+                intent_id = _settle_trial(ctx, run, report, preverified_captures, slots)
+                settled = run.get("settlement")
         except (OSError, ValueError) as error:
             return record_reconciliation(ctx, run, slots.writer, str(error))
     if revision_notes is not None:

@@ -12,7 +12,7 @@ from ergora.autopilot.inputs import _admission, _provenance
 from ergora.autopilot.policy import _control_flow, profiles, slice_metrics
 from ergora.autopilot.policy._types import AutopilotConflictError, CheckpointOptions, ExecContext
 from ergora.autopilot.settlement import _acceptance, _challenges, _pauses, _progression, _rollback, _settlement
-from ergora.autopilot.state import _checkpoints
+from ergora.autopilot.state import _checkpoints, _rounds
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
 from ergora.identity import canonical_json_bytes
 from ergora.review import ledger
@@ -174,6 +174,8 @@ def apply_final_decision(
         run["pending_decision"] = None
         run["finished_at"] = now()
         return "run_completed", {"round": run["round"], "auto_accepted": False, "note": note}
+    if _rounds.trial_slots(run) and "settlement" not in run:
+        raise ValueError("Cannot revise an unsettled trial round; retry the reviewer or abort")
     if note is None:
         raise ValueError("Action 'revise' requires a non-empty --note describing what to change")
     if run["round"] >= run["config"]["budget"]["max_rounds"]:
@@ -325,6 +327,8 @@ def _apply_round_budget_extension(
     *,
     preverified_captures: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
+    if _rounds.trial_slots(run) and "settlement" not in run:
+        raise ValueError("Cannot extend rounds on an unsettled trial round; retry the reviewer or abort")
     previous_budget, updated_budget = _validated_budget_extension(run, request, "final_acceptance")
     # Validate carryover blocker IDs BEFORE mutating budget or decision state.
     _progression._select_carryover_blockers(run, request.carryover_blockers)
@@ -646,6 +650,8 @@ def apply_decision(
     )
     planned: list[dict[str, Any]] = [{"event": "decision_recorded"}]
     if request.action == "rollback":
+        if run["pending_decision"]["kind"] == "final_acceptance" and _rounds.trial_slots(run) and "settlement" not in run:
+            raise ValueError("Cannot roll back an unsettled trial round; retry the reviewer or abort")
         leaves = _admission.bind_frozen_review_requirements(ctx.run_dir, run, complete=False)
         for index, (name, details) in enumerate(_rollback._apply_rollback(ctx, run, request, leaves, entry)):
             planned.insert(index, {"event": name, "details": details})

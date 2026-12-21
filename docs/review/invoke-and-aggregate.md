@@ -105,7 +105,7 @@ In `artifacts.response`, include `dispositions` for all assigned unresolved bloc
 
 Install `engineering-review` for four reviews of the same candidate covering architecture, code quality, correctness and test quality. For pretraining or posttraining, attach the relevant Skill to a [custom reviewer](training.md). Each leaf inherits the expertise, complete materials and permissions of its frozen composition.
 
-This example prepares `root/correctness` from a local packet. Replace `<version>` with `root.version` from the installation receipt. Write `review-grant.json` from the selected root's permissions and limits. See [complete-manifest sharing](../definitions/workflows/compose.md#save-and-share-a-complete-composition). Take `MANIFEST_DIGEST` from the manifest receipt and `PACKET_SHA256` from the original material receipt.
+This example prepares `root/architecture` from a local packet. Replace `<version>` with `root.version` from the installation receipt. Write `review-grant.json` from the selected root's permissions and limits. See [complete-manifest sharing](../definitions/workflows/compose.md#save-and-share-a-complete-composition). Take `MANIFEST_DIGEST` from the manifest receipt and `PACKET_SHA256` from the original material receipt.
 
 ```bash
 ergora workflow install-preset engineering-review
@@ -115,13 +115,13 @@ ergora workflow plumbing prepare-manifest ergora-orthogonal-review '<version>' \
 ergora review manual prepare-input ./reviews/candidate-01 \
   --source-kind local --source-sha256 PACKET_SHA256 \
   --manifest ./reviews/engineering-manifest --manifest-digest MANIFEST_DIGEST \
-  --instance root/correctness --max-prompt-bytes 1000000 \
-  --directory ./reviews/correctness-input > ./input-receipt.json
+  --instance root/architecture --max-prompt-bytes 1000000 \
+  --directory ./reviews/architecture-input > ./input-receipt.json
 
 ergora review manual verify-input ./reviews/candidate-01 \
   --source-kind local --source-sha256 PACKET_SHA256 \
   --manifest-digest MANIFEST_DIGEST \
-  --input ./reviews/correctness-input --input-digest INPUT_DIGEST
+  --input ./reviews/architecture-input --input-digest INPUT_DIGEST
 ```
 
 For external PRs / MRs, replace the material directory with the entire external source directory and use `--source-kind external --source-sha256 SOURCE_SHA256`, retaining the complete observation and its internal source packet. Each operation prepares only the selected leaf.

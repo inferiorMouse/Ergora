@@ -404,6 +404,7 @@ def _invoke_agent_backend(
                 public_audience=ticket.public_audience,
                 expected_trial_candidate=ticket.expected_trial_candidate,
                 expected_trial_comparator=ticket.expected_trial_comparator,
+                has_acceptance_checklist=ticket.has_acceptance_checklist,
                 allow_external_wait=ticket.workspace_dir is not None,
             ),
         ),

@@ -1,7 +1,8 @@
-"""Host-frozen inputs.acceptance_checklist admission, projection, and hard-gate tests."""
+"""Host-frozen inputs.acceptance_checklist admission, projection, hard-gate, and Codex compatibility tests."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -9,14 +10,31 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fixtures.autopilot_support import make_project, mutate_run, patch_supported_task_mcp_preflight
+from fixtures import workflow_support
+from fixtures.autopilot_support import (
+    install_benchmark,
+    make_project,
+    measure_request,
+    measurement_check,
+    measurement_contract,
+    mutate_run,
+    patch_supported_task_mcp_preflight,
+    trial_review,
+    workspace_reply,
+)
 from fixtures.git_support import commit_files, init_git_repo
 
+from ergora.agents.backend_adapters import codex as codex_adapter
+from ergora.agents.backend_adapters import registry as backend_registry
+from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+from ergora.autopilot import handoff
 from ergora.autopilot.coordination import engine
+from ergora.autopilot.inputs import _provenance
 from ergora.autopilot.policy import profiles
 from ergora.autopilot.prompts import _task_context, _tasks
 from ergora.autopilot.state import _projections, _store
-from ergora.definitions import workflows
+from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.definitions import agents, workflows
 from ergora.review import findings
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
@@ -24,7 +42,7 @@ from ergora.storage.state import State
 
 def _dev_loop_repo(tmp_path: Path) -> tuple[State, Path]:
     state, repo = make_project(tmp_path)
-    init_git_repo(repo, {"README.md": "# Demo\n", "app.py": "def run():\n    return 1\n"})
+    init_git_repo(repo, {"README.md": "# Demo\n", "app.py": "def run():\n    return 1\n", "model.py": "VALUE = 1\n"})
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
     subprocess.run(
         ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "commit notes"],
@@ -59,6 +77,17 @@ def _dev_loop_config(
     if checklist is not None:
         cfg["inputs"] = {"acceptance_checklist": checklist}
     return cfg
+
+
+def test_codex_restricted_defaults_disable_code_mode_host():
+    assert codex_adapter._CODEX_RESTRICTED_DEFAULTS["features.code_mode"] is False
+    assert codex_adapter._CODEX_RESTRICTED_DEFAULTS["features.code_mode_host"] is False
+    backend = backend_registry.for_binding({"tool": "codex", "model": "gpt-6.3-astra"})
+    assert isinstance(backend, codex_adapter.CodexBackend)
+    for mode in ("text-only", "task-mcp", "workspace-task-mcp"):
+        opts = backend._options(mode)
+        assert "features.code_mode=false" in opts
+        assert "features.code_mode_host=false" in opts
 
 
 def test_normalize_acceptance_checklist_accepts_strings_dicts_and_mixed():
@@ -108,22 +137,18 @@ def test_diagnose_acceptance_checklist_enforces_all_failure_modes():
         {"id": "req-1", "requirement": "Feature A"},
         {"id": "req-2", "requirement": "Feature B"},
     ]
-    # Non-approve verdicts do not trigger the approval gate.
     assert findings.diagnose_acceptance_checklist(checklist, "plain rejection", "request-changes") is None
     assert findings.diagnose_acceptance_checklist(None, "plain approval", "approve") is None
 
-    # Plain prose approve -> blocked.
     diag = findings.diagnose_acceptance_checklist(checklist, "Looks good to me!", "approve")
     assert diag is not None
     assert diag["kind"] == findings.CHECKLIST_GAP_KIND
     assert diag["reason"] == "missing_json_response"
     assert diag["missing_ids"] == ["req-1", "req-2"]
 
-    # JSON object missing checklist_results -> blocked.
     diag = findings.diagnose_acceptance_checklist(checklist, json.dumps({"summary": "ok"}), "approve")
     assert diag is not None and diag["reason"] == "missing_checklist_results"
 
-    # Missing an admitted item ID -> blocked.
     diag = findings.diagnose_acceptance_checklist(
         checklist,
         json.dumps({"checklist_results": [{"id": "req-1", "status": "passed", "evidence": "app.py:1"}]}),
@@ -131,7 +156,6 @@ def test_diagnose_acceptance_checklist_enforces_all_failure_modes():
     )
     assert diag is not None and diag["missing_ids"] == ["req-2"]
 
-    # Unknown item ID -> blocked.
     diag = findings.diagnose_acceptance_checklist(
         checklist,
         json.dumps({
@@ -145,7 +169,6 @@ def test_diagnose_acceptance_checklist_enforces_all_failure_modes():
     )
     assert diag is not None and diag["unknown_ids"] == ["req-extra"]
 
-    # Duplicate item ID -> blocked.
     diag = findings.diagnose_acceptance_checklist(
         checklist,
         json.dumps({
@@ -159,7 +182,6 @@ def test_diagnose_acceptance_checklist_enforces_all_failure_modes():
     )
     assert diag is not None and diag["duplicate_ids"] == ["req-1"]
 
-    # Failed or unverified item -> blocked.
     for bad_status in ("failed", "unverified"):
         diag = findings.diagnose_acceptance_checklist(
             checklist,
@@ -173,7 +195,6 @@ def test_diagnose_acceptance_checklist_enforces_all_failure_modes():
         )
         assert diag is not None and diag["unpassed_ids"] == ["req-2"]
 
-    # Empty/whitespace evidence -> blocked.
     diag = findings.diagnose_acceptance_checklist(
         checklist,
         json.dumps({
@@ -186,7 +207,6 @@ def test_diagnose_acceptance_checklist_enforces_all_failure_modes():
     )
     assert diag is not None and diag["missing_evidence_ids"] == ["req-2"]
 
-    # Malformed entry (extra field / invalid status) -> blocked.
     diag = findings.diagnose_acceptance_checklist(
         checklist,
         json.dumps({
@@ -199,7 +219,6 @@ def test_diagnose_acceptance_checklist_enforces_all_failure_modes():
     )
     assert diag is not None and diag["malformed_indices"] == [0, 1]
 
-    # All items passed with non-empty evidence -> accepted!
     ok = findings.diagnose_acceptance_checklist(
         checklist,
         json.dumps({
@@ -215,7 +234,61 @@ def test_diagnose_acceptance_checklist_enforces_all_failure_modes():
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace admission requires Linux")
-def test_admission_freezes_checklist_sha256_and_detects_cold_resume_tampering(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("pathological_payload", "expected_reason"),
+    [
+        (json.dumps({"checklist_results": [None] * 50_001}), "too_many_checklist_results"),
+        (
+            json.dumps({
+                "checklist_results": [
+                    {"id": "U" * 750_000, "status": "passed", "evidence": "huge id"},
+                ]
+            }),
+            "checklist_verification_failed",
+        ),
+    ],
+)
+def test_pathological_checklist_results_stay_bounded_and_survive_cold_reload(
+    tmp_path, monkeypatch, pathological_payload, expected_reason,
+):
+    state, repo = _dev_loop_repo(tmp_path)
+    patch_supported_task_mcp_preflight(monkeypatch, abi=3)
+    checklist = [{"id": "req-1", "requirement": "Keep diagnostics bounded"}]
+
+    def runner(call: dict[str, Any]) -> dict[str, Any]:
+        if call["leaf"]["path"] == "root/develop":
+            commit_files(repo, "feat: update app", {"app.py": "def run():\n    return 2\n"})
+            return {"status": "succeeded", "summary": "Committed", "result": {"summary": "done"}}
+        return {
+            "status": "succeeded",
+            "summary": "Pathological checklist",
+            "result": {
+                "decision": "approve",
+                "summary": "Pathological checklist",
+                "artifacts": {"response": pathological_payload},
+            },
+        }
+
+    run = engine.start_run(
+        state,
+        raw_config=_dev_loop_config(repo, checklist=checklist, auto_accept=True, max_rounds=1),
+        options=engine.StartOptions(leaf_runner=runner),
+    )
+    assert run["status"] == "awaiting_acceptance"
+    diag = run["acceptance_report"]["review_verdicts"][0]["review_contract_diagnostic"]
+    assert diag["kind"] == findings.CHECKLIST_GAP_KIND
+    assert diag["reason"] == expected_reason
+    assert len(json.dumps(diag)) < 1024
+    if "unknown_ids" in diag:
+        assert len(diag["unknown_ids"][0]) == 64 and diag["unknown_ids"][0].endswith("...")
+    # Must persist cleanly within durable-state limits and reload without error.
+    _, reloaded = _store.load_run_state(state, run["run_id"])
+    assert reloaded["status"] == "awaiting_acceptance"
+    assert reloaded["acceptance_report"]["review_verdicts"][0]["review_contract_diagnostic"] == diag
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Workspace admission requires Linux")
+def test_admission_freezes_checklist_in_immutable_bindings_and_detects_coordinated_tampering(tmp_path, monkeypatch):
     state, repo = _dev_loop_repo(tmp_path)
     patch_supported_task_mcp_preflight(monkeypatch, abi=3)
     checklist = [
@@ -233,10 +306,9 @@ def test_admission_freezes_checklist_sha256_and_detects_cold_resume_tampering(tm
     ]
     assert run["initial_context"]["acceptance_checklist"] == expected
     assert run["admission"]["acceptance_checklist_sha256"] == canonical_sha256(expected)
-    # Clean cold load succeeds.
     assert engine.inspect_run(state, run["run_id"])["admission"]["acceptance_checklist_sha256"] == canonical_sha256(expected)
 
-    # Tampering initial_context.acceptance_checklist fails closed on cold resume.
+    # 1. Tampering initial_context.acceptance_checklist fails closed on cold resume.
     mutate_run(
         state,
         run["run_id"],
@@ -245,13 +317,34 @@ def test_admission_freezes_checklist_sha256_and_detects_cold_resume_tampering(tm
     with pytest.raises(ValueError, match="Acceptance checklist differs from admission"):
         _store.load_run_state(state, run["run_id"])
 
-    # Restoring initial_context and tampering admission digest also fails closed.
+    # 2. Coordinated replacement of ALL THREE mutable run fields still fails closed against immutable admission bindings.
+    weakened = [{"id": "req-1", "requirement": "Trivial requirement"}]
+    weakened_sha = canonical_sha256(weakened)
     mutate_run(
         state,
         run["run_id"],
         lambda doc: (
-            doc["initial_context"].update(acceptance_checklist=expected),
-            doc["admission"].update(acceptance_checklist_sha256="0" * 64),
+            doc["config"]["inputs"].update(acceptance_checklist=weakened),
+            doc["initial_context"].update(acceptance_checklist=weakened),
+            doc["admission"].update(acceptance_checklist_sha256=weakened_sha),
+        ),
+    )
+    with pytest.raises(ValueError, match="Acceptance checklist differs from admission"):
+        _store.load_run_state(state, run["run_id"])
+    with pytest.raises(ValueError, match="Acceptance checklist differs from"):
+        _provenance.read_admitted_leaf_bindings(
+            _store.run_dir(state, run["run_id"]),
+            mutate_run(state, run["run_id"], lambda _: None),
+        )
+
+    # 3. Coordinated deletion of ALL THREE mutable run fields also fails closed against immutable admission bindings.
+    mutate_run(
+        state,
+        run["run_id"],
+        lambda doc: (
+            doc["config"]["inputs"].pop("acceptance_checklist", None),
+            doc["initial_context"].pop("acceptance_checklist", None),
+            doc["admission"].pop("acceptance_checklist_sha256", None),
         ),
     )
     with pytest.raises(ValueError, match="Acceptance checklist differs from admission"):
@@ -259,7 +352,7 @@ def test_admission_freezes_checklist_sha256_and_detects_cold_resume_tampering(tm
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace admission requires Linux")
-def test_checklist_projects_to_non_blind_leaves_and_never_leaks_to_blind_leaves(tmp_path, monkeypatch):
+def test_checklist_projects_to_non_blind_leaves_and_exempts_blind_reviewers_without_deadlock(tmp_path, monkeypatch):
     state, repo = _dev_loop_repo(tmp_path)
     patch_supported_task_mcp_preflight(monkeypatch, abi=3)
     marker_req = "CHECKLIST_ITEM_MARKER_999"
@@ -302,13 +395,11 @@ def test_checklist_projects_to_non_blind_leaves_and_never_leaks_to_blind_leaves(
     assert marker_req not in propose_task
     assert _projections.ACCEPTANCE_CHECKLIST_HEADING in calibrate_task
 
-    # 3. Opt-in fact_rich_narrative_blind MUST NOT see checklist.
+    # 3. Workflow where ALL required reviewers are blind MUST fail closed at admission.
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
     reviewer_agent = workflows.preset_reference(workflows._PRESETS, "agent", "ergora-architecture-reviewer")
     workflows.install_preset(state, "engineering-review")
-    from fixtures import workflow_support
-
-    blind_leaf_def = {
+    blind_only_leaf = {
         "id": "blind-reader",
         "ref": reviewer_agent,
         "role": "reviewer",
@@ -316,13 +407,52 @@ def test_checklist_projects_to_non_blind_leaves_and_never_leaks_to_blind_leaves(
         "inputs": {"task": {"input": "task"}},
         "permissions": {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []},
     }
-    wf_doc = workflow_support.definition("fact-rich-checklist-wf", [blind_leaf_def])
-    wf_doc["permissions"]["read"] = ["workspace", "definitions"]
-    workflows.import_bundle(state, workflow_support.write_bundle(tmp_path / "fact-rich-wf", wf_doc))
-    fr_cfg = {
+    wf_blind_only = workflow_support.definition("blind-only-checklist-wf", [blind_only_leaf])
+    wf_blind_only["permissions"]["read"] = ["workspace", "definitions"]
+    workflows.import_bundle(state, workflow_support.write_bundle(tmp_path / "blind-only-wf", wf_blind_only))
+    with pytest.raises(ValueError, match="requires at least one non-blind required reviewer"):
+        engine.start_run(
+            state,
+            raw_config={
+                "project": "demo-proj",
+                "workflow": "blind-only-checklist-wf",
+                "goal": "Inspect blindly",
+                "inputs": {
+                    "problem_brief": {"objective": "Analyze hotspot", "hard_constraints": ["stay read-only"]},
+                    "repo_view": {"commit": head},
+                    "acceptance_checklist": checklist,
+                    "extra": {"leaf_projections": {"root/blind-reader": "fact_rich_narrative_blind"}},
+                },
+            },
+            options=engine.StartOptions(auto_advance=False),
+        )
+
+    # 4. Mixed graph (blind fact_rich_narrative_blind reviewer + non-blind required reviewer):
+    #    blind leaf never sees checklist and approves in plain prose without deadlock;
+    #    non-blind required reviewer enforces checklist_results.
+    non_blind_leaf = {
+        "id": "checker",
+        "ref": reviewer_agent,
+        "role": "reviewer",
+        "depends_on": [],
+        "inputs": {"task": {"input": "task"}},
+        "permissions": {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []},
+    }
+    wf_mixed = workflow_support.definition("mixed-blind-checklist-wf", [blind_only_leaf, non_blind_leaf])
+    wf_mixed["permissions"]["read"] = ["workspace", "definitions"]
+    workflows.import_bundle(state, workflow_support.write_bundle(tmp_path / "mixed-blind-wf", wf_mixed))
+    mixed_cfg = {
         "project": "demo-proj",
-        "workflow": "fact-rich-checklist-wf",
-        "goal": "Inspect blindly",
+        "workflow": "mixed-blind-checklist-wf",
+        "goal": "Mixed blind and non-blind review",
+        "auto_accept": True,
+        "routing": {
+            "backend": "antigravity-cli",
+            "model": "gemini-4-neon-xhigh",
+            "effort": "xhigh",
+            "allow_provider_switch": True,
+            "backend_reason": "Local mixed blind test fixture",
+        },
         "inputs": {
             "problem_brief": {"objective": "Analyze hotspot", "hard_constraints": ["stay read-only"]},
             "repo_view": {"commit": head},
@@ -330,11 +460,158 @@ def test_checklist_projects_to_non_blind_leaves_and_never_leaks_to_blind_leaves(
             "extra": {"leaf_projections": {"root/blind-reader": "fact_rich_narrative_blind"}},
         },
     }
-    fr_run = engine.start_run(state, raw_config=fr_cfg, options=engine.StartOptions(auto_advance=False))
-    blind_leaf = next(leaf for leaf in fr_run["leaves"] if leaf["path"] == "root/blind-reader")
-    blind_task = _task_context.shared_task_prefix(fr_run, blind_leaf["path"], live_dispatch=True).decode("utf-8")
+    mixed_preview = engine.start_run(state, raw_config=mixed_cfg, options=engine.StartOptions(auto_advance=False))
+    blind_leaf = next(leaf for leaf in mixed_preview["leaves"] if leaf["path"] == "root/blind-reader")
+    checker_leaf = next(leaf for leaf in mixed_preview["leaves"] if leaf["path"] == "root/checker")
+    blind_task = _task_context.shared_task_prefix(mixed_preview, blind_leaf["path"], live_dispatch=True).decode("utf-8")
+    checker_task = _task_context.shared_task_prefix(mixed_preview, checker_leaf["path"], live_dispatch=True).decode("utf-8")
     assert _projections.ACCEPTANCE_CHECKLIST_HEADING not in blind_task
     assert marker_req not in blind_task
+    assert _projections.ACCEPTANCE_CHECKLIST_HEADING in checker_task
+    assert _projections.leaf_acceptance_checklist(mixed_preview, blind_leaf) is None
+    assert _projections.leaf_acceptance_checklist(mixed_preview, checker_leaf) == checklist
+
+    def mixed_runner(call: dict[str, Any]) -> dict[str, Any]:
+        if call["leaf"]["path"] == "root/blind-reader":
+            return {
+                "status": "succeeded",
+                "summary": "Blind prose approval",
+                "result": {"decision": "approve", "summary": "Blind ok", "artifacts": {"response": "Blind prose ok"}},
+            }
+        return {
+            "status": "succeeded",
+            "summary": "Non-blind checklist approval",
+            "result": {
+                "decision": "approve",
+                "summary": "All checked",
+                "artifacts": {
+                    "response": json.dumps({
+                        "checklist_results": [{"id": "req-1", "status": "passed", "evidence": "app.py:1"}],
+                    })
+                },
+            },
+        }
+
+    mixed_done = engine.start_run(
+        state,
+        raw_config={**mixed_cfg, "inputs": {k: v for k, v in mixed_cfg["inputs"].items() if k != "repo_view"}
+                    | {"extra": {"leaf_projections": {"root/blind-reader": "blind_problem_brief"}}}},
+        options=engine.StartOptions(leaf_runner=mixed_runner),
+    )
+    assert mixed_done["status"] == "completed"
+    assert mixed_done["acceptance_report"]["all_reviews_approved"] is True
+    assert not any(row.get("review_contract_gap") for row in mixed_done["acceptance_report"]["review_verdicts"])
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Workspace admission requires Linux")
+def test_incompatible_closed_key_reviewer_contracts_rejected_at_admission(tmp_path, monkeypatch):
+    state, repo = _dev_loop_repo(tmp_path)
+    patch_supported_task_mcp_preflight(monkeypatch, abi=3)
+    checklist = [{"id": "req-1", "requirement": "Verify deliverable"}]
+
+    # 1. Benchmark loop with inputs.acceptance_checklist -> fail-closed.
+    bench_wf = install_benchmark(state, tmp_path / "bench")["id"]
+    driver = tmp_path / "driver.py"
+    driver.write_text("print('{}')\n", encoding="utf-8")
+    digest_a, digest_b = "a" * 64, "b" * 64
+    bench_cfg = {
+        "project": "demo-proj",
+        "workflow": bench_wf,
+        "goal": "Benchmark",
+        "inputs": {"acceptance_checklist": checklist},
+        "loop": {
+            "feedback_node": "root/review",
+            "metric": "step_ms",
+            "comparison": "at_most",
+            "target": 100.0,
+            "benchmark": {
+                "capability": "job.local",
+                "request": {"command": [sys.executable, str(driver)], "timeout_seconds": 30},
+                "driver_sha256": hashlib.sha256(driver.read_bytes()).hexdigest(),
+                "seed": digest_a,
+                "candidates": [digest_a, digest_b],
+                "baseline": "c" * 64,
+                "workload": "d" * 64,
+                "oracle": "e" * 64,
+                "constraints": {"parity": "preserve numerical results"},
+                "unit": "ms",
+            },
+        },
+    }
+    with pytest.raises(ValueError, match="incompatible with benchmark loop reviews"):
+        engine.start_run(
+            state,
+            raw_config=bench_cfg,
+            options=engine.StartOptions(auto_advance=False, allowed_tools=("job.local",)),
+        )
+
+    # 2. loop.feedback_node targeting a role == 'reviewer' leaf -> fail-closed.
+    reviewer_agent = workflows.preset_reference(workflows._PRESETS, "agent", "ergora-architecture-reviewer")
+    workflows.install_preset(state, "engineering-review")
+    fb_leaf = {
+        "id": "assess",
+        "ref": reviewer_agent,
+        "role": "reviewer",
+        "depends_on": [],
+        "inputs": {"task": {"input": "task"}},
+        "permissions": {"read": ["definitions"], "write": [], "shell": False, "network": []},
+    }
+    fb_wf = workflow_support.definition("fb-reviewer-checklist-wf", [fb_leaf])
+    workflows.import_bundle(state, workflow_support.write_bundle(tmp_path / "fb-wf", fb_wf))
+    with pytest.raises(ValueError, match="incompatible with loop.feedback_node reviewer responses"):
+        engine.start_run(
+            state,
+            raw_config={
+                "project": "demo-proj",
+                "workflow": "fb-reviewer-checklist-wf",
+                "goal": "Feedback loop",
+                "inputs": {"acceptance_checklist": checklist},
+                "loop": {"feedback_node": "root/assess", "metric": "score", "comparison": "at_least", "target": 1.0},
+            },
+            options=engine.StartOptions(auto_advance=False),
+        )
+
+    # 3. Non-blind role == 'reviewer' leaf with response_contract == 'evidence-report-v1' -> fail-closed.
+    rep_dir = tmp_path / "report-reviewer-agent"
+    rep_dir.mkdir()
+    instr = rep_dir / "instructions.md"
+    instr.write_text("Return an evidence report.\n", encoding="utf-8")
+    (rep_dir / "agent.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "id": "evidence-report-reviewer",
+            "version": "1.0.0",
+            "description": "Evidence report reviewer",
+            "roles": ["reviewer"],
+            "specialties": ["reporting"],
+            "backend": {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"},
+            "resources": [{"id": "inst", "kind": "instructions", "path": "instructions.md", "sha256": hashlib.sha256(instr.read_bytes()).hexdigest()}],
+        }),
+        encoding="utf-8",
+    )
+    imported_rep = workflow_support.ref(agents.import_bundle(state, rep_dir), "agent")
+    rep_leaf = {
+        "id": "report-rev",
+        "ref": imported_rep,
+        "role": "reviewer",
+        "depends_on": [],
+        "inputs": {"task": {"input": "task"}},
+        "permissions": {"read": ["definitions"], "write": [], "shell": False, "network": []},
+    }
+    rep_wf = workflow_support.definition("evidence-report-rev-wf", [rep_leaf])
+    rep_wf["response_contract"] = "evidence-report-v1"
+    workflows.import_bundle(state, workflow_support.write_bundle(tmp_path / "rep-wf", rep_wf))
+    with pytest.raises(ValueError, match="incompatible with evidence-report-v1 reviewer leaf"):
+        engine.start_run(
+            state,
+            raw_config={
+                "project": "demo-proj",
+                "workflow": "evidence-report-rev-wf",
+                "goal": "Evidence report review",
+                "inputs": {"acceptance_checklist": checklist},
+            },
+            options=engine.StartOptions(auto_advance=False),
+        )
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace admission requires Linux")
@@ -411,8 +688,54 @@ def test_dev_loop_hard_gate_blocks_invalid_approval_fail_closed(tmp_path, monkey
     assert "approve" not in run["pending_decision"]["options"]
     assert "revise" in run["pending_decision"]["options"]
     assert "Reviewer approval blocked by acceptance checklist" in run["pending_decision"]["summary"]
-    with pytest.raises(ValueError):
-        engine.decide_run(state, run["run_id"], "approve")
+    with pytest.raises(ValueError, match="Reviewer approval blocked by acceptance checklist"):
+        engine.decide_run(
+            state,
+            run["run_id"],
+            "approve",
+            options=engine.DecisionOptions(leaf_runner=runner),
+        )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Workspace admission requires Linux")
+def test_dev_loop_manual_approve_control_succeeds_when_all_checklist_items_pass(tmp_path, monkeypatch):
+    state, repo = _dev_loop_repo(tmp_path)
+    patch_supported_task_mcp_preflight(monkeypatch, abi=3)
+    checklist = [{"id": "req-1", "requirement": "Return 2 from run()"}]
+
+    def runner(call: dict[str, Any]) -> dict[str, Any]:
+        if call["leaf"]["path"] == "root/develop":
+            commit_files(repo, "feat: req-1", {"app.py": "def run():\n    return 2\n"})
+            return {"status": "succeeded", "summary": "Done", "result": {"summary": "done"}}
+        return {
+            "status": "succeeded",
+            "summary": "Verified",
+            "result": {
+                "decision": "approve",
+                "summary": "Verified",
+                "artifacts": {
+                    "response": json.dumps({
+                        "checklist_results": [{"id": "req-1", "status": "passed", "evidence": "app.py:2 returns 2"}]
+                    })
+                },
+            },
+        }
+
+    paused = engine.start_run(
+        state,
+        raw_config=_dev_loop_config(repo, checklist=checklist, auto_accept=False, max_rounds=1),
+        options=engine.StartOptions(leaf_runner=runner),
+    )
+    assert paused["status"] == "awaiting_acceptance"
+    assert "approve" in paused["pending_decision"]["options"]
+    completed = engine.decide_run(
+        state,
+        paused["run_id"],
+        "approve",
+        options=engine.DecisionOptions(leaf_runner=runner, note="Verified manually"),
+    )
+    assert completed["status"] == "completed"
+    assert completed["acceptance_report"]["all_reviews_approved"] is True
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace admission requires Linux")
@@ -482,14 +805,101 @@ def test_dev_loop_checklist_revises_on_request_changes_and_accepts_when_all_pass
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace admission requires Linux")
-def test_omitted_acceptance_checklist_has_zero_overhead_and_preserves_prose_approval(tmp_path, monkeypatch):
+def test_native_trial_loop_accepts_checklist_and_retries_only_reviewer_on_gap(tmp_path, monkeypatch):
+    state, repo = _dev_loop_repo(tmp_path)
+    patch_supported_task_mcp_preflight(monkeypatch)
+    checklist = [{"id": "req-1", "requirement": "Verify paired speedup and parity"}]
+    calls: list[str] = []
+    review_attempts = 0
+
+    def command(self, request):
+        nonlocal review_attempts
+        if request.role == "implementer":
+            calls.append("root/execute")
+            (repo / "model.py").write_text("VALUE = 2\n", encoding="utf-8")
+            subprocess.run(["git", "commit", "-qam", "Experiment candidate"], cwd=repo, check=True)
+            head = ws_identity.git_head(repo)
+            reply = {"summary": "Candidate committed", **measure_request(head)}
+        else:
+            calls.append("root/review")
+            review_attempts += 1
+            if review_attempts == 1:
+                # First review attempt returns valid trial JSON on approve, but omits checklist_results!
+                reply = {
+                    "summary": "Approved without checklist",
+                    "decision": "approve",
+                    **trial_review(prompt=request.prompt, delta="15% faster"),
+                }
+            else:
+                # Retried reviewer includes valid checklist_results alongside trial fields!
+                reply = {
+                    "summary": "Approved with checklist",
+                    "decision": "approve",
+                    **trial_review(
+                        prompt=request.prompt,
+                        delta="15% faster",
+                        checklist_results=[
+                            {"id": "req-1", "status": "passed", "evidence": "model.py:1; paired measurement verified"},
+                        ],
+                    ),
+                }
+        return workspace_reply(request, reply)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    paused = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo-proj",
+            "workflow": "training-optimization-loop",
+            "goal": "Reduce step time",
+            "workspace_dir": str(repo),
+            "auto_accept": True,
+            "budget": {"max_rounds": 2},
+            "acceptance_command": measurement_check(monkeypatch),
+            "measurement_contract": measurement_contract(),
+            "inputs": {"acceptance_checklist": checklist},
+            "routing": {
+                "backend": "antigravity-cli",
+                "model": "gemini-4-neon-xhigh",
+                "effort": "xhigh",
+                "allow_provider_switch": True,
+                "backend_reason": "Local native trial checklist fixture",
+            },
+        },
+    )
+    # Must pause cleanly at awaiting_acceptance (NOT brick into needs_reconciliation!).
+    assert paused["status"] == "awaiting_acceptance", paused.get("stop_reason")
+    assert "settlement" not in paused
+    assert paused["pending_decision"]["options"] == ["retry", "abort"]
+    assert "revise" not in paused["pending_decision"]["options"]
+    assert "extend" not in paused["pending_decision"]["options"]
+    with pytest.raises(ValueError, match="unsettled trial round"):
+        engine.decide_run(state, paused["run_id"], "revise", options=engine.DecisionOptions(note="try again"))
+
+    # Retrying ONLY the read-only reviewer completes settlement & handoff cleanly!
+    completed = engine.decide_run(state, paused["run_id"], "retry")
+    assert completed["status"] == "completed", completed.get("stop_reason")
+    assert calls == ["root/execute", "root/review", "root/review"]
+    assert completed["acceptance_report"]["all_reviews_approved"] is True
+    assert completed["settlement"]["candidate_disposition"] == "advance_incumbent"
+    exported = handoff.export_execution_handoff(
+        State(state.root), completed["run_id"], kind="development-work", output_dir=tmp_path / "handoff",
+    )
+    assert exported["handoff_sha256"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Workspace admission requires Linux")
+def test_omitted_acceptance_checklist_has_zero_overhead_in_compiled_prompts(tmp_path, monkeypatch):
     state, repo = _dev_loop_repo(tmp_path)
     patch_supported_task_mcp_preflight(monkeypatch, abi=3)
     captured_tasks: dict[str, str] = {}
+    captured_prompts: dict[str, str] = {}
 
     def runner(call: dict[str, Any]) -> dict[str, Any]:
-        captured_tasks[call["leaf"]["path"]] = call["task_text"]
-        if call["leaf"]["path"] == "root/develop":
+        path = call["leaf"]["path"]
+        captured_tasks[path] = call["task_text"]
+        captured_prompts[path] = (Path(call["input_dir"]) / "prompt.txt").read_text(encoding="utf-8")
+        if path == "root/develop":
             commit_files(repo, "feat: update app", {"app.py": "def run():\n    return 2\n"})
             return {"status": "succeeded", "summary": "Updated app.py", "result": {"summary": "done"}}
         return {
@@ -509,8 +919,11 @@ def test_omitted_acceptance_checklist_has_zero_overhead_and_preserves_prose_appr
     )
     assert "acceptance_checklist" not in run["initial_context"]
     assert "acceptance_checklist_sha256" not in run["admission"]
-    assert _projections.ACCEPTANCE_CHECKLIST_HEADING not in captured_tasks["root/develop"]
-    assert _projections.ACCEPTANCE_CHECKLIST_HEADING not in captured_tasks["root/review"]
+    for leaf_path in ("root/develop", "root/review"):
+        assert _projections.ACCEPTANCE_CHECKLIST_HEADING not in captured_tasks[leaf_path]
+        assert "checklist_results" not in captured_tasks[leaf_path]
+        assert _projections.ACCEPTANCE_CHECKLIST_HEADING not in captured_prompts[leaf_path]
+        assert "checklist_results" not in captured_prompts[leaf_path]
     assert run["status"] == "completed"
     assert run["acceptance_report"]["all_reviews_approved"] is True
 
@@ -521,13 +934,10 @@ def test_engineering_review_schema_allows_optional_checklist_results():
         "leaves": [{"path": "root/correctness", "role": "reviewer", "response_contract": "engineering-review-v1"}],
         "initial_context": {},
     }
-    # Without checklist: existing response without checklist_results still passes.
     base_resp = json.dumps({"findings": [], "evidence": ["checked file.py:1"], "limitations": []})
     assert findings.diagnose_leaf(run, "root/correctness", base_resp, "approve") is None
-    # With checklist admitted: omitting checklist_results blocks approval.
     issue = findings.diagnose_leaf(run, "root/correctness", base_resp, "approve", acceptance_checklist=checklist)
     assert issue is not None and issue["kind"] == findings.CHECKLIST_GAP_KIND
-    # With valid checklist_results: passes both engineering-review schema and checklist gate.
     with_checklist = json.dumps({
         "findings": [],
         "evidence": ["checked file.py:1"],
@@ -537,12 +947,12 @@ def test_engineering_review_schema_allows_optional_checklist_results():
     assert findings.diagnose_leaf(run, "root/correctness", with_checklist, "approve", acceptance_checklist=checklist) is None
 
 
-def test_dev_loop_skills_include_concise_long_horizon_and_checklist_guidance():
+def test_dev_loop_skills_keep_concise_long_horizon_hygiene_and_zero_unconditional_checklist_bloat():
     presets_root = workflows._PRESETS
     impl_skill = (presets_root / "agents/ergora-dev-implementer/skills/ergora-dev-implementer/SKILL.md").read_text(encoding="utf-8")
     rev_skill = (presets_root / "agents/ergora-dev-reviewer/skills/ergora-dev-reviewer/SKILL.md").read_text(encoding="utf-8")
     assert "reusable check or smoke command on Round 1" in impl_skill
     assert "context compaction or a review-triggered revision reopen" in impl_skill
     assert "baseline health check before stacking new edits" in impl_skill
-    assert "Acceptance Checklist" in rev_skill
-    assert '"checklist_results"' in rev_skill
+    assert "checklist_results" not in rev_skill
+    assert "Acceptance Checklist" not in rev_skill

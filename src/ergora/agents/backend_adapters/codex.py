@@ -54,6 +54,8 @@ _CODEX_RESTRICTED_STRING_PROVIDER_KEYS = ("name", "base_url", "wire_api")
 _CODEX_RESTRICTED_BOOL_PROVIDER_KEYS = ("requires_openai_auth", "supports_websockets")
 _CODEX_BUILTIN_PROVIDERS = frozenset({"openai", "oss"})
 _CODEX_RESTRICTED_DEFAULTS = {
+    "features.code_mode": False,
+    "features.code_mode_host": False,
     "features.goals": False,
     "features.hooks": False,
     "features.view_image": False,

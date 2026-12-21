@@ -203,7 +203,7 @@ def _acceptance_leaf_entry(
             return {**row, "status": "unverified", "verdict": None, "summary": error}, None, False
     synthetic = _store.live_runner_outcome(ctx, run, path) if node.get("status") == "completed" else None
     if synthetic is not None:
-        checklist = _projections.admitted_acceptance_checklist(run)
+        checklist = _projections.leaf_acceptance_checklist(run, leaf)
         row.update(findings.contract_fields(run, path, synthetic.review_response, synthetic.verdict, acceptance_checklist=checklist))
         if evidence_report.is_evidence_report_leaf(leaf):
             row.update(_completion.runner_report(ctx.state, run, leaf))
@@ -269,10 +269,9 @@ def retryable_review_gaps(run: dict, report: dict) -> list[str]:
         return []
     gaps = {row["node"] for row in report["review_verdicts"] if row.get("review_contract_gap")}
     targets = [leaf for leaf in run["leaves"] if leaf["short_path"] in gaps]
-    has_checklist = bool(_projections.admitted_acceptance_checklist(run))
     if not gaps or len(targets) != len(gaps) or not all(
         leaf.get("readonly_safe") is True and leaf["role"] == "reviewer"
-        and (findings.is_engineering_review_leaf(leaf) or has_checklist)
+        and (findings.is_engineering_review_leaf(leaf) or bool(_projections.leaf_acceptance_checklist(run, leaf)))
         for leaf in targets
     ):
         return []

@@ -91,6 +91,7 @@ def _can_rollback(run: dict[str, Any], *, kind: str) -> bool:
         or "benchmark" in run["config"].get("loop", {})
         or not run["config"].get("workspace_dir")
         or int(run["round"]) >= int(run["config"]["budget"]["max_rounds"])
+        or (kind == "final_acceptance" and _rounds.trial_slots(run) and "settlement" not in run)
     ):
         return False
     ws_paths = [leaf["path"] for leaf in run.get("leaves", ()) if ws_identity.workspace_authorized(run["config"], leaf)]
@@ -152,9 +153,12 @@ def _final_acceptance_reason_and_options(
         base = ["abort"] if at_max else ["revise", "abort"]
         return (f"{failure}. {reason}" if failure else reason), _with_extend_option(base, run, at_max=at_max)
     if failure is not None:
-        base = ["abort"] if at_max else ["revise", "abort"]
+        unsettled_trial = bool(_rounds.trial_slots(run) and "settlement" not in run)
+        base = ["abort"] if (at_max or unsettled_trial) else ["revise", "abort"]
         if _acceptance.retryable_review_gaps(run, report):
             base.insert(0, "retry")
+        if unsettled_trial:
+            return failure, base
         return failure, _with_extend_option(base, run, at_max=at_max)
     if evidence_trust is not None and not report["all_reviews_approved"]:
         base = ["abort"] if at_max else ["revise", "abort"]

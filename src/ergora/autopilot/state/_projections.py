@@ -2134,9 +2134,19 @@ def admitted_acceptance_checklist(run: dict[str, Any]) -> list[dict[str, str]] |
     return None
 
 
+def leaf_acceptance_checklist(run: dict[str, Any], leaf: dict[str, Any]) -> list[dict[str, str]] | None:
+    """Return the admitted acceptance checklist only for non-blind leaves permitted to receive it."""
+    checklist = admitted_acceptance_checklist(run)
+    if checklist is None:
+        return None
+    if effective_run_projection(run, leaf).mode in _BLIND_PROJECTION_MODES:
+        return None
+    return checklist
+
+
 def render_acceptance_checklist_lines(run: dict[str, Any], leaf: dict[str, Any]) -> list[str]:
     """Project the host-frozen acceptance checklist into non-blind writer and reviewer leaves."""
-    checklist = admitted_acceptance_checklist(run)
+    checklist = leaf_acceptance_checklist(run, leaf)
     if checklist is None:
         return []
     digest = run["admission"]["acceptance_checklist_sha256"]

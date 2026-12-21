@@ -57,6 +57,10 @@ def _review_attempt_node(dispatch: dict, end: dict) -> dict:
             "prompt_bytes": end["resource_meter"]["prompt_bytes"]}
     if dispatch.get("grant_sha256"):
         node["grant_sha256"] = dispatch["grant_sha256"]
+    if isinstance(dispatch.get("experiment_catalog"), dict):
+        node["experiment_catalog"] = dict(dispatch["experiment_catalog"])
+    if type(dispatch.get("catalog_count")) is int:
+        node["catalog_count"] = dispatch["catalog_count"]
     return node
 
 

@@ -466,6 +466,11 @@ def _expand_projection(directory: Path, record: dict, journal: dict) -> dict:
         raise ValueError("Unsupported Autopilot dependency graph")
     expanded = _evidence.expand(directory, _rounds.resolve_round_history(directory, record))
     _projections.admitted_acceptance_checklist(expanded)
+    admitted_record = _records.admission(directory)
+    if isinstance(admitted_record, dict) and admitted_record.get("acceptance_checklist_sha256") != (
+        expanded.get("admission") or {}
+    ).get("acceptance_checklist_sha256"):
+        raise ValueError("Acceptance checklist differs from admission")
     _measurement_history.verify(_records.database(directory), expanded, journal, directory=directory)
     return expanded
 

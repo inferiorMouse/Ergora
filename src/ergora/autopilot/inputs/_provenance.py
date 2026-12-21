@@ -155,6 +155,8 @@ def bind_context(bindings: dict, run: dict) -> None:
         bindings["review_carry_sha256"] = _review_carry_digest(run)
     if design := _design_digest(run):
         bindings["design_sha256"] = design
+    if checklist_sha := (run.get("admission") or {}).get("acceptance_checklist_sha256"):
+        bindings["acceptance_checklist_sha256"] = checklist_sha
 
 
 def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any], *, verify_context: bool = False) -> dict[str, Any]:
@@ -181,6 +183,9 @@ def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any], *, verify_co
     if (("review_carry_sha256" in record or findings.engineering(run.get("workflow")))
             and record.get("review_carry_sha256") != _review_carry_digest(run)):
         raise ValueError("Autopilot review history differs from the original admission")
+    admitted_checklist = admission.get("acceptance_checklist_sha256") if isinstance(admission, dict) else None
+    if record.get("acceptance_checklist_sha256") != admitted_checklist:
+        raise ValueError("Acceptance checklist differs from the original admission")
     return record["leaves"]
 
 

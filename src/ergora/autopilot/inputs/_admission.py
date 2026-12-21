@@ -16,7 +16,7 @@ from ergora.autopilot.state import _projections, _rounds
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
 from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.git import identity as ws_identity
-from ergora.definitions import graph_contracts, skill_material
+from ergora.definitions import evidence_report, graph_contracts, skill_material
 from ergora.definitions import workflows as workflow_definitions
 from ergora.graph import kernel
 from ergora.review import findings, preflight, tiering
@@ -349,6 +349,32 @@ def validate_loop_controls(run: dict, leaves: list[dict]) -> None:
             paths = {routes["source"], routes["default"], *routes["routes"].values()}
             if paths != {tiering.TRIAGE_LEAF}:
                 raise ValueError("Loop revise_routes cannot reference specialists skipped by triage")
+    if (run.get("config") or {}).get("inputs", {}).get("acceptance_checklist"):
+        if "benchmark" in rule:
+            raise ValueError("inputs.acceptance_checklist is incompatible with benchmark loop reviews")
+        if "feedback_node" in rule:
+            fb_leaf = next((leaf for leaf in leaves if leaf["path"] == rule["feedback_node"]), None)
+            if fb_leaf is not None and fb_leaf.get("role") == "reviewer":
+                raise ValueError("inputs.acceptance_checklist is incompatible with loop.feedback_node reviewer responses")
+        run_with_leaves = {**run, "leaves": leaves}
+        for leaf in leaves:
+            if leaf.get("role") != "reviewer":
+                continue
+            if _projections.effective_run_projection(run_with_leaves, leaf).mode in _projections._BLIND_PROJECTION_MODES:
+                continue
+            if evidence_report.is_evidence_report_leaf(leaf):
+                raise ValueError(
+                    f"inputs.acceptance_checklist is incompatible with evidence-report-v1 reviewer leaf {leaf['path']}"
+                )
+        required_reviewers = [
+            leaf for leaf in leaves
+            if leaf.get("role") == "reviewer" and leaf.get("review_requirement", "required") == "required"
+        ]
+        if required_reviewers and all(
+            _projections.effective_run_projection(run_with_leaves, leaf).mode in _projections._BLIND_PROJECTION_MODES
+            for leaf in required_reviewers
+        ):
+            raise ValueError("inputs.acceptance_checklist requires at least one non-blind required reviewer leaf")
 
 
 def verify_manifest_roles(composition: dict, run: dict, resolved: list[dict]) -> None:

@@ -20,5 +20,3 @@ Verify that hot-path guards remain intact and that evidence covers the relevant 
 Reserve P0/P1 for demonstrated hazards introduced, exposed or amplified by the change, or unmet explicit requirements. Untouched production or test debt stays P2 unless the task targets it. On revision, revisit unresolved objections, regressions and decisive new evidence.
 
 Request changes for verified blockers or missing proof of a required outcome. Cite a source line or receipt, trigger, consequence and smallest remedy. Otherwise approve the supported outcome and state material limitations.
-
-When a host-frozen Acceptance Checklist is included in the task, verify every item independently against the actual diff and round evidence. To approve, return a JSON object in `artifacts.response` containing `"checklist_results": [{"id": "<item id>", "status": "passed", "evidence": "<cited file, line or receipt>"}]` covering every admitted item ID with non-empty evidence; if any item is `failed` or `unverified`, return `request-changes` documenting the unmet items.
