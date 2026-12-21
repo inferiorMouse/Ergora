@@ -433,7 +433,8 @@ def common_premise_digest(components: Mapping[str, object]) -> str:
 
 
 def recall_lessons(state: State, project: str, *, repo_scope: dict, goal: str = "", limit: int = 3,  # noqa: PLR0913, RUF100 - admission API
-                   max_bytes: int = 4096, now: datetime | str | None = None, backends: frozenset[str] = frozenset()) -> dict:
+                   max_bytes: int = 4096, now: datetime | str | None = None, backends: frozenset[str] = frozenset(),
+                   observation: dict | None = None) -> dict:
     """Return handles, text and its SHA-256 to freeze at admission.
 
     repo_scope binds project, repo_identity, full commit and applicability (workflow plus causal facts).
@@ -445,4 +446,22 @@ def recall_lessons(state: State, project: str, *, repo_scope: dict, goal: str = 
     if limit > 0 and max_bytes > 0 and memory.valid_lesson_scope(repo_scope) and repo_scope["project"] == project:
         eligible = _local_candidates(state, project, repo_scope, memory.observation_time(now), backends)
         candidates = sorted(eligible, key=lambda card: _rank(card, repo_scope, goal.casefold()))
-    return _bundle(candidates, min(limit, 3), min(max_bytes, 4096))
+    bundle = _bundle(candidates, min(limit, 3), min(max_bytes, 4096))
+    if observation is not None:
+        unique_eligible = len({(card["evidence_sha256"], card["category"]) for card, *_ in candidates})
+        observation.update({
+            "lessons_eligible_before_limit": unique_eligible,
+            "lessons_offered": len(bundle["handles"]),
+            "lessons_delivered_bytes": len(bundle["text"].encode("utf-8")),
+            "offered_pointers": [
+                {
+                    "kind": "shared_case" if handle["uri"].startswith("shared-case://") else "lesson",
+                    "id": handle["uri"].split("/")[-2] if "/" in handle["uri"] else handle["uri"],
+                    "revision": int(handle["revision"]),
+                    "sha256": handle["sha256"],
+                    "match_reason": handle["category"],
+                }
+                for handle in bundle["handles"]
+            ],
+        })
+    return bundle

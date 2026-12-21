@@ -267,48 +267,79 @@ def build_leaf_task(
     return _compose_leaf_task(run, leaf, (upstream, diagnostic, round_evidence_dir), compact=False)
 
 
+def _spilled_input_bytes(run: dict[str, Any], leaf: dict[str, Any]) -> int:
+    ctx = run.get("initial_context") or {}
+    projection = _projections.effective_run_projection(run, leaf)
+    total = 0
+    for item in _grants.spilled_context(ctx, leaf):
+        if _projections.attachment_entry_visible_for_leaf(run, leaf, item, projection=projection):
+            total += int((item.get("handle") or {}).get("size_bytes") or 0)
+    for item in _grants.spilled_evidence(ctx):
+        if _projections.attachment_entry_visible_for_leaf(run, leaf, item, projection=projection):
+            total += int(item.get("size") or (item.get("handle") or {}).get("size_bytes") or 0)
+    return total
+
+
 def _compose_leaf_task(run, leaf, context, *, compact) -> _routing.LeafTask:
     upstream, diagnostic, round_evidence_dir = context
     projection = _projections.effective_run_projection(run, leaf)
     opening = _task_context._opening_task(run, leaf, run["round"], live_dispatch=True)
+    spilled = _spilled_input_bytes(run, leaf)
     if projection.mode in _projections._BLIND_PROJECTION_MODES:
         if "benchmark" in (run.get("config", {}).get("loop") or {}):
             raise ValueError(f"Projection mode {projection.mode!r} is incompatible with benchmark loop leaf {leaf['path']}")
-        return opening
-    lines: list[str] = list(upstream or ())
-    lines.extend(_workspace_task_lines(run, leaf, round_evidence_dir))
+        return replace(opening, spilled_bytes=spilled)
+    lines: list[str] = []
+    tail_spans: list[tuple[str, int]] = []
+    has_prior = False
+
+    def emit(section: str, chunk: list[str]) -> None:
+        nonlocal has_prior
+        has_prior = _task_context._append_section_lines(lines, tail_spans, section, chunk, has_prior=has_prior)
+
+    emit("evidence", list(upstream or ()))
+    emit("workbench", _workspace_task_lines(run, leaf, round_evidence_dir))
     diag_lines = ["", _RETRY_DIAGNOSTIC_HEADING, _compact_retry_line(run, leaf)] if compact else _retry_diagnostic_lines(run, leaf)
     diag_sha = hashlib.sha256(_task_context._task_bytes(diag_lines)).hexdigest() if diag_lines else None
-    lines.extend(diag_lines)
+    emit("retry", diag_lines)
     if projection.mode == _projections.PROJECTION_REVIEWER_FACTUAL:
-        lines.extend(_projections.render_factual_tail_lines(run, leaf))
+        emit("projection_checklist", list(_projections.render_factual_tail_lines(run, leaf)))
+        if not lines:
+            return replace(opening, spilled_bytes=spilled)
+        tail_spans.append(("framing", 1))
         return _routing.LeafTask(
             opening.content + _task_context._task_bytes(lines),
             opening.shared_size,
             compact_sources=opening.compact_sources,
             retry_diagnostic_sha256=diag_sha,
-        ) if lines else opening
+            section_spans=(*opening.section_spans, *tail_spans),
+            spilled_bytes=spilled,
+        )
     advisories: list[dict[str, Any]] = list(run.get("advisory_blocker_handoffs") or ())
     if projection.strip_upstream_narrative:
         advisories = [item for item in advisories if _projections.feedback_note_visible_for_reviewer(item, run=run)]
-    lines.extend(_projections.render_advisory_blocker_lines(advisories))
+    emit("feedback", list(_projections.render_advisory_blocker_lines(advisories)))
     notes = _projections.dispatch_notes(run, leaf)
     receipt_backed = ("benchmark" in run.get("config", {}).get("loop", {})
                       and leaf["path"] in {item["path"] for item in benchmark.run_slots(run)[1:]})
     if receipt_backed:
-        lines.extend(_benchmark_feedback_lines(run, diagnostic))
+        emit("feedback", _benchmark_feedback_lines(run, diagnostic))
         notes = [note for note in notes if note["source"] != "loop-feedback" or _projections.binding_note(note)]
     if notes:
-        lines.extend(["", _projections.FEEDBACK_HEADING])
-        lines.extend(f"- [round {note['round']} / {note['source']}] {note['note']}" for note in notes)
+        emit("feedback", ["", _projections.FEEDBACK_HEADING, *(f"- [round {note['round']} / {note['source']}] {note['note']}" for note in notes)])
     if receipt_backed:
-        lines.append(benchmark.trial_response_contract(leaf["role"]).decode())
+        emit("feedback", [benchmark.trial_response_contract(leaf["role"]).decode()])
+    if not lines:
+        return replace(opening, spilled_bytes=spilled)
+    tail_spans.append(("framing", 1))
     return _routing.LeafTask(
         opening.content + _task_context._task_bytes(lines),
         opening.shared_size,
         compact_sources=opening.compact_sources,
         retry_diagnostic_sha256=diag_sha,
-    ) if lines else opening
+        section_spans=(*opening.section_spans, *tail_spans),
+        spilled_bytes=spilled,
+    )
 
 
 def _without_lessons(run):

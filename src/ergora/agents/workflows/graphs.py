@@ -6,7 +6,7 @@ import shutil
 import tempfile
 import time
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from sqlite3 import Error as StateError
 
@@ -23,7 +23,7 @@ from ergora.agents.workflows import packaging_consultation as packaging
 from ergora.agents.workflows.flow_map import FlowMapBlocked
 from ergora.configuration import validation as contracts
 from ergora.definitions import agents, workflows
-from ergora.evidence import agent_sources
+from ergora.evidence import agent_sources, surface_facts
 from ergora.runtime import budget_clock
 from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
 from ergora.storage.assets import fsync_tree, is_link, publish_directory
@@ -61,6 +61,52 @@ def _execute_graph(run):
     if receipt['status'] in ('cancelled', 'failed', 'timed_out'):
         run.reconcile_unsettled_jobs()
     run.save()
+    with suppress(Exception):
+        by_instance = {item["instance"]: item for item in receipt.get("leaves", ())}
+        nodes_summary = []
+        for node in run.composition.get("instances", ()):
+            path = node["path"]
+            kind = node["kind"]
+            if kind == "workflow":
+                continue
+            leaf_rec = by_instance.get(path)
+            nodes_summary.append({
+                "node": path,
+                "role": node.get("role") or kind,
+                "kind": kind,
+                "status": leaf_rec["status"] if leaf_rec else "not_recorded",
+                "attempt_id": leaf_rec["run_id"] if leaf_rec else None,
+            })
+        tool_summary = [
+            {
+                "node": item.get("instance"),
+                "capability": item.get("capability"),
+                "status": item.get("status", "unknown"),
+            }
+            for item in receipt.get("tool_runs", ())
+        ]
+        root_ref = receipt.get("root") or {}
+        graph_run_id = agent_sources.sha({
+            "manifest_digest": receipt.get("manifest_digest"),
+            "leaves": [item.get("run_id") for item in receipt.get("leaves", ())],
+            "tools": [item.get("operation_id") for item in receipt.get("tool_runs", ())],
+            "directory": run.directory.name,
+        })[:32]
+        surface_facts.write_standalone_fact(
+            run.state.root,
+            project=run.project,
+            kind="graph",
+            run_id=graph_run_id,
+            payload={
+                "workflow_id": root_ref.get("id"),
+                "workflow_version": root_ref.get("version"),
+                "manifest_digest": receipt.get("manifest_digest"),
+                "status": receipt.get("status", "unknown"),
+                "nodes": nodes_summary,
+                "tool_runs": tool_summary,
+                "leaf_run_ids": [item["run_id"] for item in receipt.get("leaves", ()) if item.get("run_id")],
+            },
+        )
     return receipt
 
 

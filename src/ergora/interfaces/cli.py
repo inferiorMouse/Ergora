@@ -651,6 +651,7 @@ def _register_memory_parser(commands) -> None:
     show_case.add_argument("id")
     show_case.add_argument("--revision", type=int, help="Revision returned by search, paired with --sha256")
     show_case.add_argument("--sha256", help="Markdown digest returned by search, paired with --revision")
+    show_case.add_argument("--card", action="store_true", help="Include the compact L0 pointer and bounded L1 decision card excerpt")
     publish_case.add_argument("draft", type=Path)
     publish_case.add_argument("--expected-revision", type=int, required=True,
                               help="Current published revision, or zero to create a case")
@@ -1311,7 +1312,10 @@ def _handle_memory_shared(args) -> int:
     if args.shared_operation == "search":
         limit = shared_cases.DEFAULT_LIMIT if args.limit is None else args.limit
         return _emit(shared_cases.search(args.library, args.query, limit=limit, facts=facts))
-    return _emit(shared_cases.show(args.library, args.id, revision=args.revision, sha256=args.sha256, facts=facts))
+    return _emit(shared_cases.show(
+        args.library, args.id, revision=args.revision, sha256=args.sha256, facts=facts,
+        include_card=bool(getattr(args, "card", False)),
+    ))
 
 
 def _handle_memory(args) -> int:

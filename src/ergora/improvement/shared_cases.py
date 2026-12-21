@@ -17,12 +17,30 @@ from pathlib import Path
 from ergora.improvement import memory
 from ergora.improvement.case_markdown import CASE_ID, MAX_MARKDOWN_BYTES, MAX_REVISION, decode_markdown, validate_id
 from ergora.improvement.memory import parse_expiry, validate_source
-from ergora.storage.assets import fixed_file, is_link, publish_directory
+from ergora.storage.assets import (
+    canonical_json_bytes,
+    canonical_sha256,
+    decode_utf8_prefix,
+    fixed_file,
+    is_link,
+    publish_directory,
+)
 from ergora.storage.state import file_lock, now, resolve_home
 
 DEFAULT_LIMIT = 5
 MAX_RESULTS = 20
 MAX_EXCERPT_BYTES = 512
+MAX_DECISION_CARD_BYTES = 4_096
+DECISION_CARD_FIELDS = ("scope", "refusal_conditions", "falsifier", "evidence_pointer", "revisit_trigger")
+_CARD_HEADING_ALIASES: dict[str, tuple[str, ...]] = {
+    "scope": ("scope", "applicability scope"),
+    "refusal_conditions": ("refusal conditions", "refusal", "when not to apply", "do not apply when"),
+    "falsifier": ("falsifier", "falsifying probe", "falsification", "falsification probe"),
+    "evidence_pointer": ("evidence pointer", "evidence", "evidence pointers"),
+    "revisit_trigger": ("revisit trigger", "revisit", "revisit conditions"),
+}
+_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
+_LABEL_RE = re.compile(r"^\s*(?:[-*]\s+)?(?:\*\*)?([A-Za-z][A-Za-z0-9 _-]{1,40})(?:\*\*)?\s*:\s*(.+)$")
 _REVISION = re.compile(r"[1-9][0-9]{0,8}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _WORDS = re.compile(r"[^\W_]+")
@@ -378,7 +396,8 @@ def _bounded_siblings(pointers: Iterable[dict], limit: int, max_bytes: int):
 def sibling_pointers(library: Path, *, query_text: str = "", error_signatures: Iterable[str] = (),
                      hardware: str | None = None, exclude_project: str | None = None,
                      exclude_case_id: str | None = None,
-                     limit: int = _SIBLING_LIMIT, max_bytes: int = _SIBLING_BYTES) -> list[dict]:
+                     limit: int = _SIBLING_LIMIT, max_bytes: int = _SIBLING_BYTES,
+                     observation: dict | None = None) -> list[dict]:
     """Exclude only an identified case. A project by itself can contain many sibling investigations."""
     if isinstance(error_signatures, str):
         error_signatures = (error_signatures,)
@@ -386,13 +405,34 @@ def sibling_pointers(library: Path, *, query_text: str = "", error_signatures: I
     signatures = {normalize_diagnostic_signature(line).casefold() for line in lines}
     signatures.discard("")
     if not signatures:
+        if observation is not None:
+            observation.update(sibling_eligible_before_limit=0, sibling_offered=0, offered_pointers=[])
         return []
     words = {word for word in _keywords(" ".join(signatures)) if _mechanism_keyword(word)}
     words.update(symbol.casefold() for line in lines for symbol in re.findall(r"`(\w+)`", line))
-    ranked = _sibling_candidates(library, signatures, words, set(_keywords(hardware or "")),
-                                 _normalize(exclude_project or ""), exclude_case_id)
-    selected = (item for _, item in sorted(ranked, key=lambda pair: pair[0]))
-    return [item for item, _ in _bounded_siblings(selected, limit, max_bytes)]
+    ranked_list = sorted(
+        _sibling_candidates(library, signatures, words, set(_keywords(hardware or "")),
+                            _normalize(exclude_project or ""), exclude_case_id),
+        key=lambda pair: pair[0],
+    )
+    selected = (item for _, item in ranked_list)
+    items = [item for item, _ in _bounded_siblings(selected, limit, max_bytes)]
+    if observation is not None:
+        observation.update(
+            sibling_eligible_before_limit=len(ranked_list),
+            sibling_offered=len(items),
+            offered_pointers=[
+                {
+                    "kind": "shared_case",
+                    "id": item["case_id"],
+                    "revision": int(item["revision"]),
+                    "sha256": item["sha256"],
+                    "match_reason": item.get("match", "mechanism"),
+                }
+                for item in items
+            ],
+        )
+    return items
 
 
 def render_sibling_pointers(pointers: Iterable[dict], *, max_bytes: int = _SIBLING_BYTES) -> str:
@@ -437,8 +477,127 @@ def applicable_lesson_cards(library: Path, scope: dict, observed: datetime, *, b
             yield card, record
 
 
+def l0_pointer(record: dict, *, match_reason: str = "direct") -> dict:
+    """Return a compact L0 shared-case pointer bound to exact revision and digest."""
+    return {
+        "case_id": record["id"],
+        "revision": record["revision"],
+        "digest": record["sha256"],
+        "applicability": dict(record["applicability"]),
+        "match_reason": match_reason,
+    }
+
+
+def _match_card_field(label: str) -> str | None:
+    cleaned = " ".join(label.replace("_", " ").replace("-", " ").casefold().split())
+    for field_name, aliases in _CARD_HEADING_ALIASES.items():
+        if cleaned in aliases or any(cleaned.endswith("/ " + alias) or cleaned.startswith(alias + " /") for alias in aliases):
+            return field_name
+    return None
+
+
+def _extract_card_sections(body: str) -> dict[str, str]:
+    extracted: dict[str, list[str]] = {}
+    current_field: str | None = None
+    for raw_line in body.splitlines():
+        if heading := _HEADING_RE.match(raw_line):
+            current_field = _match_card_field(heading.group(1))
+            if current_field is not None:
+                extracted.setdefault(current_field, [])
+            continue
+        if current_field is not None:
+            extracted[current_field].append(raw_line)
+        elif label := _LABEL_RE.match(raw_line):
+            matched = _match_card_field(label.group(1))
+            if matched is not None and matched not in extracted:
+                extracted[matched] = [label.group(2).strip()]
+    return {
+        key: "\n".join(lines).strip()
+        for key, lines in extracted.items()
+        if "\n".join(lines).strip()
+    }
+
+
+def _default_scope(metadata: dict) -> str:
+    app = metadata["applicability"]
+    parts = [f"{key}={app[key]}" for key in ("project", "technology", "environment") if key in app]
+    parts.append("versions=" + ",".join(app["versions"]))
+    return "; ".join(parts)
+
+
+def _default_evidence_pointer(metadata: dict) -> str:
+    return "; ".join(f"{src['uri']}@{src['revision']}" for src in metadata["sources"])
+
+
+def _build_decision_card(case: _Case, *, max_bytes: int = MAX_DECISION_CARD_BYTES) -> dict:
+    if type(max_bytes) is not int or max_bytes < 512 or max_bytes > MAX_MARKDOWN_BYTES:
+        raise ValueError("Decision card byte budget must be an integer between 512 and 65536")
+    sections = _extract_card_sections(case.body)
+    fields: dict[str, str | None] = {
+        "scope": sections.get("scope") or _default_scope(case.metadata),
+        "refusal_conditions": sections.get("refusal_conditions"),
+        "falsifier": sections.get("falsifier"),
+        "evidence_pointer": sections.get("evidence_pointer") or _default_evidence_pointer(case.metadata),
+        "revisit_trigger": sections.get("revisit_trigger"),
+    }
+    missing = sorted(name for name in DECISION_CARD_FIELDS if not fields[name])
+    status = "complete" if not missing else "partial"
+    truncated = False
+
+    def assemble(current_fields: dict[str, str | None], is_truncated: bool) -> dict:
+        digest_input = {
+            "case_id": case.metadata["id"],
+            "revision": case.metadata["revision"],
+            "source_digest": case.sha256,
+            "status": status,
+            "missing_fields": missing,
+            **current_fields,
+        }
+        card = {
+            "level": "L1",
+            "case_id": case.metadata["id"],
+            "revision": case.metadata["revision"],
+            "source_digest": case.sha256,
+            "card_digest": canonical_sha256(digest_input),
+            "status": status,
+            "missing_fields": missing,
+            "truncated": is_truncated,
+            "byte_length": 0,
+            **current_fields,
+        }
+        card["byte_length"] = len(canonical_json_bytes(card))
+        # Account for digit-width growth of byte_length itself.
+        card["byte_length"] = len(canonical_json_bytes(card))
+        return card
+
+    card = assemble(fields, truncated)
+    while card["byte_length"] > max_bytes:
+        longest_key = max(
+            (k for k, v in fields.items() if isinstance(v, str) and len(v.encode("utf-8")) > 32),
+            key=lambda k: len((fields[k] or "").encode("utf-8")),
+            default=None,
+        )
+        if longest_key is None:
+            break
+        raw_val = (fields[longest_key] or "").encode("utf-8")
+        overflow = card["byte_length"] - max_bytes
+        target_len = max(16, len(raw_val) - max(overflow, len(raw_val) // 4) - 4)
+        trimmed = decode_utf8_prefix(raw_val[:target_len], allow_tail_trim=True) or ""
+        fields[longest_key] = trimmed.rstrip() + "..."
+        truncated = True
+        card = assemble(fields, truncated)
+    return card
+
+
+def decision_card(markdown: str | bytes, *, max_bytes: int = MAX_DECISION_CARD_BYTES) -> dict:
+    """Project a bounded L1 Decision Card (<= 4 KiB target) bound to full source Markdown digest."""
+    raw = markdown.encode("utf-8") if isinstance(markdown, str) else bytes(markdown)
+    case = _parse(raw, hashlib.sha256(raw).hexdigest())
+    return _build_decision_card(case, max_bytes=max_bytes)
+
+
 def show(library: Path, case_id: str, *, revision: int | None = None, sha256: str | None = None,
-         facts: dict | None = None) -> dict:
+         facts: dict | None = None, include_card: bool = False) -> dict:
     if (revision is not None or sha256 is not None) and (
             type(revision) is not int or not 1 <= revision <= MAX_REVISION
             or not isinstance(sha256, str) or _SHA256.fullmatch(sha256) is None):
@@ -457,8 +616,12 @@ def show(library: Path, case_id: str, *, revision: int | None = None, sha256: st
         if (record["revision"], record["sha256"]) != (revision, sha256):
             raise ValueError(f"Shared case {case_id} revision or digest changed; search again")
     record["applicability_match"] = _matching_facts(record["applicability"], _provided_facts(facts))
-    return {"scope": "shared", "observed_at": observed_at, "record": record,
-            "markdown": case.markdown if validity == "valid" else None}
+    result: dict = {"scope": "shared", "observed_at": observed_at, "record": record,
+                    "markdown": case.markdown if validity == "valid" else None}
+    if include_card:
+        result["l0_pointer"] = l0_pointer(record)
+        result["decision_card"] = _build_decision_card(case) if validity == "valid" else None
+    return result
 
 
 def _sync_directory(directory: Path) -> None:

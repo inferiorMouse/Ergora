@@ -1571,31 +1571,254 @@ def _task_label(composition: dict, document: dict, evidence: tuple[OperatorEvide
     return label
 
 
-def _prefix_ordered_prompt(selected: dict, label: str, task: bytes, shared_size: int, *, port=False, compact=False) -> bytes:
+def _resource_section(item: dict) -> str:
+    kind = item.get("kind")
+    if kind == "skill":
+        return "indexed_skills" if item.get("indexed_skill") else "inline_skills"
+    if kind == "instructions":
+        sources = item.get("sources") or ()
+        if any(isinstance(src, dict) and (src.get("definition") or {}).get("kind") == "workflow" for src in sources):
+            return "workflow_instructions"
+        return "agent_instructions"
+    if kind in ("reference", "evidence", "attachment"):
+        return "evidence"
+    return "framing"
+
+
+def _consume_task_spans(
+    spans: tuple[tuple[str, int], ...],
+    start: int,
+    end: int,
+    *,
+    default_section: str = "shared_task",
+) -> tuple[list[tuple[str, int]], int]:
+    """Slice disjoint (section, utf8_bytes) spans over [start, end), reporting unattributed tail."""
+    expected = max(0, end - start)
+    if expected == 0:
+        return [], 0
+    if not spans:
+        return [(default_section, expected)], 0
+    out: list[tuple[str, int]] = []
+    pos = 0
+    covered = 0
+    for sec, length in spans:
+        if length <= 0:
+            continue
+        seg_start = pos
+        seg_end = pos + length
+        pos = seg_end
+        ov_start = max(start, seg_start)
+        ov_end = min(end, seg_end)
+        if ov_end > ov_start:
+            chunk = ov_end - ov_start
+            out.append((sec, chunk))
+            covered += chunk
+    unattributed = max(0, expected - covered)
+    return out, unattributed
+
+
+def _count_markdown_headings(text: str) -> int:
+    return sum(1 for line in text.splitlines() if line.lstrip().startswith("#"))
+
+
+def _skill_structures(selected: dict, *, compact: bool = False) -> list[dict[str, Any]]:
+    skills: list[dict[str, Any]] = []
+    for item in selected.get("resources", ()):
+        if item.get("kind") != "skill":
+            continue
+        meta = item.get("skill") or {}
+        name = meta.get("name") or (item.get("ids") or ["unknown"])[0]
+        indexed = bool(item.get("indexed_skill"))
+        if not compact or indexed:
+            rendered = skill_material.render_resource(item)
+        else:
+            locations = [source["uri"] for source in item["sources"]]
+            rendered = f"Resource {','.join(item['ids'])} ({item['kind']}) {json.dumps(locations, ensure_ascii=False)}\n" + item["text"]
+        rendered_len = len(rendered.encode("utf-8"))
+        text = item.get("text", "")
+        sources = item.get("sources") or ()
+        inherited = [source for source in sources if source.get("instance") == "root"]
+        dup_bytes = 0
+        if inherited and len(inherited) != len(sources):
+            additional = [source for source in sources if source.get("instance") != "root"]
+            if compact:
+                additional = [source["uri"] for source in additional]
+            ids = list(dict.fromkeys(source["resource_id"] for source in inherited))
+            dup_bytes = len(
+                (f"Additional sources for {','.join(ids)}: " + json.dumps(additional, sort_keys=True, ensure_ascii=False)).encode("utf-8")
+            )
+        meta_files = meta.get("files")
+        skills.append({
+            "name": name,
+            "digest": item.get("content_digest"),
+            "delivery": "indexed" if indexed else "inline",
+            "files": len(meta_files) if isinstance(meta_files, list) else (1 if not indexed else None),
+            "headings": None if indexed else _count_markdown_headings(text),
+            "source_bytes": None if indexed else len(text.encode("utf-8")),
+            "rendered_bytes": rendered_len,
+            "duplicated_bytes": dup_bytes,
+        })
+    return skills
+
+
+def _prefix_ordered_prompt_parts(
+    selected: dict, label: str, task: bytes, shared_size: int, *, port: bool = False, compact: bool = False,
+) -> tuple[bytes, list[tuple[str, int, int | None]], int]:
     if type(shared_size) is not int or not (0 < shared_size < len(task) or (port and shared_size == len(task))):
         raise ValueError("Shared task boundary must lie inside the prepared task")
+    bom_bytes = 3 if task[:shared_size].startswith(b"\xef\xbb\xbf") else 0
     shared = task[:shared_size].decode("utf-8-sig")
     tail = task[shared_size:].decode("utf-8")
+
     def render(item):
         if not compact or item.get("indexed_skill"):
             return skill_material.render_resource(item)
         locations = [source["uri"] for source in item["sources"]]
         return f"Resource {','.join(item['ids'])} ({item['kind']}) {json.dumps(locations, ensure_ascii=False)}\n" + item["text"]
 
-    root, local = [], []
+    root_entries: list[tuple[str, str, int | None]] = []
+    local_entries: list[tuple[str, str, int | None]] = []
     for item in selected["resources"]:
+        sec = _resource_section(item)
+        src_bytes = len(item.get("text", "").encode("utf-8")) if not item.get("indexed_skill") else None
         inherited = [source for source in item["sources"] if source["instance"] == "root"]
         if not inherited:
-            local.append(render(item))
+            local_entries.append((sec, render(item), src_bytes))
             continue
         ids = list(dict.fromkeys(source["resource_id"] for source in inherited))
-        root.append(render({**item, "ids": ids, "sources": inherited}))
+        root_entries.append((sec, render({**item, "ids": ids, "sources": inherited}), src_bytes))
         if len(inherited) != len(item["sources"]):
             additional = [source for source in item["sources"] if source["instance"] != "root"]
             if compact:
                 additional = [source["uri"] for source in additional]
-            local.append(f"Additional sources for {','.join(ids)}: " + json.dumps(additional, sort_keys=True, ensure_ascii=False))
-    return "\n\n".join([*root, label + "\n" + shared, *local, tail]).encode("utf-8")
+            local_entries.append((
+                "framing",
+                f"Additional sources for {','.join(ids)}: " + json.dumps(additional, sort_keys=True, ensure_ascii=False),
+                None,
+            ))
+
+    parts = [*(text for _, text, _ in root_entries), label + "\n" + shared, *(text for _, text, _ in local_entries), tail]
+    prompt = "\n\n".join(parts).encode("utf-8")
+    segments: list[tuple[str, int, int | None]] = []
+    for idx, (sec, text, src_bytes) in enumerate(root_entries):
+        if idx > 0:
+            segments.append(("framing", 2, None))
+        segments.append((sec, len(text.encode("utf-8")), src_bytes))
+    if root_entries:
+        segments.append(("framing", 2, None))
+    segments.append(("framing", len((label + "\n").encode("utf-8")), None))
+    segments.append(("__shared__", len(shared.encode("utf-8")), None))
+    for sec, text, src_bytes in local_entries:
+        segments.append(("framing", 2, None))
+        segments.append((sec, len(text.encode("utf-8")), src_bytes))
+    segments.append(("framing", 2, None))
+    segments.append(("__tail__", len(tail.encode("utf-8")), None))
+    return prompt, segments, bom_bytes
+
+
+def _prefix_ordered_prompt(selected: dict, label: str, task: bytes, shared_size: int, *, port=False, compact=False) -> bytes:
+    prompt, _, _ = _prefix_ordered_prompt_parts(selected, label, task, shared_size, port=port, compact=compact)
+    return prompt
+
+
+def measure_prompt_sections(
+    composition: dict,
+    instance: str,
+    task: bytes,
+    *,
+    shared_task_bytes: int | None = None,
+    compact_sources: bool = False,
+    input_origin: str = "operator-supplied",
+    operator_evidence: tuple[OperatorEvidence, ...] = (),
+    task_spans: tuple[tuple[str, int], ...] = (),
+    spilled_bytes: int = 0,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Compute disjoint UTF-8 byte accounting from the exact final prompt renderer."""
+    selected = next((item for item in composition["instances"] if item["path"] == instance and item["kind"] == "agent"), None)
+    if selected is None:
+        raise ValueError(f"Select an Agent leaf instance: {instance}")
+    doc: dict[str, Any] = {"input_origin": input_origin}
+    label = _task_label(composition, doc, operator_evidence)
+    if input_origin == "workflow-port":
+        shared_task_bytes = len(task)
+
+    unattributed = 0
+    raw_spans: list[tuple[str, int, int | None]] = []
+    if shared_task_bytes is None:
+        render_path = "ordinary"
+        bom_bytes = 3 if task.startswith(b"\xef\xbb\xbf") else 0
+        text = task.decode("utf-8-sig")
+        prompt = (selected["prompt"] + "\n\n" + label + "\n" + text).encode("utf-8")
+        resources = selected.get("resources", ())
+        for idx, item in enumerate(resources):
+            if idx > 0:
+                raw_spans.append(("framing", 2, None))
+            rendered = skill_material.render_resource(item)
+            src_bytes = len(item.get("text", "").encode("utf-8")) if not item.get("indexed_skill") else None
+            raw_spans.append((_resource_section(item), len(rendered.encode("utf-8")), src_bytes))
+        raw_spans.append(("framing", len(("\n\n" + label + "\n").encode("utf-8")), None))
+        sliced, unattr = _consume_task_spans(task_spans, bom_bytes, len(task))
+        unattributed += unattr
+        raw_spans.extend((sec, size, None) for sec, size in sliced)
+    else:
+        port = input_origin == "workflow-port"
+        render_path = "workflow_port" if port else ("shared_prefix_compact" if compact_sources else "shared_prefix")
+        prompt, segments, bom_bytes = _prefix_ordered_prompt_parts(
+            selected, label, task, shared_task_bytes, port=port, compact=compact_sources,
+        )
+        for sec, size, src_bytes in segments:
+            if sec == "__shared__":
+                sliced, unattr = _consume_task_spans(task_spans, bom_bytes, shared_task_bytes)
+                unattributed += unattr
+                raw_spans.extend((s_name, s_len, None) for s_name, s_len in sliced)
+            elif sec == "__tail__":
+                sliced, unattr = _consume_task_spans(task_spans, shared_task_bytes, len(task))
+                unattributed += unattr
+                raw_spans.extend((s_name, s_len, None) for s_name, s_len in sliced)
+            elif size > 0:
+                raw_spans.append((sec, size, src_bytes))
+
+    total = len(prompt)
+    aggregated: dict[str, dict[str, Any]] = {}
+    order_idx = 0
+    for sec, size, src_bytes in raw_spans:
+        if size <= 0:
+            continue
+        entry = aggregated.get(sec)
+        if entry is None:
+            aggregated[sec] = {
+                "section": sec,
+                "order": order_idx,
+                "utf8_bytes": size,
+                "repeats": 1,
+                "source_bytes": src_bytes,
+            }
+            order_idx += 1
+        else:
+            entry["utf8_bytes"] += size
+            entry["repeats"] += 1
+            if src_bytes is not None:
+                entry["source_bytes"] = (entry["source_bytes"] or 0) + src_bytes
+
+    attributed_sum = sum(row["utf8_bytes"] for row in aggregated.values())
+    if attributed_sum + unattributed != total:
+        unattributed = max(0, total - attributed_sum)
+
+    sections = [
+        {
+            **row,
+            "share": round(row["utf8_bytes"] / total, 6) if total > 0 else 0.0,
+        }
+        for row in sorted(aggregated.values(), key=lambda item: item["order"])
+    ]
+    accounting = {
+        "render_path": render_path,
+        "total_utf8_bytes": total,
+        "unattributed_bytes": unattributed,
+        "spilled_bytes": max(0, int(spilled_bytes)),
+        "sections": sections,
+    }
+    return accounting, _skill_structures(selected, compact=compact_sources and shared_task_bytes is not None)
 
 
 def _task_text(task: bytes, instance: str) -> str:

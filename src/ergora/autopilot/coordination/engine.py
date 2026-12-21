@@ -69,6 +69,7 @@ from ergora.autopilot.workspace.execution import recovery as ws_recovery
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.definitions import graph_contracts
+from ergora.evidence import surface_facts
 from ergora.evidence.mcp_cleanup import require_same_git_repository
 from ergora.execution.capabilities import acceptance_capability, execution_capability_matrix
 from ergora.graph.kernel import RoundPlan, root_input_port
@@ -707,20 +708,35 @@ def _validate_override_paths(config: dict, leaves: list[dict]) -> None:
         raise ValueError(f"routing.node_overrides refers to unknown leaf path(s): {', '.join(sorted(unknown))}")
 
 
-def _freeze_lessons(state, run, context, scope, admission, *, neutral=False):
+def _freeze_lessons(state, run, context, scope, admission, *, neutral=False) -> dict | None:
     config, routes = run["config"], admission["routes"]
     if scope:
         context["repo_scope"] = scope
     if not neutral and not any(_projections.mode_b_actor(run, leaf) for leaf in run["leaves"]):
-        return
+        return None
+    obs: dict = {}
     recalled = lessons.recall_lessons(state, config["project"], repo_scope=scope, backends=frozenset(row["tool"] for row in routes),
-                                      goal=config["goal"] or config["inputs"]["task_text"] or "", limit=3, max_bytes=4096)
+                                      goal=config["goal"] or config["inputs"]["task_text"] or "", limit=3, max_bytes=4096,
+                                      observation=obs)
     if neutral:
         recalled = lessons.neutral_premise_cards(recalled)
+        obs["lessons_offered"] = len(recalled["handles"])
+        obs["lessons_delivered_bytes"] = len(recalled["text"].encode("utf-8"))
+        obs["offered_pointers"] = [
+            {
+                "kind": "shared_case" if handle["uri"].startswith("shared-case://") else "lesson",
+                "id": handle["uri"].split("/")[-2] if "/" in handle["uri"] else handle["uri"],
+                "revision": int(handle["revision"]),
+                "sha256": handle["sha256"],
+                "match_reason": handle["category"],
+            }
+            for handle in recalled["handles"]
+        ]
         if recalled["handles"]:
             admission["neutral_premise_cards"] = {leaf["path"]: recalled["sha256"] for leaf in run["leaves"]}
     if recalled["handles"]:
         context["recalled_lessons"] = {**recalled, "handles": list(recalled["handles"])}
+    return obs or None
 
 
 def _admit_slice_policy(admission: dict, config: dict, project: dict, context: dict, leaves: list[dict]) -> None:
@@ -1038,7 +1054,7 @@ def _prepare_start_admission(
     admission.update(configured_max_concurrency=config["budget"]["max_concurrency"], effective_max_concurrency=bound.concurrency)
     admission["resolved_timeouts"] = bound.resolved_timeouts
     scope = _sources.admission_repo_scope(project, config, initial_context, previewed["root"], routes)
-    _freeze_lessons(state, stub_run, initial_context, scope, admission, neutral=council and opts.council_neutral_lessons)
+    lesson_obs = _freeze_lessons(state, stub_run, initial_context, scope, admission, neutral=council and opts.council_neutral_lessons)
     _admit_slice_policy(admission, config, project, initial_context, effective_leaves)
     _freeze_execution_capabilities(admission, bound if opts.leaf_runner is None else None)
     repo_paths = _admit_repo_view_paths(
@@ -1062,6 +1078,7 @@ def _prepare_start_admission(
         "admission": admission,
         "coverage": admission_meta["coverage"],
         "advisory_blocker_handoffs": _initial_advisory_blockers(config),
+        "lesson_recall_observation": lesson_obs,
     }
 
 
@@ -1339,6 +1356,12 @@ def start_run(
             persisted = _store.open_run_state(run_dir, run, opening=(bindings, timeout_record), on_event=opts.on_event)
             state_persisted = True
         staging.close()
+        if (lesson_obs := admitted.get("lesson_recall_observation")) is not None:
+            if not run["initial_context"].get("recalled_lessons"):
+                lesson_obs = {**lesson_obs, "lessons_offered": 0, "lessons_delivered_bytes": 0, "offered_pointers": []}
+            surface_facts.write_run_knowledge_fact(
+                state.root, project=run["project"], run_id=run_id, knowledge=lesson_obs,
+            )
         if not opts.auto_advance:
             return _after_transition(state, persisted)
         ctx = ExecContext(state, run_dir, opts.leaf_runner, opts.clock, opts.on_event, opts.heartbeat_interval_seconds,

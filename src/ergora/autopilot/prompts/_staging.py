@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -125,7 +126,7 @@ def _compile_leaf_tasks(
         upstream, references, diagnostic, spilled_upstream, workspace_artifacts = _upstream.format_upstream_evidence(
             ctx, run, leaf, composition=composition,
         )
-        _task_context.freeze_actor_context(
+        sibling_obs = _task_context.freeze_actor_context(
             run, leaf, ctx.run_dir, state_root=ctx.state.root,
             mcp_inputs=(spilled_upstream, workspace_artifacts) if ctx.leaf_runner is None else None,
         )
@@ -137,6 +138,16 @@ def _compile_leaf_tasks(
             )
         drop_dir = drop_binding[0] if drop_binding is not None else None
         task = _tasks._fit_leaf_task(run, composition, leaf, (upstream, diagnostic, drop_dir), run_dir=ctx.run_dir)
+        spilled_extra = sum(int(item.get("size") or 0) for item in (spilled_upstream or ()))
+        if sibling_obs is not None:
+            active_siblings = run["node_states"][leaf["path"]].get("sibling_pointers") or []
+            if len(active_siblings) < int(sibling_obs.get("sibling_offered") or 0):
+                sibling_obs = {
+                    **sibling_obs,
+                    "sibling_offered": len(active_siblings),
+                    "offered_pointers": list(sibling_obs.get("offered_pointers") or ())[:len(active_siblings)],
+                }
+        task = replace(task, spilled_bytes=task.spilled_bytes + spilled_extra, knowledge_observation=sibling_obs)
         _premise.verify(run, ctx.run_dir, composition, leaf, task)
         envelope = None
         projection = _projections.effective_run_projection(run, leaf)

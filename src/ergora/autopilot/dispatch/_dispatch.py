@@ -18,6 +18,7 @@ from ergora.autopilot.policy import _control_flow, benchmark
 from ergora.autopilot.policy._types import DispatchTicket, ExecContext, measure_tick
 from ergora.autopilot.prompts import _feedback, _staging, _task_context, _tasks, _tickets, _upstream
 from ergora.autopilot.state import _checkpoints, _owner_receipts, _projections, _store
+from ergora.evidence import surface_facts
 from ergora.storage.state import State
 
 
@@ -189,6 +190,53 @@ def _recover_reservation_locked(ctx: ExecContext, run: dict, leaves: list[dict])
     return tickets
 
 
+def _emit_surface_observations(ctx: ExecContext, run: dict[str, Any], composition: dict[str, Any], prepared_items: list) -> None:
+    """Publish optional numeric surface observations after dispatch commits. Never raises."""
+    workflow = run.get("workflow") or {}
+    wf_id = workflow.get("id")
+    wf_ver = workflow.get("version")
+    project = run.get("project")
+    run_id = run.get("run_id")
+    if not isinstance(project, str) or not isinstance(run_id, str):
+        return
+    for leaf, _input_dir, task_obj, prepared, attempt_id, _spilled, _ws, _drop in prepared_items:
+        if "capability" in leaf:
+            continue
+        try:
+            req = prepared["request"]
+            prompt_sections, skills = workflow_definitions.measure_prompt_sections(
+                composition,
+                leaf["path"],
+                task_obj.content,
+                shared_task_bytes=req.get("shared_task_bytes"),
+                compact_sources=bool(req.get("compact_sources")),
+                input_origin=req.get("input_origin", "operator-supplied"),
+                operator_evidence=_agent_receipts.scoped_evidence(run, leaf["path"]),
+                task_spans=task_obj.section_spans,
+                spilled_bytes=task_obj.spilled_bytes,
+            )
+            payload: dict[str, Any] = {
+                "origin": "autopilot",
+                "node": leaf["path"],
+                "round": run.get("round"),
+                "workflow_id": wf_id,
+                "workflow_version": wf_ver,
+                "manifest_digest": run.get("manifest_digest"),
+                "input_digest": str(prepared["digest"]),
+                "prompt_sha256": req.get("prompt_sha256"),
+                "prompt_bytes": req.get("prompt_bytes"),
+                "prompt_sections": prompt_sections,
+                "skills": skills,
+            }
+            if task_obj.knowledge_observation is not None:
+                payload["knowledge"] = task_obj.knowledge_observation
+            surface_facts.write_attempt_fact(
+                ctx.state.root, project=project, run_id=run_id, attempt_id=attempt_id, payload=payload,
+            )
+        except Exception:
+            continue
+
+
 def prepare_tickets_locked(
     ctx: ExecContext,
     run: dict[str, Any],
@@ -236,4 +284,6 @@ def prepare_tickets_locked(
     if staged is None:
         return None
     prepared_items, wall_deadline = staged
-    return _tickets._book_prepared_tickets(ctx, run, prepared_items, wall_deadline, bindings)
+    tickets = _tickets._book_prepared_tickets(ctx, run, prepared_items, wall_deadline, bindings)
+    _emit_surface_observations(ctx, run, composition, prepared_items)
+    return tickets

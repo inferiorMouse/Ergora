@@ -80,6 +80,9 @@ class LeafTask:
     factual_tail_sha256: str | None = None
     compact_sources: bool = False
     retry_diagnostic_sha256: str | None = None
+    section_spans: tuple[tuple[str, int], ...] = ()
+    spilled_bytes: int = 0
+    knowledge_observation: dict[str, Any] | None = None
 
 
 def _compiled_prompt_bytes(composition: dict[str, Any], path: str, task: LeafTask) -> int:

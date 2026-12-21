@@ -16,6 +16,7 @@
       "tests/test_rsi_policy.py",
       "tests/test_slice2_two_mode_acceptance.py",
       "tests/test_structural_rsi_unshackled.py",
+      "tests/test_surface_telemetry.py",
       "tests/test_template_model_switching.py",
       "tests/test_ui_cli_tui.py"
     ],

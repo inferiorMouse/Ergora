@@ -73,7 +73,7 @@ def register_exp_parser(commands):
     failures.add_argument("--workflow", help="Filter by workflow ID before selecting the run window")
 
     for name, description in (
-        ("telemetry", "Summarize outcomes, timing and usage by workflow and input size"),
+        ("telemetry", "Summarize outcomes, timing, usage and passive surface telemetry by workflow and input size"),
         ("audit", "Inspect tool error bursts, permission denials and grants with no observed use"),
         ("trajectories", "Show per-run outcomes, retries and review signals, including successful runs"),
     ):

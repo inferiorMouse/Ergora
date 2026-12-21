@@ -10,6 +10,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +31,7 @@ from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
 from ergora.definitions import evidence_report
 from ergora.definitions.bundles import parse_json
-from ergora.evidence import mcp_cleanup
+from ergora.evidence import mcp_cleanup, surface_facts
 from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS, LeafClock
 from ergora.runtime.process import process_identity, process_tree
 from ergora.storage.state import State, now
@@ -352,6 +353,38 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
         if record_lifecycle or mode in ("task-mcp", "workspace-task-mcp"):
             run_inspection.confirm_original_input(saved, active=active)
         document.update(input_path=str(snapshot))
+        if not (saved.get("leaf_envelope") or {}).get("parent_run_id"):
+            with suppress(Exception):
+                req = saved["request"]
+                task_raw = (snapshot / "task.txt").read_bytes()
+                sections, skills = workflow_definitions.measure_prompt_sections(
+                    saved["composition"],
+                    req["instance"],
+                    task_raw,
+                    shared_task_bytes=req.get("shared_task_bytes"),
+                    compact_sources=bool(req.get("compact_sources")),
+                    input_origin=req.get("input_origin", "operator-supplied"),
+                )
+                root_ref = saved["composition"].get("root") or {}
+                origin = "standalone_graph" if req.get("input_origin") == "workflow-port" else "standalone_agent"
+                surface_facts.write_attempt_fact(
+                    state.root,
+                    project=document["project"],
+                    run_id=run_id,
+                    attempt_id=run_id,
+                    payload={
+                        "origin": origin,
+                        "node": req["instance"],
+                        "round": 1,
+                        "workflow_id": root_ref.get("id"),
+                        "workflow_version": root_ref.get("version"),
+                        "input_digest": saved["digest"],
+                        "prompt_sha256": req.get("prompt_sha256"),
+                        "prompt_bytes": req.get("prompt_bytes"),
+                        "prompt_sections": sections,
+                        "skills": skills,
+                    },
+                )
         native_mcp = None
         scope = None
         native_audit = None

@@ -408,7 +408,8 @@ def _spilled_diagnostics(grant: dict) -> set[str]:
 
 
 def _sibling_pointers(run: dict, leaf: dict, directory: Path, state_root: Path,
-                      mcp_inputs: tuple[list | None, list | None] | None) -> list[dict]:
+                      mcp_inputs: tuple[list | None, list | None] | None,
+                      *, observation: dict[str, Any] | None = None) -> list[dict]:
     ctx = run["initial_context"]
     scope = ctx.get("repo_scope") or {}
     extra = ctx.get("extra") or {}
@@ -442,11 +443,15 @@ def _sibling_pointers(run: dict, leaf: dict, directory: Path, state_root: Path,
     hardware = extra.get("hardware") or facts.get("hardware") or facts.get("platform")
     try:
         pointers = shared_cases.sibling_pointers(library, query_text=query, error_signatures=signatures,
-                                                 hardware=str(hardware or ""))
+                                                 hardware=str(hardware or ""), observation=observation)
         if mcp_inputs is None:
             return pointers
         slots = mcp_resources.remaining_external_slots(grants)
-        return [_grants.freeze_sibling(directory, library, item) for item in pointers[:slots]]
+        selected = [_grants.freeze_sibling(directory, library, item) for item in pointers[:slots]]
+        if observation is not None and len(selected) < len(pointers):
+            observation["sibling_offered"] = len(selected)
+            observation["offered_pointers"] = list(observation.get("offered_pointers") or ())[:len(selected)]
+        return selected
     except (OSError, ValueError) as error:
         # A broken optional library must not stop an authorized actor. Original
         # artifact authentication above remains mandatory and is never suppressed.
@@ -455,11 +460,14 @@ def _sibling_pointers(run: dict, leaf: dict, directory: Path, state_root: Path,
 
 
 def freeze_actor_context(run: dict, leaf: dict, directory: Path, *, state_root: Path,
-                         mcp_inputs: tuple[list | None, list | None] | None = (None, None)) -> None:
+                         mcp_inputs: tuple[list | None, list | None] | None = (None, None)) -> dict[str, Any] | None:
     """Select advice once after required inputs have claimed their grant slots."""
     if _projections.mode_b_actor(run, leaf):
+        obs: dict[str, Any] = {}
         node = run["node_states"][leaf["path"]]
-        node["sibling_pointers"] = _sibling_pointers(run, leaf, directory, state_root, mcp_inputs)
+        node["sibling_pointers"] = _sibling_pointers(run, leaf, directory, state_root, mcp_inputs, observation=obs)
+        return obs or None
+    return None
 
 
 def _neutral_council_lines(run: dict, leaf: dict, recalled: dict | None) -> list[str]:
@@ -498,25 +506,69 @@ def _advice_lines(run, leaf, projection, dispatch_round, attempt_run_id):
     return lines
 
 
-def _context_lines(
+def _append_section_lines(
+    lines: list[str],
+    spans: list[tuple[str, int]],
+    section: str,
+    new_lines: list[str],
+    *,
+    has_prior: bool = True,
+) -> bool:
+    if not new_lines:
+        return has_prior
+    if has_prior:
+        if new_lines[0] == "":
+            if len(new_lines) == 1:
+                spans.append(("framing", 1))
+            else:
+                spans.append(("framing", 2))
+                body_bytes = len("\n".join(new_lines[1:]).encode("utf-8"))
+                if body_bytes:
+                    spans.append((section, body_bytes))
+        else:
+            spans.append(("framing", 1))
+            body_bytes = len("\n".join(new_lines).encode("utf-8"))
+            if body_bytes:
+                spans.append((section, body_bytes))
+    elif new_lines[0] == "":
+        if len(new_lines) > 1:
+            spans.append(("framing", 1))
+            body_bytes = len("\n".join(new_lines[1:]).encode("utf-8"))
+            if body_bytes:
+                spans.append((section, body_bytes))
+    else:
+        body_bytes = len("\n".join(new_lines).encode("utf-8"))
+        if body_bytes:
+            spans.append((section, body_bytes))
+    lines.extend(new_lines)
+    return True
+
+
+def _context_lines_with_spans(
     run: dict,
     path: str,
     *,
     dispatch_round: int | None = None,
     attempt_run_id: str | None = None,
     live_dispatch: bool = False,
-) -> list[str]:
+) -> tuple[list[str], list[tuple[str, int]]]:
     ctx = run["initial_context"]
     leaf = _routing._leaf_by_path(run, path)
     projection = _projections.effective_run_projection(run, leaf)
     lines: list[str] = []
+    spans: list[tuple[str, int]] = []
+
+    def emit(section: str, chunk: list[str]) -> None:
+        _append_section_lines(lines, spans, section, chunk, has_prior=True)
+
     if (leaf.get("role") == "reviewer"
             and projection.mode != _projections.PROJECTION_REVIEWER_FACTUAL and "review_scope" in ctx["extra"]):
-        lines.extend(["", f"review_scope: {ctx['extra']['review_scope']}"])
+        emit("projection_checklist", ["", f"review_scope: {ctx['extra']['review_scope']}"])
     if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
-        return [*lines, *_projections.render_blind_problem_brief_lines(run)]
+        emit("projection_checklist", list(_projections.render_blind_problem_brief_lines(run)))
+        return lines, spans
     if projection.mode == _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND:
-        out = [*lines, *_projections.render_blind_problem_brief_lines(run, require_admitted=True)]
+        emit("projection_checklist", list(_projections.render_blind_problem_brief_lines(run, require_admitted=True)))
         view = None if has_workspace_writer_ancestor(run["leaves"], path) else ctx.get("repo_view")
         route_has_repo = any(
             route.get("path") == path and (
@@ -534,69 +586,70 @@ def _context_lines(
             raise ValueError(
                 f"Leaf {path} under fact_rich_narrative_blind lacks an admitted read-only repository view grant"
             )
-        out.extend([
+        emit("projection_checklist", [
             "",
             f"Frozen repository: repo/ at {view['commit']} (view {view['sha256']})",
             "Read-only repository snapshot available via Task MCP (`list`, `read`, `grep`, `outline` under `repo/`); "
             "no write, shell, network, `.git`, `.ergora/`, or upstream narrative access.",
         ])
-        return out
+        return lines, spans
     if path == run.get("admission", {}).get("stop_on", {}).get("producer"):
-        lines.extend(["", "For a diagnostic stop, cite exact inline context or evidence file names, source excerpt "
-                      "labels (path Lstart-Lend), or Task MCP URIs you actually read in evidence_refs."])
+        emit("projection_checklist", ["", "For a diagnostic stop, cite exact inline context or evidence file names, source excerpt "
+                                      "labels (path Lstart-Lend), or Task MCP URIs you actually read in evidence_refs."])
     if ctx["goal"]:
-        lines.extend(["", "Objective:", ctx["goal"]])
+        emit("shared_task", ["", "Objective:", ctx["goal"]])
     if (not _views.is_round_planner(run, leaf) and not _projections.should_render_reviewer_manifest(run, leaf, projection)
             and (brief := _projections.admitted_problem_brief(run))):
-        lines.extend(["", "Problem Brief:", json.dumps(brief, sort_keys=True, ensure_ascii=False)])
+        emit("projection_checklist", ["", "Problem Brief:", json.dumps(brief, sort_keys=True, ensure_ascii=False)])
     if ctx["task_text"]:
-        lines.extend(["", "Task Instructions:", ctx["task_text"]])
-    lines.extend(_projections.render_acceptance_checklist_lines(run, leaf))
+        emit("shared_task", ["", "Task Instructions:", ctx["task_text"]])
+    emit("projection_checklist", list(_projections.render_acceptance_checklist_lines(run, leaf)))
     if ctx["task_file"] and _projections.attachment_entry_visible_for_leaf(
         run, leaf, ctx["task_file"], projection=projection,
     ):
-        lines.extend(["", f"Task File ({ctx['task_file']['source']}):", ctx["task_file"]["text"]])
-    lines.extend(_context_file_lines(run, path, projection=projection))
+        emit("shared_task", ["", f"Task File ({ctx['task_file']['source']}):", ctx["task_file"]["text"]])
+    emit("shared_task", _context_file_lines(run, path, projection=projection))
     node = _round_node_states(run, dispatch_round).get(path, {})
     if node.get("experiment_catalog"):
-        lines.append("Task MCP: list experiments/ for sealed evidence by round and measurement. "
-                     "Read the host receipt or selected untrusted raw bytes as needed.")
+        emit("evidence", ["Task MCP: list experiments/ for sealed evidence by round and measurement. "
+                          "Read the host receipt or selected untrusted raw bytes as needed."])
     if (resume := node.get("resume_handle")) and _projections.mode_b_actor(run, leaf, projection):
-        lines.append(f"Task MCP: continuation/resume.json contains this sprint's hypotheses, ruled-out paths "
-                     f"and operator resolutions (SHA-256 {resume['sha256']}).")
+        emit("workbench", [f"Task MCP: continuation/resume.json contains this sprint's hypotheses, ruled-out paths "
+                           f"and operator resolutions (SHA-256 {resume['sha256']})."])
     if run["admission"].get("measurement_contract") and (slots := trial_slots(run)) and path in (slots.writer, slots.reviewer):
-        lines.append("Optional assumption_challenge fields are subject (admitted comparison rule ID), contract_sha256, "
-                     "claim, evidence_refs (authenticated contradictory control digests) and requested_change. "
-                     "Cite the held receipt as salvageable_candidate.measurement_ref. Prose alone is advisory.")
+        emit("projection_checklist", ["Optional assumption_challenge fields are subject (admitted comparison rule ID), contract_sha256, "
+                                      "claim, evidence_refs (authenticated contradictory control digests) and requested_change. "
+                                      "Cite the held receipt as salvageable_candidate.measurement_ref. Prose alone is advisory."])
     if (slots := trial_slots(run)) and slots.reviewer == path:
-        lines.extend(["", 'Trial review artifacts.response must encode one JSON object with candidate_disposition '
-                      '(advance_incumbent, discard_to_incumbent or diagnostic_only for unchanged HEAD), '
-                      'measurement_ref (host measurement_sha256, or null without a measurement for non-advancement), '
-                      'measured_delta_summary (up to 2048 characters) and falsified_constraints '
-                      '(array of strings or hypothesis/observation pairs, up to 2048 bytes each). '
-                      'Limit the response to 32768 bytes. Use request-changes for a verified gain below the target.'])
+        trial_lines = ["", 'Trial review artifacts.response must encode one JSON object with candidate_disposition '
+                       '(advance_incumbent, discard_to_incumbent or diagnostic_only for unchanged HEAD), '
+                       'measurement_ref (host measurement_sha256, or null without a measurement for non-advancement), '
+                       'measured_delta_summary (up to 2048 characters) and falsified_constraints '
+                       '(array of strings or hypothesis/observation pairs, up to 2048 bytes each). '
+                       'Limit the response to 32768 bytes. Use request-changes for a verified gain below the target.']
         writer = _round_node_states(run, dispatch_round).get(slots.writer) or {}
         receipt = writer.get("workspace_receipt") or {}
         current = (receipt.get("acceptance_check") or {}).get("measurement_ref")
         for shot in _round_snapshot(run, dispatch_round).get("trial_measurements", ()):
             if shot["measurement_ref"] == current and shot.get("control_refs"):
-                lines.append(f"Contract {shot['contract_sha256']} control_refs={json.dumps(shot['control_refs'], sort_keys=True)}")
+                trial_lines.append(f"Contract {shot['contract_sha256']} control_refs={json.dumps(shot['control_refs'], sort_keys=True)}")
         for revision in run.get("contract_revisions", ()):
             if (revision["measurement_ref"] == current and not revision["grade"]["needs_remeasurement"]
                     and not any(d["decision_id"] == revision["decision_id"] and d["decision_card"]["original_attempt"] == attempt_run_id
                                 for d in run["decision_history"])):
-                lines.append(f"Host regrade {revision['revision_sha256']} {json.dumps(revision['grade'], sort_keys=True)}")
+                trial_lines.append(f"Host regrade {revision['revision_sha256']} {json.dumps(revision['grade'], sort_keys=True)}")
         if receipt.get("round_end_head") and receipt.get("round_end_head") == receipt.get("round_start_head"):
             for item in reversed(run.get("round_history", ())):
                 settled = item.get("settlement") or {}
                 if (item["round"] < (dispatch_round or run["round"]) and settled.get("candidate_disposition") == "advance_incumbent"
                         and settled["measured_candidate"] == receipt["round_start_head"]):
-                    lines.append(f"Unchanged delivery audit of {settled['measured_candidate']} against original comparator "
-                                 f"{settled['comparator_commit']}, measurement_sha256={settled['measurement_ref']}. "
-                                 "No new gain against self.")
+                    trial_lines.append(f"Unchanged delivery audit of {settled['measured_candidate']} against original comparator "
+                                       f"{settled['comparator_commit']}, measurement_sha256={settled['measurement_ref']}. "
+                                       "No new gain against self.")
                     break
+        emit("projection_checklist", trial_lines)
     if _views.receives_trial_ledger(run, leaf):
-        lines.extend(_projections.trial_ledger_lines(run, leaf, dispatch_round or run["round"], attempt_id=attempt_run_id))
+        emit("projection_checklist", list(_projections.trial_ledger_lines(run, leaf, dispatch_round or run["round"], attempt_id=attempt_run_id)))
     refreshed = _views.planning_inputs(run, leaf, dispatch_round).view_ref
     view = refreshed or (None if has_workspace_writer_ancestor(run["leaves"], path) else ctx.get("repo_view"))
     if not projection.strip_repo_view and view and not ws_identity.workspace_authorized(run["config"], leaf) and any(
@@ -606,17 +659,29 @@ def _context_lines(
         )
         for route in run["admission"]["routes"]
     ):
-        lines.extend(["", f"Frozen repository: repo/ at {view['commit']} (view {view['sha256']})"])
-    lines.extend(_operator_evidence_lines(run, path))
-    lines.extend(_advice_lines(run, leaf, projection, dispatch_round, attempt_run_id))
-    lines.extend(
-        _projected_tail_context_lines(
-            run,
-            leaf,
-            dispatch_round=dispatch_round,
-            attempt_run_id=attempt_run_id,
-            live_dispatch=live_dispatch,
-        )
+        emit("projection_checklist", ["", f"Frozen repository: repo/ at {view['commit']} (view {view['sha256']})"])
+    emit("evidence", _operator_evidence_lines(run, path))
+    emit("advice", _advice_lines(run, leaf, projection, dispatch_round, attempt_run_id))
+    emit("projection_checklist", _projected_tail_context_lines(
+        run,
+        leaf,
+        dispatch_round=dispatch_round,
+        attempt_run_id=attempt_run_id,
+        live_dispatch=live_dispatch,
+    ))
+    return lines, spans
+
+
+def _context_lines(
+    run: dict,
+    path: str,
+    *,
+    dispatch_round: int | None = None,
+    attempt_run_id: str | None = None,
+    live_dispatch: bool = False,
+) -> list[str]:
+    lines, _ = _context_lines_with_spans(
+        run, path, dispatch_round=dispatch_round, attempt_run_id=attempt_run_id, live_dispatch=live_dispatch,
     )
     return lines
 
@@ -649,10 +714,23 @@ def _opening_task(
     header = _agent_receipts.task_header(
         run, leaf, dispatch_round, max_rounds=int(budget["max_rounds"]),
     )
-    shared = shared_task_prefix(
+    context, ctx_spans = _context_lines_with_spans(
         run, leaf["path"], dispatch_round=dispatch_round, attempt_run_id=attempt_run_id, live_dispatch=live_dispatch,
     )
-    return _routing.LeafTask(shared + _task_bytes(header), len(shared), compact_sources=bool((run.get("admission") or {}).get("ledger_window")))
+    project_line = f"Project: {run['project']}"
+    shared = ("\n".join([project_line, *context]) + "\n\n").encode("utf-8")
+    header_bytes = _task_bytes(header)
+    spans: list[tuple[str, int]] = [("shared_task", len(project_line.encode("utf-8"))), *ctx_spans, ("framing", 2)]
+    if header_bytes:
+        if len(header_bytes) > 1:
+            spans.append(("shared_task", len(header_bytes) - 1))
+        spans.append(("framing", 1))
+    return _routing.LeafTask(
+        shared + header_bytes,
+        len(shared),
+        compact_sources=bool((run.get("admission") or {}).get("ledger_window")),
+        section_spans=tuple(spans),
+    )
 
 
 def _task_bytes(lines: list[str]) -> bytes:

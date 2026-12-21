@@ -15,14 +15,14 @@ from statistics import median
 
 from ergora.agents.attempts import run_delivery
 from ergora.agents.mcp import audit
-from ergora.agents.tools import workflow_tools
 from ergora.autopilot.coordination import engine
 from ergora.evidence import mcp_cleanup
 from ergora.improvement import incident_clusters, rsi_feedback
-from ergora.operations import experience
+from ergora.operations import experience, surface_telemetry
 from ergora.operations._attempt_diagnostics import DENIED, RECEIPT_ERRORS, SHELL_TOOLS, Diagnostics, inspect_attempt
 from ergora.storage import assets
-from ergora.storage.artifact_query import MAX_ROWS
+from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS
+from ergora.storage.assets import canonical_json_bytes
 from ergora.storage.state import State
 
 _TOKENS = (
@@ -212,73 +212,53 @@ def _attempt(state, snap, dispatch, leaf, meters, errors):
         meters["mcp_read_bytes"] = size
         if clipped:
             meters["incomplete"] = 1
+    return observed
 
 
-def _events(state, snap, leaves, signals):
-    dispatches = {}
-    reads = Counter()
-    slots = Counter()
-    suspended = set()
-    revisions = set()
-    last_completed_at: str | None = None
-    last_completed_dt: datetime | None = None
-    for event in experience._events(state, snap):
-        name, details = event["event"], event["details"]
-        path, aid = details.get("node"), details.get("agent_run_id")
-        leaf = signals[path]
-        if name == "leaf_completed":
-            ts = event.get("timestamp")
-            parsed_ts = _timestamp_order_key(ts)
-            if parsed_ts is not None and (last_completed_dt is None or parsed_ts > last_completed_dt):
-                last_completed_dt = parsed_ts
-                last_completed_at = ts
-        if name == "leaf_dispatched" and aid:
-            if aid in dispatches:
-                raise ValueError("Duplicate dispatch in run")
-            dispatches[aid] = details
-            slot = (details["round"], path)
-            if slot in suspended:
-                suspended.remove(slot)
-            else:
-                slots[slot] += 1
-            leaf.attempts += 1
-        elif name == "leaf_heartbeat" and aid in dispatches:
-            reads[aid] = max(reads[aid], details.get("failed_reads", 0))
-        elif name == "external_wait_recorded" and aid in dispatches:
-            # Only a subsequent continuation is exempt. The suspended dispatch can itself be a retry.
-            suspended.add((details["round"], path))
-        elif name == "leaf_completed" and (capability := leaves.get(path, {}).get("capability")):
-            leaf.used.add(f"capability:{capability}")
-            if leaves[path].get("permissions", {}).get("shell") and workflow_tools.resolve(capability).requires_shell:
-                leaf.used.add("shell")
-        elif name == "leaf_completed" and details.get("verdict") == "request-changes" and aid in dispatches:
-            spec = leaves.get(path, {})
-            if spec.get("role") == "reviewer" and spec.get("review_requirement", "required") == "required":
-                revisions.add(aid)
-        elif name == "leaf_failed" and leaves.get(path, {}).get("capability"):
-            leaf.other_errors += 1
-        if any(DENIED.search(str(value).replace("_", " ")) for value in
-               (name, details.get("failure_kind"), details.get("error")) if value):
-            leaf.denials += 1
+def _events(state, snap, leaves, signals, *, run=None, capture=None):
+    classification = surface_telemetry.classify_run_events(experience._events(state, snap), leaves, run=run)
+    for path, causes in classification.leaf_causes.items():
+        signals[path].attempts += sum(causes.values())
+    for path, used in classification.capability_used.items():
+        signals[path].used.update(used)
+    for path, count in classification.capability_errors.items():
+        signals[path].other_errors += count
+    for path, count in classification.denials.items():
+        signals[path].denials += count
 
     totals = Counter()
-    for aid, dispatch in dispatches.items():
+    observed_attempts = {}
+    attempt_tokens = {}
+    attempt_incomplete = {}
+    for aid, dispatch in classification.dispatches.items():
         path = dispatch["node"]
         leaf = signals[path]
         meters = Counter()
         errors = Counter()
         if not dispatch.get("used_custom_runner") and "capability" not in leaves.get(path, {}):
             try:
-                _attempt(state, snap, dispatch, leaf, meters, errors)
+                observed_attempts[aid] = _attempt(state, snap, dispatch, leaf, meters, errors)
             except RECEIPT_ERRORS:
                 meters["incomplete"] = 1
+        attempt_tokens[aid] = {k: meters[k] for k in _TOKENS if k in meters}
+        attempt_incomplete[aid] = bool(meters.get("incomplete"))
         # Heartbeat counters are cumulative. The provider and MCP audit can witness the same failure.
         # Some providers include search and outline in the aggregate failed-read count.
-        leaf.mcp_errors += max(errors.total(), reads[aid], meters["failed_reads"])
+        leaf.mcp_errors += max(errors.total(), classification.reads[aid], meters["failed_reads"])
         totals.update(meters)
-    totals["review_requests"] = len(revisions)
-    totals["retries"] = sum(max(0, n - 1) for n in slots.values())
-    return totals, last_completed_at
+    totals["review_requests"] = len(classification.revisions)
+    totals["retries"] = classification.retries
+    totals["raw_excess_dispatches"] = classification.raw_excess_dispatches
+    for cause in surface_telemetry.DISPATCH_CAUSES:
+        totals[f"cause:{cause}"] = classification.dispatch_causes[cause]
+    if capture is not None:
+        capture.update(
+            classification=classification,
+            observed_attempts=observed_attempts,
+            attempt_tokens=attempt_tokens,
+            attempt_incomplete=attempt_incomplete,
+        )
+    return totals, classification.last_completed_at
 
 
 def _run_document(state, snap):
@@ -320,7 +300,8 @@ def _workspace_write(receipt) -> bool | None:
     return bool(stat or status or paths)
 
 
-def _window(primary, project, window_runs, workflow, *, extra_homes=(), include_success=True, audit_only=False):
+def _window(primary, project, window_runs, workflow, *, extra_homes=(), include_success=True, audit_only=False,
+            surface_fold: surface_telemetry.SurfaceFold | None = None):
     for state, rid in experience.run_window(primary, project, window_runs, workflow, extra_homes):
         snap = experience._run_fence(state, rid, project)
         if not include_success and snap["status"] == "completed":
@@ -328,7 +309,8 @@ def _window(primary, project, window_runs, workflow, *, extra_homes=(), include_
         run, complete = _run_document(state, snap)
         leaves = {leaf["path"]: leaf for leaf in run.get("leaves", ())}
         signals = defaultdict(_Leaf)
-        counts, last_completed_at = _events(state, snap, leaves, signals)
+        capture = {} if surface_fold is not None else None
+        counts, last_completed_at = _events(state, snap, leaves, signals, run=run, capture=capture)
         history = run.get("round_history", ()) if complete else ()
         for entry in (*history, run):
             nodes = entry.get("node_states", {})
@@ -353,11 +335,26 @@ def _window(primary, project, window_runs, workflow, *, extra_homes=(), include_
         if not complete or feedback is None:
             counts["incomplete"] += 1
         experience._recheck(state, snap)
+        if surface_fold is not None and capture is not None:
+            surface_fold.observe_autopilot_run(
+                state,
+                snap,
+                run,
+                complete=complete,
+                leaves=leaves,
+                classification=capture["classification"],
+                observed_attempts=capture["observed_attempts"],
+                attempt_tokens=capture["attempt_tokens"],
+                attempt_incomplete=capture["attempt_incomplete"],
+            )
         yield {
             "run_id": rid, "project": snap["project"], "workflow_id": snap["workflow_id"], "status": snap["status"],
             "scale_bucket": _scale(run), "rounds": run.get("round"),
             "wall_s": _wall_seconds(run, last_completed_at=last_completed_at),
-            "tokens": {key: counts.get(key) for key in _TOKENS}, "retries": counts["retries"],
+            "tokens": {key: counts.get(key) for key in _TOKENS},
+            "retries": counts["retries"],
+            "raw_excess_dispatches": counts["raw_excess_dispatches"],
+            "dispatch_causes": {cause: counts[f"cause:{cause}"] for cause in surface_telemetry.DISPATCH_CAUSES},
             "mcp_read_bytes": counts.get("mcp_read_bytes"), "mcp_errors": sum(s.mcp_errors for s in signals.values()),
             "reconstruction_warnings": counts["reconstruction_warnings"],
             "incomplete_attempts": counts["incomplete"], "quality_escapes": feedback.total() if feedback is not None else None,
@@ -417,8 +414,12 @@ def _bucket(key, rows, cohorts):
                    "p95": wall[math.ceil(0.95 * len(wall)) - 1] if wall else None},
         "tokens": {k: _total(row["tokens"][k] for row in rows) for k in _TOKENS},
         **{k: _total(row[k] for row in rows) for k in (
-            "retries", "mcp_read_bytes", "mcp_errors", "quality_escapes", "review_requests", "review_blockers",
-            "incomplete_attempts", "reconstruction_warnings")},
+            "retries", "raw_excess_dispatches", "mcp_read_bytes", "mcp_errors", "quality_escapes", "review_requests",
+            "review_blockers", "incomplete_attempts", "reconstruction_warnings")},
+        "dispatch_causes": {
+            cause: sum(row["dispatch_causes"][cause] for row in rows)
+            for cause in surface_telemetry.DISPATCH_CAUSES
+        },
         "feedback": {kind: _total(row["feedback"].get(kind, 0) for row in rows if row["feedback"] is not None)
                      for kind in rsi_feedback.KINDS},
         "full_evaluation_cohorts": cohorts,
@@ -441,20 +442,28 @@ def bucketed_telemetry(state: State, *, project=None, window_runs=50, workflow=N
     """
     groups = defaultdict(list)
     per_home = defaultdict(lambda: defaultdict(list))
-    for row, _, _, reader, _ in _window(state, project, window_runs, workflow, extra_homes=extra_homes):
+    fold = surface_telemetry.SurfaceFold()
+    for row, _, _, reader, _ in _window(state, project, window_runs, workflow, extra_homes=extra_homes, surface_fold=fold):
         key = row["workflow_id"], row["scale_bucket"]
         groups[key].append(row)
         per_home[reader][key].append(row)
+    fold.observe_standalone_runs(state, project=project, workflow=workflow, extra_homes=extra_homes, limit=window_runs)
     links, clipped = defaultdict(list), False
     for reader, local in per_home.items():
         cohorts, truncated = _cohorts(reader, local)
         clipped |= truncated
         for key, summaries in cohorts.items():
             links[key].extend(summaries)
-    return incident_clusters.bounded_lists({
-        "execution_authorized": False, "cohort_links_truncated": clipped,
+    result = incident_clusters.bounded_lists({
+        "execution_authorized": False,
+        "anti_goodhart": dict(surface_telemetry.ANTI_GOODHART_METADATA),
+        "cohort_links_truncated": clipped,
         "buckets": [_bucket(key, rows, links[key]) for key, rows in groups.items()],
     })
+    surfaces_raw = fold.summarize()
+    remaining = MAX_OUTPUT_BYTES - len(canonical_json_bytes(result)) - 256
+    result["surfaces"] = surface_telemetry.bound_surfaces(surfaces_raw, max(1024, remaining))
+    return result
 
 
 @assets.without_publication_recovery()
