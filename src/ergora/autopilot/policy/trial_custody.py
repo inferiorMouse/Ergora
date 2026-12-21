@@ -513,7 +513,11 @@ def regrade(observed: dict, bound: dict, replacement: dict, subject: str) -> dic
     passed = failure["absolute_error"] <= replacement["comparison_rules"][subject]["tolerance"]
     result = {"measurement_ref": canonical_sha256(observed), "contract_sha256": canonical_sha256(replacement),
               "subject": subject, "quality_passed": passed,
-              "needs_remeasurement": passed and (not observed.get("paired_samples") or observed.get("profiled") is not False)}
+              "needs_remeasurement": passed and (
+                  not observed.get("paired_samples")
+                  or observed.get("profiled") is not False
+                  or confirmation.role_is_final(contract_measurement_role(bound))
+              )}
     if passed and not result["needs_remeasurement"]:
         # Score the immutable samples under the approved policy. This is a grade, never a second terminal shot.
         graded = {**observed, "status": "measured", "quality_passed": True,

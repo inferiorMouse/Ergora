@@ -25,9 +25,10 @@ def expected_measurement_comparator(
     role: str,
     candidate_commit: str,
     round_start_head: str | None,
+    allow_baseline: bool = False,
 ) -> str | None:
     """Return the host-bound comparator: opening incumbent, or frozen baseline for unchanged final confirmation."""
-    if role == "final" and round_start_head and candidate_commit == round_start_head:
+    if (role == "final" or allow_baseline) and round_start_head and candidate_commit == round_start_head:
         baseline = (run.get("initial_context") or {}).get("workspace_baseline_head")
         if isinstance(baseline, str) and baseline and baseline != candidate_commit:
             return baseline

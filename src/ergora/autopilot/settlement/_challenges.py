@@ -30,9 +30,19 @@ def _verified_binding(ctx: ExecContext, run: dict, row: dict, writer: dict) -> t
     check = receipt.get("acceptance_check") or {}
     ref = check.get("measurement_ref")
     shot = next((s for s in run.get("trial_measurements", ()) if s["measurement_ref"] == ref), None)
+    expected_comparator = (
+        _measurement_history.expected_measurement_comparator(
+            run,
+            role=shot.get("measurement_role") or "comparable",
+            candidate_commit=receipt["round_end_head"],
+            round_start_head=run["working_incumbent_head"],
+        )
+        if shot is not None
+        else run["working_incumbent_head"]
+    )
     if (not isinstance(ref, str) or not shot or not shot.get("control_refs") or shot["contract_sha256"] != canonical_sha256(grant)
             or shot["candidate_commit"] != receipt["round_end_head"] or row["status"] != "completed"
-            or shot["comparator_commit"] != run["working_incumbent_head"]
+            or shot["comparator_commit"] != expected_comparator
             or not identity.verified_clean(receipt) or check.get("passed") is not True
             or fields.get("measurement_ref", ref) != ref):
         return None

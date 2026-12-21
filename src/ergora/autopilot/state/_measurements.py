@@ -46,8 +46,17 @@ def _reservation(run: dict, ticket: DispatchTicket, request: dict, grant: dict) 
         raise ValueError("Measurement requires the original active writer and opening comparator")
     if not isinstance(request, dict) or not isinstance(request.get("configuration_ref"), str):
         raise ValueError("Invalid measure_request")
-    if run.get("remeasurement_due") and request != {**run["remeasurement_due"], "purpose": "milestone"}:
-        raise ValueError("A matched remeasurement must use the held candidate and configuration")
+    has_roles = "measurement_roles" in grant or "require_cold_final" in grant
+    due = run.get("remeasurement_due")
+    due_role: str | None = None
+    if due:
+        due_role = (
+            confirmation.resolve_measurement_role(due["configuration_ref"], grant.get("measurement_roles"))
+            if has_roles
+            else "comparable"
+        )
+        if due_role != "final" and request != {**due, "purpose": "milestone"}:
+            raise ValueError("A matched remeasurement must use the held candidate and configuration")
     configuration = grant["configurations"].get(request["configuration_ref"])
     if not sha256(configuration):
         raise ValueError("Unfrozen measurement configuration_ref")
@@ -62,17 +71,39 @@ def _reservation(run: dict, ticket: DispatchTicket, request: dict, grant: dict) 
     provider = grant["provider"]
     role = (
         confirmation.resolve_measurement_role(intent["configuration_ref"], grant.get("measurement_roles"))
-        if ("measurement_roles" in grant or "require_cold_final" in grant)
+        if has_roles
         else "comparable"
     )
+    allow_baseline = bool(due and due_role == "final" and intent["candidate_commit"] == due.get("candidate_commit"))
     comparator = _measurement_history.expected_measurement_comparator(
         run,
         role=role,
         candidate_commit=intent["candidate_commit"],
         round_start_head=ticket.round_start_head,
+        allow_baseline=allow_baseline,
     )
     if not comparator:
         raise ValueError("Measurement requires an opening comparator")
+    if due and due_role == "final":
+        if intent["candidate_commit"] != due["candidate_commit"]:
+            raise ValueError("A matched remeasurement must use the held candidate")
+        if comparator == intent["candidate_commit"]:
+            raise ValueError("Cold final confirmation cannot compare a candidate against itself")
+        prior_sel = _measurement_history.prior_comparable_selection(
+            run,
+            candidate_commit=due["candidate_commit"],
+            comparator_commit=comparator,
+            contract_sha256=canonical_sha256(grant),
+            before_sequence=(run["round"], ordinal),
+        )
+        if prior_sel is None:
+            if role != "comparable" or intent["purpose"] != "trial":
+                raise ValueError(
+                    "Amended final remeasurement requires a fresh comparable trial for the held candidate "
+                    "under the amended contract before final confirmation"
+                )
+        elif request != {**due, "purpose": "milestone"}:
+            raise ValueError("A matched remeasurement must use the held candidate and configuration")
     sel_op_id: str | None = None
     sel_seq: tuple[int, int] | None = None
     if role == "final":
@@ -278,13 +309,22 @@ def recover_inputs(ctx: ExecContext, run: dict, ticket: DispatchTicket, request:
     if pending["attempt_id"] != ticket.agent_run_id or pending["provider"] == "pinned_local_verifier":
         raise ValueError("Uncertain measurement requires reconciliation of its original attempt")
     contract = decode_record(blobs.get_blob(ctx.state, pending["contract_ref"]))
+    grant = active_contract(run)
+    due = run.get("remeasurement_due")
+    allow_baseline = bool(
+        isinstance(due, dict)
+        and contract.get("candidate_commit") == due.get("candidate_commit")
+        and ("measurement_roles" in grant or "require_cold_final" in grant)
+        and confirmation.resolve_measurement_role(due["configuration_ref"], grant.get("measurement_roles")) == "final"
+    )
     expected_comparator = _measurement_history.expected_measurement_comparator(
         run,
         role=trial_custody.contract_measurement_role(contract),
         candidate_commit=contract["candidate_commit"],
         round_start_head=ticket.round_start_head,
+        allow_baseline=allow_baseline,
     )
-    if (contract["contract_sha256"] != canonical_sha256(active_contract(run))
+    if (contract["contract_sha256"] != canonical_sha256(grant)
             or contract["comparator_commit"] != expected_comparator or request != {
                 key: contract[key] for key in ("candidate_commit", "configuration_ref", "purpose")
             }):
@@ -303,13 +343,22 @@ def close(ctx: ExecContext, run: dict, receipt: dict, changes: list[tuple[str, d
             or not sha256(check.get("measurement_ref"))):
         raise ValueError(f"Unverified measurement: {check.get('reason', 'missing receipt')}")
     contract = decode_record(blobs.get_blob(ctx.state, pending["contract_ref"]))
+    grant = active_contract(run)
+    due = run.get("remeasurement_due")
+    allow_baseline = bool(
+        isinstance(due, dict)
+        and contract.get("candidate_commit") == due.get("candidate_commit")
+        and ("measurement_roles" in grant or "require_cold_final" in grant)
+        and confirmation.resolve_measurement_role(due["configuration_ref"], grant.get("measurement_roles")) == "final"
+    )
     expected_comparator = _measurement_history.expected_measurement_comparator(
         run,
         role=trial_custody.contract_measurement_role(contract),
         candidate_commit=contract["candidate_commit"],
         round_start_head=receipt["round_start_head"],
+        allow_baseline=allow_baseline,
     )
-    if (contract["contract_sha256"] != canonical_sha256(active_contract(run))
+    if (contract["contract_sha256"] != canonical_sha256(grant)
             or contract["candidate_commit"] != receipt["round_end_head"]
             or contract["comparator_commit"] != expected_comparator):
         raise ValueError("Measurement differs from the original contract or capture")
@@ -337,7 +386,15 @@ def close(ctx: ExecContext, run: dict, receipt: dict, changes: list[tuple[str, d
         blobs.put_blob(ctx.state, canonical_json_bytes(witness), "application/json")
     run.setdefault("trial_measurements", []).append(shot)
     run.pop("pending_measurement")
-    run.pop("remeasurement_due", None)
+    if (
+        not isinstance(due, dict)
+        or (
+            shot["candidate_commit"] == due.get("candidate_commit")
+            and shot["configuration_ref"] == due.get("configuration_ref")
+            and shot["purpose"] == "milestone"
+        )
+    ):
+        run.pop("remeasurement_due", None)
     changes.append(("measurement_settled", shot))
     _measurement_history.update_cohort(ctx.state, run, contract, changes)
     _store.save_run_state_with_tx(

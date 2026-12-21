@@ -190,11 +190,18 @@ def journaled_shot(run: dict, receipt: dict, check: dict) -> dict:
     shot = next((row for row in _measurement_history.shots(run) if row["op_id"] == check.get("op_id")), None)
     if not shot:
         raise ValueError("Trial measurement differs from its original journal entry")
+    allow_baseline = (
+        shot.get("measurement_role") == "comparable"
+        and shot.get("purpose") == "trial"
+        and receipt["round_end_head"] == receipt["round_start_head"]
+        and shot.get("comparator_commit") == (run.get("initial_context") or {}).get("workspace_baseline_head")
+    )
     expected_comparator = _measurement_history.expected_measurement_comparator(
         run,
         role=shot.get("measurement_role") or "comparable",
         candidate_commit=receipt["round_end_head"],
         round_start_head=receipt["round_start_head"],
+        allow_baseline=allow_baseline,
     )
     if (shot["candidate_commit"] != receipt["round_end_head"]
             or shot["comparator_commit"] != expected_comparator
@@ -406,11 +413,35 @@ def incumbent_at(run: dict, number: int, slots: graph_contracts.TrialRoles) -> t
 def trial_opening(run: dict) -> dict:
     grant = run.get("revised_contract") or run["admission"]["measurement_contract"]
     used = run.get("shots_spent", 0)
+    due_view: dict[str, Any] | None = None
+    if due := run.get("remeasurement_due"):
+        due_view = dict(due)
+        if ("measurement_roles" in grant or "require_cold_final" in grant) and isinstance(due.get("configuration_ref"), str):
+            due_role = confirmation.resolve_measurement_role(due["configuration_ref"], grant.get("measurement_roles"))
+            if due_role == "final":
+                comparator = _measurement_history.expected_measurement_comparator(
+                    run,
+                    role="final",
+                    candidate_commit=due["candidate_commit"],
+                    round_start_head=run.get("working_incumbent_head"),
+                )
+                has_sel = bool(
+                    comparator
+                    and comparator != due["candidate_commit"]
+                    and _measurement_history.prior_comparable_selection(
+                        run,
+                        candidate_commit=due["candidate_commit"],
+                        comparator_commit=comparator,
+                        contract_sha256=canonical_sha256(grant),
+                        before_sequence=(int(run.get("round", 1)) + 1, 1),
+                    )
+                )
+                due_view["requires_comparable_trial"] = not has_sel
     opening: dict[str, Any] = {
         "count": used, "shots_remaining": grant["shot_limit"] - used,
         "contract_sha256": canonical_sha256(grant), "configurations": grant["configurations"],
         "amendable_rules": grant["amendable_rules"], "stagnation_advisory": run.get("stagnation_advisory"),
-        **({"remeasurement_due": run["remeasurement_due"]} if run.get("remeasurement_due") else {}),
+        **({"remeasurement_due": due_view} if due_view is not None else {}),
     }
     if "measurement_roles" in grant or "require_cold_final" in grant:
         role_map = grant.get("measurement_roles") or {}

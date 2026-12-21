@@ -133,12 +133,19 @@ def _expected_comparator_for_contract(
     baseline_head: str | None,
 ) -> str | None:
     if (
-        contract.get("measurement_role") == "final"
-        and round_start_head
+        round_start_head
         and candidate == round_start_head
         and isinstance(baseline_head, str)
         and baseline_head
         and baseline_head != candidate
+        and (
+            contract.get("measurement_role") == "final"
+            or (
+                contract.get("measurement_role") == "comparable"
+                and contract.get("purpose") == "trial"
+                and contract.get("comparator_commit") == baseline_head
+            )
+        )
     ):
         return baseline_head
     return round_start_head

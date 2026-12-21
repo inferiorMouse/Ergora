@@ -5,15 +5,23 @@ from __future__ import annotations
 import importlib.util
 import json
 import math
+import re
+import sys
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 import pytest
-from fixtures.autopilot_support import make_project
+from fixtures.autopilot_support import (
+    make_project,
+    measure_request,
+    measurement_contract,
+    trial_review,
+)
 from fixtures.git_support import commit_files, init_git_repo
 
 from ergora.autopilot.attempts import _completion, _receipts
+from ergora.autopilot.coordination import engine
 from ergora.autopilot.policy import confirmation, paired, trial_custody
 from ergora.autopilot.policy._types import DispatchTicket, ExecContext
 from ergora.autopilot.state import _measurement_history, _measurements, _projections, _rounds, _store
@@ -27,6 +35,7 @@ from ergora.interfaces.terminal import measurement_provider as provider_loader
 from ergora.runtime.jobs import JobHandle
 from ergora.storage import blobs
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
+from ergora.storage.state import State
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _REMOTE_PROVIDER_PATH = _REPO_ROOT / "examples" / "measurement" / "remote_provider.py"
@@ -1339,3 +1348,209 @@ def test_remote_measurement_provider_reference_contract_attestation_and_restart(
         },
     )
     assert loaded.provider == "remote_reference"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Pinned offline verifier sandbox requires Linux")
+def test_amending_rejected_final_allows_fresh_comparable_then_separate_final_within_budget(
+    tmp_path, supported_headless_preflight,
+):
+    """R2 regression: comparable win -> numerically rejected unpaired final -> amend_contract -> comparable -> final."""
+    del supported_headless_preflight
+    state, repo = make_project(tmp_path)
+    base = init_git_repo(repo, {"model.py": "VALUE = 0\n", "README.md": "demo\n", "notes.md": "notes\n"})
+
+    verifier = tmp_path / "verifier.py"
+    verifier.write_text(
+        """import json, os, pathlib
+contract = json.loads(pathlib.Path(os.environ["ERGORA_MEASUREMENT_CONTRACT"]).read_text())
+label = contract["configuration_ref"]
+amended = bool(contract.get("comparison_rules"))
+shot = {
+    **{k: contract[k] for k in (
+        "run_id", "round", "ordinal", "op_id", "request_sha256", "producer_kind",
+        "candidate_commit", "comparator_commit", "package_sha256", "candidate_ref",
+        "workload_digest", "contract_sha256", "evaluator_digest", "hardware_class",
+        "scoring_window_digest", "comparison_policy_digest", "metric", "unit", "direction",
+    )},
+    "status": "measured",
+    "quality_passed": True,
+    "cleanup_confirmed": True,
+    "profiled": False,
+    "paired_samples": [[20, 18], [21, 19]],
+}
+if label == "final_unpaired" and not amended:
+    shot.update(
+        status="numerical_rejected",
+        quality_passed=False,
+        controls=[{"subject": "parity", "left_sha256": "1" * 64, "right_sha256": "1" * 64, "absolute_error": 0.03}],
+        failed_comparison={"subject": "parity", "absolute_error": 0.03, "other_checks_passed": True},
+    )
+    shot.pop("paired_samples")
+print(json.dumps(shot))
+""",
+        encoding="utf-8",
+    )
+
+    config = {
+        "project": "demo-proj",
+        "workflow": "training-optimization-loop",
+        "goal": "Reduce latency",
+        "workspace_dir": str(repo),
+        "budget": {"max_rounds": 2},
+        "auto_accept": True,
+        "routing": {
+            "backend": "antigravity-cli",
+            "model": "gemini-4-neon-xhigh",
+            "effort": "xhigh",
+            "allow_provider_switch": True,
+            "backend_reason": "Local CLI fixture",
+        },
+        "measurement_contract": measurement_contract(
+            shots=5,
+            amendable_rules={"parity": {"kind": "parity_tolerance", "tolerance": 0.01, "replacement": 0.05}},
+            configurations={"comparable": {"batch": 1}, "final_unpaired": {"batch": 2}},
+            measurement_roles={"comparable": "comparable", "final_unpaired": "final"},
+            require_cold_final=True,
+        ),
+        "acceptance_command": {"argv": [sys.executable, "-I", "-B", str(verifier)], "timeout_seconds": 15},
+    }
+
+    calls: list[str] = []
+    candidate_heads: list[str] = []
+    ledgers: list[dict[str, Any]] = []
+
+    def _extract_ledger(req: dict[str, Any]) -> dict[str, Any]:
+        return json.loads(req["task_text"].split("Experiment Ledger (host-settled):\n", 1)[1].splitlines()[0])
+
+    def runner(req: dict[str, Any]) -> dict[str, Any]:
+        short = req["leaf"]["short_path"]
+        calls.append(short)
+        if short == "review":
+            task = req["task_text"]
+            if len([c for c in calls if c == "review"]) == 1:
+                controls_match = re.search(r"Contract ([a-f0-9]{64}) control_refs=([^\n]+)", task)
+                meas_match = re.search(r"measurement_sha256=([a-f0-9]{64})", task)
+                assert controls_match and meas_match
+                contract_sha, refs_raw = controls_match.groups()
+                refs = json.loads(refs_raw)
+                return {
+                    "status": "succeeded",
+                    "verdict": "request-changes",
+                    "result": trial_review(
+                        "discard_to_incumbent",
+                        prompt=task,
+                        assumption_challenge={
+                            "subject": "parity",
+                            "contract_sha256": contract_sha,
+                            "claim": "Identical controls disagree.",
+                            "evidence_refs": list(refs),
+                            "requested_change": "Apply the calibrated comparison to the original observations.",
+                        },
+                        salvageable_candidate={"measurement_ref": meas_match[1]},
+                    ),
+                }
+            return {
+                "status": "succeeded",
+                "verdict": "approve",
+                "result": trial_review("advance_incumbent", prompt=task),
+            }
+
+        ledger = _extract_ledger(req)
+        ledgers.append(ledger)
+        exec_turn = len(ledgers)
+        if exec_turn == 1:
+            tip = commit_files(repo, "Candidate change", {"model.py": "VALUE = 10\n"})
+            candidate_heads.append(tip)
+            return {"status": "succeeded", "result": measure_request(tip, "trial", configuration="comparable")}
+        if exec_turn == 2:
+            return {"status": "succeeded", "result": measure_request(candidate_heads[0], "milestone", configuration="final_unpaired")}
+        if exec_turn == 3:
+            # Post-amendment Step 1: ledger signals comparable trial is required before final.
+            assert ledger["remeasurement_due"] == {
+                "candidate_commit": candidate_heads[0],
+                "configuration_ref": "final_unpaired",
+                "requires_comparable_trial": True,
+            }
+            return {"status": "succeeded", "result": measure_request(candidate_heads[0], "trial", configuration="comparable")}
+        assert exec_turn == 4
+        # Post-amendment Step 2: comparable win under amended contract settled; now run held final milestone.
+        assert ledger["remeasurement_due"] == {
+            "candidate_commit": candidate_heads[0],
+            "configuration_ref": "final_unpaired",
+            "requires_comparable_trial": False,
+        }
+        return {"status": "succeeded", "result": measure_request(candidate_heads[0], "milestone", configuration="final_unpaired")}
+
+    held = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert held["status"] == "awaiting_decision", held.get("stop_reason")
+    pending = held["pending_decision"]
+    assert pending["decision_card"]["kind"] == "assumption_challenge"
+    assert held["shots_spent"] == 2
+    assert held["working_incumbent_head"] == base
+
+    # Amend contract without auto-advancing first to verify direct final without amended comparable is still blocked.
+    amended = engine.decide_run(
+        state,
+        held["run_id"],
+        action="amend_contract",
+        options=engine.DecisionOptions(
+            expected_decision_id=pending["decision_id"], auto_advance=False, leaf_runner=runner,
+        ),
+    )
+    assert amended["status"] == "running"
+    assert amended["remeasurement_due"] == {
+        "candidate_commit": candidate_heads[0],
+        "configuration_ref": "final_unpaired",
+    }
+    amended_grant = amended["revised_contract"]
+    stub_ticket = DispatchTicket(
+        leaf=amended["leaves"][0],
+        agent_run_id="9" * 32,
+        input_dir=_store.run_dir(state, amended["run_id"]),
+        input_digest="a" * 64,
+        task_text="",
+        timeout=60,
+        hard_timeout_seconds=60.0,
+        inactivity_timeout=30,
+        mode="workspace",
+        routing={},
+        round_num=1,
+        project="demo-proj",
+        run_id=amended["run_id"],
+        round_start_head=base,
+        measurement_enabled=True,
+    )
+    probe_run = {
+        **amended,
+        "node_states": {
+            **amended["node_states"],
+            "root/execute": {"status": "dispatched", "last_run_id": "9" * 32, "last_input_digest": "a" * 64},
+        },
+        "in_flight_leaves": [{"node": "root/execute", "agent_run_id": "9" * 32, "input_digest": "a" * 64}],
+    }
+    with pytest.raises(ValueError, match="requires a fresh comparable trial"):
+        _measurements._reservation(
+            probe_run,
+            stub_ticket,
+            {"candidate_commit": candidate_heads[0], "configuration_ref": "final_unpaired", "purpose": "milestone"},
+            amended_grant,
+        )
+
+    # Advance through Step 1 (comparable trial under amended contract) -> Step 2 (separate final) -> review -> completed!
+    done = engine.advance_run(state, held["run_id"], leaf_runner=runner)
+    assert done["status"] == "completed", done.get("stop_reason")
+    assert done["working_incumbent_head"] == candidate_heads[0]
+    assert done["shots_spent"] == 4
+    assert "remeasurement_due" not in done
+    assert calls == ["execute", "execute", "review", "execute", "execute", "review"]
+    assert [row["measurement_role"] for row in done["trial_measurements"]] == [
+        "comparable", "final", "comparable", "final",
+    ]
+    assert done["trial_measurements"][3]["selection_op_id"] == done["trial_measurements"][2]["op_id"]
+    assert done["trial_measurements"][3]["contract_sha256"] == done["trial_measurements"][2]["contract_sha256"]
+
+    # Cold reload from SQLite verifies the entire journal, selection chain, and cold final settlement cleanly.
+    _, cold = _store.load_run_state(State(state.root), done["run_id"])
+    assert cold["status"] == "completed"
+    assert cold["working_incumbent_head"] == candidate_heads[0]
+    _completion.verify_settled_incumbent(cold, cold["acceptance_report"], automatic=True)
