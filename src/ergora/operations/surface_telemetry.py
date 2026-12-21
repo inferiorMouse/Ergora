@@ -26,15 +26,14 @@ from typing import Any
 
 from ergora.agents import run_inspection
 from ergora.agents.attempts import run_delivery
+from ergora.agents.backend_adapters import registry as agent_backends
 from ergora.agents.mcp import audit as mcp_audit
 from ergora.agents.tools import workflow_tools
 from ergora.autopilot.coordination import observer_input
 from ergora.evidence import mcp_cleanup, surface_facts
 from ergora.identity import canonical_json_bytes
-from ergora.improvement import lessons as lesson_store
 from ergora.operations._attempt_diagnostics import DENIED, RECEIPT_ERRORS, SHELL_TOOLS, Diagnostics
 from ergora.storage import assets
-from ergora.storage.artifact_query import MAX_ROWS
 from ergora.storage.state import State
 
 DISPATCH_CAUSES = (
@@ -61,7 +60,6 @@ _AUTO_FAILURE_REOPENS = frozenset({
     "provider_fallback_approved",
     "budget_extended",
 })
-_BLIND_MODES = frozenset({"blind_problem_brief", "fact_rich_narrative_blind"})
 _SHARED_CASE_REF_RE = re.compile(
     r"(?<![A-Za-z0-9_/-])(?:shared-case://|advisory/shared-cases/)([a-z0-9]+(?:-[a-z0-9]+)*)/([1-9][0-9]{0,8})(?:\.md)?(?![0-9A-Za-z_/-])",
 )
@@ -388,31 +386,6 @@ def _token_sum(values: list[int | None]) -> int | None:
     return sum(present) if present else None
 
 
-def _reconstruct_eligible_lessons(run: dict[str, Any], leaf: dict[str, Any], path: str) -> list[dict[str, Any]]:
-    """Conservative fallback when attempt sidecar is missing: never credits blind reviewers or mismatched backends."""
-    recalled = (run.get("initial_context") or {}).get("recalled_lessons")
-    if not isinstance(recalled, dict) or not recalled.get("handles"):
-        return []
-    extra = (run.get("initial_context") or {}).get("extra") or {}
-    raw_projs = extra.get("leaf_projections")
-    leaf_projs: dict[str, Any] = raw_projs if isinstance(raw_projs, dict) else {}
-    proj_mode = leaf_projs.get(path) or leaf.get("input_projection")
-    if proj_mode in _BLIND_MODES:
-        return []
-    admission = run.get("admission") or {}
-    neutral_map = admission.get("neutral_premise_cards")
-    if isinstance(neutral_map, dict) and path in neutral_map:
-        return lesson_store.handles_for_backend(recalled, None)
-    # Only workspace-authorized writers / non-reviewer Mode-B actors receive recalled lessons automatically.
-    role = leaf.get("role")
-    if role == "reviewer" or leaf.get("review_requirement") or "capability" in leaf:
-        return []
-    routes = admission.get("routes") or ()
-    route = next((r for r in routes if isinstance(r, dict) and r.get("path") == path), None)
-    backend = route.get("tool") if isinstance(route, dict) else None
-    return lesson_store.handles_for_backend(recalled, backend)
-
-
 @dataclass
 class _SkillBucket:
     skill_id: str
@@ -533,6 +506,13 @@ class SurfaceFold:
         self._knowledge_eligible_total = 0
         self._knowledge_eligible_samples = 0
         self._knowledge_missing_pre_trunc_runs = 0
+        self._knowledge_missing_lesson_proof_attempts = 0
+        self._flushed_facts = False
+
+    def _ensure_facts_flushed(self) -> None:
+        if not self._flushed_facts:
+            surface_facts.flush_pending()
+            self._flushed_facts = True
 
     def _skill(self, skill_id: str, revision: str | None, source_kind: str = "unknown") -> _SkillBucket:
         key = (skill_id, revision)
@@ -680,20 +660,30 @@ class SurfaceFold:
             if clipped:
                 tb.clipped_audits += 1
 
-        # Keep failed native corroboration strictly separate from verified delivery.
-        corroboration_failed = False
+        # Evaluate per-resource native delivery spans independently:
+        # - server-audit-only (native_matched_covered_bytes is None) NEVER earns verified credit
+        # - a resource with native_matched_covered_bytes > 0 keeps its verified credit even if a sibling URI lacks corroboration
+        native_corroboration_error = False
         if parent_run_id is not None and dispatch.get("mode") in ("task-mcp", "workspace-task-mcp"):
             try:
                 cov = run_delivery.observed_read_coverage(state, project, parent_run_id, dispatch)
             except RECEIPT_ERRORS:
-                corroboration_failed = True
+                native_corroboration_error = True
                 cov = mcp_audit.summarize_read_coverage(scope, raw, delivered_output_digests=None)
         else:
-            cov = mcp_audit.summarize_read_coverage(scope, raw, delivered_output_digests=None)
-
-        delivery_basis = cov.get("delivery_basis")
-        if delivery_basis == "uncorroborated_server_reads":
-            corroboration_failed = True
+            delivered_digests: frozenset[str] | None = None
+            binding = original.get("binding")
+            if isinstance(binding, dict):
+                try:
+                    adapter = agent_backends.for_binding(binding)
+                    expected_sha = (original.get("telemetry") or {}).get("source_sha256")
+                    delivered_digests = adapter.delivered_task_mcp_read_digests(
+                        state.root / "runs" / original["id"], scope, expected_sha256=expected_sha,
+                    )
+                except RECEIPT_ERRORS:
+                    native_corroboration_error = True
+                    delivered_digests = None
+            cov = mcp_audit.summarize_read_coverage(scope, raw, delivered_output_digests=delivered_digests)
 
         # Count raw calls & failures per MCP tool from authenticated audit events
         events = mcp_cleanup.parse_audit_events(raw, "Surface telemetry MCP audit")
@@ -713,26 +703,6 @@ class SurfaceFold:
                 if type(qrec.get("output_bytes")) is int and qrec["output_bytes"] >= 0:
                     tb.result_bytes += qrec["output_bytes"]
 
-        # Interval-unioned read bytes from summarize_read_coverage (never double-counted!)
-        read_tb = self._tool("mcp", "read")
-        issued_total = int(cov.get("server_issued_covered_bytes") or 0)
-        repeated_total = int(cov.get("repeated_read_bytes") or 0)
-        native_total = cov.get("native_matched_covered_bytes")
-        verified_read_total = (
-            int(native_total) if (not corroboration_failed and native_total is not None)
-            else (0 if corroboration_failed else issued_total)
-        )
-        unverified_read_total = max(0, issued_total - verified_read_total)
-        if issued_total > 0 or repeated_total > 0:
-            read_tb.observed_runs.add(run_key)
-            read_tb.unique_read_bytes += verified_read_total
-            read_tb.unverified_read_bytes += unverified_read_total
-            read_tb.repeated_read_bytes += repeated_total
-            read_tb.result_bytes += issued_total + repeated_total
-        attempt_ok = not clipped and not corroboration_failed
-        read_tb.complete_attempts += int(attempt_ok)
-        read_tb.incomplete_attempts += int(not attempt_ok)
-
         # Map each read URI AT MOST ONCE to a skill (avoid double-counting indexed skills)
         leaf_path = dispatch.get("node")
         indexed_entries = (project_skill_index or {}).get(str(leaf_path), ()) if leaf_path else ()
@@ -742,16 +712,20 @@ class SurfaceFold:
             if isinstance(cid, str) and type(rev) is int:
                 pointer_by_uri[f"advisory/shared-cases/{cid}/{rev}.md"] = ptr
 
-        native_known = (not corroboration_failed) and (native_total is not None)
-        touched_skills: set[tuple[str, str | None]] = set()
+        verified_read_total = 0
+        unverified_read_total = 0
+        any_unverified_resource = False
+        touched_skills: dict[tuple[str, str | None], bool] = {}
         for uri, row in (cov.get("resources") or {}).items():
             issued_u = int(row.get("server_issued_covered_bytes") or 0)
             native_u = row.get("native_matched_covered_bytes")
-            verified_u = (
-                int(native_u) if (native_known and native_u is not None)
-                else (0 if corroboration_failed else issued_u)
-            )
+            resource_native_known = (not native_corroboration_error) and type(native_u) is int and native_u >= 0
+            verified_u = min(issued_u, int(native_u)) if resource_native_known and native_u is not None else 0
             unverified_u = max(0, issued_u - verified_u)
+            if unverified_u > 0:
+                any_unverified_resource = True
+            verified_read_total += verified_u
+            unverified_read_total += unverified_u
             rep = int(row.get("repeated_read_bytes") or 0)
             calls = int(row.get("read_calls") or 0)
             if issued_u <= 0 and calls <= 0:
@@ -776,20 +750,36 @@ class SurfaceFold:
                 sb.unique_bytes += verified_u
                 sb.unverified_bytes += unverified_u
                 sb.repeated_bytes += rep
-                touched_skills.add((sname, sdig))
+                skey = (sname, sdig)
+                touched_skills[skey] = touched_skills.get(skey, True) and resource_native_known
 
-            if uri in pointer_by_uri and verified_u > 0 and not corroboration_failed:
+            # Shared-case delivery credit requires per-resource native-matched bytes (never server-audit-only).
+            if uri in pointer_by_uri and verified_u > 0:
                 ptr = pointer_by_uri[uri]
                 if row.get("sha256") == ptr.get("sha256"):
                     delivered_cases[(str(ptr["case_id"]), int(ptr["revision"]))] = (str(ptr["sha256"]), verified_u)
 
-        for sname, sdig in touched_skills:
+        # Interval-unioned read bytes from summarize_read_coverage (never double-counted!)
+        read_tb = self._tool("mcp", "read")
+        issued_total = int(cov.get("server_issued_covered_bytes") or 0)
+        repeated_total = int(cov.get("repeated_read_bytes") or 0)
+        if issued_total > 0 or repeated_total > 0:
+            read_tb.observed_runs.add(run_key)
+            read_tb.unique_read_bytes += verified_read_total
+            read_tb.unverified_read_bytes += unverified_read_total
+            read_tb.repeated_read_bytes += repeated_total
+            read_tb.result_bytes += issued_total + repeated_total
+        attempt_ok = not clipped and not native_corroboration_error and not any_unverified_resource
+        read_tb.complete_attempts += int(attempt_ok)
+        read_tb.incomplete_attempts += int(not attempt_ok)
+
+        for (sname, sdig), skill_native_known in touched_skills.items():
             sb = self._skill(sname, sdig)
             sb.complete_attempts += int(attempt_ok)
             sb.incomplete_attempts += int(not attempt_ok)
-            sb.native_delivery_known_attempts += int(native_known)
+            sb.native_delivery_known_attempts += int(skill_native_known)
 
-        return delivered_cases, clipped or corroboration_failed
+        return delivered_cases, clipped or native_corroboration_error or any_unverified_resource
 
     def _observe_native_tools_for_attempt(
         self,
@@ -884,7 +874,8 @@ class SurfaceFold:
                 sb.indexed_runs.add(run_key)
 
         # Run-level pre-truncation knowledge sidecar (optional)
-        run_k_fact = surface_facts.read_run_knowledge_fact(state.root, project=project, run_id=run_id)
+        self._ensure_facts_flushed()
+        run_k_fact = surface_facts.read_run_knowledge_fact(state.root, project=project, run_id=run_id, flush=False)
         run_lessons_eligible: int | None = None
         if run_k_fact and isinstance(run_k_fact.get("knowledge"), dict):
             elig = run_k_fact["knowledge"].get("lessons_eligible_before_limit")
@@ -941,11 +932,17 @@ class SurfaceFold:
                 tb = self._tool("workflow", _normalize_workflow_tool(capability))
                 tb.declared_runs.add(run_key)
                 tb.effective_runs.add(run_key)
-                if f"capability:{capability}" in classification.capability_used.get(path, set()):
+                launched_calls = sum(classification.leaf_causes.get(path, {}).values())
+                comp_calls = classification.completed_attempts.get(path, 0)
+                fail_calls = classification.failed_attempts.get(path, 0)
+                cerr = classification.capability_errors.get(path, 0)
+                total_failures = max(cerr, fail_calls)
+                total_calls = max(launched_calls, comp_calls + total_failures)
+                if total_calls > 0 or f"capability:{capability}" in classification.capability_used.get(path, set()):
                     tb.observed_runs.add(run_key)
-                    tb.calls += max(1, classification.completed_attempts.get(path, 0))
-                if cerr := classification.capability_errors.get(path, 0):
-                    tb.failures += cerr
+                    tb.calls += max(1, total_calls)
+                if total_failures > 0:
+                    tb.failures += total_failures
 
         # Per-attempt folding
         raw_siblings_by_attempt = run.get("dispatched_siblings_by_attempt")
@@ -996,6 +993,7 @@ class SurfaceFold:
                     attempt_id=aid,
                     expected_input_digest=dispatch.get("input_digest"),
                     expected_prompt_sha256=expected_prompt_sha,
+                    flush=False,
                 )
                 self._observe_prompt_fact(fact, digest_matched=bool(fact and expected_prompt_sha))
                 if fact:
@@ -1055,11 +1053,13 @@ class SurfaceFold:
                             if (cid, rev) in cited_cases:
                                 kb.voluntary_resolved_citations += 1
 
-                # Fold lessons ONLY from actual post-projection, post-trimming delivered handles
+                # Fold lessons ONLY when attempt-specific post-trimming proof is present; never reconstruct from recall.
                 if isinstance(fact_k, dict) and isinstance(fact_k.get("delivered_lessons"), list):
                     delivered_lessons = fact_k["delivered_lessons"]
                 else:
-                    delivered_lessons = _reconstruct_eligible_lessons(run, leaf, path)
+                    delivered_lessons = []
+                    if (run.get("initial_context") or {}).get("recalled_lessons"):
+                        self._knowledge_missing_lesson_proof_attempts += 1
                 for item in delivered_lessons:
                     kind = str(item.get("kind") or "lesson")
                     item_id = str(item.get("id") or "")
@@ -1105,6 +1105,92 @@ class SurfaceFold:
                     children.add((owner, aid))
         return children
 
+    def _fold_standalone_agent_record(
+        self,
+        reader: State,
+        owner: str,
+        aid: str,
+        doc: dict[str, Any],
+        *,
+        in_graph: bool,
+    ) -> None:
+        try:
+            observed = run_inspection.inspect_run(reader, owner, aid)
+        except RECEIPT_ERRORS:
+            return
+        prepared = observed.get("input") or {}
+        envelope = prepared.get("leaf_envelope") if prepared.get("available") else None
+        if isinstance(envelope, dict) and envelope.get("parent_run_id"):
+            return
+        raw_req = doc.get("input_request")
+        req: dict[str, Any] = raw_req if isinstance(raw_req, dict) else {}
+        raw_root = req.get("root")
+        root_ref: dict[str, Any] = raw_root if isinstance(raw_root, dict) else {}
+        wf_id = str(root_ref.get("id") or "standalone-agent")
+        wf_ver = root_ref.get("version")
+        node_path = str(req.get("instance") or "root/agent")
+        role = str(doc.get("role") or "agent")
+        origin = "standalone_graph" if in_graph or req.get("input_origin") == "workflow-port" else "standalone_agent"
+        run_key = (owner, aid)
+        if not in_graph:
+            self._seen_standalone_agents.add(run_key)
+            nb = self._node(wf_id, wf_ver, node_path, role, origin)
+            nb.active_runs.add(run_key)
+            nb.dispatched_attempts += 1
+            nb.dispatches_by_cause["initial"] += 1
+            if doc.get("status") == "succeeded":
+                nb.completed_attempts += 1
+            elif doc.get("status") in ("failed", "timed_out", "cancelled"):
+                nb.failed_attempts += 1
+        else:
+            nb = self._node(wf_id, wf_ver, node_path, role, "standalone_graph")
+
+        # Telemetry, tokens, compaction observability
+        raw_policy = doc.get("policy")
+        policy: dict[str, Any] = raw_policy if isinstance(raw_policy, dict) else {}
+        has_mcp = policy.get("mode") in ("task-mcp", "workspace-task-mcp") and bool(prepared.get("available"))
+        telemetry = observed.get("telemetry") if isinstance(observed.get("telemetry"), dict) else None
+        compactions, comp_observable, diag_ok = 0, False, False
+        if isinstance(telemetry, dict) and telemetry.get("available"):
+            compactions, comp_observable, diag_ok = self._observe_native_tools_for_attempt(
+                reader, run_key, telemetry, has_mcp_audit=has_mcp,
+            )
+            norm = telemetry.get("normalized_tokens")
+            if isinstance(norm, dict):
+                nb.tokens["input_tokens"].append(norm.get("total_input_tokens"))
+                nb.tokens["total_input_tokens"].append(norm.get("total_input_tokens"))
+                nb.tokens["uncached_input_tokens"].append(norm.get("uncached_input_tokens"))
+                nb.tokens["cached_input_tokens"].append(norm.get("cache_read_tokens"))
+                nb.tokens["cache_write_tokens"].append(norm.get("cache_write_tokens"))
+                nb.tokens["output_tokens"].append(norm.get("output_tokens"))
+        self._observe_compaction(
+            nb, compaction_events=compactions, compaction_observable=comp_observable, diagnostics_ok=diag_ok,
+        )
+
+        expected_prompt_sha = (observed.get("prompt") or {}).get("sha256")
+        fact = surface_facts.read_attempt_fact(
+            reader.root,
+            project=owner,
+            run_id=aid,
+            attempt_id=aid,
+            expected_input_digest=doc.get("input_digest"),
+            expected_prompt_sha256=expected_prompt_sha,
+            flush=False,
+        )
+        self._observe_prompt_fact(fact, digest_matched=bool(fact and expected_prompt_sha))
+        if fact:
+            self._observe_skill_structures(run_key, fact.get("skills"))
+
+        if has_mcp:
+            self._observe_mcp_coverage_for_attempt(
+                reader,
+                run_key,
+                owner,
+                None,
+                {"agent_run_id": aid, "node": node_path, "mode": policy.get("mode"), "grant_sha256": doc.get("scope_grant_sha256")},
+                observed,
+            )
+
     def observe_standalone_runs(
         self,
         primary: State,
@@ -1115,6 +1201,7 @@ class SurfaceFold:
         limit: int = 200,
     ) -> None:
         """Fold standalone graph and direct composition-agent runs across deduplicated homes."""
+        self._ensure_facts_flushed()
         readers: dict[Path, State] = {primary.root: State(primary.root, read_only=True)}
         for home in extra_homes:
             reader = State(home, read_only=True)
@@ -1122,22 +1209,24 @@ class SurfaceFold:
 
         autopilot_children = self._seen_agent_attempts | self._autopilot_child_attempts(readers)
 
-        # 1. Standalone graph facts: filter FIRST, deduplicate globally, then apply global window limit
+        # 1. Standalone graph facts: filter by project & workflow BEFORE capping, deduplicate globally, then window
         selected_graphs: dict[tuple[str, str], tuple[str, str, dict[str, Any], State]] = {}
+        all_graph_child_attempts: set[str] = set()
         for reader in readers.values():
             self._homes_seen.add(reader.root)
-            for fact in surface_facts.iter_standalone_facts(reader.root, project=project, limit=MAX_ROWS):
-                if fact.get("kind") != "graph":
-                    continue
-                if workflow is not None and fact.get("workflow_id") != workflow:
-                    continue
+            for fact in surface_facts.iter_standalone_facts(
+                reader.root, project=project, kind="graph", workflow=workflow, limit=None, flush=False,
+            ):
+                for aid in fact.get("leaf_run_ids") or ():
+                    if isinstance(aid, str):
+                        all_graph_child_attempts.add(aid)
                 key = (str(fact["project_digest"]), str(fact["run_id"]))
                 stamp = str(fact.get("recorded_at") or "")
                 if key not in selected_graphs or stamp > selected_graphs[key][0]:
                     selected_graphs[key] = (stamp, key[1], fact, reader)
 
         ordered_graphs = sorted(selected_graphs.values(), key=lambda item: (item[0], item[1]), reverse=True)[:limit]
-        graph_child_attempts: set[str] = set()
+        selected_graph_children: set[str] = set()
         for _, graph_run_id, fact, _reader in ordered_graphs:
             gkey = (str(fact["project_digest"]), graph_run_id)
             if gkey in self._seen_standalone_graphs:
@@ -1147,7 +1236,7 @@ class SurfaceFold:
             wf_ver = fact.get("workflow_version")
             for aid in fact.get("leaf_run_ids") or ():
                 if isinstance(aid, str):
-                    graph_child_attempts.add(aid)
+                    selected_graph_children.add(aid)
             for node in fact.get("nodes") or ():
                 nb = self._node(wf_id, wf_ver, str(node["node"]), str(node.get("role") or "agent"), "standalone_graph")
                 if node.get("status") == "not_recorded":
@@ -1170,31 +1259,58 @@ class SurfaceFold:
                 if tool.get("status") in ("failed", "timed_out", "cancelled"):
                     tb.failures += 1
 
-        # 2. Standalone composition-agent runs: filter workflow FIRST, deduplicate globally, then take newest N
+        # 2. Load ALL child attempts of the selected graphs independently of the standalone-agent window limit
+        if selected_graph_children:
+            child_records: dict[tuple[str, str], tuple[str, dict[str, Any], State]] = {}
+            child_ids_json = json.dumps(sorted(selected_graph_children))
+            for reader in readers.values():
+                try:
+                    rows = reader.read_query(lambda db: db.execute(
+                        """SELECT project, id, document FROM agent_runs
+                           WHERE (? IS NULL OR project=?)
+                             AND id IN (SELECT value FROM json_each(?))""",
+                        (project, project, child_ids_json),
+                    ).fetchall(), timeout=0.05)
+                except Exception:
+                    continue
+                for owner, aid, raw_doc in rows:
+                    if (owner, aid) in autopilot_children:
+                        continue
+                    try:
+                        doc = assets.parse_json(raw_doc, "Standalone graph child run", finite=True, bounded=True)
+                    except ValueError:
+                        continue
+                    if not isinstance(doc, dict) or doc.get("kind") != "composition-agent-run":
+                        continue
+                    stamp = str(doc.get("finished") or doc.get("started") or "")
+                    ckey = (str(owner), str(aid))
+                    if ckey not in child_records or stamp > child_records[ckey][0]:
+                        child_records[ckey] = (stamp, doc, reader)
+            for (owner, aid), (_, doc, reader) in sorted(child_records.items()):
+                self._fold_standalone_agent_record(reader, owner, aid, doc, in_graph=True)
+
+        # 3. Direct standalone composition-agent runs: filter project & workflow in SQL FIRST, deduplicate, then window
         selected_agents: dict[tuple[str, str], tuple[str, str, dict[str, Any], State]] = {}
         for reader in readers.values():
             try:
                 rows = reader.read_query(lambda db: db.execute(
-                    "SELECT project, id, document FROM agent_runs WHERE (? IS NULL OR project=?) ORDER BY rowid DESC LIMIT ?",
-                    (project, project, MAX_ROWS),
+                    """SELECT project, id, document FROM agent_runs
+                       WHERE (? IS NULL OR project=?)
+                         AND json_extract(document, '$.kind') = 'composition-agent-run'
+                         AND (? IS NULL OR COALESCE(json_extract(document, '$.input_request.root.id'), 'standalone-agent') = ?)
+                       ORDER BY rowid DESC""",
+                    (project, project, workflow, workflow),
                 ).fetchall(), timeout=0.05)
             except Exception:
                 continue
             for owner, aid, raw_doc in rows:
-                if (owner, aid) in autopilot_children:
+                if (owner, aid) in autopilot_children or aid in all_graph_child_attempts:
                     continue
                 try:
                     doc = assets.parse_json(raw_doc, "Standalone agent run", finite=True, bounded=True)
                 except ValueError:
                     continue
                 if not isinstance(doc, dict) or doc.get("kind") != "composition-agent-run":
-                    continue
-                raw_req = doc.get("input_request")
-                req_pre: dict[str, Any] = raw_req if isinstance(raw_req, dict) else {}
-                raw_root = req_pre.get("root")
-                root_pre: dict[str, Any] = raw_root if isinstance(raw_root, dict) else {}
-                wf_pre = str(root_pre.get("id") or "standalone-agent")
-                if workflow is not None and wf_pre != workflow:
                     continue
                 stamp = str(doc.get("finished") or doc.get("started") or "")
                 key = (str(owner), str(aid))
@@ -1204,82 +1320,7 @@ class SurfaceFold:
         ordered_agents = sorted(selected_agents.values(), key=lambda item: (item[0], item[1]), reverse=True)[:limit]
         for _, aid, doc, reader in ordered_agents:
             owner = str(doc.get("project") or "")
-            try:
-                observed = run_inspection.inspect_run(reader, owner, aid)
-            except RECEIPT_ERRORS:
-                continue
-            prepared = observed.get("input") or {}
-            envelope = prepared.get("leaf_envelope") if prepared.get("available") else None
-            if isinstance(envelope, dict) and envelope.get("parent_run_id"):
-                continue
-            raw_req = doc.get("input_request")
-            req: dict[str, Any] = raw_req if isinstance(raw_req, dict) else {}
-            raw_root = req.get("root")
-            root_ref: dict[str, Any] = raw_root if isinstance(raw_root, dict) else {}
-            wf_id = str(root_ref.get("id") or "standalone-agent")
-            wf_ver = root_ref.get("version")
-            node_path = str(req.get("instance") or "root/agent")
-            role = str(doc.get("role") or "agent")
-            in_graph = aid in graph_child_attempts
-            origin = "standalone_graph" if in_graph or req.get("input_origin") == "workflow-port" else "standalone_agent"
-            run_key = (owner, aid)
-            if not in_graph:
-                self._seen_standalone_agents.add(run_key)
-                nb = self._node(wf_id, wf_ver, node_path, role, origin)
-                nb.active_runs.add(run_key)
-                nb.dispatched_attempts += 1
-                nb.dispatches_by_cause["initial"] += 1
-                if doc.get("status") == "succeeded":
-                    nb.completed_attempts += 1
-                elif doc.get("status") in ("failed", "timed_out", "cancelled"):
-                    nb.failed_attempts += 1
-            else:
-                nb = self._node(wf_id, wf_ver, node_path, role, "standalone_graph")
-
-            # Telemetry, tokens, compaction observability
-            raw_policy = doc.get("policy")
-            policy: dict[str, Any] = raw_policy if isinstance(raw_policy, dict) else {}
-            has_mcp = policy.get("mode") in ("task-mcp", "workspace-task-mcp") and bool(prepared.get("available"))
-            telemetry = observed.get("telemetry") if isinstance(observed.get("telemetry"), dict) else None
-            compactions, comp_observable, diag_ok = 0, False, False
-            if isinstance(telemetry, dict) and telemetry.get("available"):
-                compactions, comp_observable, diag_ok = self._observe_native_tools_for_attempt(
-                    reader, run_key, telemetry, has_mcp_audit=has_mcp,
-                )
-                norm = telemetry.get("normalized_tokens")
-                if isinstance(norm, dict):
-                    nb.tokens["input_tokens"].append(norm.get("total_input_tokens"))
-                    nb.tokens["total_input_tokens"].append(norm.get("total_input_tokens"))
-                    nb.tokens["uncached_input_tokens"].append(norm.get("uncached_input_tokens"))
-                    nb.tokens["cached_input_tokens"].append(norm.get("cache_read_tokens"))
-                    nb.tokens["cache_write_tokens"].append(norm.get("cache_write_tokens"))
-                    nb.tokens["output_tokens"].append(norm.get("output_tokens"))
-            self._observe_compaction(
-                nb, compaction_events=compactions, compaction_observable=comp_observable, diagnostics_ok=diag_ok,
-            )
-
-            expected_prompt_sha = (observed.get("prompt") or {}).get("sha256")
-            fact = surface_facts.read_attempt_fact(
-                reader.root,
-                project=owner,
-                run_id=aid,
-                attempt_id=aid,
-                expected_input_digest=doc.get("input_digest"),
-                expected_prompt_sha256=expected_prompt_sha,
-            )
-            self._observe_prompt_fact(fact, digest_matched=bool(fact and expected_prompt_sha))
-            if fact:
-                self._observe_skill_structures(run_key, fact.get("skills"))
-
-            if has_mcp:
-                self._observe_mcp_coverage_for_attempt(
-                    reader,
-                    run_key,
-                    owner,
-                    None,
-                    {"agent_run_id": aid, "node": node_path, "mode": policy.get("mode"), "grant_sha256": doc.get("scope_grant_sha256")},
-                    observed,
-                )
+            self._fold_standalone_agent_record(reader, owner, aid, doc, in_graph=False)
 
     def summarize(self) -> dict[str, Any]:
         skills_rows = [
@@ -1432,6 +1473,7 @@ class SurfaceFold:
             "knowledge_summary": {
                 "eligible_before_limit_total": self._knowledge_eligible_total if self._knowledge_eligible_samples > 0 else None,
                 "missing_pre_truncation_runs": self._knowledge_missing_pre_trunc_runs,
+                "missing_lesson_proof_attempts": self._knowledge_missing_lesson_proof_attempts,
             },
             "coverage": {
                 "autopilot_runs": len(self._seen_autopilot_runs),

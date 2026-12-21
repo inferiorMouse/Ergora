@@ -199,10 +199,12 @@ def _stage_prepared_inputs(
 ) -> tuple[
     list[tuple[dict[str, Any], Path, _routing.LeafTask, dict[str, Any], str, list[dict[str, Any]], list[dict[str, Any]], tuple[Path, dict[str, Any]] | None]],
     float,
+    dict[str, tuple[Any, ...]],
 ] | None:
     limit = int(run["config"]["budget"]["max_prompt_bytes"])
     initial_input_seq = int(run.get("input_seq", 0))
     staged_dirs: list[Path] = []
+    staged_evidence: dict[str, tuple[Any, ...]] = {}
     prepared_items: list[
         tuple[dict[str, Any], Path, _routing.LeafTask, dict[str, Any], str, list[dict[str, Any]], list[dict[str, Any]], tuple[Path, dict[str, Any]] | None]
     ] = []
@@ -225,6 +227,8 @@ def _stage_prepared_inputs(
                 _agent_receipts.effective_leaf_mode(run["config"], leaf["path"], run=run) in ("task-mcp", "workspace-task-mcp")
                 and _routing._selected_route(run, leaf["path"]) is None
             )
+            scoped_ev = _agent_receipts.scoped_evidence(run, leaf["path"])
+            staged_evidence[attempt_id] = scoped_ev
             prepared = workflow_definitions.stage_manifest_input(
                 manifest,
                 leaf["path"],
@@ -235,7 +239,7 @@ def _stage_prepared_inputs(
                 inventory_root=None if local_files else ctx.run_dir,
                 leaf_envelope=envelope,
                 shared_task_bytes=task.shared_size, compact_sources=task.compact_sources,
-                operator_evidence=_agent_receipts.scoped_evidence(run, leaf["path"]),
+                operator_evidence=scoped_ev,
                 inlined_evidence=_agent_receipts.inlined_packet_diff(run, leaf["path"]),
             )
             spilled: list[dict[str, Any]] = (
@@ -254,4 +258,4 @@ def _stage_prepared_inputs(
     except BaseException:
         _cleanup_staged_input_dirs(staged_dirs, run, initial_input_seq)
         raise
-    return prepared_items, sampled_at + remaining
+    return prepared_items, sampled_at + remaining, staged_evidence

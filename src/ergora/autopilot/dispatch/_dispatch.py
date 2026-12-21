@@ -190,8 +190,16 @@ def _recover_reservation_locked(ctx: ExecContext, run: dict, leaves: list[dict])
     return tickets
 
 
-def _emit_surface_observations(ctx: ExecContext, run: dict[str, Any], composition: dict[str, Any], prepared_items: list) -> None:
+def _emit_surface_observations(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    composition: dict[str, Any],
+    prepared_items: list,
+    staged_evidence: dict[str, tuple[Any, ...]],
+) -> None:
     """Hand off optional surface observations non-blockingly off the timed dispatch path."""
+    if not surface_facts.has_queue_capacity():
+        return
     workflow = run.get("workflow") or {}
     wf_id = workflow.get("id")
     wf_ver = workflow.get("version")
@@ -211,7 +219,7 @@ def _emit_surface_observations(ctx: ExecContext, run: dict[str, Any], compositio
             task_obj,
             {"digest": str(prepared["digest"]), "request": dict(prepared["request"])},
             attempt_id,
-            _agent_receipts.scoped_evidence(run, leaf["path"]),
+            staged_evidence.get(attempt_id, ()),
         ))
     if not snapshots:
         return
@@ -305,7 +313,7 @@ def prepare_tickets_locked(
     staged = _staging._stage_prepared_inputs(ctx, run, tasks, manifest, window_started)
     if staged is None:
         return None
-    prepared_items, wall_deadline = staged
+    prepared_items, wall_deadline, staged_evidence = staged
     tickets = _tickets._book_prepared_tickets(ctx, run, prepared_items, wall_deadline, bindings)
-    _emit_surface_observations(ctx, run, composition, prepared_items)
+    _emit_surface_observations(ctx, run, composition, prepared_items, staged_evidence)
     return tickets

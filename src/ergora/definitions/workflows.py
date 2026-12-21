@@ -1631,26 +1631,29 @@ def _skill_structures(selected: dict, *, prefix_mode: bool = False, compact: boo
         meta = item.get("skill") or {}
         name = meta.get("name") or (item.get("ids") or ["unknown"])[0]
         indexed = bool(item.get("indexed_skill"))
-        if not (prefix_mode and compact) or indexed:
-            rendered = skill_material.render_resource(item)
-        else:
-            locations = [source["uri"] for source in item["sources"]]
-            rendered = f"Resource {','.join(item['ids'])} ({item['kind']}) {json.dumps(locations, ensure_ascii=False)}\n" + item["text"]
-        rendered_len = len(rendered.encode("utf-8"))
-        text = item.get("text", "")
         sources = item.get("sources") or ()
+        emitted_item = item
         dup_bytes = 0
-        # Only prefix-ordered rendering emits an "Additional sources for ..." framing note.
+        # Prefix-ordered rendering emits only inherited root sources in the skill block and puts extra sources in framing.
         if prefix_mode:
             inherited = [source for source in sources if source.get("instance") == "root"]
-            if inherited and len(inherited) != len(sources):
-                additional = [source for source in sources if source.get("instance") != "root"]
-                if compact:
-                    additional = [source["uri"] for source in additional]
+            if inherited:
                 ids = list(dict.fromkeys(source["resource_id"] for source in inherited))
-                dup_bytes = len(
-                    (f"Additional sources for {','.join(ids)}: " + json.dumps(additional, sort_keys=True, ensure_ascii=False)).encode("utf-8")
-                )
+                emitted_item = {**item, "ids": ids, "sources": inherited}
+                if len(inherited) != len(sources):
+                    additional = [source for source in sources if source.get("instance") != "root"]
+                    if compact:
+                        additional = [source["uri"] for source in additional]
+                    dup_bytes = len(
+                        (f"Additional sources for {','.join(ids)}: " + json.dumps(additional, sort_keys=True, ensure_ascii=False)).encode("utf-8")
+                    )
+        if not (prefix_mode and compact) or indexed:
+            rendered = skill_material.render_resource(emitted_item)
+        else:
+            locations = [source["uri"] for source in emitted_item["sources"]]
+            rendered = f"Resource {','.join(emitted_item['ids'])} ({emitted_item['kind']}) {json.dumps(locations, ensure_ascii=False)}\n" + emitted_item["text"]
+        rendered_len = len(rendered.encode("utf-8"))
+        text = item.get("text", "")
         meta_files = meta.get("files")
         skills.append({
             "name": name,

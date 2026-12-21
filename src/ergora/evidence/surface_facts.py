@@ -13,17 +13,19 @@ from __future__ import annotations
 import hashlib
 import math
 import os
-import queue
 import re
 import stat
 import threading
+import time
 import uuid
+from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ergora.configuration import catalog
 from ergora.identity import canonical_json_bytes, sha256
 from ergora.storage import assets
 
@@ -58,73 +60,89 @@ KNOWLEDGE_KINDS = frozenset({"lesson", "shared_case"})
 SKILL_DELIVERIES = frozenset({"inline", "indexed", "inline_and_indexed"})
 STANDALONE_KINDS = frozenset({"graph", "agent"})
 _STANDALONE_STATUSES = frozenset({
-    "succeeded", "failed", "timed_out", "cancelled", "incomplete", "awaiting_route",
+    "succeeded", "failed", "timed_out", "cancelled", "incomplete",
+    "awaiting_route", "awaiting_route_decision",
     "not_recorded", "not_dispatched", "attempted", "unknown", "running", "preparing",
 })
 _STANDALONE_NODE_KINDS = frozenset({
     "agent", "tool", "join", "choose-agent", "verify-fixed-check", "workflow",
 })
-_STANDALONE_ROLES = frozenset({
-    "implementer", "reviewer", "planner", "experiment-planner", "proposer",
-    "supervisor", "performance-analyst", "kernel-tuner", "analyst",
+_STANDALONE_ROLES = frozenset(catalog.ROLE_CAPABILITIES) | frozenset({
+    "proposer", "supervisor", "analyst",
     "agent", "tool", "join", "choose-agent", "verify-fixed-check",
 })
 
-_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
 _NODE_PATH_RE = re.compile(r"^root(?:/[A-Za-z0-9][A-Za-z0-9_-]{0,63}){0,15}$")
 _MATCH_REASON_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
-_BOUNDED_URI_RE = re.compile(r"^(?:memory://[A-Za-z0-9._:@/-]{1,160}|shared-case://[a-z0-9-]+/[1-9][0-9]{0,8})$")
+_LESSON_URI_RE = re.compile(r"^memory://([A-Za-z0-9][A-Za-z0-9._:-]{0,63})/([A-Za-z0-9][A-Za-z0-9._:-]{0,127})/([1-9][0-9]{0,8})$")
+_SHARED_CASE_URI_RE = re.compile(r"^shared-case://([a-z0-9]+(?:-[a-z0-9]+)*)/([1-9][0-9]{0,8})$")
 _CAPABILITY_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
 
-_PENDING_QUEUE: queue.Queue[Callable[[], None]] = queue.Queue(maxsize=_ASYNC_QUEUE_MAX)
-_WORKER_LOCK = threading.Lock()
+_QUEUE_COND = threading.Condition()
+_PENDING_ITEMS: deque[Callable[[], None]] = deque()
+_IN_FLIGHT = 0
 _WORKER_THREAD: threading.Thread | None = None
 
 
-def _start_worker_if_needed() -> None:
+def _start_worker_locked() -> None:
     global _WORKER_THREAD
-    with _WORKER_LOCK:
-        if _WORKER_THREAD is not None and _WORKER_THREAD.is_alive():
-            return
+    if _WORKER_THREAD is not None and _WORKER_THREAD.is_alive():
+        return
 
-        def _loop() -> None:
-            while True:
-                task = _PENDING_QUEUE.get()
-                try:
-                    with suppress(Exception):
-                        task()
-                finally:
-                    _PENDING_QUEUE.task_done()
+    def _loop() -> None:
+        global _IN_FLIGHT
+        while True:
+            with _QUEUE_COND:
+                while not _PENDING_ITEMS:
+                    _QUEUE_COND.wait()
+                task = _PENDING_ITEMS.popleft()
+                _IN_FLIGHT += 1
+            try:
+                with suppress(Exception):
+                    task()
+            finally:
+                with _QUEUE_COND:
+                    _IN_FLIGHT -= 1
+                    if not _PENDING_ITEMS and _IN_FLIGHT == 0:
+                        _QUEUE_COND.notify_all()
 
-        _WORKER_THREAD = threading.Thread(target=_loop, name="ergora-surface-facts", daemon=True)
-        _WORKER_THREAD.start()
+    _WORKER_THREAD = threading.Thread(target=_loop, name="ergora-surface-facts", daemon=True)
+    _WORKER_THREAD.start()
+
+
+def has_queue_capacity() -> bool:
+    """Fast non-blocking check before building optional observation snapshots."""
+    with _QUEUE_COND:
+        return len(_PENDING_ITEMS) < _ASYNC_QUEUE_MAX
 
 
 def enqueue_best_effort(fn: Callable[[], None]) -> bool:
     """Enqueue optional observation work non-blockingly; drop cleanly under pressure."""
     try:
-        _start_worker_if_needed()
-        _PENDING_QUEUE.put_nowait(fn)
-        return True
-    except (queue.Full, RuntimeError, OSError):
+        with _QUEUE_COND:
+            if len(_PENDING_ITEMS) >= _ASYNC_QUEUE_MAX:
+                return False
+            _PENDING_ITEMS.append(fn)
+            _start_worker_locked()
+            _QUEUE_COND.notify()
+            return True
+    except (RuntimeError, OSError):
         return False
 
 
-def flush_pending(timeout: float = 0.5) -> None:
-    """Wait briefly for already-enqueued disposable writes (never raises or blocks indefinitely)."""
-    if _PENDING_QUEUE.unfinished_tasks == 0:
-        return
-    done = threading.Event()
-
-    def _wait() -> None:
-        _PENDING_QUEUE.join()
-        done.set()
-
-    waiter = threading.Thread(target=_wait, daemon=True)
-    waiter.start()
-    done.wait(timeout=max(0.0, float(timeout)))
+def flush_pending(timeout: float = 0.5) -> bool:
+    """Wait boundedly for already-enqueued disposable writes without spawning threads."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    with _QUEUE_COND:
+        while _PENDING_ITEMS or _IN_FLIGHT > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            _QUEUE_COND.wait(timeout=remaining)
+        return True
 
 
 def project_digest(project: str) -> str:
@@ -139,12 +157,32 @@ def _safe_segment(value: object, label: str) -> str:
     return value
 
 
-def _bounded_slug(value: object, label: str, *, allow_none: bool = False) -> str | None:
+def _bounded_identifier(value: object, label: str, *, allow_none: bool = False) -> str | None:
     if value is None and allow_none:
         return None
-    if not isinstance(value, str) or _SLUG_RE.fullmatch(value) is None:
+    if not isinstance(value, str) or ".." in value or _IDENTIFIER_RE.fullmatch(value) is None:
         raise ValueError(f"Invalid {label}")
     return value
+
+
+def _validate_knowledge_uri(kind: str, item_id: str, revision: int, uri: object) -> str:
+    if not isinstance(uri, str):
+        raise ValueError("Invalid delivered lesson URI")
+    if kind == "shared_case":
+        match = _SHARED_CASE_URI_RE.fullmatch(uri)
+        if match is None or match.group(1) != item_id or int(match.group(2)) != revision:
+            raise ValueError("Delivered shared-case URI disagrees with id or revision")
+        return uri
+    match = _LESSON_URI_RE.fullmatch(uri)
+    if (
+        match is None
+        or ".." in match.group(1)
+        or ".." in match.group(2)
+        or match.group(2) != item_id
+        or int(match.group(3)) != revision
+    ):
+        raise ValueError("Delivered lesson URI disagrees with id or revision")
+    return uri
 
 
 def _bounded_node(value: object, *, allow_none: bool = False) -> str | None:
@@ -395,7 +433,7 @@ def _sanitize_knowledge(raw: object) -> dict[str, Any] | None:
             match_reason = "unknown"
         pointers.append({
             "kind": kind,
-            "id": _bounded_slug(item.get("id"), "knowledge id"),
+            "id": _bounded_identifier(item.get("id"), "knowledge id"),
             "revision": _nonneg_int(item.get("revision"), "knowledge revision"),
             "sha256": _opt_sha256(item.get("sha256"), "knowledge sha256"),
             "match_reason": match_reason,
@@ -412,13 +450,15 @@ def _sanitize_knowledge(raw: object) -> dict[str, Any] | None:
             kind = item.get("kind")
             if kind not in KNOWLEDGE_KINDS:
                 raise ValueError("Invalid delivered lesson kind")
-            uri = item.get("uri")
-            if not isinstance(uri, str) or _BOUNDED_URI_RE.fullmatch(uri) is None:
-                raise ValueError("Invalid delivered lesson URI")
+            item_id = _bounded_identifier(item.get("id"), "delivered lesson id")
+            revision = _nonneg_int(item.get("revision"), "delivered lesson revision")
+            if item_id is None or revision is None or revision < 1:
+                raise ValueError("Invalid delivered lesson identity")
+            uri = _validate_knowledge_uri(kind, item_id, revision, item.get("uri"))
             delivered.append({
                 "kind": kind,
-                "id": _bounded_slug(item.get("id"), "delivered lesson id"),
-                "revision": _nonneg_int(item.get("revision"), "delivered lesson revision"),
+                "id": item_id,
+                "revision": revision,
                 "sha256": _opt_sha256(item.get("sha256"), "delivered lesson sha256"),
                 "uri": uri,
                 "bytes": _nonneg_int(item.get("bytes", 0), "delivered lesson bytes"),
@@ -453,7 +493,7 @@ def _sanitize_skills(raw: object) -> list[dict[str, Any]] | None:
         if delivery not in SKILL_DELIVERIES:
             raise ValueError("Invalid skill delivery")
         cleaned.append({
-            "name": _bounded_slug(item.get("name"), "skill name"),
+            "name": _bounded_identifier(item.get("name"), "skill name"),
             "digest": _opt_sha256(item.get("digest"), "skill digest"),
             "delivery": delivery,
             "files": _nonneg_int(item.get("files"), "skill files", allow_none=True),
@@ -487,8 +527,8 @@ def _sanitize_attempt_fact(
         "attempt_id": _safe_segment(attempt_id, "attempt_id"),
         "node": _bounded_node(payload.get("node"), allow_none=True),
         "round": _nonneg_int(payload.get("round"), "round", allow_none=True),
-        "workflow_id": _bounded_slug(payload.get("workflow_id"), "workflow_id", allow_none=True),
-        "workflow_version": _bounded_slug(payload.get("workflow_version"), "workflow_version", allow_none=True),
+        "workflow_id": _bounded_identifier(payload.get("workflow_id"), "workflow_id", allow_none=True),
+        "workflow_version": _bounded_identifier(payload.get("workflow_version"), "workflow_version", allow_none=True),
         "manifest_digest": _opt_sha256(payload.get("manifest_digest"), "manifest_digest"),
         "input_digest": _opt_sha256(payload.get("input_digest"), "input_digest"),
         "prompt_sha256": _opt_sha256(payload.get("prompt_sha256"), "prompt_sha256"),
@@ -580,8 +620,8 @@ def _sanitize_standalone_fact(
         "kind": kind,
         "project_digest": pdig,
         "run_id": rid,
-        "workflow_id": _bounded_slug(raw.get("workflow_id"), "workflow_id", allow_none=True),
-        "workflow_version": _bounded_slug(raw.get("workflow_version"), "workflow_version", allow_none=True),
+        "workflow_id": _bounded_identifier(raw.get("workflow_id"), "workflow_id", allow_none=True),
+        "workflow_version": _bounded_identifier(raw.get("workflow_version"), "workflow_version", allow_none=True),
         "manifest_digest": _opt_sha256(raw.get("manifest_digest"), "manifest_digest"),
         "status": status,
         "nodes": nodes,
@@ -706,9 +746,11 @@ def read_attempt_fact(
     attempt_id: str,
     expected_input_digest: str | None = None,
     expected_prompt_sha256: str | None = None,
+    flush: bool = True,
 ) -> dict[str, Any] | None:
     """Read and validate one optional per-attempt surface observation. Never raises."""
-    flush_pending()
+    if flush:
+        flush_pending()
     try:
         pdig = project_digest(project)
         rid = _safe_segment(run_id, "run_id")
@@ -732,9 +774,12 @@ def read_attempt_fact(
         return None
 
 
-def read_run_knowledge_fact(state_root: Path, *, project: str, run_id: str) -> dict[str, Any] | None:
+def read_run_knowledge_fact(
+    state_root: Path, *, project: str, run_id: str, flush: bool = True,
+) -> dict[str, Any] | None:
     """Read and validate optional run-level pre-truncation knowledge counts. Never raises."""
-    flush_pending()
+    if flush:
+        flush_pending()
     try:
         pdig = project_digest(project)
         rid = _safe_segment(run_id, "run_id")
@@ -755,10 +800,14 @@ def iter_standalone_facts(
     state_root: Path,
     *,
     project: str | None = None,
-    limit: int = 1000,
+    kind: str | None = None,
+    workflow: str | None = None,
+    limit: int | None = None,
+    flush: bool = True,
 ) -> list[dict[str, Any]]:
     """Read and strictly validate bounded standalone observations via O_NOFOLLOW descriptors."""
-    flush_pending()
+    if flush:
+        flush_pending()
     results: list[dict[str, Any]] = []
     standalone_fd = _open_descendant_dir_nofollow(state_root, ("observations", "surfaces", "_standalone"), create=False)
     if standalone_fd is None:
@@ -778,22 +827,26 @@ def iter_standalone_facts(
                 with suppress(OSError):
                     os.close(pdir_fd)
             for name in names:
-                if len(results) >= limit:
+                if limit is not None and len(results) >= limit:
                     return results
                 if not name.endswith(".json") or "-" not in name:
                     continue
                 stem = name[:-5]
-                kind, _, rid = stem.partition("-")
-                if kind not in STANDALONE_KINDS or _SAFE_SEGMENT_RE.fullmatch(rid) is None:
+                rec_kind, _, rid = stem.partition("-")
+                if rec_kind not in STANDALONE_KINDS or _SAFE_SEGMENT_RE.fullmatch(rid) is None:
+                    continue
+                if kind is not None and rec_kind != kind:
                     continue
                 parsed = _read_json_nofollow(state_root, ("observations", "surfaces", "_standalone", pdig), name)
                 if parsed is None:
                     continue
                 try:
                     validated = _sanitize_standalone_fact(
-                        parsed, expected_project_digest=pdig, expected_kind=kind, expected_run_id=rid,
+                        parsed, expected_project_digest=pdig, expected_kind=rec_kind, expected_run_id=rid,
                     )
                 except (ValueError, TypeError):
+                    continue
+                if workflow is not None and validated.get("workflow_id") != workflow:
                     continue
                 results.append(validated)
     except (OSError, ValueError, TypeError, RecursionError):

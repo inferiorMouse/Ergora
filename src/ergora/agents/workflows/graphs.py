@@ -62,63 +62,110 @@ def _execute_graph(run):
         run.reconcile_unsettled_jobs()
     run.save()
     with suppress(Exception):
-        by_instance = {item["instance"]: item for item in receipt.get("leaves", ())}
-        tool_by_instance = {item["instance"]: item for item in receipt.get("tool_runs", ())}
-        nodes_summary = []
-        for node in run.composition.get("instances", ()):
-            path = node["path"]
-            kind = node["kind"]
-            if kind == "workflow":
-                continue
-            if kind == "tool":
-                tool_rec = tool_by_instance.get(path)
-                nodes_summary.append({
-                    "node": path,
-                    "role": "tool",
-                    "kind": "tool",
-                    "status": tool_rec["status"] if tool_rec else "not_recorded",
-                    "attempt_id": tool_rec.get("operation_id") if tool_rec else None,
-                })
-            else:
-                leaf_rec = by_instance.get(path)
-                nodes_summary.append({
-                    "node": path,
-                    "role": node.get("role") or kind,
-                    "kind": kind,
-                    "status": leaf_rec["status"] if leaf_rec else "not_recorded",
-                    "attempt_id": leaf_rec["run_id"] if leaf_rec else None,
-                })
-        tool_summary = [
-            {
-                "node": item.get("instance"),
-                "capability": item.get("capability"),
-                "status": item.get("status", "unknown"),
-            }
-            for item in receipt.get("tool_runs", ())
-        ]
-        root_ref = receipt.get("root") or {}
-        project_id = receipt["project"]
-        graph_run_id = agent_sources.sha({
-            "manifest_digest": receipt.get("manifest_digest"),
-            "leaves": [item.get("run_id") for item in receipt.get("leaves", ())],
-            "tools": [item.get("operation_id") for item in receipt.get("tool_runs", ())],
-            "directory": run.directory.name,
-        })[:32]
-        surface_facts.write_standalone_fact(
-            run.state.root,
-            project=project_id,
-            kind="graph",
-            run_id=graph_run_id,
-            payload={
+        if surface_facts.has_queue_capacity():
+            by_instance = {item["instance"]: item for item in receipt.get("leaves", ()) if isinstance(item, dict) and item.get("instance")}
+            tool_by_instance = {item["instance"]: item for item in receipt.get("tool_runs", ()) if isinstance(item, dict) and item.get("instance")}
+            route_by_instance = {item["instance"]: item for item in receipt.get("route_decisions", ()) if isinstance(item, dict) and item.get("instance")}
+            verify_by_instance = {item["instance"]: item for item in receipt.get("verification_reads", ()) if isinstance(item, dict) and item.get("instance")}
+            pause_route = receipt.get("pause_before_route")
+            graph_status = receipt.get("status", "unknown")
+            nodes_summary = []
+            for node in run.composition.get("instances", ()):
+                path = node["path"]
+                kind = node["kind"]
+                if kind == "workflow":
+                    continue
+                if kind == "tool":
+                    tool_rec = tool_by_instance.get(path)
+                    nodes_summary.append({
+                        "node": path,
+                        "role": "tool",
+                        "kind": "tool",
+                        "status": tool_rec["status"] if tool_rec else "not_recorded",
+                        "attempt_id": tool_rec.get("operation_id") if tool_rec else None,
+                    })
+                elif kind == "choose-agent":
+                    if path in route_by_instance:
+                        route_status = "succeeded"
+                    elif graph_status == graph_inputs._AWAITING_ROUTE and path == pause_route:
+                        route_status = graph_inputs._AWAITING_ROUTE
+                    else:
+                        route_status = "not_recorded"
+                    nodes_summary.append({
+                        "node": path,
+                        "role": "choose-agent",
+                        "kind": "choose-agent",
+                        "status": route_status,
+                        "attempt_id": None,
+                    })
+                elif kind == "verify-fixed-check":
+                    vrec = verify_by_instance.get(path)
+                    if vrec is None:
+                        vstatus = "not_recorded"
+                    elif vrec.get("status") == "validated":
+                        vstatus = "succeeded"
+                    else:
+                        vstatus = str(vrec.get("status") or "unknown")
+                    nodes_summary.append({
+                        "node": path,
+                        "role": "verify-fixed-check",
+                        "kind": "verify-fixed-check",
+                        "status": vstatus,
+                        "attempt_id": None,
+                    })
+                elif kind == "join":
+                    nodes_summary.append({
+                        "node": path,
+                        "role": "join",
+                        "kind": "join",
+                        "status": "succeeded" if path in run.completed else "not_recorded",
+                        "attempt_id": None,
+                    })
+                else:
+                    leaf_rec = by_instance.get(path)
+                    nodes_summary.append({
+                        "node": path,
+                        "role": node.get("role") or kind,
+                        "kind": kind,
+                        "status": leaf_rec["status"] if leaf_rec else "not_recorded",
+                        "attempt_id": leaf_rec["run_id"] if leaf_rec else None,
+                    })
+            tool_summary = [
+                {
+                    "node": item.get("instance"),
+                    "capability": item.get("capability"),
+                    "status": item.get("status", "unknown"),
+                }
+                for item in receipt.get("tool_runs", ())
+            ]
+            root_ref = receipt.get("root") or {}
+            project_id = receipt["project"]
+            # Stable launch identity invariant across pause/resume of the same graph run.
+            graph_run_id = agent_sources.sha({
+                "manifest_digest": receipt.get("manifest_digest"),
+                "project": project_id,
+                "directory": str(run.directory.resolve()),
+            })[:32]
+            state_root = run.state.root
+            frozen_payload = {
                 "workflow_id": root_ref.get("id"),
                 "workflow_version": root_ref.get("version"),
                 "manifest_digest": receipt.get("manifest_digest"),
-                "status": receipt.get("status", "unknown"),
+                "status": graph_status,
                 "nodes": nodes_summary,
                 "tool_runs": tool_summary,
                 "leaf_run_ids": [item["run_id"] for item in receipt.get("leaves", ()) if item.get("run_id")],
-            },
-        )
+            }
+
+            def _publish_graph_fact(
+                root: Path = state_root,
+                proj: str = project_id,
+                rid: str = graph_run_id,
+                payload: dict = frozen_payload,
+            ) -> None:
+                surface_facts.write_standalone_fact(root, project=proj, kind="graph", run_id=rid, payload=payload)
+
+            surface_facts.enqueue_best_effort(_publish_graph_fact)
     return receipt
 
 

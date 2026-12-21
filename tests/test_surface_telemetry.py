@@ -465,6 +465,26 @@ def test_knowledge_citation_requires_matching_delivered_revision(tmp_path):
             },
         },
     }
+    # Attempt-specific post-trimming proof (no fallback reconstruction from recalled_lessons)
+    assert surface_facts.write_attempt_fact(
+        state.root,
+        project="demo",
+        run_id="run001",
+        attempt_id=aid,
+        payload={
+            "origin": "autopilot",
+            "node": _WRITER,
+            "round": 1,
+            "knowledge": {
+                "lessons_offered": 2,
+                "lessons_delivered_bytes": 160,
+                "delivered_lessons": [
+                    {"kind": "lesson", "id": "case-a", "revision": 1, "sha256": dig_v1, "uri": "memory://demo/case-a/1", "bytes": 80},
+                    {"kind": "lesson", "id": "case-b", "revision": 1, "sha256": dig_v2, "uri": "memory://demo/case-b/1", "bytes": 80},
+                ],
+            },
+        },
+    )
     fold.observe_autopilot_run(
         state, snap, run, complete=True, leaves=leaves, classification=cls,
         observed_attempts=observed, attempt_tokens={aid: {}}, attempt_incomplete={aid: False},
@@ -683,6 +703,32 @@ def test_p1_closed_permission_scopes_and_exact_lesson_delivery(tmp_path):
         # Blind reviewer echoes real URI -> must get ZERO lesson exposure/delivery/citation credit!
         r_aid: {"result": {"available": True, "document": {"summary": "See memory://demo/case-x/1"}}},
     }
+    # Writer attempt fact records actual post-trimming delivered lesson; blind reviewer delivers none.
+    assert surface_facts.write_attempt_fact(
+        state.root,
+        project="demo",
+        run_id="run_iso",
+        attempt_id=w_aid,
+        payload={
+            "origin": "autopilot",
+            "node": _WRITER,
+            "round": 1,
+            "knowledge": {
+                "lessons_offered": 1,
+                "lessons_delivered_bytes": 70,
+                "delivered_lessons": [
+                    {"kind": "lesson", "id": "case-x", "revision": 1, "sha256": dig, "uri": "memory://demo/case-x/1", "bytes": 70},
+                ],
+            },
+        },
+    )
+    assert surface_facts.write_attempt_fact(
+        state.root,
+        project="demo",
+        run_id="run_iso",
+        attempt_id=r_aid,
+        payload={"origin": "autopilot", "node": _REVIEW, "round": 1, "knowledge": {"delivered_lessons": []}},
+    )
     fold.observe_autopilot_run(
         state, snap, run, complete=True, leaves=leaves, classification=cls,
         observed_attempts=observed, attempt_tokens={w_aid: {}, r_aid: {}}, attempt_incomplete={w_aid: False, r_aid: False},
@@ -871,4 +917,470 @@ def test_p1_standalone_graph_with_tool_node_records_under_project_id(base, tmp_p
     assert scan_node["active_runs"] == 1
     assert scan_node["skipped_runs"] == 0
     assert scan_node["completed_attempts"] == 1
+
+
+def test_r2_p1_identifier_validation_uri_agreement_and_no_recall_fabrication(tmp_path):
+    """R2 P1-2, P1-3: Reject path-shaped IDs & URI mismatches; missing attempt fact never fabricates lesson delivery."""
+    state = State(tmp_path / "state")
+    pdig = surface_facts.project_digest("demo")
+    dig = "5" * 64
+
+    # 1. Reject path-shaped workflow_id and lesson id on write AND on read
+    assert surface_facts.write_standalone_fact(
+        state.root, project="demo", kind="graph", run_id="gbad",
+        payload={
+            "workflow_id": "workspace/private/foo.md", "status": "succeeded",
+            "nodes": [], "tool_runs": [], "leaf_run_ids": [],
+        },
+    ) is False
+    assert surface_facts.write_attempt_fact(
+        state.root, project="demo", run_id="r1", attempt_id="a1",
+        payload={
+            "origin": "autopilot", "node": _WRITER, "round": 1,
+            "knowledge": {
+                "delivered_lessons": [{
+                    "kind": "lesson", "id": "workspace/private/foo.md", "revision": 1,
+                    "sha256": dig, "uri": "memory://demo/real-id/1", "bytes": 40,
+                }],
+            },
+        },
+    ) is False
+    # Valid slug id that disagrees with URI embedded id or revision -> rejected!
+    assert surface_facts.write_attempt_fact(
+        state.root, project="demo", run_id="r1", attempt_id="a2",
+        payload={
+            "origin": "autopilot", "node": _WRITER, "round": 1,
+            "knowledge": {
+                "delivered_lessons": [{
+                    "kind": "lesson", "id": "spoofed-id", "revision": 1,
+                    "sha256": dig, "uri": "memory://demo/real-id/1", "bytes": 40,
+                }],
+            },
+        },
+    ) is False
+
+    # Plant forged files directly on disk -> readers MUST reject both!
+    sdir = state.root / "observations" / "surfaces" / "_standalone" / pdig
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "graph-forged.json").write_text(json.dumps({
+        "schema_version": 1, "origin": "standalone_graph", "kind": "graph",
+        "project_digest": pdig, "run_id": "forged", "workflow_id": "workspace/private/foo.md",
+        "workflow_version": "1.0.0", "manifest_digest": None, "status": "succeeded",
+        "nodes": [], "tool_runs": [], "leaf_run_ids": [], "recorded_at": _NOW.isoformat(),
+    }), encoding="utf-8")
+    assert surface_facts.iter_standalone_facts(state.root, project="demo") == []
+
+    adir = state.root / "observations" / "surfaces" / pdig / "r1"
+    adir.mkdir(parents=True, exist_ok=True)
+    (adir / "forged.json").write_text(json.dumps({
+        "schema_version": 1, "origin": "autopilot", "project_digest": pdig,
+        "run_id": "r1", "attempt_id": "forged",
+        "knowledge": {
+            "delivered_lessons": [{
+                "kind": "lesson", "id": "spoofed", "revision": 1,
+                "sha256": dig, "uri": "memory://demo/actual/1", "bytes": 50,
+            }],
+        },
+    }), encoding="utf-8")
+    assert surface_facts.read_attempt_fact(state.root, project="demo", run_id="r1", attempt_id="forged") is None
+
+    # 2. Missing attempt fact with recalled_lessons on run -> 0 fabricated delivery/exposure/bytes
+    fold = surface_telemetry.SurfaceFold()
+    leaves = {_WRITER: {"path": _WRITER, "role": "implementer"}}
+    aid = "f" * 32
+    run = {
+        "run_id": "run_trimmed", "project": "demo", "status": "completed", "round": 1,
+        "workflow": {"id": "opt-loop", "version": "1.0.0"},
+        "initial_context": {
+            "recalled_lessons": {
+                "text": "historical-advisory\n\nBody",
+                "handles": [{"uri": "memory://demo/trimmed-lesson/1", "revision": 1, "sha256": dig, "category": "verified_win", "text_span": [0, 277]}],
+            },
+        },
+        "node_states": {_WRITER: {"status": "completed", "last_run_id": aid}},
+    }
+    snap = {"project": "demo", "run_id": "run_trimmed", "workflow_id": "opt-loop", "status": "completed"}
+    cls = surface_telemetry.classify_run_events([
+        {"event": "leaf_dispatched", "details": {"node": _WRITER, "agent_run_id": aid, "round": 1, "used_custom_runner": True}},
+        {"event": "leaf_completed", "details": {"node": _WRITER, "agent_run_id": aid, "round": 1}},
+    ], leaves, run=run)
+    observed = {aid: {"result": {"available": True, "document": {"summary": "See memory://demo/trimmed-lesson/1"}}}}
+    fold.observe_autopilot_run(
+        state, snap, run, complete=True, leaves=leaves, classification=cls,
+        observed_attempts=observed, attempt_tokens={aid: {}}, attempt_incomplete={aid: False},
+    )
+    summary = fold.summarize()
+    assert summary["knowledge"] == []
+    assert summary["knowledge_summary"]["missing_lesson_proof_attempts"] == 1
+
+
+def test_r2_p1_async_graph_handoff_and_zero_thread_leak_flush(base, tmp_path, monkeypatch):
+    """R2 P1-1, P2-1: Graph publication hands off asynchronously; flush_pending timeouts spawn zero waiter threads."""
+    import threading
+    import time
+
+    from fixtures.review_support import make_packet_source
+
+    from ergora.agents.workflows import graphs
+    from ergora.review import packets
+
+    # 1. Verify flush_pending spawns ZERO threads even under 15 consecutive timeouts
+    release = threading.Event()
+    started = threading.Event()
+
+    def _blocker() -> None:
+        started.set()
+        release.wait(timeout=5.0)
+
+    try:
+        assert surface_facts.enqueue_best_effort(_blocker) is True
+        assert started.wait(timeout=2.0)
+        before = threading.active_count()
+        for _ in range(15):
+            assert surface_facts.flush_pending(timeout=0.005) is False
+        after = threading.active_count()
+        assert after <= before
+    finally:
+        release.set()
+        assert surface_facts.flush_pending(timeout=2.0) is True
+
+    # 2. Verify graphs.run_graph returns immediately even when write_standalone_fact sleeps
+    state, _, folder = base
+    repo, _, options = make_packet_source(tmp_path)
+    packet_dir = tmp_path / "packet2"
+    packet_receipt = packets.prepare(repo, destination=packet_dir, **options)
+    projects.create(state, "demo", repo)
+    tool_wf = {
+        "schema_version": 1, "id": "async-graph-wf", "version": "1.0.0", "description": "Async graph fact check",
+        "resources": [], "permissions": {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []},
+        "limits": wf.LIMITS, "inputs": ["request"], "outputs": {"hotspots": {"node": "scan", "output": "result"}},
+        "nodes": [{"id": "scan", "operation": "tool", "capability": "review.hotspots", "depends_on": [], "inputs": {"request": {"input": "request"}}}],
+    }
+    workflows.import_bundle(state, wf.write_bundle(folder / "async-wf", tool_wf))
+    manifest_dir = tmp_path / "manifest2"
+    grant = {"schema_version": 1, "permissions": tool_wf["permissions"], "limits": wf.LIMITS}
+    manifest = workflows.prepare_manifest(state.root, "async-graph-wf", "1.0.0", grant, manifest_dir)
+
+    real_write = surface_facts.write_standalone_fact
+    pub_release = threading.Event()
+    pub_entered = threading.Event()
+
+    def _slow_write(*args, **kwargs):
+        pub_entered.set()
+        pub_release.wait(timeout=5.0)
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(surface_facts, "write_standalone_fact", _slow_write)
+    t0 = time.monotonic()
+    try:
+        receipt = graphs.run_graph(
+            state, "demo", manifest_dir, manifest["digest"],
+            {"request": {"directory": str(packet_dir), "packet_sha256": packet_receipt["packet_sha256"]}},
+            tmp_path / "graph-async-out", max_prompt_bytes=32_768, timeout=10,
+            allowed_tools=("review.hotspots",),
+        )
+        elapsed = time.monotonic() - t0
+        assert receipt["status"] == "succeeded"
+        assert elapsed < 2.0  # Returned without blocking on pub_release!
+        assert pub_entered.wait(timeout=2.0)
+    finally:
+        pub_release.set()
+        assert surface_facts.flush_pending(timeout=2.0) is True
+
+
+def test_r2_p2_inspector_role_windowing_failed_tool_and_per_resource_reads(tmp_path, monkeypatch):
+    """R2 P2-5, P2-6, P2-7, P2-8: Inspector role preserved; workflow filter precedes cap; 2-leaf graph window=1; failed tool calls; per-resource reads."""
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    init_git_repo(repo)
+    projects.create(state, "demo", repo)
+
+    # P2-5: inspector role preserved (not rewritten to 'agent')
+    assert surface_facts.write_standalone_fact(
+        state.root, project="demo", kind="graph", run_id="ginsp",
+        payload={
+            "workflow_id": "target-wf", "workflow_version": "1.0.0", "status": "succeeded",
+            "nodes": [
+                {"node": "root/inspect", "role": "inspector", "kind": "agent", "status": "succeeded", "attempt_id": "leaf1"},
+                {"node": "root/choose", "role": "choose-agent", "kind": "choose-agent", "status": "succeeded", "attempt_id": None},
+                {"node": "root/review", "role": "reviewer", "kind": "agent", "status": "succeeded", "attempt_id": "leaf2"},
+            ],
+            "tool_runs": [], "leaf_run_ids": ["leaf1", "leaf2"],
+        },
+    )
+    # P2-6: 1,010 unrelated graph files MUST NOT hide the sole matching 'target-wf' graph
+    pdig = surface_facts.project_digest("demo")
+    sdir = state.root / "observations" / "surfaces" / "_standalone" / pdig
+    sdir.mkdir(parents=True, exist_ok=True)
+    for idx in range(1010):
+        (sdir / f"graph-other{idx:04d}.json").write_text(json.dumps({
+            "schema_version": 1, "origin": "standalone_graph", "kind": "graph",
+            "project_digest": pdig, "run_id": f"other{idx:04d}", "workflow_id": "noise-wf",
+            "workflow_version": "1.0.0", "manifest_digest": None, "status": "succeeded",
+            "nodes": [], "tool_runs": [], "leaf_run_ids": [], "recorded_at": _NOW.isoformat(),
+        }), encoding="utf-8")
+
+    # Seed both child agent runs for 'ginsp' so window=1 loads BOTH children
+    for aid, inst, role in (("leaf1", "root/inspect", "inspector"), ("leaf2", "root/review", "reviewer")):
+        doc = {
+            "schema_version": 1, "kind": "composition-agent-run", "id": aid, "project": "demo",
+            "status": "succeeded", "role": role, "input_digest": "a" * 64, "policy": {"mode": "text-only"},
+            "input_request": {"root": {"id": "target-wf", "version": "1.0.0"}, "instance": inst, "input_origin": "workflow-port"},
+            "started": _NOW.isoformat(), "finished": _NOW.isoformat(),
+        }
+        with state.transaction() as db:
+            db.execute("INSERT INTO agent_runs VALUES(?,?,?)", (aid, "demo", json.dumps(doc)))
+
+    report = bucketed_telemetry(state, project="demo", workflow="target-wf", window_runs=1)
+    assert report["surfaces"]["coverage"]["standalone_graphs"] == 1
+    nodes_by_path = {n["node"]: n for n in report["surfaces"]["nodes"]}
+    assert nodes_by_path["root/inspect"]["role"] == "inspector"
+    assert nodes_by_path["root/choose"]["active_runs"] == 1
+    assert nodes_by_path["root/choose"]["skipped_runs"] == 0
+    # Both child attempts of the selected graph were inspected (2 missing sidecar attempts under window=1, not 1!)
+    assert report["surfaces"]["coverage"]["sidecar_missing_attempts"] == 2
+
+    # P2-8: Failed workflow tool leaf counts in calls AND observed_runs
+    fold_tool = surface_telemetry.SurfaceFold()
+    tool_leaves = {"root/run_job": {"path": "root/run_job", "role": "tool", "capability": "job.local"}}
+    t_aid = "t" * 32
+    tool_run = {
+        "run_id": "run_tool_fail", "project": "demo", "status": "failed", "round": 1,
+        "workflow": {"id": "tool-wf", "version": "1.0.0"}, "initial_context": {}, "node_states": {},
+    }
+    tool_snap = {"project": "demo", "run_id": "run_tool_fail", "workflow_id": "tool-wf", "status": "failed"}
+    tool_cls = surface_telemetry.classify_run_events([
+        {"event": "leaf_dispatched", "details": {"node": "root/run_job", "agent_run_id": t_aid, "round": 1}},
+        {"event": "leaf_failed", "details": {"node": "root/run_job", "agent_run_id": t_aid, "round": 1, "error": "exit 1"}},
+    ], tool_leaves, run=tool_run)
+    fold_tool.observe_autopilot_run(
+        state, tool_snap, tool_run, complete=True, leaves=tool_leaves, classification=tool_cls,
+        observed_attempts={}, attempt_tokens={}, attempt_incomplete={},
+    )
+    wf_tool = next(t for t in fold_tool.summarize()["tools"] if t["tool_kind"] == "workflow" and t["tool_name"] == "job.local")
+    assert wf_tool["calls"] == 1
+    assert wf_tool["observed_runs"] == 1
+    assert wf_tool["failures"] == 1
+
+    # P2-7: Per-resource native read corroboration (server-audit-only != verified; partial sibling doesn't erase matched URI)
+    from ergora.agents.attempts import run_delivery
+    from ergora.agents.mcp import audit as mcp_audit
+    from ergora.evidence import mcp_cleanup
+
+    case_sha = "7" * 64
+    sibling_ptr = [{"case_id": "c-one", "revision": 1, "sha256": case_sha}]
+    fake_scope = {"tools": ["read"], "files": {}}
+    fake_observed = {
+        "input": {"available": True},
+        "run": {"id": "a" * 32, "task_mcp": {"scope": {"sha256": "8" * 64}, "native": {"ok": True}}},
+    }
+    monkeypatch.setattr(run_delivery, "verified_input_scope", lambda *_a, **_k: (tmp_path / "x.scope.json", fake_scope, "g"))
+    monkeypatch.setattr(mcp_audit, "read_audit", lambda *_a, **_k: b"")
+    monkeypatch.setattr(mcp_audit, "native_receipt", lambda *_a, **_k: {"audit_capacity_reached": False})
+    monkeypatch.setattr(mcp_audit, "same_receipt", lambda *_a, **_k: True)
+    monkeypatch.setattr(mcp_cleanup, "parse_audit_events", lambda *_a, **_k: [])
+
+    # Case A: server-audit-only (native_matched_covered_bytes is None) -> 0 verified bytes, 0 shared-case credit
+    monkeypatch.setattr(run_delivery, "observed_read_coverage", lambda *_a, **_k: {
+        "delivery_basis": "server_audit_only",
+        "server_issued_covered_bytes": 12,
+        "native_matched_covered_bytes": None,
+        "repeated_read_bytes": 0,
+        "resources": {
+            "advisory/shared-cases/c-one/1.md": {
+                "sha256": case_sha, "read_calls": 1, "server_issued_covered_bytes": 12,
+                "native_matched_covered_bytes": None, "repeated_read_bytes": 0,
+            },
+        },
+    })
+    f_server = surface_telemetry.SurfaceFold()
+    delivered_srv, inc_srv = f_server._observe_mcp_coverage_for_attempt(
+        state, ("demo", "r1"), "demo", "r1", {"node": _WRITER, "mode": "task-mcp"}, fake_observed,
+        sibling_pointers=sibling_ptr,
+    )
+    assert delivered_srv == {}
+    assert inc_srv is True
+    read_srv = next(t for t in f_server.summarize()["tools"] if t["tool_kind"] == "mcp" and t["tool_name"] == "read")
+    assert read_srv["unique_read_bytes"] == 0
+    assert read_srv["unverified_read_bytes"] == 12
+
+    # Case B: c-one matched natively (12B), sibling URI uncorroborated (0/20B) -> c-one KEEPS its 12B credit!
+    monkeypatch.setattr(run_delivery, "observed_read_coverage", lambda *_a, **_k: {
+        "delivery_basis": "uncorroborated_server_reads",
+        "server_issued_covered_bytes": 32,
+        "native_matched_covered_bytes": 12,
+        "repeated_read_bytes": 0,
+        "resources": {
+            "advisory/shared-cases/c-one/1.md": {
+                "sha256": case_sha, "read_calls": 1, "server_issued_covered_bytes": 12,
+                "native_matched_covered_bytes": 12, "repeated_read_bytes": 0,
+            },
+            "other/unmatched.txt": {
+                "sha256": "9" * 64, "read_calls": 1, "server_issued_covered_bytes": 20,
+                "native_matched_covered_bytes": 0, "repeated_read_bytes": 0,
+            },
+        },
+    })
+    f_mixed = surface_telemetry.SurfaceFold()
+    delivered_mix, _ = f_mixed._observe_mcp_coverage_for_attempt(
+        state, ("demo", "r2"), "demo", "r2", {"node": _WRITER, "mode": "task-mcp"}, fake_observed,
+        sibling_pointers=sibling_ptr,
+    )
+    assert delivered_mix == {("c-one", 1): (case_sha, 12)}
+    read_mix = next(t for t in f_mixed.summarize()["tools"] if t["tool_kind"] == "mcp" and t["tool_name"] == "read")
+    assert read_mix["unique_read_bytes"] == 12
+    assert read_mix["unverified_read_bytes"] == 20
+
+
+def test_r2_p2_merged_prefix_skill_bytes_card_completeness_and_4space_fence():
+    """R2 P2-9, P2-10, P2-11: Prefix skill measures emitted inherited block; tight card never claims complete with empty fields; 4-space fence stays inside code block."""
+    # P2-9: Merged prefix skill with both root and child sources measures ONLY emitted inherited block
+    selected = {
+        "resources": [{
+            "kind": "skill",
+            "ids": ["root-skill", "leaf-skill"],
+            "content_digest": "a" * 64,
+            "skill": {"name": "merged-skill", "files": ["SKILL.md"]},
+            "text": "Follow exact rule.",
+            "sources": [
+                {"instance": "root", "resource_id": "root-skill", "uri": "definitions/shared-skills/merged-skill/a.md"},
+                {"instance": "root/leaf", "resource_id": "leaf-skill", "uri": "definitions/shared-skills/merged-skill/a.md"},
+            ],
+        }],
+    }
+    structs = workflows._skill_structures(selected, prefix_mode=True, compact=True)
+    assert len(structs) == 1
+    expected_emitted = 'Resource root-skill (skill) ["definitions/shared-skills/merged-skill/a.md"]\nFollow exact rule.'
+    assert structs[0]["rendered_bytes"] == len(expected_emitted.encode("utf-8"))
+    assert structs[0]["duplicated_bytes"] > 0
+
+    # P2-10: Tight 512-byte budget with 5 64-byte fields MUST NOT return status=='complete' with empty fields!
+    meta = {
+        "id": "tight-five", "revision": 1, "title": "Tight five fields",
+        "aliases": ["tight"], "error_signatures": ["err"],
+        "applicability": {"project": "demo", "technology": "torch", "environment": "linux", "versions": ["2.7"]},
+        "status": "verified",
+        "sources": [{"uri": "https://example.invalid/doc", "revision": "d" * 40}],
+        "expires_at": None,
+    }
+    five_64 = (
+        "## Scope\n" + ("S" * 64) + "\n"
+        "## Refusal Conditions\n" + ("R" * 64) + "\n"
+        "## Falsifier\n" + ("F" * 64) + "\n"
+        "## Evidence Pointer\n" + ("E" * 64) + "\n"
+        "## Revisit Trigger\n" + ("T" * 64) + "\n"
+    )
+    try:
+        card = shared_cases.decision_card(f"---\n{json.dumps(meta)}\n---\n{five_64}", max_bytes=512)
+        assert card["byte_length"] == len(canonical_json_bytes(card)) <= 512
+        for field in shared_cases.DECISION_CARD_FIELDS:
+            assert card[field] != ""
+        if card["status"] == "complete":
+            assert card["missing_fields"] == []
+            assert all(isinstance(card[f], str) and len(card[f]) > 0 for f in shared_cases.DECISION_CARD_FIELDS)
+        else:
+            assert card["status"] == "partial"
+            assert card["missing_fields"] == sorted(f for f in shared_cases.DECISION_CARD_FIELDS if not card[f])
+    except ValueError:
+        pass
+
+    # P2-11: CommonMark closing fence rule: 4+ leading spaces does NOT close a fenced code block!
+    four_space_fence_body = (
+        "## Scope\nReal scope.\n\n"
+        "```markdown\n"
+        "    ```\n"
+        "## Refusal Conditions\nStill inside code block!\n"
+        "## Falsifier\nStill inside code block!\n"
+        "## Revisit Trigger\nStill inside code block!\n"
+        "```\n"
+    )
+    c4 = shared_cases.decision_card(f"---\n{json.dumps(meta)}\n---\n{four_space_fence_body}")
+    assert c4["status"] == "partial"
+    assert c4["missing_fields"] == ["falsifier", "refusal_conditions", "revisit_trigger"]
+
+
+def test_r2_p2_stable_graph_id_route_node_join_and_staged_evidence_reuse(tmp_path, monkeypatch):
+    """R2 P2-2, P2-3, P2-4: Stable graph_run_id across pause/resume; executed choose-agent joined; staged evidence reused without re-hashing."""
+    from types import SimpleNamespace
+
+    from ergora.agents.workflows import graphs
+    from ergora.autopilot.attempts import _agent_receipts
+    from ergora.autopilot.dispatch import _dispatch
+
+    # P2-3 + P2-4: Execute _execute_graph twice for the same graph directory (paused -> resumed with route_decisions + 2nd leaf)
+    state = State(tmp_path / "state")
+    gdir = tmp_path / "graph-run-dir"
+    gdir.mkdir()
+    composition = {
+        "instances": [
+            {"path": "root", "kind": "workflow"},
+            {"path": "root/analyze", "kind": "agent", "role": "inspector"},
+            {"path": "root/choose", "kind": "choose-agent"},
+            {"path": "root/branch", "kind": "agent", "role": "reviewer"},
+        ],
+    }
+    receipt = {
+        "project": "demo",
+        "root": {"id": "route-wf", "version": "1.0.0"},
+        "manifest_digest": "a" * 64,
+        "status": "incomplete",
+        "pause_before_route": "root/choose",
+        "leaves": [{"instance": "root/analyze", "status": "succeeded", "run_id": "run1"}],
+        "route_decisions": [],
+        "tool_runs": [],
+    }
+
+    def _make_run(outputs):
+        return SimpleNamespace(
+            state=state,
+            directory=gdir,
+            composition=composition,
+            receipt=receipt,
+            result_limit=65_536,
+            unavailable_outputs=None,
+            completed={},
+            workflow=lambda: outputs,
+            check_active=lambda: None,
+            save=lambda: None,
+            stop_signalled=lambda: False,
+            fence_stop=lambda: None,
+            reconcile_unsettled_jobs=lambda: None,
+        )
+
+    # Pass 1: pauses at awaiting_route_decision with 1 leaf
+    graphs._execute_graph(_make_run(None))
+    surface_facts.flush_pending(timeout=2.0)
+    facts_paused = surface_facts.iter_standalone_facts(state.root, project="demo")
+    assert len(facts_paused) == 1
+    first_id = facts_paused[0]["run_id"]
+    choose_paused = next(n for n in facts_paused[0]["nodes"] if n["node"] == "root/choose")
+    assert choose_paused["status"] == "awaiting_route_decision"
+
+    # Pass 2: resumes in same directory with route_decision committed + 2nd leaf added -> SAME graph_run_id (1 fact, NOT 2!)
+    receipt["route_decisions"] = [{"instance": "root/choose", "selected": "root/branch"}]
+    receipt["leaves"].append({"instance": "root/branch", "status": "succeeded", "run_id": "run2"})
+    graphs._execute_graph(_make_run({"ok": True}))
+    surface_facts.flush_pending(timeout=2.0)
+    facts_resumed = surface_facts.iter_standalone_facts(state.root, project="demo")
+    assert len(facts_resumed) == 1
+    assert facts_resumed[0]["run_id"] == first_id
+    nodes_resumed = {n["node"]: n for n in facts_resumed[0]["nodes"]}
+    assert nodes_resumed["root/analyze"]["role"] == "inspector"
+    assert nodes_resumed["root/choose"]["status"] == "succeeded"
+
+    # P2-2: _emit_surface_observations MUST NOT call _agent_receipts.scoped_evidence under lock (reuses staged_evidence)
+    monkeypatch.setattr(
+        _agent_receipts, "scoped_evidence",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("scoped_evidence must not be recomputed")),
+    )
+    ctx = SimpleNamespace(state=state)
+    fake_run = {"project": "demo", "run_id": "r1", "round": 1, "workflow": {"id": "wf", "version": "1.0.0"}, "manifest_digest": "a" * 64}
+    fake_items = [
+        ({"path": _WRITER, "role": "implementer"}, tmp_path, _routing.LeafTask(b"task", None),
+         {"digest": "b" * 64, "request": {"prompt_sha256": "c" * 64, "prompt_bytes": 4}}, "att1", [], [], None),
+    ]
+    _dispatch._emit_surface_observations(ctx, fake_run, {"instances": []}, fake_items, {"att1": ()})
+    surface_facts.flush_pending(timeout=2.0)
+
+
 
