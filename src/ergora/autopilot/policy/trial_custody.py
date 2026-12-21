@@ -111,7 +111,14 @@ def contract_measurement_role(contract: dict) -> confirmation.MeasurementRole:
     return "comparable"
 
 
-def reserved_contract(grant: dict, intent: dict, comparator: str) -> dict:
+def reserved_contract(
+    grant: dict,
+    intent: dict,
+    comparator: str,
+    *,
+    selection_op_id: str | None = None,
+    selection_sequence: tuple[int, int] | None = None,
+) -> dict:
     """Derive the same immutable scientific contract at reservation and on journal replay."""
     key = intent["operation_key"]
     configuration = intent["configuration_sha256"]
@@ -124,8 +131,25 @@ def reserved_contract(grant: dict, intent: dict, comparator: str) -> dict:
                 f"Measurement purpose {intent['purpose']!r} is incompatible with host-frozen role {role!r}"
             )
         role_fields["measurement_role"] = role
+        if "measurement_roles" in grant:
+            role_fields["measurement_roles"] = dict(grant["measurement_roles"])
         if "require_cold_final" in grant:
             role_fields["require_cold_final"] = grant["require_cold_final"]
+        if role == "final":
+            if (
+                not isinstance(selection_op_id, str)
+                or not selection_op_id.strip()
+                or selection_op_id == key
+                or selection_sequence is None
+                or len(selection_sequence) != 2
+                or not all(type(v) is int and v >= 1 for v in selection_sequence)
+                or not (tuple(selection_sequence) < (intent["round"], intent["ordinal"]))
+            ):
+                raise ValueError(
+                    "Cold final confirmation requires a prior durable comparable selection before reservation"
+                )
+            role_fields["selection_op_id"] = selection_op_id
+            role_fields["selection_sequence"] = [selection_sequence[0], selection_sequence[1]]
     package = {"candidate_commit": intent["candidate_commit"], "configuration_sha256": configuration,
                "workload_digest": grant["workload_digest"]}
     return {
@@ -334,6 +358,7 @@ def evaluate_measurement_stagnation(
     """
     if type(threshold) is not int or threshold < 1:
         raise ValueError("Stagnation threshold must be a positive integer")
+    has_role_policy = bool(admitted_contract.get("measurement_roles")) or "measurement_role" in admitted_contract
     active = _cohort(admitted_contract)
     seen: dict[str, str] = {}
     count = oom = rejected = excluded = 0
@@ -349,11 +374,21 @@ def evaluate_measurement_stagnation(
         seen[op] = digest
         if not _authenticated(observed, digest, admitted_contract):
             continue
-        op_role = (
-            role_by_op.get(op, "comparable")
-            if role_by_op is not None
-            else contract_measurement_role(admitted_contract)
-        )
+        if has_role_policy:
+            if role_by_op is not None and op in role_by_op:
+                op_role = confirmation.resolve_measurement_role(op, {op: role_by_op[op]})
+            elif (
+                not admitted_contract.get("measurement_roles")
+                and op == admitted_contract.get("op_id")
+                and "measurement_role" in admitted_contract
+            ):
+                op_role = contract_measurement_role(admitted_contract)
+            else:
+                raise ValueError(f"Mixed-role stagnation evaluation requires an explicit measurement role for {op}")
+        elif role_by_op is not None and op in role_by_op:
+            op_role = confirmation.resolve_measurement_role(op, {op: role_by_op[op]})
+        else:
+            op_role = contract_measurement_role(admitted_contract)
         if not confirmation.role_is_comparable(op_role):
             continue
         if _cohort(observed) != active:

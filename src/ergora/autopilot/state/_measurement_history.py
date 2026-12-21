@@ -19,6 +19,52 @@ def shots(run: dict) -> Iterator[dict]:
         yield from row.get("trial_measurements", ())
 
 
+def expected_measurement_comparator(
+    run: dict,
+    *,
+    role: str,
+    candidate_commit: str,
+    round_start_head: str | None,
+) -> str | None:
+    """Return the host-bound comparator: opening incumbent, or frozen baseline for unchanged final confirmation."""
+    if role == "final" and round_start_head and candidate_commit == round_start_head:
+        baseline = (run.get("initial_context") or {}).get("workspace_baseline_head")
+        if isinstance(baseline, str) and baseline and baseline != candidate_commit:
+            return baseline
+    return round_start_head
+
+
+def prior_comparable_selection(
+    run: dict,
+    *,
+    candidate_commit: str,
+    comparator_commit: str,
+    contract_sha256: str,
+    before_sequence: tuple[int, int],
+    history: list[dict] | None = None,
+) -> dict | None:
+    """Return the latest durable comparable winning selection strictly before ``before_sequence``."""
+    grant = run.get("revised_contract") or (run.get("admission") or {}).get("measurement_contract") or {}
+    role_map = grant.get("measurement_roles")
+    rows = history if history is not None else list(shots(run))
+    selected: dict | None = None
+    for row in rows:
+        seq = (row.get("round"), row.get("ordinal"))
+        if type(seq[0]) is not int or type(seq[1]) is not int or not (seq < before_sequence):
+            continue
+        role = row.get("measurement_role") or confirmation.resolve_measurement_role(row["configuration_ref"], role_map)
+        if (
+            role == "comparable"
+            and row.get("verified_gain") is True
+            and row.get("status") == "measured"
+            and row.get("candidate_commit") == candidate_commit
+            and row.get("comparator_commit") == comparator_commit
+            and row.get("contract_sha256") == contract_sha256
+        ):
+            selected = row
+    return selected
+
+
 def retain_attempt(state: State, run: dict, path: str) -> None:
     """Keep a completed invocation when the logical writer or reviewer is reopened."""
     node = run["node_states"][path]
@@ -77,6 +123,8 @@ def index_entry(contract: dict, pending: dict, observed: dict, bound: dict, arti
         **{key: contract[key] for key in ("candidate_commit", "candidate_ref", "comparator_commit", "contract_sha256",
                                           "configuration_ref", "package_sha256", "purpose", "round", "ordinal")},
         **({"measurement_role": contract["measurement_role"]} if "measurement_role" in contract else {}),
+        **({"selection_op_id": contract["selection_op_id"]} if "selection_op_id" in contract else {}),
+        **({"selection_sequence": list(contract["selection_sequence"])} if "selection_sequence" in contract else {}),
     }
     if controls := trial_custody.contradictory_controls(observed, bound):
         row["control_refs"] = {ref: control["subject"] for ref, control in controls.items()}
@@ -113,6 +161,7 @@ def _verify_journal(db, state: State, run: dict, grant: dict, journal: dict, dir
     for revision in run.get("contract_revisions", ()):
         ref = revision["replacement_sha256"]
         versions[ref] = decode_record(blobs.get_blob(state, ref, db=db))
+    settled_prefix: list[dict] = []
     for entry in (*run.get("round_history", ()), run):
         writer = run["admission"]["trial_roles"]["writer"]
         retained = entry.get("sprint_attempts", {})
@@ -139,7 +188,50 @@ def _verify_journal(db, state: State, run: dict, grant: dict, journal: dict, dir
             intent = trial_custody.validate_measure_request(
                 request, run_id=run["run_id"], round=entry["round"], ordinal=ordinal, configuration_sha256=configuration,
             )
-            if (contract != trial_custody.reserved_contract(version, intent, contract["comparator_commit"])
+            sel_op_id: str | None = None
+            sel_seq: tuple[int, int] | None = None
+            if "measurement_roles" in version or "require_cold_final" in version:
+                role = confirmation.resolve_measurement_role(
+                    request["configuration_ref"], version.get("measurement_roles"),
+                )
+                if role == "final":
+                    sel_op_id = contract.get("selection_op_id")
+                    raw_seq = contract.get("selection_sequence")
+                    if (
+                        not isinstance(sel_op_id, str)
+                        or not isinstance(raw_seq, list)
+                        or len(raw_seq) != 2
+                        or not all(type(v) is int and v >= 1 for v in raw_seq)
+                    ):
+                        raise ValueError("Cold final measurement lacks its prior durable selection binding")
+                    sel_seq = (raw_seq[0], raw_seq[1])
+                    matched = next(
+                        (
+                            prior for prior in settled_prefix
+                            if prior["op_id"] == sel_op_id
+                            and (prior["round"], prior["ordinal"]) == sel_seq
+                            and (prior["round"], prior["ordinal"]) < (entry["round"], ordinal)
+                            and prior.get("verified_gain") is True
+                            and prior.get("status") == "measured"
+                            and prior.get("candidate_commit") == contract["candidate_commit"]
+                            and prior.get("comparator_commit") == contract["comparator_commit"]
+                            and prior.get("contract_sha256") == contract["contract_sha256"]
+                            and (
+                                prior.get("measurement_role")
+                                or confirmation.resolve_measurement_role(
+                                    prior["configuration_ref"], version.get("measurement_roles"),
+                                )
+                            ) == "comparable"
+                        ),
+                        None,
+                    )
+                    if matched is None:
+                        raise ValueError("Cold final measurement differs from its prior durable comparable selection")
+            expected_contract = trial_custody.reserved_contract(
+                version, intent, contract["comparator_commit"],
+                selection_op_id=sel_op_id, selection_sequence=sel_seq,
+            )
+            if (contract != expected_contract
                     or op["op_id"] != intent["operation_key"] or op["request_digest"] != intent["request_sha256"]):
                 raise ValueError("Measurement differs from the frozen request")
             if configuration not in verified_configs:
@@ -176,6 +268,7 @@ def _verify_journal(db, state: State, run: dict, grant: dict, journal: dict, dir
                 expected.pop("delta_score", None)
             if canonical_json_bytes(expected) != canonical_json_bytes(row):
                 raise ValueError("Measurement projection differs from the authenticated result")
+            settled_prefix.append(row)
     if journal:
         raise ValueError("Measurement history omits original operations")
 

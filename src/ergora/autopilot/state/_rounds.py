@@ -11,7 +11,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from ergora.autopilot.policy import trial_custody
+from ergora.autopilot.policy import confirmation, trial_custody
 from ergora.autopilot.policy._types import MAX_RUN_STATE_BYTES
 from ergora.autopilot.state import _measurement_history, _records
 from ergora.autopilot.workspace.execution import rollback
@@ -188,8 +188,16 @@ def trial_exclusion(writer: dict, review: dict, receipt: dict) -> dict:
 def journaled_shot(run: dict, receipt: dict, check: dict) -> dict:
     """Match a sealed capture to its authenticated measurement, including milestone reuse."""
     shot = next((row for row in _measurement_history.shots(run) if row["op_id"] == check.get("op_id")), None)
-    if (not shot or shot["candidate_commit"] != receipt["round_end_head"]
-            or shot["comparator_commit"] != receipt["round_start_head"]
+    if not shot:
+        raise ValueError("Trial measurement differs from its original journal entry")
+    expected_comparator = _measurement_history.expected_measurement_comparator(
+        run,
+        role=shot.get("measurement_role") or "comparable",
+        candidate_commit=receipt["round_end_head"],
+        round_start_head=receipt["round_start_head"],
+    )
+    if (shot["candidate_commit"] != receipt["round_end_head"]
+            or shot["comparator_commit"] != expected_comparator
             or any(shot.get(k) != check.get(k) for k in ("measurement_ref", "request_sha256", "package_sha256", "contract_sha256"))
             or shot["status"] != check.get("measurement_status") or shot["round"] != receipt["round"]
             or shot["attempt_id"] != check.get("reused_attempt", receipt.get("agent_run_id"))):
@@ -398,10 +406,26 @@ def incumbent_at(run: dict, number: int, slots: graph_contracts.TrialRoles) -> t
 def trial_opening(run: dict) -> dict:
     grant = run.get("revised_contract") or run["admission"]["measurement_contract"]
     used = run.get("shots_spent", 0)
-    return {"count": used, "shots_remaining": grant["shot_limit"] - used,
-            "contract_sha256": canonical_sha256(grant), "configurations": grant["configurations"],
-            "amendable_rules": grant["amendable_rules"], "stagnation_advisory": run.get("stagnation_advisory"),
-            **({"remeasurement_due": run["remeasurement_due"]} if run.get("remeasurement_due") else {})}
+    opening: dict[str, Any] = {
+        "count": used, "shots_remaining": grant["shot_limit"] - used,
+        "contract_sha256": canonical_sha256(grant), "configurations": grant["configurations"],
+        "amendable_rules": grant["amendable_rules"], "stagnation_advisory": run.get("stagnation_advisory"),
+        **({"remeasurement_due": run["remeasurement_due"]} if run.get("remeasurement_due") else {}),
+    }
+    if "measurement_roles" in grant or "require_cold_final" in grant:
+        role_map = grant.get("measurement_roles") or {}
+        resolved_roles = {
+            name: confirmation.resolve_measurement_role(name, role_map)
+            for name in sorted(grant["configurations"])
+        }
+        opening["measurement_roles"] = resolved_roles
+        opening["allowed_purposes"] = {
+            name: [purpose for purpose in ("trial", "milestone") if confirmation.role_allows_purpose(role, purpose)]
+            for name, role in resolved_roles.items()
+        }
+        if "require_cold_final" in grant:
+            opening["require_cold_final"] = grant["require_cold_final"]
+    return opening
 
 
 def experiment_ledger(run: dict, number: int, contract: dict, *, attempt_id: str | None = None) -> dict:

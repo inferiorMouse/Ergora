@@ -83,7 +83,19 @@ _GPU_SUBMISSION_KEYS = frozenset({
     "resource_pool", "pool", "queue", "partition", "node_count", "worker_count",
     "provider", "scheduler", "gpu_lease_id", "lease_id", "job_uid",
 })
+_GPU_DEVICE_INDEX_KEYS = frozenset({
+    "gpu_id", "gpu_idx", "gpu_index", "cuda_device", "cuda_device_id",
+    "cuda_device_index", "cuda_visible_devices",
+})
 _GPU_KIND_TOKENS = ("gpu", "cuda", "k8s", "slurm", "cluster", "remote")
+
+
+def _is_gpu_device_index_key(lowered: str) -> bool:
+    if lowered in _GPU_DEVICE_INDEX_KEYS:
+        return True
+    if ("gpu" in lowered or "cuda" in lowered) and not lowered.endswith("_count"):
+        return any(suffix in lowered for suffix in ("_id", "_idx", "_index", "_device"))
+    return False
 
 
 def _is_gpu_submission(intent: dict, receipt: dict) -> bool:
@@ -93,10 +105,23 @@ def _is_gpu_submission(intent: dict, receipt: dict) -> bool:
             continue
         for key, value in doc.items():
             lowered = str(key).lower()
-            if (lowered in _GPU_SUBMISSION_KEYS or "gpu" in lowered or "cuda" in lowered) and value not in (
-                None, False, 0, "", [], {},
-            ):
-                return True
+            if _is_gpu_device_index_key(lowered):
+                if type(value) is int and value >= 0:
+                    return True
+                if isinstance(value, str) and value.strip():
+                    return True
+                if isinstance(value, list | tuple) and len(value) > 0:
+                    return True
+                continue
+            if lowered in _GPU_SUBMISSION_KEYS or "gpu" in lowered or "cuda" in lowered:
+                if type(value) is bool:
+                    if value is True:
+                        return True
+                elif type(value) is int:
+                    if value > 0:
+                        return True
+                elif value not in (None, "", [], {}):
+                    return True
             if (
                 lowered in ("kind", "resource_kind", "job_kind", "target", "runtime")
                 and isinstance(value, str)

@@ -121,6 +121,10 @@ def evaluate_confirmation(
     reused_attempt: str | None = None,
     prior_op_ids: Collection[str] = (),
     op_id: str | None = None,
+    selection_op_id: str | None = None,
+    selection_role: str | None = None,
+    selection_sequence: tuple[int, int] | None = None,
+    final_sequence: tuple[int, int] | None = None,
     candidate_commit: str | None = None,
     expected_candidate: str | None = None,
     comparator_commit: str | None = None,
@@ -172,6 +176,41 @@ def evaluate_confirmation(
         return ConfirmationVerdict(
             status="failed",
             reason="duplicate_operation_disallowed_for_final",
+            reconciliation_required=False,
+            cold_rerun_verified=False,
+        )
+    if not isinstance(selection_op_id, str) or not selection_op_id.strip():
+        return ConfirmationVerdict(
+            status="failed",
+            reason="missing_prior_selection",
+            reconciliation_required=False,
+            cold_rerun_verified=False,
+        )
+    if selection_role != "comparable":
+        return ConfirmationVerdict(
+            status="failed",
+            reason="invalid_selection_role",
+            reconciliation_required=False,
+            cold_rerun_verified=False,
+        )
+    if selection_op_id == op_id:
+        return ConfirmationVerdict(
+            status="failed",
+            reason="single_shot_cannot_select_and_confirm",
+            reconciliation_required=False,
+            cold_rerun_verified=False,
+        )
+    if (
+        selection_sequence is None
+        or final_sequence is None
+        or len(selection_sequence) != 2
+        or len(final_sequence) != 2
+        or not all(type(v) is int and v >= 1 for v in (*selection_sequence, *final_sequence))
+        or not (selection_sequence < final_sequence)
+    ):
+        return ConfirmationVerdict(
+            status="failed",
+            reason="final_not_after_selection",
             reconciliation_required=False,
             cold_rerun_verified=False,
         )

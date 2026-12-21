@@ -60,7 +60,40 @@ def _reservation(run: dict, ticket: DispatchTicket, request: dict, grant: dict) 
         raise ValueError("Measurement budget exhausted")
     key = intent["operation_key"]
     provider = grant["provider"]
-    contract = trial_custody.reserved_contract(grant, intent, ticket.round_start_head)
+    role = (
+        confirmation.resolve_measurement_role(intent["configuration_ref"], grant.get("measurement_roles"))
+        if ("measurement_roles" in grant or "require_cold_final" in grant)
+        else "comparable"
+    )
+    comparator = _measurement_history.expected_measurement_comparator(
+        run,
+        role=role,
+        candidate_commit=intent["candidate_commit"],
+        round_start_head=ticket.round_start_head,
+    )
+    if not comparator:
+        raise ValueError("Measurement requires an opening comparator")
+    sel_op_id: str | None = None
+    sel_seq: tuple[int, int] | None = None
+    if role == "final":
+        if comparator == intent["candidate_commit"]:
+            raise ValueError("Cold final confirmation cannot compare a candidate against itself")
+        selection = _measurement_history.prior_comparable_selection(
+            run,
+            candidate_commit=intent["candidate_commit"],
+            comparator_commit=comparator,
+            contract_sha256=canonical_sha256(grant),
+            before_sequence=(run["round"], ordinal),
+        )
+        if selection is None:
+            raise ValueError(
+                "Cold final confirmation requires a prior durable comparable selection for the same candidate, comparator, and contract"
+            )
+        sel_op_id = selection["op_id"]
+        sel_seq = (selection["round"], selection["ordinal"])
+    contract = trial_custody.reserved_contract(
+        grant, intent, comparator, selection_op_id=sel_op_id, selection_sequence=sel_seq,
+    )
     pending = {"op_id": key, "provider": provider, "request_sha256": intent["request_sha256"],
                "attempt_id": attempt, "contract_ref": canonical_sha256(contract)}
     return pending, contract
@@ -245,8 +278,14 @@ def recover_inputs(ctx: ExecContext, run: dict, ticket: DispatchTicket, request:
     if pending["attempt_id"] != ticket.agent_run_id or pending["provider"] == "pinned_local_verifier":
         raise ValueError("Uncertain measurement requires reconciliation of its original attempt")
     contract = decode_record(blobs.get_blob(ctx.state, pending["contract_ref"]))
+    expected_comparator = _measurement_history.expected_measurement_comparator(
+        run,
+        role=trial_custody.contract_measurement_role(contract),
+        candidate_commit=contract["candidate_commit"],
+        round_start_head=ticket.round_start_head,
+    )
     if (contract["contract_sha256"] != canonical_sha256(active_contract(run))
-            or contract["comparator_commit"] != ticket.round_start_head or request != {
+            or contract["comparator_commit"] != expected_comparator or request != {
                 key: contract[key] for key in ("candidate_commit", "configuration_ref", "purpose")
             }):
         raise ValueError("Recovered measurement differs from the original writer request")
@@ -264,9 +303,15 @@ def close(ctx: ExecContext, run: dict, receipt: dict, changes: list[tuple[str, d
             or not sha256(check.get("measurement_ref"))):
         raise ValueError(f"Unverified measurement: {check.get('reason', 'missing receipt')}")
     contract = decode_record(blobs.get_blob(ctx.state, pending["contract_ref"]))
+    expected_comparator = _measurement_history.expected_measurement_comparator(
+        run,
+        role=trial_custody.contract_measurement_role(contract),
+        candidate_commit=contract["candidate_commit"],
+        round_start_head=receipt["round_start_head"],
+    )
     if (contract["contract_sha256"] != canonical_sha256(active_contract(run))
             or contract["candidate_commit"] != receipt["round_end_head"]
-            or contract["comparator_commit"] != receipt["round_start_head"]):
+            or contract["comparator_commit"] != expected_comparator):
         raise ValueError("Measurement differs from the original contract or capture")
     _check_pin(run, contract)
     observed, bound = _measurement_history.authenticate(ctx.state, contract, check["measurement_ref"])

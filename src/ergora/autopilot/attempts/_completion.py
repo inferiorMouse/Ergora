@@ -607,11 +607,14 @@ class FinalDecision(NamedTuple):
     provenance: tuple[dict[str, Any], ...]
 
 
-def _verify_cold_final_confirmation(run: dict, receipt: dict, settled: dict) -> None:
-    """Enforce cold final confirmation via policy/confirmation.py when require_cold_final is enabled."""
+def _verify_cold_final_confirmation(run: dict, receipt: dict, settled: dict) -> bool:
+    """Enforce cold final confirmation via policy/confirmation.py when require_cold_final is enabled.
+
+    Returns True when require_cold_final is enabled and verified, False when not enabled.
+    """
     grant = run.get("revised_contract") or (run.get("admission") or {}).get("measurement_contract") or {}
     if grant.get("require_cold_final") is not True:
-        return
+        return False
     check = receipt.get("acceptance_check") or {}
     ref = check.get("measurement_ref")
     all_shots = list(_measurement_history.shots(run))
@@ -646,6 +649,68 @@ def _verify_cold_final_confirmation(run: dict, receipt: dict, settled: dict) -> 
         if advanced
         else (run.get("initial_context") or {}).get("workspace_baseline_head")
     )
+    final_sequence: tuple[int, int] | None = (
+        (shot["round"], shot["ordinal"])
+        if type(shot.get("round")) is int and type(shot.get("ordinal")) is int
+        else None
+    )
+    selection = (
+        _measurement_history.prior_comparable_selection(
+            run,
+            candidate_commit=shot["candidate_commit"],
+            comparator_commit=shot["comparator_commit"],
+            contract_sha256=shot["contract_sha256"],
+            before_sequence=final_sequence,
+            history=all_shots,
+        )
+        if final_sequence is not None
+        else None
+    )
+    bound_selection_op = shot.get("selection_op_id")
+    if (
+        selection is not None
+        and bound_selection_op is not None
+        and bound_selection_op != selection["op_id"]
+    ):
+        selection = next(
+            (
+                row for row in all_shots
+                if row.get("op_id") == bound_selection_op
+                and type(row.get("round")) is int
+                and type(row.get("ordinal")) is int
+                and final_sequence is not None
+                and (row["round"], row["ordinal"]) < final_sequence
+                and row.get("verified_gain") is True
+                and row.get("status") == "measured"
+                and row.get("candidate_commit") == shot["candidate_commit"]
+                and row.get("comparator_commit") == shot["comparator_commit"]
+                and row.get("contract_sha256") == shot["contract_sha256"]
+                and (
+                    row.get("measurement_role")
+                    or confirmation.resolve_measurement_role(
+                        row["configuration_ref"], grant.get("measurement_roles"),
+                    )
+                ) == "comparable"
+            ),
+            None,
+        )
+    selection_op_id = selection["op_id"] if selection is not None else None
+    selection_role = (
+        (
+            selection.get("measurement_role")
+            or confirmation.resolve_measurement_role(selection["configuration_ref"], grant.get("measurement_roles"))
+        )
+        if selection is not None
+        else None
+    )
+    selection_sequence = (selection["round"], selection["ordinal"]) if selection is not None else None
+    bound_selection_seq = shot.get("selection_sequence")
+    if (
+        selection is not None
+        and bound_selection_seq is not None
+        and list(bound_selection_seq) != [selection["round"], selection["ordinal"]]
+    ):
+        selection_sequence = None
     verified_gain = shot.get("verified_gain")
     # verified_gain is non-None only when comparable_gain authenticated quality_passed=True,
     # cleanup_confirmed=True, and profiled=False on the sealed host receipt.
@@ -661,6 +726,10 @@ def _verify_cold_final_confirmation(run: dict, receipt: dict, settled: dict) -> 
         reused_attempt=reused_attempt,
         prior_op_ids=prior_ops,
         op_id=shot["op_id"],
+        selection_op_id=selection_op_id,
+        selection_role=selection_role,
+        selection_sequence=selection_sequence,
+        final_sequence=final_sequence,
         candidate_commit=shot["candidate_commit"],
         expected_candidate=settled.get("working_incumbent_head"),
         comparator_commit=shot["comparator_commit"],
@@ -671,6 +740,7 @@ def _verify_cold_final_confirmation(run: dict, receipt: dict, settled: dict) -> 
     )
     if verdict.status != "eligible" or not verdict.cold_rerun_verified:
         raise ValueError(f"Cold final confirmation failed ({verdict.status}): {verdict.reason}")
+    return True
 
 
 def verify_settled_incumbent(run: dict, report: dict, *, automatic: bool = False) -> None:
@@ -680,7 +750,9 @@ def verify_settled_incumbent(run: dict, report: dict, *, automatic: bool = False
     settled = run.get("settlement") or {}
     disposition = settled.get("candidate_disposition")
     advanced = disposition == "advance_incumbent"
-    if automatic and not advanced:
+    grant = run.get("revised_contract") or (run.get("admission") or {}).get("measurement_contract") or {}
+    cold_final_required = grant.get("require_cold_final") is True
+    if automatic and not advanced and not cold_final_required:
         raise ValueError("Automatic acceptance requires verified incumbent advancement")
     nodes = run["node_states"]
     writer = nodes[slots.writer]
@@ -708,10 +780,16 @@ def verify_settled_incumbent(run: dict, report: dict, *, automatic: bool = False
     _rounds.require_conclusive_check(run, receipt, trial, report)
     if settled.get("measurement_ref") != trial.get("measurement_ref"):
         raise ValueError("Settlement differs from original host measurement reference")
-    _verify_cold_final_confirmation(run, receipt, settled)
+    cold_verified = _verify_cold_final_confirmation(run, receipt, settled)
     if not advanced:
-        return
-    if (exclusion or evidence_exclusion(report)
+        baseline = (run.get("initial_context") or {}).get("workspace_baseline_head")
+        if automatic and not (cold_verified and incumbent and baseline and incumbent != baseline):
+            raise ValueError("Automatic acceptance requires verified incumbent advancement")
+        if not cold_verified:
+            return
+        if exclusion or evidence_exclusion(report):
+            raise ValueError("Acceptance lacks a verified incumbent measurement")
+    elif (exclusion or evidence_exclusion(report)
             or not _rounds.verified_advance(run, settled, receipt, nodes[slots.reviewer], trial)):
         raise ValueError("Acceptance lacks a verified incumbent measurement")
     acceptance = report.get("acceptance_command")

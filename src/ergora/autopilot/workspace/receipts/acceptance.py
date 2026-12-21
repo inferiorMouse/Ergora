@@ -125,6 +125,25 @@ def verifier_observations(
     }
 
 
+def _expected_comparator_for_contract(
+    contract: dict,
+    *,
+    candidate: str,
+    round_start_head: str | None,
+    baseline_head: str | None,
+) -> str | None:
+    if (
+        contract.get("measurement_role") == "final"
+        and round_start_head
+        and candidate == round_start_head
+        and isinstance(baseline_head, str)
+        and baseline_head
+        and baseline_head != candidate
+    ):
+        return baseline_head
+    return round_start_head
+
+
 def verify_measurement_evidence(run_dir: Path, receipt: dict) -> None:
     """Recompute the original comparison from the sealed contract and terminal receipt on cold read."""
     check = receipt.get("acceptance_check") or {}
@@ -137,12 +156,19 @@ def verify_measurement_evidence(run_dir: Path, receipt: dict) -> None:
     contract = decode_record(_measurement_bytes(run_dir, refs.get("contract", "")))
     observed = _measurement_bytes(run_dir, ref)
     remote = check.get("producer_kind") == "host_collector_verified"
+    expected_comparator = _expected_comparator_for_contract(
+        contract,
+        candidate=receipt["round_end_head"],
+        round_start_head=receipt["round_start_head"],
+        baseline_head=receipt.get("baseline_head"),
+    )
     if (contract.get("run_id") != run_dir.name or contract.get("round") != receipt["round"]
+            or contract.get("comparator_commit") != expected_comparator
             or refs.get("receipt") != (ref if remote else None)
             or not sha256(check.get("verifier_sha256")) or contract.get("verifier_sha256") != check["verifier_sha256"]):
         raise ValueError("Measurement evidence differs from its frozen verifier inputs")
     result = verifier_observations(
-        observed, receipt["round_end_head"], receipt["round_start_head"],
+        observed, receipt["round_end_head"], expected_comparator,
         admitted_contract=contract, host_receipt=decode_record(observed) if remote else None,
         verifier_sha256=check["verifier_sha256"],
     )
@@ -165,8 +191,14 @@ def _stage_verifier_inputs(run_dir: Path, policy_dir: Path, spec: dict, request:
         inputs[kind] = decode_record(raw)
         write_atomic_bytes(policy_dir / f"{kind}.json", raw, mode=0o400, exclusive=True)
     contract = inputs["contract"]
+    expected_comparator = _expected_comparator_for_contract(
+        contract,
+        candidate=candidate,
+        round_start_head=request.round_start_head,
+        baseline_head=request.baseline_head,
+    )
     if (contract.get("run_id") != run_dir.name or contract.get("round") != request.round_num
-            or contract.get("candidate_commit") != candidate or contract.get("comparator_commit") != request.round_start_head
+            or contract.get("candidate_commit") != candidate or contract.get("comparator_commit") != expected_comparator
             or contract.get("verifier_sha256") != spec["verifier_sha256"]):
         raise ValueError("Measurement contract differs from the pinned run, round, candidate, comparator or verifier")
     if "receipt" in inputs:
@@ -518,8 +550,13 @@ def _run_acceptance_command(
     if launch.verifier is not None:
         # An abort is evidence about the attempt even when the process reports no gain.
         verified = passed and not res.out_trunc
+        verifier_comparator = (
+            inputs["contract"]["comparator_commit"]
+            if "contract" in inputs
+            else request.round_start_head
+        )
         observations = verifier_observations(
-            res.out_bytes, end_head, request.round_start_head,
+            res.out_bytes, end_head, verifier_comparator,
             admitted_contract=inputs.get("contract") if verified else None,
             host_receipt=inputs.get("receipt"), verifier_sha256=spec["verifier_sha256"],
         )

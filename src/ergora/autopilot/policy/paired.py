@@ -57,6 +57,16 @@ def measured_workspace_gain(trial: dict, candidate: str, comparator: str | None)
         return False
 
 
+def _sorted_median(sorted_values: Sequence[float]) -> float:
+    """Compute the overflow-safe median of a non-empty sorted sequence of finite floats."""
+    n = len(sorted_values)
+    mid = n // 2
+    if n % 2 == 1:
+        return float(sorted_values[mid])
+    lo, hi = sorted_values[mid - 1], sorted_values[mid]
+    return float(lo + (hi - lo) / 2.0)
+
+
 def paired_median_ratio_ci(
     pairs: Sequence[Sequence[float | int]],
     *,
@@ -97,7 +107,9 @@ def paired_median_ratio_ci(
 
     n = len(ratios)
     ratios.sort()
-    median_ratio = float(statistics.median(ratios)) if n else None
+    median_ratio = _sorted_median(ratios) if n else None
+    if median_ratio is not None and not math.isfinite(median_ratio):
+        raise ValueError("Paired ratio CI produced a non-finite median")
     if n < 6:
         return {
             "method": "paired_sign_order_statistic_95_v1",
@@ -126,6 +138,10 @@ def paired_median_ratio_ci(
             break
 
     achieved_confidence = 1.0 - (2 * best_tail) / denom
+    lower_ratio = ratios[best_k - 1]
+    upper_ratio = ratios[n - best_k]
+    if not (math.isfinite(lower_ratio) and math.isfinite(upper_ratio)):
+        raise ValueError("Paired ratio CI produced non-finite interval bounds")
     return {
         "method": "paired_sign_order_statistic_95_v1",
         "status": "ok",
@@ -134,7 +150,7 @@ def paired_median_ratio_ci(
         "pair_count": n,
         "achieved_confidence": achieved_confidence,
         "order_statistic_rank": best_k,
-        "lower_ratio": ratios[best_k - 1],
-        "upper_ratio": ratios[n - best_k],
+        "lower_ratio": lower_ratio,
+        "upper_ratio": upper_ratio,
         "median_ratio": median_ratio,
     }
