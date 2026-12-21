@@ -164,6 +164,19 @@ def _format_admission_diagnostic_lines(raw_diags: Any, *, sub: str, max_diagnost
         message = _clean_inline(diag.get("message"))
         header = f"[{severity}] {code}: {message}" if message else f"[{severity}] {code}"
         lines.append(f"{sub}  - {header}")
+        if code.startswith("review_targeted_"):
+            active = [item for item in (diag.get("active_paths") or ()) if isinstance(item, str) and item]
+            carried = [item for item in (diag.get("carried_paths") or ()) if isinstance(item, str) and item]
+            reason = _clean_inline(diag.get("reason"))
+            detail_parts: list[str] = []
+            if active:
+                detail_parts.append(f"active={', '.join(active)}")
+            if carried:
+                detail_parts.append(f"carried={', '.join(carried)}")
+            if reason:
+                detail_parts.append(f"reason={reason}")
+            if detail_parts:
+                lines.append(f"{sub}    {' | '.join(detail_parts)}")
         remediation = _clean_inline(diag.get("remediation"))
         if remediation:
             lines.append(f"{sub}    remediation: {remediation}")

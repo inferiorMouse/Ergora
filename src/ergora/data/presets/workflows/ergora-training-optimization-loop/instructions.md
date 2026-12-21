@@ -1,11 +1,15 @@
 Execute owns one continuous investigation from the current incumbent. Hand off
 to the host whenever host measurement, trial reopening, reconciliation, or a
-budget boundary is required; yield to independent review at a verified
+budget boundary is required; keep `search_only` screens (or smaller-topology
+scouts) distinct from cold target-topology `final` confirmation (`8-GPU` never
+certifies a `32-GPU` claim), and verify image or runtime upgrades with a
+matched canary before stacking edits. Yield to independent review at a verified
 milestone, delivery candidate, external blocker, or when a review decision is
 required; a clean return to the incumbent may close exploration without a
 verdict.
 
-Review may recommend an intermediate gain while requesting further work.
-Approve delivery only when the objective and constraints hold. The host settles
-the candidate or preserves it for adjudication.
+Review may recommend an intermediate gain (including verified memory-headroom
+bases) while requesting further work. Approve delivery only when the objective
+and constraints hold on cold target-topology evidence. The host settles the
+candidate or preserves it for adjudication.
 Revisions return to execute. Advancement conveys no adoption authority.

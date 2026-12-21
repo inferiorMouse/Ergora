@@ -64,7 +64,7 @@
       "workflows": [
         "ergora-training-optimization-loop"
       ],
-      "bundle_sha256": "91903ead07b29b5c212318e820d5c0b6650c30a3d61c78472a41ef8d7ae71096",
+      "bundle_sha256": "175dd4881ae2a32fa263644665d60494d2d50554124c2b91a7c82a56b7ccbc7e",
       "leaf_projections": {
         "root/review": "reviewer_factual_manifest"
       }
@@ -87,10 +87,31 @@
       "workflows": [
         "ergora-training-optimization-fork"
       ],
-      "bundle_sha256": "9d695bf1d674a19d71f6983621d4514c53282217539881fcc872b7a53b6e4893",
+      "bundle_sha256": "f0748546f899a4710bd092c25fbb70c0f784a8c2fe8dcc6abe7ec26a10eefa61",
       "trial_roles": {
         "writer": "root/calibrate",
         "reviewer": "root/review"
+      }
+    },
+    "inference-optimization-loop": {
+      "revise_from": "root/execute",
+      "trial_roles": {
+        "writer": "root/execute",
+        "reviewer": "root/review"
+      },
+      "description": "Optimize inference serving in one workspace under frozen SLO and modality quality gates, with independent review of measured milestones and delivery.",
+      "runtime": "optimization-loop",
+      "root": "ergora-inference-optimization-loop",
+      "agents": [
+        "ergora-inference-executor",
+        "ergora-measurement-reviewer"
+      ],
+      "workflows": [
+        "ergora-inference-optimization-loop"
+      ],
+      "bundle_sha256": "6a4ed4d0b6f3c1c68558b7ad213d7607f69d69cdb2afdb5929cf5e10e20d7d1e",
+      "leaf_projections": {
+        "root/review": "reviewer_factual_manifest"
       }
     },
     "dev-loop": {
@@ -105,7 +126,7 @@
       "workflows": [
         "ergora-dev-loop"
       ],
-      "bundle_sha256": "3c0d440daf13e20059611f2e5e3f957666256485606d14441798aab39a4740ac"
+      "bundle_sha256": "e76c84e566ea32220fae68125505e79aaf234c70d92bd09c75a2b3495d1e4df8"
     },
     "troubleshoot-loop": {
       "revise_from": "root/develop",
@@ -119,7 +140,7 @@
       "workflows": [
         "ergora-troubleshoot-loop"
       ],
-      "bundle_sha256": "4b732b132d38c10ff9877745bff3e7fb1f599195aa4d7de5eb6610536be63e7a"
+      "bundle_sha256": "45f511fa29a2f5eb3682baf4f661fb9f461e8939d4ea7e8f2e42d9665d0c81f6"
     },
     "ergora-design-council": {
       "common_premise": true,
@@ -133,7 +154,7 @@
       "workflows": [
         "ergora-design-council"
       ],
-      "bundle_sha256": "c2bf3a27b42fd352c34638504467786c0d82b1ec1388825a08f15d7c89b0e0a9",
+      "bundle_sha256": "123576790cecc399b1a72f9bb5dc22eecdf0965442c07899700aaa373c0553df",
       "leaf_projections": {
         "root/composition": "reviewer_factual_manifest",
         "root/reliability": "reviewer_factual_manifest"

@@ -1,0 +1,117 @@
+{
+  "schema_version": 1,
+  "id": "ergora-inference-optimization-loop",
+  "version": "1.0.0",
+  "description": "Optimize inference serving in one workspace under frozen SLO and modality quality gates, with independent review of measured milestones and delivery.",
+  "resources": [
+    {
+      "id": "ergora-inference-optimization-loop-instructions",
+      "kind": "instructions",
+      "path": "instructions.md",
+      "sha256": "d3de1f0265d0ad7a4d3d6d5156eade08879e7bc43b1e3c5f4b81db8b79ec8a6a"
+    }
+  ],
+  "permissions": {
+    "read": [
+      "workspace",
+      "definitions"
+    ],
+    "write": [
+      "workspace"
+    ],
+    "shell": true,
+    "network": [
+      "web_search"
+    ]
+  },
+  "limits": {
+    "depth": 4,
+    "instances": 16,
+    "concurrency": 4,
+    "material_bytes": 262144
+  },
+  "inputs": [
+    "task"
+  ],
+  "outputs": {
+    "execute": {
+      "node": "execute",
+      "output": "result"
+    },
+    "result": {
+      "node": "review",
+      "output": "result"
+    }
+  },
+  "nodes": [
+    {
+      "id": "execute",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-inference-executor",
+        "version": "1.0.0",
+        "digest": "99ca8c5b29ed83367248266cfa6d40cf8af98d2903c8cda35bbd4b19f3777460"
+      },
+      "role": "implementer",
+      "depends_on": [],
+      "inputs": {
+        "task": {
+          "input": "task"
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [
+          "workspace"
+        ],
+        "shell": true,
+        "network": [
+          "web_search"
+        ]
+      }
+    },
+    {
+      "id": "review",
+      "ref": {
+        "kind": "agent",
+        "id": "ergora-measurement-reviewer",
+        "version": "2.0.22",
+        "digest": "10ca435bfcf00217f764cbde577c2ee4bba6309c2d6d81fc1186f123537bf3de"
+      },
+      "role": "reviewer",
+      "depends_on": [
+        "execute"
+      ],
+      "inputs": {
+        "task": {
+          "fields": {
+            "task": {
+              "input": "task"
+            },
+            "execute": {
+              "node": "execute",
+              "output": "result"
+            }
+          }
+        }
+      },
+      "permissions": {
+        "read": [
+          "workspace",
+          "definitions"
+        ],
+        "write": [],
+        "shell": false,
+        "network": []
+      },
+      "review_requirement": "required"
+    }
+  ],
+  "trial_roles": {
+    "writer": "root/execute",
+    "reviewer": "root/review"
+  }
+}

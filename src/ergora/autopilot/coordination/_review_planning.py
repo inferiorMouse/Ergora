@@ -81,8 +81,10 @@ class ReviewSelection:
         if self.workflow_id is None:
             owners = {leaf["path"] for leaf in leaves if leaf["role"] == "reviewer"}
             tiering.required_reviewers(self.context, owners, run["workflow"])
-            self.diagnostics.append(tiering.diagnostic("review_targeted_full", "Running all review axes",
-                                                       "custom workflow"))
+            self.diagnostics.append(tiering.diagnostic(
+                "review_targeted_full", "Running all review axes", "custom workflow",
+                active_paths=sorted(owners), carried_paths=[],
+            ))
             return leaves
         plan, diagnostics = _review_rotation.targeted_plan(run, leaves, self.context)
         self.diagnostics.extend(diagnostics)

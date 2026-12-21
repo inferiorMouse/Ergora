@@ -17,16 +17,22 @@ optional_references:
 
 On the limiting rank, trace active callers through forward, backward, replay
 and waits. Use ergora-training-flow-map for uncertain execution edges or tensor
-lifetimes. Check measurement summaries when available (SM clocks, per-phase
-allocated vs reserved memory, kernel dispatch hits, fallback warnings, and
-cross-round deltas) and whether the diagnostic device runs the target backend.
-Estimate recoverable step time from measured exposed cost and calls per step.
-Could spare memory at peak remove repeated work?
+lifetimes. Before editing hot paths, calibrate the target baseline, run-to-run
+noise floor, and exposed critical-path cost (SM clocks, per-phase allocated vs
+reserved memory, kernel dispatch hits, fallback warnings, and cross-round
+deltas) and confirm whether the diagnostic device runs the target backend. Run
+a matched canary preflight after any container image, driver, or runtime
+upgrade. Estimate recoverable step time from measured exposed cost and calls
+per step. Could spare memory at peak remove repeated work?
 
-Choose the cheapest observation that separates competing explanations. Change
-the implicated mechanism, including coupled pieces. Pivot on contradictory
-evidence, remove defeated paths and keep raw observations. Distinguish untested
-options from demonstrated physical limits.
+Choose the cheapest observation that separates competing explanations. Use
+`search_only` screens (or smaller-topology scouts) only to filter hypotheses;
+require cold target-topology `final` confirmation before delivery (`8-GPU`
+never certifies `32-GPU`). Retain verified HBM-reducing commits as Pareto
+memory-saving bases to pair with memory-hungry speedups instead of discarding
+zero-speedup memory relief. Change the implicated mechanism, including coupled
+pieces. Pivot on contradictory evidence, remove defeated paths and keep raw
+observations. Distinguish untested options from demonstrated physical limits.
 
 When target-hardware traces are missing, consider capturing an isolated short
 profile (GPU busy interval union, exposed comm/idle gaps, top kernels, and

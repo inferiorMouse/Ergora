@@ -69,6 +69,7 @@
       "tests/test_control_flow_and_diagnostics.py",
       "tests/test_host_capabilities_projection.py",
       "tests/test_identity.py",
+      "tests/test_inference_optimization.py",
       "tests/test_installation.py",
       "tests/test_leaf_input_projections.py",
       "tests/test_research.py",

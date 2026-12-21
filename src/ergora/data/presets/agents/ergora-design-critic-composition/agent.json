@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-design-critic-composition",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Trace a concrete consumer decision through the proposed design. Look for a simpler way to deliver the same result and identify where it would fail.",
   "roles": [
     "inspector"
@@ -25,7 +25,7 @@
       "id": "ergora-design-critic-composition-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "769dd71ba60278cf528a06a908ad77cad447d4ffba9286d01c2ae797887ec892"
+      "sha256": "51834eb74313cc6c8f0e6a6d2ced0aa1aa800b10741fb03067b6ed64d879fc48"
     }
   ]
 }

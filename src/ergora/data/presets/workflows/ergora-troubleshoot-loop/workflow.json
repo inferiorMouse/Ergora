@@ -1,20 +1,20 @@
 {
   "schema_version": 1,
   "id": "ergora-troubleshoot-loop",
-  "version": "1.0.19",
+  "version": "1.0.20",
   "description": "Diagnose and repair a failure in one workspace, then independently review the original repro and delivered outcome.",
   "resources": [
     {
       "id": "ergora-troubleshoot-loop-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "08895e3b5bbdd36481af40c8903e709976fb98ba68915c8fae5921702d72e29b"
+      "sha256": "adc63b55b6a4fa452b8e78f8f0a25700f5d5234b6c945f50c833db78c075a8b4"
     },
     {
       "id": "ergora-root-cause-diagnosis-skill",
       "kind": "skill",
       "path": "skills/ergora-root-cause-diagnosis",
-      "digest": "ba461de91bfe0abd65d4ea446999718c646c2e76ae704c465c8f4ae6e4fee2cc"
+      "digest": "7d066a4b00a31a5a50d5432ee866b3118cf7027606a0dfb108c71291590fd960"
     }
   ],
   "permissions": {
@@ -55,8 +55,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-dev-implementer",
-        "version": "1.0.12",
-        "digest": "658592f3cd586853d8d56a2b4531656f631c47e4acf21d596fa94f36e4bea3ab"
+        "version": "1.0.13",
+        "digest": "432ba2f31baccdf9314d3e562c98ccdc4cdac88a418c7b0e49dc03fa7ae041e9"
       },
       "role": "implementer",
       "depends_on": [],

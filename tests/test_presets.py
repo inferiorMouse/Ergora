@@ -152,7 +152,7 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
     report = _sync_presets('--check', *args, expected=1)
     affected = {
         Path(kind) / ref['id'] / filename
-        for preset_name in ('training-optimization-loop', 'training-optimization-fork')
+        for preset_name in ('training-optimization-loop', 'training-optimization-fork', 'inference-optimization-loop')
         for kind, filename in [('agents', 'agent.json'), ('workflows', 'workflow.json')]
         for ref in old[preset_name][kind]
         if ref['id'] != 'ergora-blind-optimization-proposer'
@@ -173,7 +173,7 @@ def test_sync_shared_skill_advances_the_closure_and_preserves_released_installs(
     for name, entry in listed.items():
         current = workflows.install_preset(state, name)
         assert current['root'] == entry['root']
-        if name not in ('training-optimization-loop', 'training-optimization-fork'):
+        if name not in ('training-optimization-loop', 'training-optimization-fork', 'inference-optimization-loop'):
             assert current == old[name]
     old_fork = old['training-optimization-fork']
     new_fork = workflows.install_preset(state, 'training-optimization-fork')

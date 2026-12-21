@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "policy_id": "inference-serving-slo-v1",
+  "primary_metric": {
+    "name": "goodput_rps",
+    "unit": "req/s",
+    "direction": "at_least"
+  },
+  "frozen_environment": {
+    "model_weights_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+    "tokenizer_sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+    "precision": "bf16",
+    "serving_runtime": "vllm-example",
+    "parallelism_mesh": "tp=2,pp=1",
+    "image_digest": "3333333333333333333333333333333333333333333333333333333333333333",
+    "arrival_trace_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+    "seed": 42,
+    "streaming": true,
+    "cache_policy": "isolated_per_block",
+    "warmup_requests": 32,
+    "request_timeout_s": 30.0,
+    "percentile_method": "nearest_rank"
+  },
+  "buckets": {
+    "short_text": {
+      "modality": "text",
+      "min_samples": 16,
+      "min_goodput_rps": 5.0,
+      "max_ttft_p50_ms": 120.0,
+      "max_ttft_p95_ms": 250.0,
+      "max_ttft_p99_ms": 400.0,
+      "max_tpot_p95_ms": 35.0,
+      "max_itl_p99_ms": 80.0,
+      "max_error_timeout_rate": 0.01,
+      "max_peak_hbm_gib": 72.0,
+      "min_total_tokens_per_s": 200.0
+    },
+    "long_prefill_text": {
+      "modality": "text",
+      "min_samples": 8,
+      "min_goodput_rps": 1.0,
+      "max_ttft_p50_ms": 600.0,
+      "max_ttft_p95_ms": 1200.0,
+      "max_ttft_p99_ms": 1800.0,
+      "max_tpot_p95_ms": 45.0,
+      "max_itl_p99_ms": 120.0,
+      "max_error_timeout_rate": 0.01,
+      "max_peak_hbm_gib": 76.0,
+      "min_total_tokens_per_s": 100.0
+    }
+  },
+  "modality_oracles": {
+    "text": {
+      "max_logit_kl": 0.01,
+      "min_heldout_score": 0.85
+    },
+    "vlm": {
+      "min_grounded_accuracy": 0.8
+    },
+    "asr": {
+      "max_wer": 0.08
+    },
+    "diffusion": {
+      "max_perceptual_drift": 0.05,
+      "min_matched_seed_samples": 32
+    }
+  },
+  "execution_policy": {
+    "search_only": {
+      "allow_warm_service": true,
+      "require_cache_isolation": true,
+      "min_independent_blocks": 1
+    },
+    "comparable": {
+      "allow_warm_service": false,
+      "require_fresh_processes": true,
+      "require_cache_and_graph_reset": true,
+      "require_cold_start_separated": true,
+      "require_no_profiler_in_timed_window": true,
+      "min_independent_blocks": 2
+    },
+    "final": {
+      "allow_warm_service": false,
+      "require_fresh_processes": true,
+      "require_cache_and_graph_reset": true,
+      "require_cold_start_separated": true,
+      "require_no_profiler_in_timed_window": true,
+      "min_independent_blocks": 2
+    }
+  }
+}
