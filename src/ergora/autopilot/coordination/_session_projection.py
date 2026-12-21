@@ -837,7 +837,7 @@ def _plan_actions(
 
     # 5. External wait
     if status == "waiting_external":
-        if remote_provider is None:
+        if active_remote_provider is None:
             action_commands["stop"] = shlex.join([*prefix, "run", "stop", run_id])
         if selected_op is not None and external_ops.is_agent_external_wait(selected_op):
             op_id = str(selected_op["op_id"])
@@ -851,7 +851,7 @@ def _plan_actions(
             ):
                 action_commands["resolve_abandon"] = shlex.join([*prefix, "run", "resolve", op_id, "--abandon"])
                 permitted.append("resolve_abandon")
-            if remote_provider is None:
+            if active_remote_provider is None:
                 permitted.append("stop")
             return (
                 "waiting_external_agent",
@@ -863,9 +863,10 @@ def _plan_actions(
             )
 
         if remote_provider is not None:
+            permitted = ["inspect", "stop"] if active_remote_provider is None else ["inspect"]
             return (
                 "waiting_external_measurement",
-                ["inspect"],
+                permitted,
                 "inspect",
                 status_events,
                 action_commands,
@@ -883,7 +884,7 @@ def _plan_actions(
 
     # 6. Reconciliation (including post-resolution transition!)
     if status == "needs_reconciliation":
-        if remote_provider is None:
+        if active_remote_provider is None:
             action_commands["stop"] = shlex.join([*prefix, "run", "stop", run_id])
         unknown_op = next(
             (
@@ -907,7 +908,7 @@ def _plan_actions(
                 )
                 action_commands["resolve_abandon"] = shlex.join([*prefix, "run", "resolve", op_id, "--abandon"])
                 permitted = ["inspect", "resolve_attach", "resolve_confirm_absent", "resolve_abandon"]
-                if remote_provider is None:
+                if active_remote_provider is None:
                     permitted.append("stop")
                 return (
                     "reconciliation_required",
@@ -917,7 +918,8 @@ def _plan_actions(
                     action_commands,
                     input_required,
                 )
-            return "reconciliation_required", ["inspect"], "inspect", status_events, action_commands, input_required
+            permitted = ["inspect", "stop"] if active_remote_provider is None else ["inspect"]
+            return "reconciliation_required", permitted, "inspect", status_events, action_commands, input_required
 
         # Post-resolution transition: external op was resolved (e.g. --attach / --confirm-absent / --abandon)
         # while run still sits in needs_reconciliation -> advance applies the resolved outcome.
@@ -937,7 +939,7 @@ def _plan_actions(
                 input_required,
             )
 
-        permitted = ["inspect", "stop"] if remote_provider is None else ["inspect"]
+        permitted = ["inspect", "stop"] if active_remote_provider is None else ["inspect"]
         return "reconciliation_required", permitted, "inspect", status_events, action_commands, input_required
 
     # 7. Stopping
@@ -956,17 +958,28 @@ def _plan_actions(
         permitted = ["inspect"]
         if distill_ok:
             permitted.append("distill")
-        if remote_provider is None and retry_eligible_fn(state, run):
-            retry_cmd = shlex.join([*prefix, "run", "advance", run_id, "--retry-failed"])
-            action_commands["retry_failed"] = retry_cmd
-            return (
-                "terminal_failed",
-                ["retry_failed", *permitted],
-                "retry_failed",
-                retry_cmd,
-                action_commands,
-                input_required,
-            )
+        if retry_eligible_fn(state, run):
+            if remote_provider is None:
+                retry_cmd = shlex.join([*prefix, "run", "advance", run_id, "--retry-failed"])
+                action_commands["retry_failed"] = retry_cmd
+                return (
+                    "terminal_failed",
+                    ["retry_failed", *permitted],
+                    "retry_failed",
+                    retry_cmd,
+                    action_commands,
+                    input_required,
+                )
+            input_required["retry_failed_with_provider"] = {
+                "command_template": shlex.join(
+                    [*prefix, "run", "advance", run_id, "--retry-failed", "--measurement-provider", "<PATH:SYMBOL>"]
+                ),
+                "required_flags": ["--measurement-provider"],
+                "reason": (
+                    f"Retrying a failed remote-measurement run requires host collector for provider '{remote_provider}'"
+                ),
+            }
+            return "terminal_failed", ["retry_failed", *permitted], "inspect", exp_show, action_commands, input_required
         return "terminal_failed", permitted, "inspect", exp_show, action_commands, input_required
 
     if status == "completed":

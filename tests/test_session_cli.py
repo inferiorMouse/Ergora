@@ -1893,3 +1893,62 @@ def test_r2_candidate_history_clean_skip_shot_rejections_and_diagnostic_only_lan
     assert adv_outcomes["landing"]["landed"] is True
     assert adv_outcomes["landing"]["incumbent_advanced"] is True
     assert adv_outcomes["landing"]["landing_evidence"] == "advance_incumbent"
+
+
+def test_r3_remote_contract_without_active_measurement_keeps_stop_and_retry_template(tmp_path: Path):
+    state = State(tmp_path / "state")
+    run_id = "0000000000000042"
+    base_run = {
+        "run_id": run_id,
+        "admission": {"measurement_contract": {"provider": "simulated_queue_collector", "shot_limit": 4}},
+        "pending_measurement": None,
+    }
+    agent_op = {"op_id": "job-1", "operation_key": "agent-key-1", "state": "running_external"}
+
+    # Agent wait with remote contract & no active measurement keeps bare `stop`.
+    _, perm_wait, _, _, cmds_wait, req_wait = _session_projection._plan_actions(
+        state,
+        {**base_run, "status": "waiting_external"},
+        prefix=["ergora"],
+        pending_gate=None,
+        ops_info={"active": [agent_op]},
+        selected_op=agent_op,
+        stop_requested=False,
+        retry_eligible_fn=lambda _st, _r: False,
+    )
+    assert "stop" in perm_wait
+    assert "stop" in cmds_wait
+    assert "stop_with_provider" not in req_wait
+
+    # Reconciliation with remote contract & no active measurement keeps bare `stop`.
+    _, perm_rec, _, _, cmds_rec, req_rec = _session_projection._plan_actions(
+        state,
+        {**base_run, "status": "needs_reconciliation"},
+        prefix=["ergora"],
+        pending_gate=None,
+        ops_info={"active": [], "unknown_count": 0},
+        selected_op=None,
+        stop_requested=False,
+        retry_eligible_fn=lambda _st, _r: False,
+    )
+    assert "stop" in perm_rec
+    assert "stop" in cmds_rec
+    assert "stop_with_provider" not in req_rec
+
+    # Retry-eligible failed run with remote contract offers `retry_failed_with_provider`.
+    _, perm_fail, _, _, cmds_fail, req_fail = _session_projection._plan_actions(
+        state,
+        {**base_run, "status": "failed", "finished_at": "2026-12-22T01:05:00+00:00"},
+        prefix=["ergora"],
+        pending_gate=None,
+        ops_info={},
+        selected_op=None,
+        stop_requested=False,
+        retry_eligible_fn=lambda _st, _r: True,
+    )
+    assert "retry_failed" in perm_fail
+    assert "retry_failed" not in cmds_fail
+    assert "retry_failed_with_provider" in req_fail
+    assert "--retry-failed" in req_fail["retry_failed_with_provider"]["command_template"]
+    assert "--measurement-provider" in req_fail["retry_failed_with_provider"]["required_flags"]
+
