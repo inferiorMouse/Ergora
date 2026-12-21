@@ -916,7 +916,7 @@ def test_r2_p1_1_receipt_rejects_cross_shot_relabeling_and_missing_scoring_windo
 
 
 def test_r2_p1_2_contradictory_itl_sum_vs_token_timestamps_is_rejected():
-    from ergora.autopilot.policy import benchmark
+    from ergora.autopilot.workspace.receipts import acceptance
 
     verifier = _load_verifier_module()
     contract = _load_contract()
@@ -944,7 +944,7 @@ def test_r2_p1_2_contradictory_itl_sum_vs_token_timestamps_is_rejected():
     assert "inconsistent_itl_span:1" in short["failures"]
 
     receipt = verifier.build_ergora_receipt(admitted, verdict)
-    observed = benchmark.verifier_observations(
+    observed = acceptance.verifier_observations(
         json.dumps(receipt).encode("utf-8"),
         admitted["candidate_commit"],
         admitted["comparator_commit"],
@@ -955,7 +955,7 @@ def test_r2_p1_2_contradictory_itl_sum_vs_token_timestamps_is_rejected():
 
 
 def test_r2_p1_3_aggregate_singleton_counts_cannot_hide_failures_or_forged_error_rate():
-    from ergora.autopilot.policy import benchmark
+    from ergora.autopilot.workspace.receipts import acceptance
 
     verifier = _load_verifier_module()
     contract = _load_contract()
@@ -985,7 +985,7 @@ def test_r2_p1_3_aggregate_singleton_counts_cannot_hide_failures_or_forged_error
     assert "missing_itl_p99_ms" in short_forged["failures"]
 
     receipt = verifier.build_ergora_receipt(admitted, v_forged)
-    observed = benchmark.verifier_observations(
+    observed = acceptance.verifier_observations(
         json.dumps(receipt).encode("utf-8"),
         admitted["candidate_commit"],
         admitted["comparator_commit"],
@@ -1006,7 +1006,7 @@ def test_r2_p1_3_aggregate_singleton_counts_cannot_hide_failures_or_forged_error
 
 
 def test_r2_p1_4_unhashable_measurement_role_without_teardown_preserves_recovery_required(tmp_path):
-    from ergora.autopilot.policy import benchmark
+    from ergora.autopilot.workspace.receipts import acceptance
 
     verifier = _load_verifier_module()
     contract = _load_contract()
@@ -1045,7 +1045,7 @@ def test_r2_p1_4_unhashable_measurement_role_without_teardown_preserves_recovery
     assert validated["status"] == "incomplete"
     assert validated["cleanup_confirmed"] is False
     assert validated["quality_passed"] is False
-    observed = benchmark.verifier_observations(
+    observed = acceptance.verifier_observations(
         cli_res.stdout.encode("utf-8"),
         admitted["candidate_commit"],
         admitted["comparator_commit"],
