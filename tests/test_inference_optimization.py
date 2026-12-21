@@ -45,13 +45,47 @@ def _load_contract() -> dict[str, Any]:
     return json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
 
 
-def _passing_evidence() -> dict[str, Any]:
+def _sample_admitted_contract(*, ordinal: int = 1, config_name: str = "final_cold", tp: int = 2) -> dict[str, Any]:
+    digest = "a" * 64
+    grant = trial_custody.frozen_contract(
+        {
+            "shot_limit": 4,
+            "configurations": {config_name: {"role": "final", "tp": tp}},
+            "workload_digest": "1" * 64,
+            "hardware_class": "2x-h200",
+            "scoring_window_digest": "2" * 64,
+            "comparison_policy_digest": "3" * 64,
+            "metric": "goodput_rps",
+            "unit": "req/s",
+            "direction": "at_least",
+        },
+        verifier_sha256=digest,
+    )
+    intent = trial_custody.validate_measure_request(
+        {
+            "candidate_commit": "b" * 40,
+            "configuration_ref": config_name,
+            "purpose": "milestone",
+        },
+        run_id="a" * 32,
+        round=1,
+        ordinal=ordinal,
+        configuration_sha256=grant["configurations"][config_name],
+    )
+    return trial_custody.reserved_contract(grant, intent, comparator="c" * 40)
+
+
+def _passing_evidence(admitted: dict[str, Any] | None = None) -> dict[str, Any]:
+    reservation = admitted or _sample_admitted_contract()
     return {
-        "candidate_commit": "b" * 40,
-        "comparator_commit": "c" * 40,
-        "workload_digest": "1" * 64,
-        "comparison_policy_digest": "3" * 64,
-        "scoring_window_digest": "2" * 64,
+        "op_id": reservation["op_id"],
+        "request_sha256": reservation["request_sha256"],
+        "package_sha256": reservation["package_sha256"],
+        "candidate_commit": reservation["candidate_commit"],
+        "comparator_commit": reservation["comparator_commit"],
+        "workload_digest": reservation["workload_digest"],
+        "comparison_policy_digest": reservation["comparison_policy_digest"],
+        "scoring_window_digest": reservation["scoring_window_digest"],
         "measurement_role": "final",
         "reused_screen": False,
         "warm_service_reused": False,
@@ -113,36 +147,6 @@ def _passing_evidence() -> dict[str, Any]:
             "foreign_process_touched": False,
         },
     }
-
-
-def _sample_admitted_contract() -> dict[str, Any]:
-    digest = "a" * 64
-    grant = trial_custody.frozen_contract(
-        {
-            "shot_limit": 4,
-            "configurations": {"final_cold": {"role": "final", "tp": 2}},
-            "workload_digest": "1" * 64,
-            "hardware_class": "2x-h200",
-            "scoring_window_digest": "2" * 64,
-            "comparison_policy_digest": "3" * 64,
-            "metric": "goodput_rps",
-            "unit": "req/s",
-            "direction": "at_least",
-        },
-        verifier_sha256=digest,
-    )
-    intent = trial_custody.validate_measure_request(
-        {
-            "candidate_commit": "b" * 40,
-            "configuration_ref": "final_cold",
-            "purpose": "milestone",
-        },
-        run_id="a" * 32,
-        round=1,
-        ordinal=1,
-        configuration_sha256=grant["configurations"]["final_cold"],
-    )
-    return trial_custody.reserved_contract(grant, intent, comparator="c" * 40)
 
 
 def test_inference_preset_installs_loads_previews_and_admits_cleanly(tmp_path, capsys):
@@ -870,3 +874,183 @@ def test_p2_4_cli_separates_serving_policy_contract_from_ergora_reservation(tmp_
     )
     assert fail.returncode == 2
     assert "does not match reserved metric" in fail.stderr
+
+
+def test_r2_p1_1_receipt_rejects_cross_shot_relabeling_and_missing_scoring_window(tmp_path):
+    verifier = _load_verifier_module()
+    contract = _load_contract()
+    shot1 = _sample_admitted_contract(ordinal=1, config_name="tp2_cold", tp=2)
+    shot2 = _sample_admitted_contract(ordinal=2, config_name="tp4_cold", tp=4)
+
+    # Evidence explicitly bound to shot 1 (TP=2) MUST NOT be accepted under shot 2 (TP=4).
+    ev_shot1 = _passing_evidence(shot1)
+    verdict = verifier.evaluate_serving_run(contract, ev_shot1, requested_role="final")
+    assert verdict["verdict"] == "qualified"
+    with pytest.raises(ValueError, match="op_id"):
+        verifier.build_ergora_receipt(shot2, verdict)
+
+    # CLI must also refuse cross-shot relabeling with exit code 2.
+    ev_file = tmp_path / "shot1_evidence.json"
+    ev_file.write_text(json.dumps(ev_shot1), encoding="utf-8")
+    res_file = tmp_path / "shot2_reservation.json"
+    res_file.write_text(json.dumps(shot2), encoding="utf-8")
+    cli_fail = subprocess.run(
+        [
+            sys.executable, str(VERIFIER_PATH),
+            "--contract", str(CONTRACT_PATH),
+            "--evidence", str(ev_file),
+            "--reservation", str(res_file),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert cli_fail.returncode == 2
+    assert "does not match reserved operation" in cli_fail.stderr
+
+    # Missing scoring_window_digest, op_id, request_sha256, or package_sha256 MUST also fail.
+    for required_key in ("op_id", "request_sha256", "package_sha256", "scoring_window_digest"):
+        incomplete = deepcopy(ev_shot1)
+        incomplete.pop(required_key)
+        v_missing = verifier.evaluate_serving_run(contract, incomplete, requested_role="final")
+        with pytest.raises(ValueError, match=required_key):
+            verifier.build_ergora_receipt(shot1, v_missing)
+
+
+def test_r2_p1_2_contradictory_itl_sum_vs_token_timestamps_is_rejected():
+    from ergora.autopilot.policy import benchmark
+
+    verifier = _load_verifier_module()
+    contract = _load_contract()
+    admitted = _sample_admitted_contract()
+
+    # Exact R2 repro: 32 two-token requests where one has a 90ms first-to-last gap (> 80ms p99 limit)
+    # but reports itl_ms=[10.0] instead of [90.0].
+    reqs = [
+        {"submit_ms": 0.0, "first_token_ms": 50.0, "last_token_ms": 60.0, "output_tokens": 2, "itl_ms": [10.0], "status": "ok"}
+        for _ in range(31)
+    ]
+    reqs.append(
+        {"submit_ms": 0.0, "first_token_ms": 50.0, "last_token_ms": 140.0, "output_tokens": 2, "itl_ms": [10.0], "status": "ok"},
+    )
+    evidence = _passing_evidence(admitted)
+    evidence["buckets"]["short_text"] = {"window_seconds": 0.2, "peak_hbm_gib": 50.0, "requests": reqs}
+
+    verdict = verifier.evaluate_serving_run(contract, evidence, requested_role="final")
+    assert verdict["verdict"] == "rejected"
+    assert verdict["qualified"] is False
+    assert verdict["comparable_valid"] is False
+    short = verdict["bucket_results"]["short_text"]
+    assert short["passed"] is False
+    assert short["itl_status"] == "inconsistent"
+    assert "inconsistent_itl_span:1" in short["failures"]
+
+    receipt = verifier.build_ergora_receipt(admitted, verdict)
+    observed = benchmark.verifier_observations(
+        json.dumps(receipt).encode("utf-8"),
+        admitted["candidate_commit"],
+        admitted["comparator_commit"],
+        admitted_contract=admitted,
+        verifier_sha256=admitted["verifier_sha256"],
+    )
+    assert observed["is_promotion_eligible_measurement"] is False
+
+
+def test_r2_p1_3_aggregate_singleton_counts_cannot_hide_failures_or_forged_error_rate():
+    from ergora.autopilot.policy import benchmark
+
+    verifier = _load_verifier_module()
+    contract = _load_contract()
+    admitted = _sample_admitted_contract()
+
+    # Exact R2 repro 1: 32 requests, 1 singleton completion, 31 failures, forged error_timeout_rate=0.0.
+    ev_forged = _passing_evidence(admitted)
+    ev_forged["buckets"]["short_text"].update({
+        "total_requests": 32,
+        "completed_requests": 1,
+        "failed_or_timed_out": 31,
+        "singleton_output_count": 1,
+        "tpot_defined_count": 0,
+        "error_timeout_rate": 0.0,
+        "tpot_p95_ms": None,
+        "itl_p99_ms": None,
+    })
+    v_forged = verifier.evaluate_serving_run(contract, ev_forged, requested_role="final")
+    assert v_forged["verdict"] == "rejected"
+    assert v_forged["qualified"] is False
+    short_forged = v_forged["bucket_results"]["short_text"]
+    assert short_forged["tpot_status"] == "evaluated"
+    assert short_forged["itl_status"] == "evaluated"
+    assert "conflicting_error_timeout_rate" in short_forged["failures"]
+    assert any(f.startswith("error_timeout_rate:") for f in short_forged["failures"])
+    assert "missing_tpot_p95_ms" in short_forged["failures"]
+    assert "missing_itl_p99_ms" in short_forged["failures"]
+
+    receipt = verifier.build_ergora_receipt(admitted, v_forged)
+    observed = benchmark.verifier_observations(
+        json.dumps(receipt).encode("utf-8"),
+        admitted["candidate_commit"],
+        admitted["comparator_commit"],
+        admitted_contract=admitted,
+        verifier_sha256=admitted["verifier_sha256"],
+    )
+    assert observed["is_promotion_eligible_measurement"] is False
+
+    # Exact R2 repro 2: omitting failed_or_timed_out also fails closed and grants no singleton exemption.
+    ev_omitted = deepcopy(ev_forged)
+    ev_omitted["buckets"]["short_text"].pop("failed_or_timed_out")
+    v_omitted = verifier.evaluate_serving_run(contract, ev_omitted, requested_role="final")
+    assert v_omitted["verdict"] == "rejected"
+    short_omitted = v_omitted["bucket_results"]["short_text"]
+    assert "missing_or_invalid_request_counts" in short_omitted["failures"]
+    assert "missing_tpot_p95_ms" in short_omitted["failures"]
+    assert "missing_itl_p99_ms" in short_omitted["failures"]
+
+
+def test_r2_p1_4_unhashable_measurement_role_without_teardown_preserves_recovery_required(tmp_path):
+    from ergora.autopilot.policy import benchmark
+
+    verifier = _load_verifier_module()
+    contract = _load_contract()
+    admitted = _sample_admitted_contract()
+
+    # Exact R2 repro: teardown absent + measurement_role=[] must NOT raise TypeError;
+    # recovery_required and cleanup_confirmed=False must reach the host via CLI receipt!
+    ev_bad = _passing_evidence(admitted)
+    ev_bad.pop("teardown")
+    ev_bad["measurement_role"] = []
+
+    verdict = verifier.evaluate_serving_run(contract, ev_bad, requested_role="final")
+    assert verdict["verdict"] == "recovery_required"
+    assert verdict["recovery_required"] is True
+    assert verdict["cleanup_confirmed"] is False
+    assert "missing_teardown_evidence" in verdict["reasons"]
+    assert "invalid_measurement_role:list" in verdict["reasons"]
+
+    ev_file = tmp_path / "bad_role_no_teardown.json"
+    ev_file.write_text(json.dumps(ev_bad), encoding="utf-8")
+    res_file = tmp_path / "reservation.json"
+    res_file.write_text(json.dumps(admitted), encoding="utf-8")
+
+    cli_res = subprocess.run(
+        [
+            sys.executable, str(VERIFIER_PATH),
+            "--contract", str(CONTRACT_PATH),
+            "--evidence", str(ev_file),
+            "--reservation", str(res_file),
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert cli_res.returncode == 0, cli_res.stderr
+    receipt = json.loads(cli_res.stdout)
+    validated = trial_custody.validate_measurement_receipt(receipt)
+    assert validated["status"] == "incomplete"
+    assert validated["cleanup_confirmed"] is False
+    assert validated["quality_passed"] is False
+    observed = benchmark.verifier_observations(
+        cli_res.stdout.encode("utf-8"),
+        admitted["candidate_commit"],
+        admitted["comparator_commit"],
+        admitted_contract=admitted,
+        verifier_sha256=admitted["verifier_sha256"],
+    )
+    assert observed["is_promotion_eligible_measurement"] is False
+    assert observed["measurement_status"] == "incomplete"

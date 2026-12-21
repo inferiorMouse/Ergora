@@ -24,6 +24,20 @@ MAX_SAFE_SAMPLE_INT = (1 << 53) - 1
 MAX_SAFE_SAMPLE_FLOAT = float(MAX_SAFE_SAMPLE_INT)
 
 
+def _as_nonempty_str(value: object) -> str | None:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped:
+            return stripped
+    return None
+
+
+def _sanitize_reason(text: str, *, max_len: int = 200) -> str:
+    cleaned = " ".join(ch if ch.isprintable() else " " for ch in str(text))
+    collapsed = " ".join(cleaned.split())
+    return (collapsed[:max_len].strip()) or "unspecified_reason"
+
+
 def _safe_float(value: object) -> float | None:
     if type(value) not in (int, float):
         return None
@@ -227,6 +241,7 @@ def summarize_bucket_requests(
     good = 0
     singleton_count = 0
     itl_missing_count = 0
+    itl_inconsistent_count = 0
     total_output_tokens = 0
     ttfts: list[float] = []
     tpots: list[float] = []
@@ -269,6 +284,7 @@ def summarize_bucket_requests(
         req_worst_itl = 0.0
         has_complete_itl = True
         if output_tokens >= 2:
+            decode_span_ms = float(rec["last_token_ms"]) - float(rec["first_token_ms"])
             if (
                 raw_itls is None
                 or not isinstance(raw_itls, list)
@@ -279,8 +295,14 @@ def summarize_bucket_requests(
                 itl_missing_count += 1
             else:
                 parsed_itls = [float(v) for v in raw_itls]
-                itls.extend(parsed_itls)
-                req_worst_itl = max(parsed_itls)
+                itl_sum_ms = math.fsum(parsed_itls)
+                span_tol = max(1e-3, 1e-3 * decode_span_ms)
+                if not math.isfinite(itl_sum_ms) or abs(itl_sum_ms - decode_span_ms) > span_tol:
+                    has_complete_itl = False
+                    itl_inconsistent_count += 1
+                else:
+                    itls.extend(parsed_itls)
+                    req_worst_itl = max(parsed_itls)
         elif raw_itls not in (None, []):
             raise ValueError("Singleton output cannot have inter-token latencies")
 
@@ -309,6 +331,7 @@ def summarize_bucket_requests(
         "itl_p95_ms": percentile(itls, 95) if itls else None,
         "itl_p99_ms": percentile(itls, 99) if itls else None,
         "itl_missing_count": itl_missing_count,
+        "itl_inconsistent_count": itl_inconsistent_count,
         "total_output_tokens": total_output_tokens,
         "total_tokens_per_s": total_output_tokens / win,
     }
@@ -360,8 +383,37 @@ def evaluate_bucket_slo(
 
     min_samples = limits.get("min_samples", 1)
     total_requests = metrics.get("total_requests")
+    completed = metrics.get("completed_requests")
+    failed_count = metrics.get("failed_or_timed_out")
+    singletons = metrics.get("singleton_output_count")
+    defined_count = metrics.get("tpot_defined_count")
+
     if type(total_requests) is not int or total_requests < min_samples:
         failures.append(f"insufficient_samples:{total_requests}<{min_samples}")
+
+    request_counts_ok = False
+    error_rate_consistent = True
+    if (
+        type(total_requests) is int
+        and total_requests > 0
+        and type(completed) is int
+        and completed >= 0
+        and type(failed_count) is int
+        and failed_count >= 0
+    ):
+        if completed + failed_count != total_requests:
+            failures.append("inconsistent_request_counts")
+        else:
+            request_counts_ok = True
+            derived_error_rate = failed_count / float(total_requests)
+            if "error_timeout_rate" in metrics:
+                supplied_rate = _safe_float(metrics["error_timeout_rate"])
+                if supplied_rate is None or not math.isclose(supplied_rate, derived_error_rate, rel_tol=1e-9, abs_tol=1e-9):
+                    failures.append("conflicting_error_timeout_rate")
+                    error_rate_consistent = False
+            metrics["error_timeout_rate"] = derived_error_rate
+    else:
+        failures.append("missing_or_invalid_request_counts")
 
     goodput = _safe_float(metrics.get("goodput_rps"))
     min_goodput = _safe_float(limits.get("min_goodput_rps"))
@@ -370,6 +422,7 @@ def evaluate_bucket_slo(
     elif min_goodput is not None and goodput < min_goodput:
         failures.append(f"goodput_rps:{goodput}<{min_goodput}")
 
+    error_rate_ok = error_rate_consistent
     for metric_key, limit_key in (
         ("ttft_p50_ms", "max_ttft_p50_ms"),
         ("ttft_p95_ms", "max_ttft_p95_ms"),
@@ -383,21 +436,24 @@ def evaluate_bucket_slo(
         limit = _safe_float(raw_limit)
         if limit is None:
             failures.append(f"invalid_limit:{limit_key}")
+            if metric_key == "error_timeout_rate":
+                error_rate_ok = False
             continue
         val = _safe_float(metrics.get(metric_key))
         if val is None or val < 0.0:
             failures.append(f"missing_{metric_key}")
+            if metric_key == "error_timeout_rate":
+                error_rate_ok = False
         elif val > limit:
             failures.append(f"{metric_key}:{val}>{limit}")
-
-    completed = metrics.get("completed_requests")
-    singletons = metrics.get("singleton_output_count")
-    defined_count = metrics.get("tpot_defined_count")
-    failed_count = metrics.get("failed_or_timed_out")
+            if metric_key == "error_timeout_rate":
+                error_rate_ok = False
 
     counts_reconciled = False
     if (
-        type(completed) is int
+        request_counts_ok
+        and error_rate_ok
+        and type(completed) is int
         and completed > 0
         and type(singletons) is int
         and singletons >= 0
@@ -406,10 +462,15 @@ def evaluate_bucket_slo(
     ):
         if singletons + defined_count != completed:
             failures.append("inconsistent_output_token_counts")
-        elif type(failed_count) is int and type(total_requests) is int and completed + failed_count != total_requests:
-            failures.append("inconsistent_request_counts")
         else:
             counts_reconciled = True
+    elif (
+        type(completed) is int
+        and type(singletons) is int
+        and type(defined_count) is int
+        and singletons + defined_count != completed
+    ):
+        failures.append("inconsistent_output_token_counts")
     all_singletons = counts_reconciled and defined_count == 0 and singletons == completed
 
     tpot_limit = _safe_float(limits.get("max_tpot_p95_ms"))
@@ -425,6 +486,10 @@ def evaluate_bucket_slo(
         elif tpot_val > tpot_limit:
             failures.append(f"tpot_p95_ms:{tpot_val}>{tpot_limit}")
 
+    itl_inconsistent = metrics.get("itl_inconsistent_count", 0)
+    if type(itl_inconsistent) is int and itl_inconsistent > 0:
+        failures.append(f"inconsistent_itl_span:{itl_inconsistent}")
+
     itl_limit = _safe_float(limits.get("max_itl_p99_ms"))
     itl_status = "evaluated"
     if limits.get("max_itl_p99_ms") is not None:
@@ -434,6 +499,8 @@ def evaluate_bucket_slo(
             failures.append("invalid_limit:max_itl_p99_ms")
         elif type(itl_missing) is int and itl_missing > 0:
             failures.append(f"incomplete_itl_evidence:{itl_missing}")
+        elif type(itl_inconsistent) is int and itl_inconsistent > 0:
+            itl_status = "inconsistent"
         elif metrics.get("itl_p99_ms") is None and all_singletons:
             itl_status = "undefined_singleton_outputs"
         elif itl_val is None or itl_val < 0.0:
@@ -598,8 +665,9 @@ def _evaluate_execution_discipline(
     """Check screen vs cold-final discipline and extract bounded unique paired blocks."""
     reasons: list[str] = []
     observed_role = evidence.get("measurement_role")
-    if observed_role not in VALID_ROLES:
-        reasons.append(f"invalid_measurement_role:{observed_role}")
+    if not isinstance(observed_role, str) or observed_role not in VALID_ROLES:
+        label = _sanitize_reason(observed_role) if isinstance(observed_role, str) else type(observed_role).__name__
+        reasons.append(f"invalid_measurement_role:{label}")
 
     if not isinstance(policy, Mapping):
         reasons.append(f"missing_execution_policy:{requested_role}")
@@ -690,7 +758,8 @@ def evaluate_serving_run(
         raise ValueError(f"requested_role must be one of {sorted(VALID_ROLES)}")
 
     # Evaluate teardown first so unconfirmed cleanup is never lost behind malformed evidence.
-    cleanup = evaluate_cleanup(evidence.get("teardown") if isinstance(evidence, Mapping) else None)
+    ev: Mapping[str, Any] = evidence if isinstance(evidence, Mapping) else {}
+    cleanup = evaluate_cleanup(ev.get("teardown"))
 
     primary = contract["primary_metric"]
     direction = primary["direction"]
@@ -699,13 +768,16 @@ def evaluate_serving_run(
 
     exec_policies = contract.get("execution_policy")
     role_policy = exec_policies.get(requested_role) if isinstance(exec_policies, Mapping) else None
-    exec_ok, exec_reasons, paired_samples = _evaluate_execution_discipline(requested_role, evidence, role_policy)
+    exec_ok, exec_reasons, paired_samples = _evaluate_execution_discipline(requested_role, ev, role_policy)
+    if not isinstance(evidence, Mapping):
+        exec_ok = False
+        exec_reasons = ["malformed_evidence_not_mapping", *exec_reasons]
 
     frozen_env = contract.get("frozen_environment") if isinstance(contract.get("frozen_environment"), Mapping) else {}
     default_timeout_s = frozen_env.get("request_timeout_s")
 
     required_buckets = contract.get("buckets", {})
-    observed_buckets = evidence.get("buckets") if isinstance(evidence.get("buckets"), Mapping) else {}
+    observed_buckets = ev.get("buckets") if isinstance(ev.get("buckets"), Mapping) else {}
     bucket_results: dict[str, dict[str, Any]] = {}
     missing_buckets: list[str] = []
     failed_buckets: list[str] = []
@@ -743,7 +815,7 @@ def evaluate_serving_run(
     sla_passed = bool(required_buckets) and not missing_buckets and not failed_buckets
     oracles = evaluate_modality_oracles(
         required_modalities,
-        evidence.get("modality_oracles"),
+        ev.get("modality_oracles"),
         contract.get("modality_oracles", {}),
     )
     quality_passed = oracles["passed"]
@@ -819,21 +891,25 @@ def evaluate_serving_run(
         verdict = "qualified"
         qualified = True
 
-    cold_start_ms = _safe_float(evidence.get("cold_start_ms"))
-    fallback_hbm = _safe_float(evidence.get("peak_hbm_gib"))
+    cold_start_ms = _safe_float(ev.get("cold_start_ms"))
+    fallback_hbm = _safe_float(ev.get("peak_hbm_gib"))
+    observed_role = ev.get("measurement_role") if isinstance(ev.get("measurement_role"), str) else None
     binding = {
-        "candidate_commit": evidence.get("candidate_commit"),
-        "comparator_commit": evidence.get("comparator_commit"),
-        "workload_digest": evidence.get("workload_digest") or contract.get("workload_digest"),
-        "comparison_policy_digest": evidence.get("comparison_policy_digest") or contract.get("comparison_policy_digest"),
-        "scoring_window_digest": evidence.get("scoring_window_digest") or contract.get("scoring_window_digest"),
+        "op_id": _as_nonempty_str(ev.get("op_id")),
+        "request_sha256": _as_nonempty_str(ev.get("request_sha256")),
+        "package_sha256": _as_nonempty_str(ev.get("package_sha256")),
+        "candidate_commit": _as_nonempty_str(ev.get("candidate_commit")),
+        "comparator_commit": _as_nonempty_str(ev.get("comparator_commit")),
+        "workload_digest": _as_nonempty_str(ev.get("workload_digest") or contract.get("workload_digest")),
+        "comparison_policy_digest": _as_nonempty_str(ev.get("comparison_policy_digest") or contract.get("comparison_policy_digest")),
+        "scoring_window_digest": _as_nonempty_str(ev.get("scoring_window_digest") or contract.get("scoring_window_digest")),
     }
 
     return {
         "schema_version": 1,
         "policy_id": contract.get("policy_id", "inference-serving-slo"),
         "requested_role": requested_role,
-        "observed_role": evidence.get("measurement_role"),
+        "observed_role": observed_role,
         "verdict": verdict,
         "qualified": qualified,
         "comparable_valid": comparable_valid,
@@ -882,11 +958,18 @@ def build_ergora_receipt(admitted_contract: Mapping[str, Any], verdict: Mapping[
     binding = verdict.get("binding")
     if not isinstance(binding, Mapping):
         raise ValueError("Verdict missing operation binding metadata")
-    for field in ("candidate_commit", "comparator_commit", "workload_digest", "comparison_policy_digest"):
+    for field in (
+        "op_id",
+        "request_sha256",
+        "package_sha256",
+        "candidate_commit",
+        "comparator_commit",
+        "workload_digest",
+        "comparison_policy_digest",
+        "scoring_window_digest",
+    ):
         if not binding.get(field) or binding.get(field) != admitted_contract.get(field):
             raise ValueError(f"Verdict binding {field} does not match reserved operation")
-    if binding.get("scoring_window_digest") is not None and binding.get("scoring_window_digest") != admitted_contract.get("scoring_window_digest"):
-        raise ValueError("Verdict binding scoring_window_digest does not match reserved operation")
 
     pairs = primary.get("paired_samples") or []
     valid_pairs = (
@@ -929,7 +1012,7 @@ def build_ergora_receipt(admitted_contract: Mapping[str, Any], verdict: Mapping[
         "quality_passed": comparable,
         "cleanup_confirmed": bool(verdict["cleanup_confirmed"]),
         "profiled": False,
-        "warning_signatures": list(verdict.get("reasons", ())),
+        "warning_signatures": [_sanitize_reason(item) for item in verdict.get("reasons", ())],
     }
     peak_hbm = _safe_float(verdict.get("peak_hbm_gib"))
     if peak_hbm is not None and peak_hbm >= 0.0:
