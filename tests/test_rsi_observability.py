@@ -114,6 +114,7 @@ def test_windows_and_bucket_boundaries(tmp_path):
         "total_input_tokens": None,
         "uncached_input_tokens": None,
         "cached_input_tokens": None,
+        "cache_write_tokens": None,
         "output_tokens": None,
     }
     assert small["review_blockers"] is None
@@ -292,6 +293,7 @@ pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(jso
         "total_input_tokens": 600,
         "uncached_input_tokens": None,
         "cached_input_tokens": None,
+        "cache_write_tokens": None,
         "output_tokens": 80,
     }
     assert bucket["quality_escapes"] == bucket["feedback"]["false_approval"] == 1
@@ -336,6 +338,7 @@ print(json.dumps({"type": "result", "structured_output": reply, "usage": {"input
         "total_input_tokens": 21,
         "uncached_input_tokens": 21,
         "cached_input_tokens": None,
+        "cache_write_tokens": None,
         "output_tokens": 0,
     }
     assert row["incomplete_attempts"] == 0
@@ -559,6 +562,7 @@ def test_damaged_round_only_marks_its_own_run_incomplete(archived_writer_run, da
         "total_input_tokens": None,
         "uncached_input_tokens": None,
         "cached_input_tokens": None,
+        "cache_write_tokens": None,
         "output_tokens": None,
     } and row["mcp_read_bytes"] is None
     buckets = {b["workflow_id"]: b for b in bucketed_telemetry(state)["buckets"]}
@@ -666,6 +670,7 @@ pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(jso
             "total_input_tokens": 43,
             "uncached_input_tokens": None,
             "cached_input_tokens": None,
+            "cache_write_tokens": None,
             "output_tokens": 7,
         }
         assert row["reconstruction_warnings"] == row["incomplete_attempts"] == 1
@@ -864,13 +869,15 @@ print(json.dumps({"type":"turn.completed","usage":{"input_tokens":1000,"cached_i
 pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
     json.dumps({"summary":"Checked", "decision":"approve", "artifacts":{"response":"Evidence"}}))
 """)
-    # Claude Code reports uncached input_tokens separately (cache_included_in_input=False): 300 uncached + 900 cached = 1200 total.
+    # Claude Code reports uncached input, cache reads, and cache creation writes separately
+    # (cache_included_in_input=False): 3 uncached + 21 cache reads + 6 cache writes = 30 total input.
     support.write_stub_cli(folder, "claude", """
 import json, sys
 sys.stdin.read()
 reply = {"summary": "Checked", "decision": "approve", "artifacts": {"response": "Evidence"}}
 print(json.dumps({"type": "result", "structured_output": reply,
-                  "usage": {"input_tokens": 300, "cache_read_input_tokens": 900, "output_tokens": 70}}, indent=2))
+                  "usage": {"input_tokens": 3, "cache_read_input_tokens": 21,
+                            "cache_creation_input_tokens": 6, "output_tokens": 2}}, indent=2))
 """)
     monkeypatch.setenv("PATH", str(folder) + os.pathsep + os.environ["PATH"])
     codex_run = engine.start_run(state, raw_config=review)
@@ -887,23 +894,26 @@ print(json.dumps({"type": "result", "structured_output": reply,
         "total_input_tokens": 1000,
         "uncached_input_tokens": 200,
         "cached_input_tokens": 800,
+        "cache_write_tokens": None,
         "output_tokens": 50,
     }
     assert rows[claude_run["run_id"]]["tokens"] == {
-        "input_tokens": 1200,
-        "total_input_tokens": 1200,
-        "uncached_input_tokens": 300,
-        "cached_input_tokens": 900,
-        "output_tokens": 70,
+        "input_tokens": 30,
+        "total_input_tokens": 30,
+        "uncached_input_tokens": 3,
+        "cached_input_tokens": 21,
+        "cache_write_tokens": 6,
+        "output_tokens": 2,
     }
     assert rows[codex_run["run_id"]]["wall_s"] is not None
     assert rows[claude_run["run_id"]]["wall_s"] is not None
     bucket, = bucketed_telemetry(state)["buckets"]
     assert bucket["wall_s"]["samples"] == 2 and bucket["wall_s"]["median"] is not None
     assert bucket["tokens"] == {
-        "input_tokens": 2200,
-        "total_input_tokens": 2200,
-        "uncached_input_tokens": 500,
-        "cached_input_tokens": 1700,
-        "output_tokens": 120,
+        "input_tokens": 1030,
+        "total_input_tokens": 1030,
+        "uncached_input_tokens": 203,
+        "cached_input_tokens": 821,
+        "cache_write_tokens": 6,
+        "output_tokens": 52,
     }

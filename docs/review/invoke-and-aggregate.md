@@ -88,7 +88,7 @@ ergora run decide RUN_ID approve --decision-id DECISION_ID \
 
 Replace `FINDING_ID` with the full lowercase digest. Repeat `--adjudicate` or supply a JSON array with `--adjudicate-file PATH` (65,536 bytes maximum). Use up to 64 distinct P0/P1 IDs per approval. The optional `actor` defaults to `operator`. The next run verifies the decision journal and carries the source run, decision and timestamp. The brief retains original evidence only for reviews with an active blocker or a current, uncleared P2.
 
-For a shared decision, check every finding before approving. Human status suggests groups at an exact file and normalized symbol or hunk, or the same file and line for findings without anchors. Conflicting symbols suppress the line hint. Nearby lines are visual hints only. Copy the proposed IDs and replace the example rationale and evidence with your own.
+For a shared decision, check every finding before approving. Human status suggests cross-leaf groups only when at least two distinct leaf/axis contributors flag the same location (multiple findings from the same leaf on the same axis never self-cluster). Groups match an exact file and normalized symbol or hunk across lines (including `line: 0`), and unify heterogeneous anchor formats (omitted anchor, symbol, hunk) on the exact same file and line unless conflicting explicit symbols appear on that line. Nearby lines are visual hints only. Copy the proposed IDs and replace the example rationale and evidence with your own.
 
 ```sh
 ergora run decide RUN_ID approve --decision-id DECISION_ID \

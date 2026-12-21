@@ -53,8 +53,13 @@ def blind_permissions_forbidden(permissions: Any) -> bool:
 
 
 def fact_rich_blind_permissions_forbidden(permissions: Any) -> bool:
-    """A fact-rich narrative-blind leaf may read pinned repo views offline, never write, shell, or network."""
-    return not isinstance(permissions, dict) or any(permissions.get(key) for key in ("write", "shell", "network"))
+    """A fact-rich narrative-blind leaf must declare read-only workspace access offline, never write, shell, or network."""
+    return (
+        not isinstance(permissions, dict)
+        or not isinstance(permissions.get("read"), list)
+        or "workspace" not in permissions["read"]
+        or any(permissions.get(key) for key in ("write", "shell", "network"))
+    )
 
 
 def has_context_resource(doc: dict[str, Any] | None) -> bool:

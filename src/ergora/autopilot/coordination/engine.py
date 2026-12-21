@@ -561,6 +561,12 @@ def _resolve_leaf_modes(project, previewed, options, stub_run, *, native):
             if explicit not in (None, "task-mcp"):
                 raise ValueError(f"{path}: fact_rich_narrative_blind requires 'task-mcp' mode, got {explicit!r}")
             if explicit is None:
+                if not config.get("mode_defaulted") and config.get("mode") != "task-mcp":
+                    raise ValueError(
+                        f"{path}: fact_rich_narrative_blind requires 'task-mcp' mode, conflicting with explicit "
+                        f"global mode {config['mode']!r}; set mode='task-mcp' or "
+                        f"routing.node_overrides[{path!r}].mode='task-mcp'"
+                    )
                 if native:
                     mode, diagnostic = _default_readonly_mode(project, instances[path], options, required=True)
                     defaults[path] = mode
@@ -592,7 +598,7 @@ def _resolve_leaf_modes(project, previewed, options, stub_run, *, native):
 def _pin_default_modes(config, defaults):
     """Keep homogeneous defaults at run scope and freeze differences for dispatch and recovery."""
     overrides = config["routing"]["node_overrides"]
-    if set(defaults.values()) == {"task-mcp"}:
+    if config.get("mode_defaulted") and set(defaults.values()) == {"task-mcp"}:
         config["mode"] = "task-mcp"
     for path, mode in defaults.items():
         if mode != config["mode"]:
@@ -632,6 +638,12 @@ def _admit_readonly_resource_mode(
             f"{path}: oversized evidence {spilled_ev[0]['name']} requires a native task-mcp backend (mode={mode})"
         )
     reads_workspace = "workspace" in leaf["permissions"]["read"]
+    if _projections.is_fact_rich_narrative_blind_leaf(config, path, run=stub_run) and (
+        not reads_workspace or mode != "task-mcp" or opts.leaf_runner is not None
+    ):
+        raise ValueError(
+            f"{path}: fact_rich_narrative_blind requires an admitted native task-mcp leaf with workspace read permission"
+        )
     if reads_workspace and "repo_view" in config["inputs"] and mode != "task-mcp":
         raise ValueError(f"{path}: inputs.repo_view requires an admitted native task-mcp leaf with workspace read permission")
     needs_capture = depends_on_workspace or (has_workspace_peer and (reads_workspace or _views.is_round_planner(stub_run, leaf)))
@@ -934,18 +946,6 @@ def _prepare_start_admission(
         config["inputs"]["extra"] = _projections.council_facts(config["inputs"]["extra"])
         if opts.leaf_runner is None and "repo_view" not in config["inputs"]:
             config["inputs"]["repo_view"] = {"commit": ws_identity.git_head(Path(project["repo"]))}
-    if (
-        opts.leaf_runner is None
-        and "repo_view" not in config["inputs"]
-        and not config.get("workspace_dir")
-        and any(
-            "capability" not in leaf
-            and _projections.is_fact_rich_narrative_blind_leaf(config, leaf["path"], run=stub_run)
-            and "workspace" in leaf["permissions"]["read"]
-            for leaf in declared_leaves
-        )
-    ):
-        config["inputs"]["repo_view"] = {"commit": ws_identity.git_head(Path(project["repo"]))}
     needs_staging = bool(config["inputs"]["context_files"] or opts.review_packet is not None or opts.evidence_files
                          or opts.with_design_council or opts.council_research or opts.council_disputes)
     scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if needs_staging else None
@@ -1062,23 +1062,37 @@ def _admit_repo_view_paths(run: dict, repo_paths: list[str], project: dict) -> l
     """Check workspace-derived grants before dispatch and return the initial view recipients."""
     config, admission, leaves = run["config"], run["admission"], run["leaves"]
     explicit = config["inputs"].get("repo_view")
-    initial = repo_paths if explicit else []
+    initial = list(repo_paths) if explicit else []
     writers = {leaf["path"] for leaf in leaves if ws_identity.workspace_authorized(config, leaf)}
-    if not writers:
-        return initial
-    downstream = _workspace_dependent_paths(leaves, writers)
     readers = {route["path"] for route in admission["routes"] if route["mode"] == "task-mcp"} & set(repo_paths)
-    candidate = False
-    for leaf in leaves:
-        path = leaf["path"]
+    fact_rich = [
+        leaf["path"]
+        for leaf in leaves
+        if "capability" not in leaf and _projections.is_fact_rich_narrative_blind_leaf(config, leaf["path"], run=run)
+    ]
+    for path in fact_rich:
         if path not in readers:
-            continue
-        if path in downstream or _agent_receipts.requires_candidate_repo_view(run, leaf):
-            candidate = True
-        elif not explicit and run["initial_context"].get("workspace_baseline_head"):
-            initial.append(path)
-    if candidate or (initial and not explicit):
-        require_same_git_repository(admission["workspace_dir"], project["repo"])
+            raise ValueError(
+                f"{path}: fact_rich_narrative_blind requires an admitted native task-mcp leaf with workspace read permission"
+            )
+    if writers:
+        downstream = _workspace_dependent_paths(leaves, writers)
+        candidate = False
+        for leaf in leaves:
+            path = leaf["path"]
+            if path not in readers:
+                continue
+            if path in downstream or _agent_receipts.requires_candidate_repo_view(run, leaf):
+                candidate = True
+            elif not explicit and run["initial_context"].get("workspace_baseline_head"):
+                initial.append(path)
+        if candidate or (initial and not explicit):
+            require_same_git_repository(admission["workspace_dir"], project["repo"])
+    elif fact_rich and not explicit:
+        initial.extend(path for path in fact_rich if path not in initial)
+        admission["fact_rich_repo_view_paths"] = sorted(fact_rich)
+        if admission.get("workspace_dir") and run["initial_context"].get("workspace_baseline_head"):
+            require_same_git_repository(admission["workspace_dir"], project["repo"])
     return initial
 
 
@@ -1092,6 +1106,10 @@ def _publish_repo_view_grant(run_dir: Path, admitted: dict[str, Any], config: di
         and (paths := admitted["repo_paths"])
     ):
         repo, request = Path(ws_dir), {"commit": commit}
+    elif paths := admitted["admission"].get("fact_rich_repo_view_paths"):
+        repo = Path(project["repo"])
+        commit = ws_identity.git_head(repo)
+        request = {"commit": commit}
     else:
         return
     context["repo_view"] = _sources.freeze_repo_view(run_dir, repo, request)

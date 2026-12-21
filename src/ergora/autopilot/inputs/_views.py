@@ -275,6 +275,15 @@ def _workspace_producers(run: dict, leaf: dict) -> dict:
                                               or _projections.is_workspace_producer_leaf(run, item, states.get(item["path"])))}
 
 
+def leaf_receives_initial_repo_view(run: dict, leaf: dict) -> bool:
+    if "workspace" not in leaf["permissions"]["read"] or ws_identity.workspace_authorized(run["config"], leaf):
+        return False
+    scoped = (run.get("admission") or {}).get("fact_rich_repo_view_paths")
+    if isinstance(scoped, list) and leaf["path"] not in scoped:
+        return False
+    return "repo_view" in (run.get("initial_context") or {})
+
+
 def _resolve_leaf_repo_view(
     views: WorkspaceViews,
     run: dict,
@@ -284,6 +293,9 @@ def _resolve_leaf_repo_view(
     verify: bool,
 ) -> dict | None:
     if "workspace" not in leaf["permissions"]["read"] or ws_identity.workspace_authorized(run["config"], leaf):
+        return None
+    scoped = (run.get("admission") or {}).get("fact_rich_repo_view_paths")
+    if isinstance(scoped, list) and leaf["path"] not in scoped:
         return None
     context = run["initial_context"]
     directory, prior = views.directory, views.prior
@@ -376,16 +388,19 @@ def leaf_read_grants(
     if projection.mode == _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND:
         views = WorkspaceViews(directory, {}, PlanningInputs())
         view = _resolve_leaf_repo_view(views, run, leaf, None, verify=verify)
-        if isinstance(view, dict):
-            view_paths = _sources._repo_view_rel_paths(view)
-            check_run = _sources._run_with_probed_ci_dirs(
-                run,
-                (view.get("repository"), (run.get("config") or {}).get("workspace_dir")),
-                view_paths,
+        if not isinstance(view, dict):
+            raise ValueError(
+                f"Leaf {leaf['path']} under fact_rich_narrative_blind lacks its verified pinned repository view"
             )
-            _projections.check_exposed_repo_view_paths_for_leaf(
-                check_run, leaf, view_paths, projection=projection, label="Repository view",
-            )
+        view_paths = _sources._repo_view_rel_paths(view)
+        check_run = _sources._run_with_probed_ci_dirs(
+            run,
+            (view.get("repository"), (run.get("config") or {}).get("workspace_dir")),
+            view_paths,
+        )
+        _projections.check_exposed_repo_view_paths_for_leaf(
+            check_run, leaf, view_paths, projection=projection, label="Repository view",
+        )
         return None, view
     context = run["initial_context"]
     external = _filter_external_grants_for_projection(

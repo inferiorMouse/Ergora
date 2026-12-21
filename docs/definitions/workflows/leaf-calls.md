@@ -38,7 +38,7 @@ An independent leaf has an absolute 86,400-second ceiling even when you omit `--
 
 For persistent Codex conversations on Linux/WSL2, see [project native sessions](../../reference/cli.md#project-native-sessions).
 
-Omit `--mode` to prefer `task-mcp` when the host, SDK and selected backend support it. Admission reports why it falls back to `text-only`. Required frozen resources and explicit modes must pass admission. Standalone graphs and blind proposers stay `text-only`.
+Omit `--mode` to prefer `task-mcp` when the host, SDK and selected backend support it. Admission reports why it falls back to `text-only`. Required frozen resources and explicit modes must pass admission. Standalone graphs and strict `blind_problem_brief` proposers stay `text-only`, whereas opt-in `fact_rich_narrative_blind` leaves require read-only `task-mcp` with their pinned repository view.
 
 In `text-only` mode, complete ancestor instructions, context, Skill `SKILL.md` bodies and the original task enter the model. Skill attachments remain in the snapshot, but this mode has no file/command/Web/MCP tools and cannot read other materials by path or edit the project. Include candidate code and required evidence in the task body for review. Leaves requesting write, shell or tool-network permissions are refused before invocation; the example implementation leaf, for instance, cannot run through this mode. Native structured-response or interactive tools may remain.
 

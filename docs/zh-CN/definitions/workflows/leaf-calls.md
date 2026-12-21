@@ -38,7 +38,7 @@ ergora workflow plumbing agent output my-project RUN_ID
 
 在 Linux/WSL2 上继续使用 Codex 对话，参见[项目原生会话](../../reference/cli.md#项目原生会话)。
 
-省略 `--mode` 时，如果主机、SDK 和所选后端支持，则优先使用 `task-mcp`。回退到 `text-only` 时，准入报告会给出原因。必需的冻结资料和显式模式必须通过准入。独立图与盲提案仍使用 `text-only`。
+省略 `--mode` 时，如果主机、SDK 和所选后端支持，则优先使用 `task-mcp`。回退到 `text-only` 时，准入报告会给出原因。必需的冻结资料和显式模式必须通过准入。独立图与严格 `blind_problem_brief` 盲提案仍使用 `text-only`，而显式启用的 `fact_rich_narrative_blind` 叶节点要求只读 `task-mcp` 及对应的固定仓库快照。
 
 在 `text-only` 模式下，完整祖先指令、上下文、Skill 的 `SKILL.md` 正文与原始任务进入模型；Skill 附件虽保留在快照中，但本模式不提供文件/命令/Web/MCP 工具，无法按路径读取其他材料或编辑项目。审查时请将候选代码及必要证据放入任务正文。请求 write、shell 或工具 network 权限的叶会在调用前被拒绝（例如示例实现叶无法通过此模式运行）。原生结构化响应或交互工具可能保留。
 

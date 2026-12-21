@@ -1974,6 +1974,42 @@ def test_colocation_never_self_clusters_same_leaf_and_unifies_heterogeneous_anch
     conflicting["reviews"][2]["findings"][0].update(anchor_kind="symbol", anchor="OtherHelper.step")
     assert ledger.colocated_blocker_groups([conflicting]) == []
 
+    # 4. Exact-anchor matches where one (or both) findings report line == 0 (unknown line) must not be dropped.
+    zero_line_round = {
+        "candidate_head": "c" * 40,
+        "changes": {},
+        "reviews": [
+            {
+                "reviewer_instance": "root/correctness",
+                "run_id": "run-z1",
+                "findings": [{
+                    "finding_id": "6" * 64, "severity": "P1", "file": "rl/train.py", "line": 0,
+                    "anchor_kind": "symbol", "anchor": "AsyncTrainer.step",
+                    "reviewer_instance": "root/correctness", "axis": "correctness",
+                    "summary": "Missing check", "trigger": "t1", "fix": "f1", "run_id": "run-z1",
+                }],
+                "dispositions": [],
+                "evidence": ["run-z1"],
+            },
+            {
+                "reviewer_instance": "root/architecture",
+                "run_id": "run-z2",
+                "findings": [{
+                    "finding_id": "7" * 64, "severity": "P0", "file": "rl/train.py", "line": 42,
+                    "anchor_kind": "symbol", "anchor": "AsyncTrainer.step",
+                    "reviewer_instance": "root/architecture", "axis": "architecture",
+                    "summary": "Invariant broken", "trigger": "t2", "fix": "f2", "run_id": "run-z2",
+                }],
+                "dispositions": [],
+                "evidence": ["run-z2"],
+            },
+        ],
+    }
+    zero_group, = ledger.colocated_blocker_groups([zero_line_round])
+    assert zero_group["file"] == "rl/train.py"
+    assert zero_group["anchor_kind"] == "symbol" and zero_group["anchor"] == "AsyncTrainer.step"
+    assert zero_group["finding_ids"] == ["6" * 64, "7" * 64]
+
 
 @pytest.mark.parametrize(("updates", "error"), [
     ({"finding_id": "c" * 64}, "exclusively"), ({"finding_ids": "a" * 64}, "2 to 64"),

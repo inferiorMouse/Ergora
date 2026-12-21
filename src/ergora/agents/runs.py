@@ -223,7 +223,7 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
     if resolved_workspace is not None:
         document["workspace_dir"] = str(resolved_workspace)
         document["workspace_identity"] = verified_ws_identity
-    run_delivery._bind_scope_grant(state, document, mode, external_artifacts, repo_view)
+    run_delivery._bind_scope_grant(state, document, mode, external_artifacts, repo_view, prepared=prepared)
     mode = str(document["policy"]["mode"])
     document["id"] = agent_sources.session_id(run_id, "Agent run ID") if run_id is not None else uuid.uuid4().hex
     cancel_before_launch = deadline is not None

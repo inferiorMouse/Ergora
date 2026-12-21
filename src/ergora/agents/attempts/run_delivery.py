@@ -316,7 +316,32 @@ def _external_read_receipts(scope: dict, raw: bytes, delivered: frozenset[str] |
     return reads
 
 
-def _bind_scope_grant(state, document, requested, external_artifacts, repo_view):
+def _bind_scope_grant(state, document, requested, external_artifacts, repo_view, *, prepared: dict | None = None):
+    envelope = (prepared or {}).get("leaf_envelope") or {}
+    projection_mode = envelope.get("leaf_projection")
+    if projection_mode is None and prepared is not None:
+        leaf = next(
+            (item for item in prepared["composition"]["instances"] if item["path"] == prepared["request"]["instance"]),
+            None,
+        )
+        if leaf is not None:
+            preset_map = workflow_definitions.preset_leaf_projections_for_root(
+                prepared["composition"]["root"], leaves=[leaf],
+            )
+            projection_mode = preset_map.get(leaf["path"]) if preset_map else None
+    if projection_mode == "blind_problem_brief":
+        if external_artifacts or repo_view is not None:
+            raise ValueError("blind_problem_brief cannot receive external artifacts or repository views")
+    elif projection_mode == "fact_rich_narrative_blind":
+        if external_artifacts:
+            raise ValueError("fact_rich_narrative_blind cannot receive external artifacts")
+        if repo_view is None:
+            raise ValueError("fact_rich_narrative_blind requires its pinned repository view")
+        expected_sha = envelope.get("required_repo_view_sha256")
+        if expected_sha is not None and repo_view.get("materialization_sha256") != expected_sha:
+            raise ValueError("fact_rich_narrative_blind repository view differs from its frozen envelope digest")
+        if document["policy"]["mode"] != "task-mcp":
+            raise ValueError("fact_rich_narrative_blind requires read-only task-mcp mode")
     if not external_artifacts and repo_view is None:
         return
     policy = document["policy"]

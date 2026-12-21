@@ -262,13 +262,14 @@ def colocated_blocker_groups(rounds: Sequence[dict], adjudications: Sequence[dic
             "finding_ids": ordered, "members": [states[fid] for fid in ordered],
         }))
 
-    # 1. Exact cross-line anchor clusters (e.g. same symbol or hunk referenced on different lines)
-    # are claimed first so they never transitively absorb unrelated findings on neighboring lines.
+    # 1. Exact cross-line or unknown-line (line == 0) anchor clusters are claimed first so they
+    # never drop line == 0 matches or transitively absorb unrelated findings on neighboring lines.
     for (file, kind, anchor), ids in sorted(anchor_buckets.items()):
         if not _has_cross_leaf_contributors(ids):
             continue
+        has_zero_line = any(states[fid]["line"] <= 0 for fid in ids)
         lines = {states[fid]["line"] for fid in ids if states[fid]["line"] > 0}
-        if len(lines) != 1 or len(symbols[file, next(iter(lines))]) > 1:
+        if has_zero_line or len(lines) != 1 or len(symbols[file, next(iter(lines))]) > 1:
             _record(file, {"anchor_kind": kind, "anchor": anchor}, (file, kind, anchor, sorted(ids)), ids)
             claimed.update(ids)
 

@@ -194,7 +194,7 @@ ergora exp audit --project demo --limit 10
 ergora exp trajectories --project demo --window 5 --json
 ```
 
-`exp telemetry` 按提供方的 `cache_included_in_input` 语义统一归算 `input_tokens` / `total_input_tokens`、`uncached_input_tokens` 与 `cached_input_tokens`，并在 `wall_s` 中计入 `awaiting_acceptance` 运行已完成的执行耗时。`exp audit` 和 `exp failures` 显示命令失败特征（含 GPU OOM 与集合通信错误）、提供方最终拒绝类别和对应尝试的 `stdout.txt` 行号；`exp audit` 同时按叶子统计 `compaction_events` 上下文压缩次数，并为未终结运行输出 `active_runs` 活体快照。`compaction_events` 取决于提供方埋点：Pi 上报 `compaction_end`，Claude Code 上报 `system/compact_boundary`，而 `codex exec --json`（v0.177.3）不输出 JSON 压缩事件，因此在 Codex 上显示 `0` 表示压缩事件不可观测，而非保证零压缩。若冻结输入无法重建，`reconstruction_warnings` 会统计受影响的尝试次数。通过独立核验的遥测数据仍可用于只读观察。缺失的测量值显示为 `null`。分支未执行或回执不完整都可能导致授权缺少使用记录。如果报告显示 `truncated: true`，请缩小查询范围。
+`exp telemetry` 按提供方的 `cache_included_in_input` 语义统一归算 `input_tokens` / `total_input_tokens`、`uncached_input_tokens`、`cached_input_tokens` 与 `cache_write_tokens`，并在 `wall_s` 中计入 `awaiting_acceptance` 运行已完成的执行耗时。`exp audit` 和 `exp failures` 显示命令失败特征（含 GPU OOM 与集合通信错误）、提供方最终拒绝类别和对应尝试的 `stdout.txt` 行号；`exp audit` 同时按叶子统计 `compaction_events` 上下文压缩次数，并为未终结运行输出 `active_runs` 活体快照。`compaction_events` 取决于提供方埋点：Pi 上报 `compaction_end`，Claude Code 上报 `system/compact_boundary`，而 `codex exec --json`（v0.177.3）不输出 JSON 压缩事件，因此在 Codex 上显示 `0` 表示压缩事件不可观测，而非保证零压缩。若冻结输入无法重建，`reconstruction_warnings` 会统计受影响的尝试次数。通过独立核验的遥测数据仍可用于只读观察。缺失的测量值显示为 `null`。分支未执行或回执不完整都可能导致授权缺少使用记录。如果报告显示 `truncated: true`，请缩小查询范围。
 
 ## 9. 实验反馈与核验
 

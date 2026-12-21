@@ -9,7 +9,7 @@ from typing import Any
 
 import ergora.definitions.workflows as workflow_definitions
 from ergora.autopilot.attempts import _agent_receipts, _receipts, _routing, tool_nodes
-from ergora.autopilot.inputs import _continuations, _receipt_inputs
+from ergora.autopilot.inputs import _continuations, _receipt_inputs, _views
 from ergora.autopilot.policy import _control_flow, benchmark, profiles
 from ergora.autopilot.policy._types import ExecContext, current_epoch, measure_tick
 from ergora.autopilot.prompts import _premise, _task_context, _tasks, _tickets, _upstream
@@ -146,6 +146,20 @@ def _compile_leaf_tasks(
         ):
             if "owner_clock" in run and [ref["instance"] for ref in references] != benchmark.upstream_paths(run, leaf):
                 raise _routing.LeafAdmissionRejectionError(leaf["path"], "requires verified original upstream evidence")
+            projection = _projections.effective_run_projection(run, leaf)
+            projection_envelope: dict[str, Any] = {}
+            if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
+                projection_envelope["leaf_projection"] = projection.mode
+            elif projection.mode == _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND:
+                _, pinned_repo = _views.leaf_read_grants(ctx.run_dir, run, leaf, verify=True)
+                if not isinstance(pinned_repo, dict) or not isinstance(pinned_repo.get("materialization_sha256"), str):
+                    raise ValueError(
+                        f"Leaf {leaf['path']} under fact_rich_narrative_blind lacks its verified pinned repository view"
+                    )
+                projection_envelope = {
+                    "leaf_projection": projection.mode,
+                    "required_repo_view_sha256": pinned_repo["materialization_sha256"],
+                }
             envelope = {
                 "parent_run_id": run["run_id"],
                 "instance": leaf["path"],
@@ -153,6 +167,7 @@ def _compile_leaf_tasks(
                 "inputs_extra": _projections.leaf_inputs_extra(run, leaf),
                 "upstream": references,
                 **_receipt_inputs.report_envelope(run, leaf),
+                **projection_envelope,
                 **({"spilled_upstream": spilled_upstream} if spilled_upstream else {}),
                 **({"workspace_artifacts": workspace_artifacts} if workspace_artifacts else {}),
             }

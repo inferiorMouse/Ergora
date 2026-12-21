@@ -516,21 +516,30 @@ def _context_lines(
     if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
         return [*lines, *_projections.render_blind_problem_brief_lines(run)]
     if projection.mode == _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND:
-        out = [*lines, *_projections.render_blind_problem_brief_lines(run)]
+        out = [*lines, *_projections.render_blind_problem_brief_lines(run, require_admitted=True)]
         view = None if has_workspace_writer_ancestor(run["leaves"], path) else ctx.get("repo_view")
-        if view and not ws_identity.workspace_authorized(run["config"], leaf) and any(
+        route_has_repo = any(
             route.get("path") == path and (
                 route.get("requested_mode") == "repo-ro" or route.get("repo_view_mode") == "repo-ro"
-                or route.get("mode") == "task-mcp"
             )
             for route in (run.get("admission") or {}).get("routes", ())
+        )
+        if not (
+            isinstance(view, dict)
+            and isinstance(view.get("commit"), str)
+            and isinstance(view.get("sha256"), str)
+            and _views.leaf_receives_initial_repo_view(run, leaf)
+            and route_has_repo
         ):
-            out.extend([
-                "",
-                f"Frozen repository: repo/ at {view['commit']} (view {view['sha256']})",
-                "Read-only repository snapshot available via Task MCP (`list`, `read`, `grep`, `outline` under `repo/`); "
-                "no write, shell, network, `.git`, `.ergora/`, or upstream narrative access.",
-            ])
+            raise ValueError(
+                f"Leaf {path} under fact_rich_narrative_blind lacks an admitted read-only repository view grant"
+            )
+        out.extend([
+            "",
+            f"Frozen repository: repo/ at {view['commit']} (view {view['sha256']})",
+            "Read-only repository snapshot available via Task MCP (`list`, `read`, `grep`, `outline` under `repo/`); "
+            "no write, shell, network, `.git`, `.ergora/`, or upstream narrative access.",
+        ])
         return out
     if path == run.get("admission", {}).get("stop_on", {}).get("producer"):
         lines.extend(["", "For a diagnostic stop, cite exact inline context or evidence file names, source excerpt "

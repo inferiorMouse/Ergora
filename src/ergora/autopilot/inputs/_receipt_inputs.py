@@ -61,7 +61,7 @@ def requires_mcp_receipt(run: dict, leaf: dict, *, native: bool = True) -> bool:
                             or leaf["path"] in admission.get("optional_skill_references", ())))
             or context.get("review_packet", {}).get("inventory_sha256") is not None
             or bool(_grants.spilled_evidence(context)) or bool(scoped_evidence(run, leaf["path"]))
-            or ("repo_view" in context and "workspace" in leaf["permissions"]["read"]) or requires_candidate_repo_view(run, leaf))
+            or _views.leaf_receives_initial_repo_view(run, leaf) or requires_candidate_repo_view(run, leaf))
 
 
 _MAX_WORKFLOW_DEFAULT_LEAF_TIMEOUT = profiles.PERSISTENT_TRIAL_WRITER_TIMEOUT_SECONDS
@@ -135,6 +135,7 @@ def requires_leaf_envelope(
         "owner_clock" in run
         # A writer may suspend even on its first, otherwise attachment-free attempt.
         or ws_identity.workspace_authorized(run["config"], leaf)
+        or _projections.is_narrative_blind_leaf(run["config"], leaf["path"], run=run)
         or evidence_report.is_evidence_report_leaf(leaf)
         or requires_mcp_receipt(run, leaf)
         or extended_wall_grant(run, leaf, dispatch_budget=dispatch_budget) is not None

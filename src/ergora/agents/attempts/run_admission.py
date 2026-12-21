@@ -124,14 +124,30 @@ def _admit_input(state: State, project_id: str, source: Path, *, backend: str | 
             raise ValueError('Fixed-check review input requires its gated graph coordinator')
     leaf = next(item for item in prepared["composition"]["instances"] if item["path"] == request["instance"])
     projections = workflow_definitions.preset_leaf_projections_for_root(prepared["composition"]["root"], leaves=[leaf])
-    if projections and projections.get(leaf["path"]) == "blind_problem_brief":
-        if blind_permissions_forbidden(leaf["permissions"]) or mode not in (None, "text-only", "task-mcp"):
+    preset_mode = projections.get(leaf["path"]) if projections else None
+    envelope_mode = (prepared.get("leaf_envelope") or {}).get("leaf_projection")
+    if preset_mode == "blind_problem_brief" and envelope_mode not in (None, "blind_problem_brief"):
+        raise ValueError("Leaf envelope cannot widen preset-locked blind_problem_brief projection")
+    if preset_mode == "fact_rich_narrative_blind" and envelope_mode not in (
+        None, "fact_rich_narrative_blind", "blind_problem_brief",
+    ):
+        raise ValueError("Leaf envelope cannot widen preset-locked fact_rich_narrative_blind projection")
+    effective_projection = envelope_mode or preset_mode
+    if effective_projection == "blind_problem_brief":
+        perms = leaf["permissions"]
+        forbidden = (
+            blind_permissions_forbidden(perms)
+            if preset_mode == "blind_problem_brief"
+            else (not isinstance(perms, dict) or any(perms.get(k) for k in ("write", "shell", "network")))
+        )
+        if forbidden or mode not in (None, "text-only", "task-mcp"):
             raise ValueError("Blind problem brief requires offline text-only permissions without workspace access")
         mode = "text-only"
-    elif projections and projections.get(leaf["path"]) == "fact_rich_narrative_blind":
+    elif effective_projection == "fact_rich_narrative_blind":
         if fact_rich_blind_permissions_forbidden(leaf["permissions"]) or mode not in (None, "task-mcp"):
             raise ValueError("Fact-rich narrative-blind projection requires offline read-only task-mcp permissions")
         mode = "task-mcp"
+        requires_mcp = True
     return prepared, _admission(state, project_id, prepared, backend=backend, model=model, effort=effort,
         reason=reason, mode=mode, codex_config=codex_config, use_project_bindings=use_project_bindings,
         allow_provider_switch=allow_provider_switch,
@@ -259,7 +275,7 @@ def check_input(state: State, project_id: str, source: Path, *, backend: str | N
                                reason=reason, mode=mode, codex_config=codex_config, input_digest=input_digest,
                                use_project_bindings=use_project_bindings,
                                allow_provider_switch=allow_provider_switch)
-    run_delivery._bind_scope_grant(state, document, mode, external_artifacts, repo_view)
+    run_delivery._bind_scope_grant(state, document, mode, external_artifacts, repo_view, prepared=prepared)
     mode = str(document["policy"]["mode"])
     if mode == "text-only":
         leaf = next(

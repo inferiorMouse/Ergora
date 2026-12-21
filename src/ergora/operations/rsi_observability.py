@@ -25,7 +25,14 @@ from ergora.storage import assets
 from ergora.storage.artifact_query import MAX_ROWS
 from ergora.storage.state import State
 
-_TOKENS = ("input_tokens", "total_input_tokens", "uncached_input_tokens", "cached_input_tokens", "output_tokens")
+_TOKENS = (
+    "input_tokens",
+    "total_input_tokens",
+    "uncached_input_tokens",
+    "cached_input_tokens",
+    "cache_write_tokens",
+    "output_tokens",
+)
 
 
 def _scale(run):
@@ -60,26 +67,31 @@ def _wall_seconds(run, *, last_completed_at: str | None = None):
 
 def _normalized_usage(telemetry: dict) -> dict[str, int]:
     usage = telemetry.get("usage") or {}
+    norm = telemetry.get("normalized_tokens") or {}
     raw_input = usage.get("input_tokens")
-    cached = usage.get("cached_input_tokens")
-    output = usage.get("output_tokens")
+    cache_read = norm.get("cache_read_tokens") if "cache_read_tokens" in norm else usage.get("cached_input_tokens")
+    cache_write = norm.get("cache_write_tokens")
+    output = norm.get("output_tokens") if "output_tokens" in norm else usage.get("output_tokens")
     cache_included = usage.get("cache_included_in_input")
-    total_input = uncached = None
+    uncached = norm.get("uncached_input_tokens")
+    total_input = None
     if cache_included is True:
         total_input = raw_input
-        if raw_input is not None and cached is not None and cached <= raw_input:
-            uncached = raw_input - cached
+        if uncached is None and raw_input is not None and cache_read is not None and cache_read <= raw_input:
+            uncached = raw_input - cache_read
     elif cache_included is False:
-        uncached = raw_input
+        if uncached is None:
+            uncached = raw_input
         if raw_input is not None:
-            total_input = raw_input + (cached or 0)
-    elif cached is None:
+            total_input = raw_input + (cache_read or 0) + (cache_write or 0)
+    elif cache_read is None and cache_write is None:
         total_input = raw_input
     values = {
         "input_tokens": total_input,
         "total_input_tokens": total_input,
         "uncached_input_tokens": uncached,
-        "cached_input_tokens": cached,
+        "cached_input_tokens": cache_read,
+        "cache_write_tokens": cache_write,
         "output_tokens": output,
     }
     return {key: value for key, value in values.items() if value is not None}
@@ -401,8 +413,9 @@ def bucketed_telemetry(state: State, *, project=None, window_runs=50, workflow=N
     failure, STOP and abort as cancellation. P95 uses nearest rank; awaiting_acceptance
     runs measure execution span to the latest leaf completion (or updated_at). Input
     tokens are normalized across providers via cache_included_in_input into
-    total_input_tokens (also mirrored in input_tokens), uncached_input_tokens and
-    cached_input_tokens. Review requests span all rounds. Unresolved blockers refer to
+    total_input_tokens (also mirrored in input_tokens, including cache writes when
+    reported separately), uncached_input_tokens, cached_input_tokens and
+    cache_write_tokens. Review requests span all rounds. Unresolved blockers refer to
     the final report. Incomplete attempts include one additional count per run with
     unverified run receipts.
     """

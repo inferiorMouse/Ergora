@@ -123,7 +123,7 @@ def blind_paths(run: dict) -> frozenset[str]:
 
 def fact_rich_blind_paths(run: dict) -> frozenset[str]:
     """Return paths projected under the opt-in read-only fact_rich_narrative_blind mode."""
-    return _projection_paths_for_mode(run, "fact_rich_narrative_blind")
+    return _projection_paths_for_mode(run, "fact_rich_narrative_blind") - blind_paths(run)
 
 
 def all_blind_paths(run: dict) -> frozenset[str]:

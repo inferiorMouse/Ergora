@@ -1157,6 +1157,11 @@ def _check_projection_compatibility(
         perms = leaf.get("permissions") or {}
         if perms.get("write") or perms.get("shell"):
             raise ValueError(f"Projection {projection.mode} at {leaf['path']} must be read-only (write=[], shell=False)")
+        if not isinstance(perms.get("read"), list) or "workspace" not in perms["read"]:
+            raise ValueError(
+                f"Projection {projection.mode} at {leaf['path']} requires read-only 'workspace' permission "
+                "for its pinned repository view"
+            )
         overrides = ((run.get("config") or {}).get("routing") or {}).get("node_overrides")
         if isinstance(overrides, dict) and isinstance(overrides.get(leaf["path"]), dict):
             override_mode = overrides[leaf["path"]].get("mode")
@@ -1164,6 +1169,20 @@ def _check_projection_compatibility(
                 raise ValueError(
                     f"Projection {projection.mode} at {leaf['path']} requires 'task-mcp' mode, got {override_mode!r}"
                 )
+        if isinstance(run.get("initial_context"), dict):
+            if admitted_problem_brief(run) is None:
+                raise ValueError(
+                    f"Projection {projection.mode} at {leaf['path']} requires an authenticated admitted problem_brief"
+                )
+        else:
+            supplied_brief = ((run.get("config") or {}).get("inputs") or {}).get("problem_brief")
+            if not isinstance(supplied_brief, dict) or not supplied_brief:
+                raise ValueError(
+                    f"Projection {projection.mode} at {leaf['path']} requires an explicit admitted problem_brief"
+                )
+            digest = (run.get("admission") or {}).get("problem_brief_sha256")
+            if digest is not None and canonical_sha256(supplied_brief) != digest:
+                raise ValueError("Problem brief differs from admission")
     loop_cfg = (run.get("config") or {}).get("loop", {})
     if projection.mode in _BLIND_PROJECTION_MODES and (
         coverage_kind == "workspace-loop" or _has_workspace_upstream(run, leaf) or is_workspace_producer_leaf(run, leaf)
@@ -2136,10 +2155,12 @@ def admitted_problem_brief(run: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def render_blind_problem_brief_lines(run: dict[str, Any]) -> list[str]:
-    """Render only the explicit brief or the blind projection of allowed facts."""
+def render_blind_problem_brief_lines(run: dict[str, Any], *, require_admitted: bool = False) -> list[str]:
+    """Render only the explicit brief or, when permitted, the blind projection of allowed facts."""
     if frozen := admitted_problem_brief(run):
         return ["", BLIND_BRIEF_HEADING, json.dumps(frozen, sort_keys=True, ensure_ascii=False)]
+    if require_admitted:
+        raise ValueError("fact_rich_narrative_blind requires an authenticated admitted problem_brief")
     ctx = run.get("initial_context") or {}
     extra = _extract_extra(run)
     raw_brief_obj = extra.get("problem_brief")

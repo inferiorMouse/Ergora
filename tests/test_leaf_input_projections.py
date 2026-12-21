@@ -4969,16 +4969,117 @@ pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
             run, propose_leaf, ["src/kernel.py", ".ergora/prior_trial.json"], projection=proj, label="Repository view",
         )
 
-    # 6. Write/shell/network permissions are rejected on fact_rich_narrative_blind.
+    # 6. Write/shell/network/missing-workspace-read permissions are rejected on fact_rich_narrative_blind.
     for bad_perms, pattern in (
         ({"read": ["definitions", "workspace"], "write": ["workspace"], "shell": False, "network": []}, "read-only"),
         ({"read": ["definitions", "workspace"], "write": [], "shell": True, "network": []}, "read-only"),
         ({"read": ["definitions", "workspace"], "write": [], "shell": False, "network": ["web_search"]}, "must stay offline"),
+        ({"read": ["definitions"], "write": [], "shell": False, "network": []}, "read-only 'workspace' permission"),
     ):
         bad_run = {
             "projection_policy": _projections.PROJECTION_POLICY_V1,
-            "config": {"inputs": {"extra": {"leaf_projections": {"root/propose": _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND}}}},
+            "config": {"inputs": {"problem_brief": brief, "extra": {"leaf_projections": {"root/propose": _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND}}}},
             "leaves": [{"path": "root/propose", "short_path": "propose", "role": "planner", "depends_on": [], "permissions": bad_perms}],
         }
         with pytest.raises(ValueError, match=pattern):
             _projections.validate_run_projections(bad_run)
+
+    # 7. P1-2: fact_rich_narrative_blind MUST fail closed without an explicit authenticated problem_brief
+    # (no fallback to raw goal or flat extra).
+    no_brief_cfg = {
+        **scoped_cfg,
+        "inputs": {k: v for k, v in scoped_cfg["inputs"].items() if k != "problem_brief"},
+    }
+    with pytest.raises(ValueError, match="explicit admitted problem_brief"):
+        engine.start_run(state, raw_config=no_brief_cfg, options=engine.StartOptions(auto_advance=False))
+    unbriefed_render = {**run, "initial_context": {k: v for k, v in run["initial_context"].items() if k != "problem_brief"},
+                        "config": {**run["config"], "inputs": {k: v for k, v in run["config"]["inputs"].items() if k != "problem_brief"}},
+                        "admission": {k: v for k, v in run["admission"].items() if k != "problem_brief_sha256"}}
+    with pytest.raises(ValueError, match="authenticated admitted problem_brief"):
+        _tasks.build_leaf_task(unbriefed_render, propose_leaf)
+
+    # 8. P1-1: Explicit global text-only mode is NEVER silently promoted to task-mcp, and implicit repo_view
+    # pinning for fact_rich_narrative_blind NEVER leaks to ordinary workspace-readable siblings!
+    global_text_cfg = {
+        **config,
+        "mode": "text-only",
+        "inputs": {k: v for k, v in config["inputs"].items() if k != "repo_view"},
+    }
+    with pytest.raises(ValueError, match="conflicting with explicit global mode 'text-only'"):
+        engine.start_run(state, raw_config=global_text_cfg, options=engine.StartOptions(auto_advance=False))
+
+    scoped_override_cfg = {
+        **global_text_cfg,
+        "routing": {"node_overrides": {"root/propose": {"mode": "task-mcp"}}},
+        "inputs": {
+            "problem_brief": brief,
+            "extra": {
+                "leaf_projections": {"root/propose": _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND},
+            },
+        },
+    }
+    isolated_run = engine.start_run(state, raw_config=scoped_override_cfg, options=engine.StartOptions(auto_advance=False))
+    assert isolated_run["config"]["mode"] == "text-only"
+    assert "repo_view" not in isolated_run["config"]["inputs"]
+    assert isolated_run["admission"]["fact_rich_repo_view_paths"] == ["root/propose"]
+    iso_dir = _store.run_dir(state, isolated_run["run_id"])
+    iso_propose = next(item for item in isolated_run["leaves"] if item["path"] == "root/propose")
+    iso_lead = next(item for item in isolated_run["leaves"] if item["path"] == "root/lead")
+    assert _agent_receipts.effective_leaf_mode(isolated_run["config"], "root/lead", run=isolated_run) == "text-only"
+    assert _views.leaf_read_grants(iso_dir, isolated_run, iso_lead, verify=True) == (None, None)
+    assert "Frozen repository:" not in _tasks.build_leaf_task(isolated_run, iso_lead).content.decode("utf-8")
+    iso_ext, iso_rv = _views.leaf_read_grants(iso_dir, isolated_run, iso_propose, verify=True)
+    assert iso_ext is None and isinstance(iso_rv, dict) and iso_rv["commit"] == head
+
+    # 9. P1-3: Read-only graph with workspace_dir and NO writer still pins & verifies the per-leaf repo_view,
+    # and a leaf lacking an admitted repo-ro grant fails closed at rendering.
+    ro_ws_cfg = {
+        **scoped_override_cfg,
+        "workspace_dir": str(repo),
+    }
+    ro_ws_run = engine.start_run(state, raw_config=ro_ws_cfg, options=engine.StartOptions(auto_advance=False))
+    ro_ws_dir = _store.run_dir(state, ro_ws_run["run_id"])
+    ro_ws_propose = next(item for item in ro_ws_run["leaves"] if item["path"] == "root/propose")
+    ro_ws_lead = next(item for item in ro_ws_run["leaves"] if item["path"] == "root/lead")
+    assert _views.leaf_read_grants(ro_ws_dir, ro_ws_run, ro_ws_lead, verify=True) == (None, None)
+    _, ro_ws_rv = _views.leaf_read_grants(ro_ws_dir, ro_ws_run, ro_ws_propose, verify=True)
+    assert isinstance(ro_ws_rv, dict) and ro_ws_rv["commit"] == head
+    assert f"Frozen repository: repo/ at {head}" in _tasks.build_leaf_task(ro_ws_run, ro_ws_propose).content.decode("utf-8")
+    stripped_route_run = json.loads(json.dumps(ro_ws_run))
+    for route in stripped_route_run["admission"]["routes"]:
+        route.pop("requested_mode", None)
+        route.pop("repo_view_mode", None)
+    with pytest.raises(ValueError, match="lacks an admitted read-only repository view grant"):
+        _tasks.build_leaf_task(stripped_route_run, ro_ws_propose)
+
+    # 10. P2-5: Staged Autopilot leaf_envelope preserves fact_rich_narrative_blind mode & exact repo_view digest
+    # across standalone run_admission re-admission!
+    staged_dir = tmp_path / "staged-standalone"
+    envelope = {
+        "parent_run_id": run["run_id"],
+        "instance": "root/propose",
+        "dispatch_round": 1,
+        "inputs_extra": {},
+        "upstream": [],
+        "leaf_projection": _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND,
+        "required_repo_view_sha256": repo_view["materialization_sha256"],
+    }
+    workflow_definitions.stage_manifest_input(
+        checked, "root/propose", task.content, staged_dir, 262_144,
+        leaf_envelope=envelope, shared_task_bytes=task.shared_size,
+    )
+    with pytest.raises(ValueError, match="offline read-only task-mcp"):
+        run_admission.check_input(state, "demo", staged_dir, mode="text-only")
+    with pytest.raises(ValueError, match="requires its pinned repository view"):
+        run_admission.check_input(state, "demo", staged_dir, mode="task-mcp")
+    with pytest.raises(ValueError, match="cannot receive external artifacts"):
+        run_admission.check_input(
+            state, "demo", staged_dir, mode="task-mcp", repo_view=repo_view,
+            external_artifacts={"context/leak.txt": {"handle": {"sha256": "0" * 64}}},
+        )
+    wrong_rv = {**repo_view, "materialization_sha256": "0" * 64}
+    with pytest.raises(ValueError, match="differs from its frozen envelope digest"):
+        run_admission.check_input(state, "demo", staged_dir, mode="task-mcp", repo_view=wrong_rv)
+    admitted_doc = run_admission.check_input(state, "demo", staged_dir, mode="task-mcp", repo_view=repo_view)
+    assert admitted_doc["policy"]["mode"] == "task-mcp"
+    assert admitted_doc["policy"]["capabilities"]["workspace_read"]["effective"] == "repo-ro"

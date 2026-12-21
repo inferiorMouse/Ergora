@@ -31,7 +31,7 @@ Stage B 展示了如何原子化退役。过时的入口、实现、打包内容
 
 ## 也从成功运行中学习
 
-非错误型递归自我改进（RSI）从[只读观察](../../../src/ergora/operations/rsi_observability.py)开始。`ergora exp telemetry` 按工作流和规模分组。完成率的分母包括待完成的运行，耗时分位数采用可用样本（含 `awaiting_acceptance` 运行已完成的执行耗时）。输入词元按提供方的 `cache_included_in_input` 语义统一归算为 `input_tokens` / `total_input_tokens`、`uncached_input_tokens` 与 `cached_input_tokens`。`ergora exp audit` 展示集中出现的工具错误、各种运行状态下的权限拒绝、未观察到使用的授权、不完整回执以及依赖提供方埋点的 `compaction_events`（Pi 上报 `compaction_end`，Claude Code 上报 `system/compact_boundary`，`codex exec --json` v0.177.3 不输出 JSON 压缩事件，因此 Codex 显示 `0` 表示不可观测而非保证零压缩）。`ergora exp trajectories` 追踪单次运行，包括成功案例。三者均返回 `execution_authorized: false`。
+非错误型递归自我改进（RSI）从[只读观察](../../../src/ergora/operations/rsi_observability.py)开始。`ergora exp telemetry` 按工作流和规模分组。完成率的分母包括待完成的运行，耗时分位数采用可用样本（含 `awaiting_acceptance` 运行已完成的执行耗时）。输入词元按提供方的 `cache_included_in_input` 语义统一归算为 `input_tokens` / `total_input_tokens`、`uncached_input_tokens`、`cached_input_tokens` 与 `cache_write_tokens`。`ergora exp audit` 展示集中出现的工具错误、各种运行状态下的权限拒绝、未观察到使用的授权、不完整回执以及依赖提供方埋点的 `compaction_events`（Pi 上报 `compaction_end`，Claude Code 上报 `system/compact_boundary`，`codex exec --json` v0.177.3 不输出 JSON 压缩事件，因此 Codex 显示 `0` 表示不可观测而非保证零压缩）。`ergora exp trajectories` 追踪单次运行，包括成功案例。三者均返回 `execution_authorized: false`。
 
 调查轨迹时可用以下六个问题检验假设。报告将诊断留给读者。
 

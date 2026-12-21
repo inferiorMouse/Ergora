@@ -1756,7 +1756,9 @@ def _read_leaf_envelope(path: Path, resource: dict, request: dict) -> dict:
     if (
         not isinstance(envelope, dict)
         or not _ENVELOPE_FIELDS <= keys <= _ENVELOPE_FIELDS | {
-            "spilled_upstream", "workspace_artifacts", "public_audience", "report_sources"}
+            "spilled_upstream", "workspace_artifacts", "public_audience", "report_sources",
+            "leaf_projection", "required_repo_view_sha256",
+        }
         or not isinstance(envelope["parent_run_id"], str)
         or re.fullmatch(r"[a-f0-9]{12,64}", envelope["parent_run_id"]) is None
         or envelope["instance"] != request["instance"]
@@ -1767,6 +1769,24 @@ def _read_leaf_envelope(path: Path, resource: dict, request: dict) -> dict:
         or canonical_json_bytes(envelope) != raw
     ):
         raise ValueError("Invalid frozen leaf envelope")
+    if "leaf_projection" in envelope:
+        mode = envelope["leaf_projection"]
+        if not isinstance(mode, str) or mode not in LEAF_PROJECTION_MODES:
+            raise ValueError("Invalid leaf_projection in frozen leaf envelope")
+        if mode in ("blind_problem_brief", "fact_rich_narrative_blind") and (
+            envelope["inputs_extra"] or "spilled_upstream" in envelope or "workspace_artifacts" in envelope
+        ):
+            raise ValueError("Blind leaf envelope cannot carry inputs_extra, spilled_upstream, or workspace_artifacts")
+        if mode == "fact_rich_narrative_blind" and "required_repo_view_sha256" not in envelope:
+            raise ValueError("fact_rich_narrative_blind leaf envelope requires required_repo_view_sha256")
+        if mode != "fact_rich_narrative_blind" and "required_repo_view_sha256" in envelope:
+            raise ValueError("required_repo_view_sha256 is only permitted on fact_rich_narrative_blind envelopes")
+    elif "required_repo_view_sha256" in envelope:
+        raise ValueError("required_repo_view_sha256 requires leaf_projection='fact_rich_narrative_blind'")
+    if "required_repo_view_sha256" in envelope:
+        digest = envelope["required_repo_view_sha256"]
+        if not isinstance(digest, str) or re.fullmatch(r"[a-f0-9]{64}", digest) is None:
+            raise ValueError("Invalid required_repo_view_sha256 in frozen leaf envelope")
     evidence_report.check_envelope_audience(envelope)
     evidence_report.check_inline_sources(envelope)
     instance_pattern = contracts.COMPOSITION_INPUT["properties"]["instance"]["pattern"]
