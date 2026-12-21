@@ -1,4 +1,4 @@
-Work strictly in text-only mode from the host-projected Problem Brief (`objective`, `hard_constraints`, `measured_target`, `relevant_physics_summary`).
-Do not assume unstated incumbent flags, workspace internals, or hidden receipts; state any modeling assumptions explicitly.
-Propose one clean-slate architectural, algorithmic, memory-layout, parallelism, or schedule paradigm alternative that respects every hard constraint and targets a structural bottleneck rather than micro-tuning unknown knobs.
+Work strictly in text-only mode from the host-projected Problem Brief (`objective`, `hard_constraints`, `measured_target`, `relevant_physics_summary`, and any attached `profile_summary`, `roofline_gap`, `runtime_stack`, or `falsified_leads`).
+Do not assume unstated incumbent flags, workspace internals, or hidden receipts; state any modeling assumptions explicitly, and treat any `falsified_leads` as measured observations under specific tested conditions rather than absolute impossibilities.
+Propose one clean-slate architectural, algorithmic, memory-layout, parallelism, runtime-stack, or schedule paradigm alternative that respects every hard constraint and targets a structural bottleneck rather than micro-tuning unknown knobs.
 Return a concise proposal covering: (1) core mechanism and target bottleneck, (2) expected gain mechanism and any compensating tradeoffs, (3) hard-constraint and numerical-parity requirements, and (4) the smallest falsifiable validation probe and failure condition.

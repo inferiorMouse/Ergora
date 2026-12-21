@@ -742,7 +742,9 @@ def test_only_terminal_provider_rejections_are_attributed(tmp_path, source, fail
     ("codex", [{"type": "thread.compacted"}, {"type": "context.compacted"},
                {"type": "item.completed", "item": {"type": "compaction"}}], 3),
     ("pi", [{"type": "compaction_end", "reason": "threshold", "aborted": False, "result": {}},
-            {"type": "compaction_end", "reason": "overflow", "aborted": True}], 1),
+            {"type": "compaction_end", "reason": "overflow", "aborted": True},
+            {"type": "compaction_end", "reason": "overflow", "aborted": False, "result": None, "errorMessage": "overflow"},
+            {"type": "compaction_end", "reason": "overflow", "aborted": False, "result": {}, "errorMessage": "failed"}], 1),
     ("claude-code", [{"type": "system", "subtype": "compact_boundary"},
                      {"type": "system", "subtype": "init"}], 1),
 ])

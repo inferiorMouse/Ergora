@@ -41,7 +41,9 @@ def _is_compaction(event) -> bool:
     if kind in ("thread.compacted", "context.compacted"):
         return True
     if kind == "compaction_end":
-        return event.get("aborted") is not True
+        return (event.get("aborted") is False
+                and isinstance(event.get("result"), dict)
+                and not event.get("errorMessage"))
     if kind == "item.completed":
         item = event.get("item")
         return isinstance(item, dict) and item.get("type") == "compaction"

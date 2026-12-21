@@ -165,7 +165,7 @@ routing:
 
 非试验流程中，设剩余运行时间为 `R`，写入叶节点可用的硬时限为 `H`，单位均为秒。采集与清理预留 `min(120, 0.10 × H)`。开发或排障的必需审查预留 `min(480, 0.35 × R)`，Template Forge 的宿主核验预留 `min(600, 0.40 × R)`。两者均无待办时，下游预留为零。写入节点可用时间为 `max(0, min(H - capture, R - downstream - capture))`，其中包含内联验收命令的时间。
 
-在 `inputs.problem_brief` 或 `inputs.extra.problem_brief` 中任选一处提供简报。主机冻结目标、硬约束列表、测量目标和相关物理原理摘要，并将同一份事实交给提案、写入和事实审查节点。显式提供简报时，盲提案节点只接收这些事实。开发范围限额单独使用 `inputs.extra.hard_constraints.slice`。
+在 `inputs.problem_brief` 或 `inputs.extra.problem_brief` 中任选一处提供简报。主机冻结目标、硬约束列表、测量目标、相关物理原理摘要以及可选的 `profile_summary`、`roofline_gap`、`runtime_stack`、`falsified_leads`，将同一份事实交给提案、写入和事实审查节点。直接传入 `inputs.problem_brief` 会在准入时拒绝未知或禁用键；嵌套传入 `inputs.extra.problem_brief` 则只投影上述允许字段并结构化剥离嵌套禁用键（所供文本本身的客观中立性仍由操作方负责）。新增的四个扩展字段仅在显式简报准入后生效，不会从未准入的扁平 `inputs.extra` 回退路径透出。显式提供简报时，盲提案节点仍严格离线、无工作区权限且只接收这些事实。开发范围限额单独使用 `inputs.extra.hard_constraints.slice`。
 
 ### 推进当前最佳版本所需的证据
 

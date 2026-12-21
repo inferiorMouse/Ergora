@@ -1940,13 +1940,30 @@ def sanitized_structured_extra(
     return {k: _strip_keys(v, _ADVICE_KEYS) for k, v in extra.items() if k not in _PROJECTION_INTERNAL_EXTRA_KEYS}
 
 
-def problem_brief_facts(source: dict) -> dict:
-    """Keep only supported facts safe for both blind and factual projections."""
+_LEGACY_PROBLEM_BRIEF_FACT_KEYS = (
+    "objective",
+    "hard_constraints",
+    "measured_target",
+    "relevant_physics_summary",
+)
+_PROBLEM_BRIEF_FACT_KEYS = (
+    *_LEGACY_PROBLEM_BRIEF_FACT_KEYS,
+    "profile_summary",
+    "roofline_gap",
+    "runtime_stack",
+    "falsified_leads",
+)
+_PROBLEM_BRIEF_LIST_KEYS = frozenset({"hard_constraints", "falsified_leads"})
+
+
+def problem_brief_facts(source: dict, *, include_extended: bool = True) -> dict:
+    """Keep only supported objective facts safe for both blind and factual projections."""
     forbidden = _REVIEWER_FORBIDDEN_NESTED_KEYS | _BLIND_FORBIDDEN_KEYS
+    keys = _PROBLEM_BRIEF_FACT_KEYS if include_extended else _LEGACY_PROBLEM_BRIEF_FACT_KEYS
     return {
         key: _strip_keys(source[key], forbidden)
-        for key in ("objective", "hard_constraints", "measured_target", "relevant_physics_summary")
-        if source.get(key) is not None and (key != "hard_constraints" or isinstance(source[key], list))
+        for key in keys
+        if source.get(key) is not None and (key not in _PROBLEM_BRIEF_LIST_KEYS or isinstance(source[key], list))
     }
 
 
@@ -1976,7 +1993,7 @@ def render_blind_problem_brief_lines(run: dict[str, Any]) -> list[str]:
     extra = _extract_extra(run)
     raw_brief_obj = extra.get("problem_brief")
     raw_brief: dict[str, Any] = raw_brief_obj if isinstance(raw_brief_obj, dict) else {}
-    brief = problem_brief_facts({**extra, **raw_brief, "objective": ctx.get("goal") or None})
+    brief = problem_brief_facts({**extra, **raw_brief, "objective": ctx.get("goal") or None}, include_extended=False)
     return ["", BLIND_BRIEF_HEADING, json.dumps(brief, sort_keys=True, ensure_ascii=False)]
 
 

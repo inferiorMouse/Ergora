@@ -4671,8 +4671,16 @@ def test_explicit_blind_brief_is_frozen_and_isolates_goal_in_compiled_prompt(tmp
     repo = tmp_path / "repo"
     init_model(repo)
     projects.create(state, "demo", repo)
-    brief = {"objective": "Reduce step time", "hard_constraints": ["retain parity"],
-             "measured_target": "85 ms", "relevant_physics_summary": "Memory bound"}
+    brief = {
+        "objective": "Reduce step time",
+        "hard_constraints": ["retain parity"],
+        "measured_target": "85 ms",
+        "relevant_physics_summary": "Memory bound",
+        "profile_summary": "exposed_comm=1465ms, compute=7752ms",
+        "roofline_gap": "26.4% vs 40% attainable H200 dense ceiling",
+        "runtime_stack": "PyTorch 2.8, NCCL 2.27.3, CUDA 12.9",
+        "falsified_leads": ["EP4 regressed 3.1% at GBS=1536"],
+    }
     config = {"project": "demo", "workflow": "training-optimization-fork", "workspace_dir": str(repo),
               "goal": f"incumbent --knob={SENTINEL_OPT_KNOB}",
               "inputs": {"problem_brief": brief, "extra": {"hard_constraints": {"slice": {"round": {"files": 2}}}}}}
@@ -4683,12 +4691,19 @@ def test_explicit_blind_brief_is_frozen_and_isolates_goal_in_compiled_prompt(tmp
         }
     opts = engine.StartOptions(auto_advance=False)
     if nested:
-        for key in ("objective", "measured_target"):
+        for key in ("objective", "measured_target", "profile_summary", "roofline_gap", "runtime_stack"):
             unsafe = {**brief, key: {"trajectory": ["prior-run-17"], "knob": SENTINEL_OPT_KNOB}}
             with pytest.raises(ValueError, match=rf"problem_brief\.{key}"):
                 engine.start_run(state, raw_config={**config, "inputs": {"extra": {"problem_brief": unsafe}}}, options=opts)
+        with pytest.raises(ValueError, match=r"problem_brief\.falsified_leads"):
+            engine.start_run(
+                state,
+                raw_config={**config, "inputs": {"extra": {"problem_brief": {**brief, "falsified_leads": [{"flag": 1}]}}}},
+                options=opts,
+            )
     for bad in ({"incumbent": "x"}, {"knob": "x"}, {"trajectory": []}, {"objective": 4},
-                {"hard_constraints": [{"flag": True}]}, {"measured_target": 99}):
+                {"hard_constraints": [{"flag": True}]}, {"measured_target": 99},
+                {"runtime_stack": {"mbs": 77}}, {"falsified_leads": "not-a-list"}):
         with pytest.raises(ValueError, match="problem_brief"):
             engine.start_run(state, raw_config={**config, "inputs": {"problem_brief": {**brief, **bad}}}, options=opts)
     run = engine.start_run(state, raw_config=config, options=opts)

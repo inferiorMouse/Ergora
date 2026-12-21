@@ -5,6 +5,9 @@ description: Verify exact candidate, parity, workload and comparison evidence in
 
 Try to explain the reported gain through less useful work, changed normalization,
 hidden setup or deferred work, rank skew, cache state or a different kernel path.
+Audit measurement rules, comparator identity, and external harness or analyzer
+provenance (useful-work/FLOPs denominator, warmup boundaries, clock normalization,
+and parity checks) even when the harness sits outside the candidate diff.
 Trace affected numerical and recovery boundaries. Treat absent peaks as unknown.
 Limit parity, stability and speedup conclusions to the tested input domain,
 workload and precision regime without implying a global guarantee.

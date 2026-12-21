@@ -997,15 +997,26 @@ def normalize_extra(extra: Any, *, reviewer_only: bool = False) -> dict[str, Any
     return extra
 
 
+PROBLEM_BRIEF_STR_KEYS = frozenset({
+    "objective",
+    "measured_target",
+    "relevant_physics_summary",
+    "profile_summary",
+    "roofline_gap",
+    "runtime_stack",
+})
+PROBLEM_BRIEF_LIST_KEYS = frozenset({"hard_constraints", "falsified_leads"})
+PROBLEM_BRIEF_KEYS = PROBLEM_BRIEF_STR_KEYS | PROBLEM_BRIEF_LIST_KEYS
+
+
 def _problem_brief(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict) or not value:
         raise ValueError("inputs.problem_brief requires a non-empty mapping")
-    allowed = frozenset({"objective", "hard_constraints", "measured_target", "relevant_physics_summary"})
-    _check_allowed_keys(value, allowed, "inputs.problem_brief")
+    _check_allowed_keys(value, PROBLEM_BRIEF_KEYS, "inputs.problem_brief")
     result: dict[str, Any] = {}
     for key, item in value.items():
         label = f"inputs.problem_brief.{key}"
-        if key == "hard_constraints":
+        if key in PROBLEM_BRIEF_LIST_KEYS:
             if not isinstance(item, list) or len(item) > 32:
                 raise ValueError(f"{label} must be a list of at most 32 strings")
             result[key] = [_require_str(row, label) for row in item]
@@ -1042,9 +1053,14 @@ def _normalize_inputs(raw: Any) -> dict[str, Any]:
             raise ValueError("inputs.extra.problem_brief requires a non-empty mapping")
         if "hard_constraints" in nested and not isinstance(nested["hard_constraints"], list):
             raise ValueError("inputs.extra.problem_brief.hard_constraints must be a list")
-        # Scalar fields must not carry arbitrary structured state into a blind brief.
         brief = dict(nested)
-        for key in ("objective", "measured_target"):
+        if "falsified_leads" in brief:
+            leads = brief["falsified_leads"]
+            if not isinstance(leads, list) or len(leads) > 32:
+                raise ValueError("inputs.extra.problem_brief.falsified_leads must be a list of at most 32 strings")
+            brief["falsified_leads"] = [_require_str(row, "inputs.extra.problem_brief.falsified_leads") for row in leads]
+        # Scalar fields must not carry arbitrary structured state into a blind brief.
+        for key in ("objective", "measured_target", "profile_summary", "roofline_gap", "runtime_stack"):
             if key in brief:
                 brief[key] = _require_str(brief[key], f"inputs.extra.problem_brief.{key}")
         result["extra"] = {**result["extra"], "problem_brief": brief}

@@ -35,8 +35,11 @@ throughput ceilings, consider structural alternatives—such as micro-batch,
 accumulation, or batch-size trade-offs permitted by the task, sharding/EP
 topology changes, runtime stack limits, or replacing/fusing third-party
 kernels—rather than only tuning existing config flags. Prefer native shell,
-profiler, and domain tools directly, keep a compact factual scoreboard outside
-prompt context, and check any attached prior-art or shared findings notes.
+profiler, and domain tools directly, reuse any supplied capability inventory and
+shared harness utilities before writing ad-hoc scripts, check authorized external
+search when an upstream release or alternative could materially change the next
+expensive decision, keep a compact factual scoreboard outside prompt context, and
+check any attached prior-art or shared findings notes.
 
 | Observed symptom | Card | Discriminating probe |
 |---|---|---|

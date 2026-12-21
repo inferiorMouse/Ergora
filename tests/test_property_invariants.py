@@ -137,8 +137,10 @@ def test_blind_problem_brief_keeps_only_allowed_facts(goal, history, nested):
                                "check_receipts", "checks", "suggested_findings", "authority_effect", "diagnostic",
                                "certifies_candidate", "host_check_receipts", "provenance"), history)
     fields = ("hard_constraints", "measured_target", "relevant_physics_summary")
+    extended_fields = ("profile_summary", "roofline_gap", "runtime_stack", "falsified_leads")
     facts = {key: [{"limit": goal, **forbidden}] for key in fields}
-    extra = {"candidate_subject": history, "prior_review": history, **forbidden, **facts}
+    extended_facts = {key: [{"limit": goal, **forbidden}] for key in extended_fields}
+    extra = {"candidate_subject": history, "prior_review": history, **forbidden, **facts, **extended_facts}
     if nested:
         extra = {"problem_brief": extra, "hard_constraints": history}
     run = {"initial_context": {"goal": goal, "extra": extra}, "round_history": [history]}
@@ -146,6 +148,8 @@ def test_blind_problem_brief_keeps_only_allowed_facts(goal, history, nested):
     assert [line for line in lines[:-1] if line] == [_projections.BLIND_BRIEF_HEADING]
     expected = {key: [{"limit": goal}] for key in fields}
     assert json.loads(lines[-1]) == ({**expected, "objective": goal} if goal else expected)
+    admitted = _projections.problem_brief_facts({**facts, **extended_facts, **forbidden})
+    assert admitted == {key: [{"limit": goal}] for key in (*fields, *extended_fields)}
 
 
 @dataclass
