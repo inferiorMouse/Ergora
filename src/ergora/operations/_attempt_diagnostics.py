@@ -97,6 +97,12 @@ def _rejection(record):
 
 def _provider_tools(event, names, finished):
     """Only terminal tool records. Never search task text or model prose for errors."""
+    for name, failed, diagnostic, item, _is_mcp in _provider_tools_with_origin(event, names, finished):
+        yield name, failed, diagnostic, item
+
+
+def _provider_tools_with_origin(event, names, finished):
+    """Terminal tool records carrying whether the provider reported them as Task MCP calls."""
     kind = event.get("type")
     if kind == "item.completed":
         item = event["item"]
@@ -106,7 +112,7 @@ def _provider_tools(event, names, finished):
         result = item["result"] if isinstance(item.get("result"), dict) else {}
         failed = (item.get("status") == "failed" or item.get("error") is not None or bool(item.get("exit_code"))
                   or result.get("isError") or result.get("is_error"))
-        yield item.get("tool", tool), failed, item.get("error") or item.get("aggregated_output", result), item
+        yield item.get("tool", tool), failed, item.get("error") or item.get("aggregated_output", result), item, tool == "mcp_tool_call"
     elif event.get("event") == "step_update":
         step = event["step_update"]
         if step.get("step_type") == "tool" and step.get("state") in ("DONE", "ERROR"):
@@ -117,10 +123,14 @@ def _provider_tools(event, names, finished):
                 finished.add(index)
             info = step.get("tool_info") or {}
             failed = step["state"] == "ERROR" or bool(info.get("error"))
-            yield step["tool_name"].removeprefix("mcp_ergora_task_"), failed, info.get("error") or info.get("output"), info
+            raw_name = step["tool_name"]
+            is_mcp = raw_name.startswith("mcp_ergora_task_")
+            yield raw_name.removeprefix("mcp_ergora_task_"), failed, info.get("error") or info.get("output"), info, is_mcp
     elif kind == "tool_execution_end":
         result = event.get("result")
-        yield event["toolName"].removeprefix("mcp__ergora_task__"), event.get("isError"), result, result
+        raw_name = event["toolName"]
+        is_mcp = raw_name.startswith("mcp__ergora_task__")
+        yield raw_name.removeprefix("mcp__ergora_task__"), event.get("isError"), result, result, is_mcp
     elif kind in ("assistant", "user"):
         content = (event.get("message") or {}).get("content")
         if not isinstance(content, list):
@@ -129,10 +139,12 @@ def _provider_tools(event, names, finished):
             if not isinstance(block, dict):
                 continue
             if block.get("type") == "tool_use":
-                names[block["id"]] = block["name"].removeprefix("mcp__ergora_task__"), block.get("input") or {}
+                raw_name = block["name"]
+                is_mcp = raw_name.startswith("mcp__ergora_task__")
+                names[block["id"]] = raw_name.removeprefix("mcp__ergora_task__"), block.get("input") or {}, is_mcp
             elif block.get("type") == "tool_result" and block["tool_use_id"] in names:
-                name, inputs = names.pop(block["tool_use_id"])
-                yield name, block.get("is_error"), block.get("content"), inputs
+                name, inputs, is_mcp = names.pop(block["tool_use_id"])
+                yield name, block.get("is_error"), block.get("content"), inputs, is_mcp
 
 
 @dataclass
@@ -141,6 +153,7 @@ class Diagnostics:
     refs: dict = field(default_factory=lambda: defaultdict(list))
     rejections: list = field(default_factory=list)
     compactions: int = 0
+    compaction_observable: bool = False
 
     def command(self, item, failed, diagnostic, aid, line):
         code = item.get("exit_code")
@@ -177,32 +190,44 @@ class Diagnostics:
         return ({"signature": key[0], "exit_code": key[1], "count": count, "stdout_refs": self.refs[key]}
                 for key, count in self.counts.most_common())
 
-    def observe(self, state, telemetry, on_tool=None):
+    def observe(self, state, telemetry, on_tool=None, *, on_tool_origin=None):
         if telemetry.get("source_artifact") != "stdout.txt" or not telemetry.get("source_sha256"):
             return
         aid = telemetry["attempt_id"]
-        adapter = registry.for_binding({"tool": telemetry["source"]})
+        source = telemetry["source"]
+        adapter = registry.for_binding({"tool": source})
         raw = agent_sources.artifact(state.root / "runs" / aid, "stdout.txt", adapter.telemetry_byte_limit)
         if sha256_bytes(raw) != telemetry["source_sha256"]:
             raise ValueError("Tool events differ from the original provider receipt")
 
+        event_count = 0
+        claude_stream = False
+
         def events():
+            nonlocal event_count, claude_stream
             lines = (i for i, row in enumerate(io.BytesIO(raw), 1) if row.strip())
             names, finished = {}, set()
             for event in adapter.stdout_events(raw):
+                event_count += 1
                 line = next(lines)
+                if source == "claude-code" and event.get("type") in ("system", "assistant", "stream_event", "user"):
+                    claude_stream = True
                 if _is_compaction(event):
                     self.compactions += 1
-                for name, failed, diagnostic, item in _provider_tools(event, names, finished):
+                for name, failed, diagnostic, item, is_mcp in _provider_tools_with_origin(event, names, finished):
                     if name in SHELL_TOOLS:
                         failed = self.command(item if isinstance(item, dict) else {}, failed, diagnostic, aid, line)
                     if on_tool:
                         on_tool(name, failed, diagnostic)
+                    if on_tool_origin:
+                        on_tool_origin(name, failed, diagnostic, is_mcp)
                 yield line, event
 
         terminal = None
         if isinstance(adapter, pi.PiBackend):
             _, terminal, _ = pi.outcome(events())
+            if event_count > 0:
+                self.compaction_observable = True
         else:
             for line, event in events():
                 kind = event.get("type")
@@ -213,5 +238,7 @@ class Diagnostics:
                 elif event.get("event") == "result":
                     result = event.get("result") or {}
                     terminal = (line, result) if result.get("status") != "SUCCESS" else None
+            if source == "claude-code" and (claude_stream or event_count > 1):
+                self.compaction_observable = True
         if terminal and (category := _rejection(terminal[1])):
             self.rejections.append({"attempt_id": aid, "line": terminal[0], "category": category})

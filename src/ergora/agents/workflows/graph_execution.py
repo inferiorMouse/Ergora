@@ -177,7 +177,8 @@ class _GraphRun:
         invoke = partial(runs.run_input, self.state, self.project['id'], source, self.receipt['timeout'],
             mode=mode,
             codex_config=self.codex_config, deadline=self.deadline, input_digest=prepared['digest'], run_id=attempt['run_id'],
-            expected_revision=self.project['revision'], stop_requested=self.operation_stop, **options)
+            expected_revision=self.project['revision'], stop_requested=self.operation_stop,
+            _execution_origin="standalone_graph", **options)
         return kernel.Ticket(path, (attempt, invoke))
 
     def finish_leaf(self, future, attempt):

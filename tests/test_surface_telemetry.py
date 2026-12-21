@@ -19,10 +19,12 @@ from ergora.autopilot.inputs import _grants
 from ergora.configuration import projects
 from ergora.definitions import workflows
 from ergora.evidence import surface_facts
+from ergora.identity import canonical_json_bytes
 from ergora.improvement import shared_cases
 from ergora.interfaces import cli
 from ergora.operations import surface_telemetry
 from ergora.operations.rsi_observability import bucketed_telemetry, trajectory_view
+from ergora.storage.artifact_query import MAX_OUTPUT_BYTES
 from ergora.storage.state import State
 
 _WRITER = "root/develop"
@@ -262,17 +264,18 @@ print(json.dumps({"type": "result", "structured_output": reply, "usage": {"input
         "goal": "Check surface isolation", "mode": "text-only", "auto_accept": True,
         "routing": {
             "backend": "claude-code", "model": "claude-opus-4-6", "effort": "max",
-            "allow_provider_switch": True, "backend_reason": "Verify compaction observed=0",
+            "allow_provider_switch": True, "backend_reason": "Verify isolation and no duplicate standalone identity",
         },
     }
     run = engine.start_run(state, raw_config=cfg)
     assert run["status"] == "completed"
     rid = run["run_id"]
+    surface_facts.flush_pending()
 
-    # Confirm sidecar was emitted cleanly with zero raw task text or paths
+    # Confirm sidecar was emitted cleanly with zero raw task text or paths, and NO duplicate standalone identity
     surfaces_dir = state.root / "observations" / "surfaces"
     fact_files = list(surfaces_dir.rglob("*.json"))
-    assert len(fact_files) >= 1
+    assert len(fact_files) == 1
     raw_sidecar = fact_files[0].read_text(encoding="utf-8")
     assert "Check surface isolation" not in raw_sidecar
     assert str(repo) not in raw_sidecar
@@ -280,13 +283,14 @@ print(json.dumps({"type": "result", "structured_output": reply, "usage": {"input
     assert cli.main(["--home", str(state.root), "exp", "telemetry", "--window", "50", "--json"]) == 0
     intact = json.loads(capsys.readouterr().out)
     assert intact["execution_authorized"] is False
+    assert intact["surfaces"]["coverage"]["standalone_agents"] == 0
     assert intact["surfaces"]["prompt_sections_summary"]["observed_attempts"] == 1
     assert intact["surfaces"]["prompt_sections_summary"]["missing_sidecar_attempts"] == 0
     assert intact["surfaces"]["prompt_sections_summary"]["digest_matched_attempts"] == 1
-    # Claude Code emitted stdout.txt telemetry with 0 compactions -> observed 0 (NOT unknown!)
+    # Result-only Claude JSON cannot emit compact_boundary -> compaction status stays unknown (NOT 0!)
     node_row, = intact["surfaces"]["nodes"]
     assert node_row["compaction"] == {
-        "status": "observed", "observed_events": 0, "supported_attempts": 1, "unknown_attempts": 0,
+        "status": "unknown", "observed_events": None, "supported_attempts": 0, "unknown_attempts": 1,
     }
 
     # Corrupt sidecar -> core replay and buckets stay 100% identical, coverage degrades cleanly
@@ -375,6 +379,7 @@ def test_five_surfaces_end_to_end_with_mcp_reads_knowledge_and_mirrored_homes(ba
     assert run["status"] == "completed"
 
     # Mirror the state home to test mirrored-home deduplication (logical run counted ONCE)
+    surface_facts.flush_pending()
     mirror = tmp_path / "mirror-home"
     shutil.copytree(state.root, mirror)
 
@@ -383,11 +388,12 @@ def test_five_surfaces_end_to_end_with_mcp_reads_knowledge_and_mirrored_homes(ba
     assert report["surfaces"]["coverage"]["autopilot_runs"] == 1
     assert report["buckets"][0]["total"] == 1
 
-    # Tools surface: unique_read_bytes == evidence len, repeated_read_bytes == evidence len (not double-counted!)
+    # Tools surface: unique_read_bytes == evidence len, repeated_read_bytes == evidence len (not double-counted as native!)
     mcp_read = next(row for row in report["surfaces"]["tools"] if row["tool_kind"] == "mcp" and row["tool_name"] == "read")
     ev_len = len(evidence.read_bytes())
     assert mcp_read["unique_read_bytes"] == ev_len
     assert mcp_read["repeated_read_bytes"] == ev_len
+    assert not any(row["tool_kind"] == "native" and row["tool_name"] == "read_file" for row in report["surfaces"]["tools"])
 
     # Prompt sections surface populated with exact section spans
     section_names = {row["section"] for row in report["surfaces"]["prompt_sections"]}
@@ -575,3 +581,294 @@ def test_shared_case_l0_l1_decision_cards_and_full_markdown_freeze(tmp_path, mon
     assert frozen["handle"]["size_bytes"] == len(huge_md.encode("utf-8"))
     assert frozen["handle"]["size_bytes"] > 12_000
     assert frozen["handle"]["sha256"] == huge_sha
+
+
+def test_p1_symlink_escape_corrupt_facts_and_overflow_bounds(tmp_path):
+    """P1-2, P1-3, P2-10: O_NOFOLLOW blocks symlink escapes; corrupt/overflow facts skip cleanly."""
+    state = State(tmp_path / "state")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (state.root / "observations").symlink_to(outside)
+
+    assert surface_facts.write_attempt_fact(
+        state.root, project="demo", run_id="run1", attempt_id="att1",
+        payload={"origin": "autopilot", "node": _WRITER, "round": 1},
+    ) is False
+    assert surface_facts.write_standalone_fact(
+        state.root, project="demo", kind="graph", run_id="g1",
+        payload={"workflow_id": "wf", "status": "succeeded", "nodes": [], "tool_runs": [], "leaf_run_ids": []},
+    ) is False
+    assert list(outside.rglob("*")) == []
+
+    # Fresh clean state for corrupt graph & overflow attempt fact checks
+    clean = State(tmp_path / "clean")
+    pdig = surface_facts.project_digest("demo")
+    bad_graph_dir = clean.root / "observations" / "surfaces" / "_standalone" / pdig
+    bad_graph_dir.mkdir(parents=True)
+    # Missing project_digest (previously raised KeyError)
+    (bad_graph_dir / "graph-bad1.json").write_text(
+        json.dumps({"schema_version": 1, "kind": "graph", "origin": "standalone_graph"}),
+        encoding="utf-8",
+    )
+    # Arbitrary unvalidated role/node text (must be rejected, never leaked)
+    (bad_graph_dir / "graph-bad2.json").write_text(
+        json.dumps({
+            "schema_version": 1, "kind": "graph", "origin": "standalone_graph",
+            "project_digest": pdig, "run_id": "bad2", "status": "succeeded",
+            "nodes": [{"node": "root/secret-leak", "role": "PRIVATE_TEXT", "kind": "agent", "status": "succeeded", "attempt_id": None}],
+            "tool_runs": [], "leaf_run_ids": [], "recorded_at": _NOW.isoformat(),
+        }),
+        encoding="utf-8",
+    )
+    assert surface_facts.iter_standalone_facts(clean.root, project="demo") == []
+    report = bucketed_telemetry(clean, project="demo")
+    assert "PRIVATE_TEXT" not in json.dumps(report)
+
+    # 401-digit integer share & mismatched section totals must never raise OverflowError or pass validation
+    att_dir = clean.root / "observations" / "surfaces" / pdig / "run1"
+    att_dir.mkdir(parents=True)
+    (att_dir / "att1.json").write_text(
+        json.dumps({
+            "schema_version": 1, "origin": "autopilot", "project_digest": pdig,
+            "run_id": "run1", "attempt_id": "att1", "prompt_bytes": 100,
+            "prompt_sections": {
+                "render_path": "ordinary", "total_utf8_bytes": 100, "unattributed_bytes": 0, "spilled_bytes": 0,
+                "sections": [{"section": "shared_task", "order": 0, "utf8_bytes": 50, "share": 10**400, "repeats": 1, "source_bytes": None}],
+            },
+        }),
+        encoding="utf-8",
+    )
+    assert surface_facts.read_attempt_fact(clean.root, project="demo", run_id="run1", attempt_id="att1") is None
+
+
+def test_p1_closed_permission_scopes_and_exact_lesson_delivery(tmp_path):
+    """P1-4, P1-6, P2-6: No private paths in tool scopes; blind reviewers & foreign URIs get zero lesson credit."""
+    state = State(tmp_path / "state")
+    fold = surface_telemetry.SurfaceFold()
+    leaves = {
+        _WRITER: {"path": _WRITER, "role": "implementer", "permissions": {"write": ["workspace/private/secret.md"]}},
+        _REVIEW: {"path": _REVIEW, "role": "reviewer", "input_projection": "blind_problem_brief", "review_requirement": "required"},
+    }
+    w_aid, r_aid = "w" * 32, "r" * 32
+    dig = "4" * 64
+    run = {
+        "run_id": "run_iso",
+        "project": "demo",
+        "status": "completed",
+        "round": 1,
+        "workflow": {"id": "opt-loop", "version": "1.0.0"},
+        "initial_context": {
+            "recalled_lessons": {
+                "text": "historical-advisory\n\n[verified_win] memory://demo/case-x/1 sha256=" + dig + "\nBody",
+                "handles": [
+                    {"uri": "memory://demo/case-x/1", "revision": 1, "sha256": dig, "category": "verified_win", "text_span": [0, 70]},
+                ],
+            },
+        },
+        "node_states": {
+            _WRITER: {"status": "completed", "last_run_id": w_aid},
+            _REVIEW: {"status": "completed", "last_run_id": r_aid},
+        },
+    }
+    snap = {"project": "demo", "run_id": "run_iso", "workflow_id": "opt-loop", "status": "completed"}
+    cls = surface_telemetry.classify_run_events([
+        {"event": "leaf_dispatched", "details": {"node": _WRITER, "agent_run_id": w_aid, "round": 1, "used_custom_runner": True}},
+        {"event": "leaf_completed", "details": {"node": _WRITER, "agent_run_id": w_aid, "round": 1}},
+        {"event": "leaf_dispatched", "details": {"node": _REVIEW, "agent_run_id": r_aid, "round": 1, "used_custom_runner": True}},
+        {"event": "leaf_completed", "details": {"node": _REVIEW, "agent_run_id": r_aid, "round": 1}},
+    ], leaves, run=run)
+    observed = {
+        # Writer cites foreign project URI -> 0 citation credit!
+        w_aid: {"result": {"available": True, "document": {"summary": "See memory://other/case-x/1 and shared-case://case-x/1234567890"}}},
+        # Blind reviewer echoes real URI -> must get ZERO lesson exposure/delivery/citation credit!
+        r_aid: {"result": {"available": True, "document": {"summary": "See memory://demo/case-x/1"}}},
+    }
+    fold.observe_autopilot_run(
+        state, snap, run, complete=True, leaves=leaves, classification=cls,
+        observed_attempts=observed, attempt_tokens={w_aid: {}, r_aid: {}}, attempt_incomplete={w_aid: False, r_aid: False},
+    )
+    summary = fold.summarize()
+    # P1-4: closed permission scope, no private file path leaked
+    tool_names = {(row["tool_kind"], row["tool_name"]) for row in summary["tools"]}
+    assert ("native", "write:workspace") in tool_names
+    assert "secret.md" not in json.dumps(summary)
+
+    # P1-6 + P2-6: lesson delivered ONCE (writer only, NOT blind reviewer); 0 citations (foreign project rejected!)
+    case_x = next(row for row in summary["knowledge"] if row["id"] == "case-x")
+    assert case_x["delivered_l1_or_body"] == 1
+    assert case_x["voluntary_resolved_citations"] == 0
+
+
+def test_p2_cross_round_retry_failed_timing_and_64kib_cap(tmp_path):
+    """P2-1, P2-7, P2-12: Cross-round replacement, failed/wait active time, and strict <64 KiB cap."""
+    state = State(tmp_path / "state")
+    leaves = [{"path": _WRITER, "role": "implementer"}, {"path": _REVIEW, "role": "reviewer", "review_requirement": "required"}]
+
+    t0 = datetime(2026, 2, 1, 10, 0, 0, tzinfo=UTC)
+    t1 = t0 + timedelta(seconds=60)
+    t2 = t1 + timedelta(seconds=5)
+    t3 = t2 + timedelta(seconds=2)
+    cls = surface_telemetry.classify_run_events([
+        {"event": "leaf_dispatched", "timestamp": t0.isoformat(), "details": _attempt("a1", round_num=1)},
+        {"event": "leaf_failed", "timestamp": t1.isoformat(), "details": {**_attempt("a1", round_num=1), "elapsed_seconds": 60.0}},
+        {"event": "leaf_dispatched", "timestamp": t2.isoformat(), "details": _attempt("a2", round_num=1)},
+        {"event": "leaf_completed", "timestamp": t3.isoformat(), "details": {**_attempt("a2", round_num=1), "elapsed_seconds": 2.0}},
+        # Round-1 review retried in round 2 (cross-round replacement: first dispatch in round 2!)
+        {"event": "leaf_dispatched", "timestamp": t0.isoformat(), "details": _attempt("r1", node=_REVIEW, round_num=1)},
+        {"event": "leaf_completed", "timestamp": t1.isoformat(), "details": _attempt("r1", node=_REVIEW, round_num=1)},
+        {"event": "round_started", "timestamp": t2.isoformat(), "details": {"round": 2}},
+        {"event": "review_contract_retried", "timestamp": t2.isoformat(), "details": {"round": 2, "reopened_leaves": [_REVIEW], "previous_attempts": {_REVIEW: "r1"}}},
+        {"event": "leaf_dispatched", "timestamp": t2.isoformat(), "details": _attempt("r2", node=_REVIEW, round_num=2)},
+        {"event": "leaf_completed", "timestamp": t3.isoformat(), "details": _attempt("r2", node=_REVIEW, round_num=2)},
+    ], {item["path"]: item for item in leaves})
+    assert cls.dispatch_causes["review_replacement"] == 1
+    assert cls.attempt_causes["r2"] == "review_replacement"
+    assert sum(cls.attempt_active_durations[_WRITER]) == 62.0
+    assert cls.attempt_wall_durations[_WRITER] == [60.0, 2.0]
+
+    # P2-12: 90 distinct workflows must stay strictly below MAX_OUTPUT_BYTES (65,536 bytes)
+    for idx in range(1, 91):
+        _seed(state, idx, workflow=f"wf-stress-name-{idx:03d}", leaves=leaves)
+    large_report = bucketed_telemetry(state, window_runs=100)
+    assert len(canonical_json_bytes(large_report)) < MAX_OUTPUT_BYTES
+
+
+def test_p2_card_budget_strict_cap_and_fenced_code_ignored(tmp_path):
+    """P2-13, P2-14: Card budgets <= 4096 enforced strictly; headings in fenced code blocks ignored."""
+    meta = {
+        "id": "fence-budget-case", "revision": 1, "title": "Fenced code and CJK card test",
+        "aliases": ["cjk-card"], "error_signatures": ["timeout"],
+        "applicability": {"project": "demo", "technology": "torch", "environment": "linux", "versions": ["2.7"]},
+        "status": "verified",
+        "sources": [{"uri": "https://example.invalid/doc", "revision": "c" * 40}],
+        "expires_at": None,
+    }
+    # Headings ONLY inside fenced markdown block -> MUST NOT satisfy refusal/falsifier/revisit!
+    fenced_body = (
+        "## Scope\nReal scope.\n\n"
+        "```markdown\n"
+        "## Refusal Conditions\nExample only\n"
+        "## Falsifier\nExample only\n"
+        "## Revisit Trigger\nExample only\n"
+        "```\n"
+    )
+    fenced_md = f"---\n{json.dumps(meta)}\n---\n{fenced_body}"
+    fenced_card = shared_cases.decision_card(fenced_md)
+    assert fenced_card["status"] == "partial"
+    assert fenced_card["missing_fields"] == ["falsifier", "refusal_conditions", "revisit_trigger"]
+
+    # Reject max_bytes > 4096
+    cjk_md = f"---\n{json.dumps(meta)}\n---\n## Scope\n" + ("中" * 2000) + "\n"
+    try:
+        shared_cases.decision_card(cjk_md, max_bytes=8192)
+        raise AssertionError("Expected ValueError for max_bytes > 4096")
+    except ValueError:
+        pass
+    cjk_card = shared_cases.decision_card(cjk_md, max_bytes=4096)
+    assert cjk_card["truncated"] is True
+    assert cjk_card["byte_length"] == len(canonical_json_bytes(cjk_card)) <= 4096
+
+    # Tight 512-byte budget must never return > 512 bytes (either trims <= 512 or raises ValueError)
+    tight_body = (
+        "## Scope\n" + ("a" * 32) + "\n"
+        "## Refusal Conditions\n" + ("b" * 32) + "\n"
+        "## Falsifier\n" + ("c" * 32) + "\n"
+        "## Evidence Pointer\n" + ("d" * 32) + "\n"
+        "## Revisit Trigger\n" + ("e" * 32) + "\n"
+    )
+    tight_md = f"---\n{json.dumps(meta)}\n---\n{tight_body}"
+    try:
+        tight_card = shared_cases.decision_card(tight_md, max_bytes=512)
+        assert tight_card["byte_length"] == len(canonical_json_bytes(tight_card)) <= 512
+    except ValueError:
+        pass
+
+
+def test_p2_result_only_vs_stream_json_claude_compaction(tmp_path):
+    """P2-2: Single-object Claude --output-format json stays unknown; stream-json reports observed 0."""
+    from ergora.identity import sha256_bytes
+    from ergora.operations._attempt_diagnostics import Diagnostics
+
+    state = State(tmp_path / "state")
+    # 1. Single-object result JSON -> compaction_observable is False (unknown)
+    aid_single = "a" * 32
+    d1 = state.root / "runs" / aid_single
+    d1.mkdir(parents=True)
+    raw1 = (json.dumps({"type": "result", "usage": {"input_tokens": 20, "output_tokens": 5}}) + "\n").encode()
+    (d1 / "stdout.txt").write_bytes(raw1)
+    diag1 = Diagnostics()
+    diag1.observe(state, {"source": "claude-code", "attempt_id": aid_single, "source_artifact": "stdout.txt", "source_sha256": sha256_bytes(raw1)})
+    assert diag1.compaction_observable is False
+    assert diag1.compactions == 0
+
+    # 2. Streaming JSONL (system/init + result) -> compaction_observable is True (known 0)
+    aid_stream = "b" * 32
+    d2 = state.root / "runs" / aid_stream
+    d2.mkdir(parents=True)
+    raw2 = (
+        json.dumps({"type": "system", "subtype": "init", "model": "claude-opus-4-6"}) + "\n"
+        + json.dumps({"type": "result", "usage": {"input_tokens": 20, "output_tokens": 5}}) + "\n"
+    ).encode()
+    (d2 / "stdout.txt").write_bytes(raw2)
+    diag2 = Diagnostics()
+    diag2.observe(state, {"source": "claude-code", "attempt_id": aid_stream, "source_artifact": "stdout.txt", "source_sha256": sha256_bytes(raw2)})
+    assert diag2.compaction_observable is True
+    assert diag2.compactions == 0
+
+
+def test_p1_standalone_graph_with_tool_node_records_under_project_id(base, tmp_path):
+    """P1-5: Standalone graph passes receipt['project'] string and joins executed tool nodes."""
+    from fixtures.review_support import make_packet_source
+
+    from ergora.agents.workflows import graphs
+    from ergora.review import packets
+
+    state, _, folder = base
+    repo, _, options = make_packet_source(tmp_path)
+    packet_dir = tmp_path / "packet"
+    packet_receipt = packets.prepare(repo, destination=packet_dir, **options)
+    projects.create(state, "demo", repo)
+    tool_wf = {
+        "schema_version": 1,
+        "id": "hotspot-tool-wf",
+        "version": "1.0.0",
+        "description": "Standalone hotspot tool workflow",
+        "resources": [],
+        "permissions": {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []},
+        "limits": wf.LIMITS,
+        "inputs": ["request"],
+        "outputs": {"hotspots": {"node": "scan", "output": "result"}},
+        "nodes": [{
+            "id": "scan",
+            "operation": "tool",
+            "capability": "review.hotspots",
+            "depends_on": [],
+            "inputs": {"request": {"input": "request"}},
+        }],
+    }
+    wf_dir = wf.write_bundle(folder / "hotspot-wf", tool_wf)
+    workflows.import_bundle(state, wf_dir)
+    manifest_dir = tmp_path / "manifest"
+    grant = {"schema_version": 1, "permissions": tool_wf["permissions"], "limits": wf.LIMITS}
+    manifest = workflows.prepare_manifest(state.root, "hotspot-tool-wf", "1.0.0", grant, manifest_dir)
+    run_out = tmp_path / "graph-out"
+    receipt = graphs.run_graph(
+        state, "demo", manifest_dir, manifest["digest"],
+        {"request": {"directory": str(packet_dir), "packet_sha256": packet_receipt["packet_sha256"]}},
+        run_out, max_prompt_bytes=32_768, timeout=30,
+        allowed_tools=("review.hotspots",),
+    )
+    assert receipt["status"] == "succeeded", receipt
+    facts = surface_facts.iter_standalone_facts(state.root, project="demo")
+    assert len(facts) == 1
+    assert facts[0]["workflow_id"] == "hotspot-tool-wf"
+    assert facts[0]["nodes"][0]["node"] == "root/scan"
+    assert facts[0]["nodes"][0]["status"] == "succeeded"
+
+    report = bucketed_telemetry(state, project="demo")
+    assert report["surfaces"]["coverage"]["standalone_graphs"] == 1
+    scan_node = next(n for n in report["surfaces"]["nodes"] if n["node"] == "root/scan")
+    assert scan_node["active_runs"] == 1
+    assert scan_node["skipped_runs"] == 0
+    assert scan_node["completed_attempts"] == 1
+

@@ -1580,6 +1580,8 @@ def _resource_section(item: dict) -> str:
         if any(isinstance(src, dict) and (src.get("definition") or {}).get("kind") == "workflow" for src in sources):
             return "workflow_instructions"
         return "agent_instructions"
+    if kind == "context":
+        return "context"
     if kind in ("reference", "evidence", "attachment"):
         return "evidence"
     return "framing"
@@ -1621,7 +1623,7 @@ def _count_markdown_headings(text: str) -> int:
     return sum(1 for line in text.splitlines() if line.lstrip().startswith("#"))
 
 
-def _skill_structures(selected: dict, *, compact: bool = False) -> list[dict[str, Any]]:
+def _skill_structures(selected: dict, *, prefix_mode: bool = False, compact: bool = False) -> list[dict[str, Any]]:
     skills: list[dict[str, Any]] = []
     for item in selected.get("resources", ()):
         if item.get("kind") != "skill":
@@ -1629,7 +1631,7 @@ def _skill_structures(selected: dict, *, compact: bool = False) -> list[dict[str
         meta = item.get("skill") or {}
         name = meta.get("name") or (item.get("ids") or ["unknown"])[0]
         indexed = bool(item.get("indexed_skill"))
-        if not compact or indexed:
+        if not (prefix_mode and compact) or indexed:
             rendered = skill_material.render_resource(item)
         else:
             locations = [source["uri"] for source in item["sources"]]
@@ -1637,16 +1639,18 @@ def _skill_structures(selected: dict, *, compact: bool = False) -> list[dict[str
         rendered_len = len(rendered.encode("utf-8"))
         text = item.get("text", "")
         sources = item.get("sources") or ()
-        inherited = [source for source in sources if source.get("instance") == "root"]
         dup_bytes = 0
-        if inherited and len(inherited) != len(sources):
-            additional = [source for source in sources if source.get("instance") != "root"]
-            if compact:
-                additional = [source["uri"] for source in additional]
-            ids = list(dict.fromkeys(source["resource_id"] for source in inherited))
-            dup_bytes = len(
-                (f"Additional sources for {','.join(ids)}: " + json.dumps(additional, sort_keys=True, ensure_ascii=False)).encode("utf-8")
-            )
+        # Only prefix-ordered rendering emits an "Additional sources for ..." framing note.
+        if prefix_mode:
+            inherited = [source for source in sources if source.get("instance") == "root"]
+            if inherited and len(inherited) != len(sources):
+                additional = [source for source in sources if source.get("instance") != "root"]
+                if compact:
+                    additional = [source["uri"] for source in additional]
+                ids = list(dict.fromkeys(source["resource_id"] for source in inherited))
+                dup_bytes = len(
+                    (f"Additional sources for {','.join(ids)}: " + json.dumps(additional, sort_keys=True, ensure_ascii=False)).encode("utf-8")
+                )
         meta_files = meta.get("files")
         skills.append({
             "name": name,
@@ -1818,7 +1822,9 @@ def measure_prompt_sections(
         "spilled_bytes": max(0, int(spilled_bytes)),
         "sections": sections,
     }
-    return accounting, _skill_structures(selected, compact=compact_sources and shared_task_bytes is not None)
+    return accounting, _skill_structures(
+        selected, prefix_mode=shared_task_bytes is not None, compact=compact_sources,
+    )
 
 
 def _task_text(task: bytes, instance: str) -> str:

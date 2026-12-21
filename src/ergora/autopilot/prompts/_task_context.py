@@ -484,6 +484,25 @@ def _neutral_council_lines(run: dict, leaf: dict, recalled: dict | None) -> list
     return ["", neutral]
 
 
+def _delivered_lesson_handles(run: dict[str, Any], leaf: dict[str, Any], projection: _projections.LeafProjection) -> tuple[dict[str, Any], ...]:
+    """Return exact lesson handles delivered in the final fitted prompt for this leaf."""
+    if projection.mode in _projections._BLIND_PROJECTION_MODES:
+        return ()
+    recalled = (run.get("initial_context") or {}).get("recalled_lessons")
+    if not recalled:
+        return ()
+    path = leaf["path"]
+    if not _projections.mode_b_actor(run, leaf, projection):
+        common = (run.get("admission") or {}).get("neutral_premise_cards")
+        if not isinstance(common, dict) or path not in common or not _projections.opening_council_critic(run, leaf):
+            return ()
+        return tuple(lessons.handles_for_backend(recalled, None))
+    if run.get("_omit_optional_advice"):
+        return ()
+    route = _routing._selected_route(run, path)
+    return tuple(lessons.handles_for_backend(recalled, route["tool"] if route else None))
+
+
 def _advice_lines(run, leaf, projection, dispatch_round, attempt_run_id):
     ctx = run["initial_context"]
     recalled = ctx.get("recalled_lessons")

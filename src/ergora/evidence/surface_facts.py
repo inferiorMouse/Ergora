@@ -2,9 +2,10 @@
 
 All records contain bounded identifiers, numeric counters, and closed enums ONLY —
 zero raw task text, completions, queries, commands, user paths, or secrets.
-Every write and read is strictly best-effort and non-blocking: missing, unwritable,
-corrupt, or oversized sidecars degrade optional telemetry coverage only and never
-affect dispatch, execution, billing, authorization, or core replay.
+Every write and read walks descendants from the pinned state root via O_NOFOLLOW
+directory descriptors (never following symlinks out of state home), uses non-fsync
+disposable atomic publication, and provides a bounded non-blocking background handoff
+so optional telemetry never stalls or expires a timed dispatch path.
 """
 
 from __future__ import annotations
@@ -12,7 +13,13 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import queue
 import re
+import stat
+import threading
+import uuid
+from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -22,10 +29,12 @@ from ergora.storage import assets
 
 SCHEMA_VERSION = 1
 MAX_FACT_BYTES = 65_536
+_MAX_INT = 10**12
 _MAX_POINTERS = 32
 _MAX_SECTIONS = 32
 _MAX_SKILLS = 64
 _MAX_STANDALONE_NODES = 128
+_ASYNC_QUEUE_MAX = 256
 
 ORIGINS = frozenset({"autopilot", "standalone_graph", "standalone_agent"})
 RENDER_PATHS = frozenset({"ordinary", "shared_prefix", "shared_prefix_compact", "workflow_port"})
@@ -34,6 +43,7 @@ PROMPT_SECTIONS = (
     "agent_instructions",
     "inline_skills",
     "indexed_skills",
+    "context",
     "shared_task",
     "projection_checklist",
     "evidence",
@@ -47,11 +57,74 @@ _PROMPT_SECTION_SET = frozenset(PROMPT_SECTIONS)
 KNOWLEDGE_KINDS = frozenset({"lesson", "shared_case"})
 SKILL_DELIVERIES = frozenset({"inline", "indexed", "inline_and_indexed"})
 STANDALONE_KINDS = frozenset({"graph", "agent"})
+_STANDALONE_STATUSES = frozenset({
+    "succeeded", "failed", "timed_out", "cancelled", "incomplete", "awaiting_route",
+    "not_recorded", "not_dispatched", "attempted", "unknown", "running", "preparing",
+})
+_STANDALONE_NODE_KINDS = frozenset({
+    "agent", "tool", "join", "choose-agent", "verify-fixed-check", "workflow",
+})
+_STANDALONE_ROLES = frozenset({
+    "implementer", "reviewer", "planner", "experiment-planner", "proposer",
+    "supervisor", "performance-analyst", "kernel-tuner", "analyst",
+    "agent", "tool", "join", "choose-agent", "verify-fixed-check",
+})
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$")
 _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
 _NODE_PATH_RE = re.compile(r"^root(?:/[A-Za-z0-9][A-Za-z0-9_-]{0,63}){0,15}$")
 _MATCH_REASON_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+_BOUNDED_URI_RE = re.compile(r"^(?:memory://[A-Za-z0-9._:@/-]{1,160}|shared-case://[a-z0-9-]+/[1-9][0-9]{0,8})$")
+_CAPABILITY_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
+
+_PENDING_QUEUE: queue.Queue[Callable[[], None]] = queue.Queue(maxsize=_ASYNC_QUEUE_MAX)
+_WORKER_LOCK = threading.Lock()
+_WORKER_THREAD: threading.Thread | None = None
+
+
+def _start_worker_if_needed() -> None:
+    global _WORKER_THREAD
+    with _WORKER_LOCK:
+        if _WORKER_THREAD is not None and _WORKER_THREAD.is_alive():
+            return
+
+        def _loop() -> None:
+            while True:
+                task = _PENDING_QUEUE.get()
+                try:
+                    with suppress(Exception):
+                        task()
+                finally:
+                    _PENDING_QUEUE.task_done()
+
+        _WORKER_THREAD = threading.Thread(target=_loop, name="ergora-surface-facts", daemon=True)
+        _WORKER_THREAD.start()
+
+
+def enqueue_best_effort(fn: Callable[[], None]) -> bool:
+    """Enqueue optional observation work non-blockingly; drop cleanly under pressure."""
+    try:
+        _start_worker_if_needed()
+        _PENDING_QUEUE.put_nowait(fn)
+        return True
+    except (queue.Full, RuntimeError, OSError):
+        return False
+
+
+def flush_pending(timeout: float = 0.5) -> None:
+    """Wait briefly for already-enqueued disposable writes (never raises or blocks indefinitely)."""
+    if _PENDING_QUEUE.unfinished_tasks == 0:
+        return
+    done = threading.Event()
+
+    def _wait() -> None:
+        _PENDING_QUEUE.join()
+        done.set()
+
+    waiter = threading.Thread(target=_wait, daemon=True)
+    waiter.start()
+    done.wait(timeout=max(0.0, float(timeout)))
 
 
 def project_digest(project: str) -> str:
@@ -60,7 +133,7 @@ def project_digest(project: str) -> str:
     return hashlib.sha256(project.encode("utf-8")).hexdigest()[:16]
 
 
-def _safe_segment(value: str, label: str) -> str:
+def _safe_segment(value: object, label: str) -> str:
     if not isinstance(value, str) or _SAFE_SEGMENT_RE.fullmatch(value) is None:
         raise ValueError(f"Invalid {label}")
     return value
@@ -82,10 +155,10 @@ def _bounded_node(value: object, *, allow_none: bool = False) -> str | None:
     return value
 
 
-def _nonneg_int(value: object, label: str, *, allow_none: bool = False) -> int | None:
+def _nonneg_int(value: object, label: str, *, allow_none: bool = False, maximum: int = _MAX_INT) -> int | None:
     if value is None and allow_none:
         return None
-    if type(value) is not int or value < 0:
+    if type(value) is not int or not 0 <= value <= maximum:
         raise ValueError(f"Invalid {label}")
     return value
 
@@ -99,12 +172,17 @@ def _opt_sha256(value: object, label: str) -> str | None:
 
 
 def _unit_float(value: object, label: str) -> float:
-    if not isinstance(value, int | float) or isinstance(value, bool):
+    if isinstance(value, bool):
         raise ValueError(f"Invalid {label}")
-    num = float(value)
-    if not math.isfinite(num) or not 0.0 <= num <= 1.0001:
-        raise ValueError(f"Invalid {label}")
-    return round(num, 6)
+    if isinstance(value, int):
+        if not 0 <= value <= 1:
+            raise ValueError(f"Invalid {label}")
+        return float(value)
+    if isinstance(value, float):
+        if not math.isfinite(value) or not 0.0 <= value <= 1.0001:
+            raise ValueError(f"Invalid {label}")
+        return round(value, 6)
+    raise ValueError(f"Invalid {label}")
 
 
 def _surfaces_root(state_root: Path) -> Path:
@@ -140,6 +218,110 @@ def standalone_fact_path(state_root: Path, *, project: str, kind: str, run_id: s
     )
 
 
+def _open_descendant_dir_nofollow(state_root: Path, parts: tuple[str, ...], *, create: bool) -> int | None:
+    """Pin state_root and step through every descendant directory with O_NOFOLLOW."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cur_fd = -1
+    try:
+        cur_fd = os.open(state_root, flags)
+        for part in parts:
+            if create:
+                with suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=cur_fd)
+            next_fd = os.open(part, flags | nofollow, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except OSError:
+        if cur_fd >= 0:
+            with suppress(OSError):
+                os.close(cur_fd)
+        return None
+
+
+def _write_json_nofollow(state_root: Path, dir_parts: tuple[str, ...], filename: str, record: dict[str, Any]) -> bool:
+    """Publish a bounded disposable JSON file via pinned O_NOFOLLOW directory descriptors (no fsync)."""
+    parent_fd = -1
+    tmp_name = f".tmp-{os.getpid()}-{uuid.uuid4().hex[:10]}"
+    try:
+        raw = canonical_json_bytes(record)
+        if len(raw) > MAX_FACT_BYTES:
+            return False
+        if not os.path.isdir(state_root):
+            return False
+        parent_fd = _open_descendant_dir_nofollow(state_root, dir_parts, create=True)
+        if parent_fd is None:
+            return False
+        # Reject replacing an existing symlink or non-regular entry at destination.
+        try:
+            existing = os.lstat(filename, dir_fd=parent_fd)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None and not stat.S_ISREG(existing.st_mode):
+            return False
+        open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        file_fd = os.open(tmp_name, open_flags, 0o600, dir_fd=parent_fd)
+        try:
+            view = memoryview(raw)
+            written = 0
+            while written < len(view):
+                n = os.write(file_fd, view[written:])
+                if n <= 0:
+                    return False
+                written += n
+        finally:
+            os.close(file_fd)
+        os.replace(tmp_name, filename, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        return True
+    except (OSError, ValueError, TypeError, RecursionError):
+        if parent_fd is not None and parent_fd >= 0:
+            with suppress(OSError):
+                os.unlink(tmp_name, dir_fd=parent_fd)
+        return False
+    finally:
+        if parent_fd is not None and parent_fd >= 0:
+            with suppress(OSError):
+                os.close(parent_fd)
+
+
+def _read_json_nofollow(state_root: Path, dir_parts: tuple[str, ...], filename: str) -> dict[str, Any] | None:
+    """Read a bounded regular JSON file strictly beneath pinned state_root without following symlinks."""
+    parent_fd = _open_descendant_dir_nofollow(state_root, dir_parts, create=False)
+    if parent_fd is None:
+        return None
+    file_fd = -1
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        file_fd = os.open(filename, flags, dir_fd=parent_fd)
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FACT_BYTES:
+            return None
+        chunks: list[bytes] = []
+        remaining = MAX_FACT_BYTES + 1
+        while remaining > 0:
+            block = os.read(file_fd, min(16_384, remaining))
+            if not block:
+                break
+            chunks.append(block)
+            remaining -= len(block)
+        raw = b"".join(chunks)
+        if len(raw) > MAX_FACT_BYTES:
+            return None
+        parsed = assets.parse_json(raw.decode("utf-8"), "Surface observation", finite=True, bounded=True)
+        if not isinstance(parsed, dict) or parsed.get("schema_version") != SCHEMA_VERSION:
+            return None
+        return parsed
+    except (OSError, ValueError, TypeError, UnicodeDecodeError, RecursionError):
+        return None
+    finally:
+        if file_fd >= 0:
+            with suppress(OSError):
+                os.close(file_fd)
+        with suppress(OSError):
+            os.close(parent_fd)
+
+
 def _sanitize_prompt_sections(raw: object) -> dict[str, Any] | None:
     if raw is None:
         return None
@@ -153,24 +335,37 @@ def _sanitize_prompt_sections(raw: object) -> dict[str, Any] | None:
         raise ValueError("Missing total_utf8_bytes")
     unattributed = _nonneg_int(raw.get("unattributed_bytes", 0), "unattributed_bytes")
     spilled = _nonneg_int(raw.get("spilled_bytes", 0), "spilled_bytes")
+    if unattributed is None or spilled is None:
+        raise ValueError("Invalid unattributed or spilled bytes")
     items = raw.get("sections")
     if not isinstance(items, list) or len(items) > _MAX_SECTIONS:
         raise ValueError("Invalid prompt sections list")
     cleaned: list[dict[str, Any]] = []
+    seen_sections: set[str] = set()
+    attributed_sum = 0
     for row in items:
         if not isinstance(row, dict):
             raise ValueError("Invalid prompt section row")
         sec = row.get("section")
-        if sec not in _PROMPT_SECTION_SET:
-            raise ValueError(f"Unknown prompt section {sec!r}")
+        if sec not in _PROMPT_SECTION_SET or sec in seen_sections:
+            raise ValueError(f"Unknown or duplicate prompt section {sec!r}")
+        seen_sections.add(sec)
+        sec_bytes = _nonneg_int(row.get("utf8_bytes"), "section utf8_bytes")
+        order = _nonneg_int(row.get("order"), "section order", maximum=1024)
+        repeats = _nonneg_int(row.get("repeats", 1), "section repeats", maximum=100_000)
+        if sec_bytes is None or order is None or repeats is None:
+            raise ValueError("Invalid prompt section counts")
+        attributed_sum += sec_bytes
         cleaned.append({
             "section": sec,
-            "order": _nonneg_int(row.get("order"), "section order"),
-            "utf8_bytes": _nonneg_int(row.get("utf8_bytes"), "section utf8_bytes"),
+            "order": order,
+            "utf8_bytes": sec_bytes,
             "share": _unit_float(row.get("share", 0.0), "section share"),
-            "repeats": _nonneg_int(row.get("repeats", 1), "section repeats"),
+            "repeats": repeats,
             "source_bytes": _nonneg_int(row.get("source_bytes"), "section source_bytes", allow_none=True),
         })
+    if attributed_sum + unattributed != total_bytes:
+        raise ValueError("Prompt section bytes do not reconcile to total_utf8_bytes")
     return {
         "render_path": render_path,
         "total_utf8_bytes": total_bytes,
@@ -205,7 +400,30 @@ def _sanitize_knowledge(raw: object) -> dict[str, Any] | None:
             "sha256": _opt_sha256(item.get("sha256"), "knowledge sha256"),
             "match_reason": match_reason,
         })
-    return {
+    delivered_raw = raw.get("delivered_lessons")
+    delivered: list[dict[str, Any]] | None = None
+    if delivered_raw is not None:
+        if not isinstance(delivered_raw, list) or len(delivered_raw) > _MAX_POINTERS:
+            raise ValueError("Invalid delivered_lessons list")
+        delivered = []
+        for item in delivered_raw:
+            if not isinstance(item, dict):
+                raise ValueError("Invalid delivered lesson entry")
+            kind = item.get("kind")
+            if kind not in KNOWLEDGE_KINDS:
+                raise ValueError("Invalid delivered lesson kind")
+            uri = item.get("uri")
+            if not isinstance(uri, str) or _BOUNDED_URI_RE.fullmatch(uri) is None:
+                raise ValueError("Invalid delivered lesson URI")
+            delivered.append({
+                "kind": kind,
+                "id": _bounded_slug(item.get("id"), "delivered lesson id"),
+                "revision": _nonneg_int(item.get("revision"), "delivered lesson revision"),
+                "sha256": _opt_sha256(item.get("sha256"), "delivered lesson sha256"),
+                "uri": uri,
+                "bytes": _nonneg_int(item.get("bytes", 0), "delivered lesson bytes"),
+            })
+    result: dict[str, Any] = {
         "lessons_eligible_before_limit": _nonneg_int(
             raw.get("lessons_eligible_before_limit"), "lessons_eligible_before_limit", allow_none=True,
         ),
@@ -217,6 +435,9 @@ def _sanitize_knowledge(raw: object) -> dict[str, Any] | None:
         "sibling_offered": _nonneg_int(raw.get("sibling_offered", 0), "sibling_offered"),
         "offered_pointers": pointers,
     }
+    if delivered is not None:
+        result["delivered_lessons"] = delivered
+    return result
 
 
 def _sanitize_skills(raw: object) -> list[dict[str, Any]] | None:
@@ -254,6 +475,10 @@ def _sanitize_attempt_fact(
     origin = payload.get("origin", "autopilot")
     if origin not in ORIGINS:
         raise ValueError("Invalid observation origin")
+    prompt_bytes = _nonneg_int(payload.get("prompt_bytes"), "prompt_bytes", allow_none=True)
+    sections = _sanitize_prompt_sections(payload.get("prompt_sections"))
+    if prompt_bytes is not None and sections is not None and sections["total_utf8_bytes"] != prompt_bytes:
+        raise ValueError("Prompt section total differs from prompt_bytes")
     record: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "origin": origin,
@@ -267,10 +492,10 @@ def _sanitize_attempt_fact(
         "manifest_digest": _opt_sha256(payload.get("manifest_digest"), "manifest_digest"),
         "input_digest": _opt_sha256(payload.get("input_digest"), "input_digest"),
         "prompt_sha256": _opt_sha256(payload.get("prompt_sha256"), "prompt_sha256"),
-        "prompt_bytes": _nonneg_int(payload.get("prompt_bytes"), "prompt_bytes", allow_none=True),
+        "prompt_bytes": prompt_bytes,
         "recorded_at": payload.get("recorded_at") if isinstance(payload.get("recorded_at"), str) and len(payload["recorded_at"]) <= 64 else datetime.now(UTC).isoformat(),
     }
-    if (sections := _sanitize_prompt_sections(payload.get("prompt_sections"))) is not None:
+    if sections is not None:
         record["prompt_sections"] = sections
     if (knowledge := _sanitize_knowledge(payload.get("knowledge"))) is not None:
         record["knowledge"] = knowledge
@@ -279,33 +504,91 @@ def _sanitize_attempt_fact(
     return record
 
 
-def _safe_ensure_dir(base: Path, target_dir: Path) -> bool:
-    for ancestor in (base, *target_dir.parents):
-        if ancestor == base.parent:
-            break
-        try:
-            if assets.is_link(ancestor):
-                return False
-        except FileNotFoundError:
-            continue
-    target_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return not assets.is_link(target_dir)
-
-
-def _write_json_best_effort(state_root: Path, path: Path, record: dict[str, Any]) -> bool:
-    try:
-        raw = canonical_json_bytes(record)
-        if len(raw) > MAX_FACT_BYTES:
-            return False
-        root = _surfaces_root(state_root)
-        if not _safe_ensure_dir(root, path.parent):
-            return False
-        if os.path.lexists(path) and assets.is_link(path):
-            return False
-        assets.write_atomic_bytes(path, raw, mode=0o600)
-        return True
-    except (OSError, ValueError, TypeError, RecursionError):
-        return False
+def _sanitize_standalone_fact(
+    raw: dict[str, Any],
+    *,
+    expected_project_digest: str,
+    expected_kind: str,
+    expected_run_id: str,
+) -> dict[str, Any]:
+    if not isinstance(raw, dict) or raw.get("schema_version") != SCHEMA_VERSION:
+        raise ValueError("Invalid standalone fact schema")
+    kind = raw.get("kind")
+    if kind != expected_kind or kind not in STANDALONE_KINDS:
+        raise ValueError("Mismatched standalone kind")
+    expected_origin = "standalone_graph" if kind == "graph" else "standalone_agent"
+    if raw.get("origin") != expected_origin:
+        raise ValueError("Mismatched standalone origin")
+    pdig = raw.get("project_digest")
+    if not isinstance(pdig, str) or pdig != expected_project_digest or _HEX16_RE.fullmatch(pdig) is None:
+        raise ValueError("Mismatched standalone project_digest")
+    rid = _safe_segment(raw.get("run_id"), "run_id")
+    if rid != expected_run_id:
+        raise ValueError("Mismatched standalone run_id")
+    status = raw.get("status")
+    if status not in _STANDALONE_STATUSES:
+        raise ValueError("Invalid standalone status")
+    nodes_raw = raw.get("nodes")
+    if not isinstance(nodes_raw, list) or len(nodes_raw) > _MAX_STANDALONE_NODES:
+        raise ValueError("Invalid standalone nodes list")
+    nodes: list[dict[str, Any]] = []
+    for row in nodes_raw:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid standalone node entry")
+        node_path = _bounded_node(row.get("node"))
+        node_kind = row.get("kind")
+        node_role = row.get("role")
+        node_status = row.get("status")
+        if node_kind not in _STANDALONE_NODE_KINDS or node_status not in _STANDALONE_STATUSES:
+            raise ValueError("Invalid standalone node kind or status")
+        if not isinstance(node_role, str) or node_role not in _STANDALONE_ROLES:
+            raise ValueError("Invalid standalone node role")
+        aid_val = row.get("attempt_id")
+        nodes.append({
+            "node": node_path,
+            "role": node_role,
+            "kind": node_kind,
+            "status": node_status,
+            "attempt_id": _safe_segment(aid_val, "attempt_id") if aid_val is not None else None,
+        })
+    tool_runs_raw = raw.get("tool_runs")
+    if not isinstance(tool_runs_raw, list) or len(tool_runs_raw) > _MAX_STANDALONE_NODES:
+        raise ValueError("Invalid standalone tool_runs list")
+    tool_runs: list[dict[str, Any]] = []
+    for row in tool_runs_raw:
+        if not isinstance(row, dict):
+            raise ValueError("Invalid standalone tool run")
+        cap = row.get("capability")
+        tstatus = row.get("status")
+        if not isinstance(cap, str) or _CAPABILITY_RE.fullmatch(cap) is None or tstatus not in _STANDALONE_STATUSES:
+            raise ValueError("Invalid standalone tool capability or status")
+        tool_runs.append({
+            "node": _bounded_node(row.get("node"), allow_none=True),
+            "capability": cap,
+            "status": tstatus,
+        })
+    leaf_ids_raw = raw.get("leaf_run_ids")
+    if not isinstance(leaf_ids_raw, list) or len(leaf_ids_raw) > _MAX_STANDALONE_NODES:
+        raise ValueError("Invalid standalone leaf_run_ids")
+    leaf_ids = [_safe_segment(aid, "leaf_run_id") for aid in leaf_ids_raw]
+    recorded_at = raw.get("recorded_at")
+    if not isinstance(recorded_at, str) or len(recorded_at) > 64:
+        raise ValueError("Invalid standalone recorded_at")
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "origin": expected_origin,
+        "kind": kind,
+        "project_digest": pdig,
+        "run_id": rid,
+        "workflow_id": _bounded_slug(raw.get("workflow_id"), "workflow_id", allow_none=True),
+        "workflow_version": _bounded_slug(raw.get("workflow_version"), "workflow_version", allow_none=True),
+        "manifest_digest": _opt_sha256(raw.get("manifest_digest"), "manifest_digest"),
+        "status": status,
+        "nodes": nodes,
+        "tool_runs": tool_runs,
+        "leaf_run_ids": leaf_ids,
+        "recorded_at": recorded_at,
+    }
 
 
 def write_attempt_fact(
@@ -319,8 +602,10 @@ def write_attempt_fact(
     """Persist a bounded per-attempt surface observation best-effort. Never raises."""
     try:
         record = _sanitize_attempt_fact(project=project, run_id=run_id, attempt_id=attempt_id, payload=payload)
-        target = attempt_fact_path(state_root, project=project, run_id=run_id, attempt_id=attempt_id)
-        return _write_json_best_effort(state_root, target, record)
+        pdig = record["project_digest"]
+        rid = record["run_id"]
+        aid = record["attempt_id"]
+        return _write_json_nofollow(state_root, ("observations", "surfaces", pdig, rid), f"{aid}.json", record)
     except (OSError, ValueError, TypeError, RecursionError):
         return False
 
@@ -337,15 +622,16 @@ def write_run_knowledge_fact(
         cleaned = _sanitize_knowledge(knowledge)
         if cleaned is None:
             return False
+        pdig = project_digest(project)
+        rid = _safe_segment(run_id, "run_id")
         record = {
             "schema_version": SCHEMA_VERSION,
-            "project_digest": project_digest(project),
-            "run_id": _safe_segment(run_id, "run_id"),
+            "project_digest": pdig,
+            "run_id": rid,
             "knowledge": cleaned,
             "recorded_at": datetime.now(UTC).isoformat(),
         }
-        target = run_knowledge_path(state_root, project=project, run_id=run_id)
-        return _write_json_best_effort(state_root, target, record)
+        return _write_json_nofollow(state_root, ("observations", "surfaces", pdig, rid), "run-knowledge.json", record)
     except (OSError, ValueError, TypeError, RecursionError):
         return False
 
@@ -362,70 +648,54 @@ def write_standalone_fact(
     try:
         if kind not in STANDALONE_KINDS:
             return False
-        status = payload.get("status", "unknown")
-        if not isinstance(status, str) or _MATCH_REASON_RE.fullmatch(status) is None:
-            status = "unknown"
-        nodes_raw = payload.get("nodes") or []
-        if not isinstance(nodes_raw, list) or len(nodes_raw) > _MAX_STANDALONE_NODES:
-            return False
-        nodes: list[dict[str, Any]] = []
-        for row in nodes_raw:
+        pdig = project_digest(project)
+        rid = _safe_segment(run_id, "run_id")
+        raw_status = payload.get("status", "unknown")
+        status = raw_status if raw_status in _STANDALONE_STATUSES else "unknown"
+        nodes_in = payload.get("nodes") or []
+        norm_nodes = []
+        for row in nodes_in:
             if not isinstance(row, dict):
                 return False
-            nodes.append({
-                "node": _bounded_node(row.get("node")),
-                "role": _bounded_slug(row.get("role", "agent"), "node role"),
-                "kind": _bounded_slug(row.get("kind", "agent"), "node kind"),
-                "status": _bounded_slug(row.get("status", "unknown"), "node status"),
-                "attempt_id": _safe_segment(row["attempt_id"], "attempt_id") if row.get("attempt_id") else None,
+            role = row.get("role", "agent")
+            if role not in _STANDALONE_ROLES:
+                role = "agent"
+            nkind = row.get("kind", "agent")
+            if nkind not in _STANDALONE_NODE_KINDS:
+                nkind = "agent"
+            nstatus = row.get("status", "unknown")
+            if nstatus not in _STANDALONE_STATUSES:
+                nstatus = "unknown"
+            norm_nodes.append({
+                "node": row.get("node"),
+                "role": role,
+                "kind": nkind,
+                "status": nstatus,
+                "attempt_id": row.get("attempt_id"),
             })
-        tool_runs_raw = payload.get("tool_runs") or []
-        if not isinstance(tool_runs_raw, list) or len(tool_runs_raw) > _MAX_STANDALONE_NODES:
-            return False
-        tool_runs: list[dict[str, Any]] = []
-        for row in tool_runs_raw:
-            if not isinstance(row, dict):
-                return False
-            tool_runs.append({
-                "node": _bounded_node(row.get("node"), allow_none=True),
-                "capability": _bounded_slug(row.get("capability"), "tool capability"),
-                "status": _bounded_slug(row.get("status", "unknown"), "tool status"),
-            })
-        leaf_ids_raw = payload.get("leaf_run_ids") or []
-        if not isinstance(leaf_ids_raw, list) or len(leaf_ids_raw) > _MAX_STANDALONE_NODES:
-            return False
-        leaf_ids = [_safe_segment(aid, "leaf_run_id") for aid in leaf_ids_raw]
-        record: dict[str, Any] = {
+        candidate = {
             "schema_version": SCHEMA_VERSION,
             "origin": "standalone_graph" if kind == "graph" else "standalone_agent",
             "kind": kind,
-            "project_digest": project_digest(project),
-            "project_id_slug": _bounded_slug(project, "project", allow_none=True),
-            "run_id": _safe_segment(run_id, "run_id"),
-            "workflow_id": _bounded_slug(payload.get("workflow_id"), "workflow_id", allow_none=True),
-            "workflow_version": _bounded_slug(payload.get("workflow_version"), "workflow_version", allow_none=True),
-            "manifest_digest": _opt_sha256(payload.get("manifest_digest"), "manifest_digest"),
+            "project_digest": pdig,
+            "run_id": rid,
+            "workflow_id": payload.get("workflow_id"),
+            "workflow_version": payload.get("workflow_version"),
+            "manifest_digest": payload.get("manifest_digest"),
             "status": status,
-            "nodes": nodes,
-            "tool_runs": tool_runs,
-            "leaf_run_ids": leaf_ids,
+            "nodes": norm_nodes,
+            "tool_runs": payload.get("tool_runs") or [],
+            "leaf_run_ids": payload.get("leaf_run_ids") or [],
             "recorded_at": payload.get("recorded_at") if isinstance(payload.get("recorded_at"), str) and len(payload["recorded_at"]) <= 64 else datetime.now(UTC).isoformat(),
         }
-        target = standalone_fact_path(state_root, project=project, kind=kind, run_id=run_id)
-        return _write_json_best_effort(state_root, target, record)
+        record = _sanitize_standalone_fact(
+            candidate, expected_project_digest=pdig, expected_kind=kind, expected_run_id=rid,
+        )
+        return _write_json_nofollow(
+            state_root, ("observations", "surfaces", "_standalone", pdig), f"{kind}-{rid}.json", record,
+        )
     except (OSError, ValueError, TypeError, RecursionError):
         return False
-
-
-def _read_json_best_effort(path: Path) -> dict[str, Any] | None:
-    try:
-        raw = assets.read_regular_bytes(path, max_bytes=MAX_FACT_BYTES, reject_symlink_ancestors=True)
-        parsed = assets.parse_json(raw.decode("utf-8"), "Surface observation", finite=True, bounded=True)
-        if not isinstance(parsed, dict) or parsed.get("schema_version") != SCHEMA_VERSION:
-            return None
-        return parsed
-    except (OSError, ValueError, TypeError, UnicodeDecodeError, RecursionError):
-        return None
 
 
 def read_attempt_fact(
@@ -438,12 +708,15 @@ def read_attempt_fact(
     expected_prompt_sha256: str | None = None,
 ) -> dict[str, Any] | None:
     """Read and validate one optional per-attempt surface observation. Never raises."""
+    flush_pending()
     try:
-        target = attempt_fact_path(state_root, project=project, run_id=run_id, attempt_id=attempt_id)
-        parsed = _read_json_best_effort(target)
+        pdig = project_digest(project)
+        rid = _safe_segment(run_id, "run_id")
+        aid = _safe_segment(attempt_id, "attempt_id")
+        parsed = _read_json_nofollow(state_root, ("observations", "surfaces", pdig, rid), f"{aid}.json")
         if parsed is None:
             return None
-        validated = _sanitize_attempt_fact(project=project, run_id=run_id, attempt_id=attempt_id, payload=parsed)
+        validated = _sanitize_attempt_fact(project=project, run_id=rid, attempt_id=aid, payload=parsed)
         if (
             parsed.get("project_digest") != validated["project_digest"]
             or parsed.get("run_id") != validated["run_id"]
@@ -461,13 +734,14 @@ def read_attempt_fact(
 
 def read_run_knowledge_fact(state_root: Path, *, project: str, run_id: str) -> dict[str, Any] | None:
     """Read and validate optional run-level pre-truncation knowledge counts. Never raises."""
+    flush_pending()
     try:
-        target = run_knowledge_path(state_root, project=project, run_id=run_id)
-        parsed = _read_json_best_effort(target)
+        pdig = project_digest(project)
+        rid = _safe_segment(run_id, "run_id")
+        parsed = _read_json_nofollow(state_root, ("observations", "surfaces", pdig, rid), "run-knowledge.json")
         if parsed is None:
             return None
-        expected_digest = project_digest(project)
-        if parsed.get("project_digest") != expected_digest or parsed.get("run_id") != run_id:
+        if parsed.get("project_digest") != pdig or parsed.get("run_id") != rid:
             return None
         cleaned = _sanitize_knowledge(parsed.get("knowledge"))
         if cleaned is None:
@@ -481,32 +755,50 @@ def iter_standalone_facts(
     state_root: Path,
     *,
     project: str | None = None,
-    limit: int = 200,
+    limit: int = 1000,
 ) -> list[dict[str, Any]]:
-    """Read bounded standalone graph/agent observations cleanly, ignoring corrupt entries."""
+    """Read and strictly validate bounded standalone observations via O_NOFOLLOW descriptors."""
+    flush_pending()
     results: list[dict[str, Any]] = []
+    standalone_fd = _open_descendant_dir_nofollow(state_root, ("observations", "surfaces", "_standalone"), create=False)
+    if standalone_fd is None:
+        return results
     try:
-        base = _surfaces_root(state_root) / "_standalone"
-        if not base.exists() or assets.is_link(base) or not base.is_dir():
-            return results
         if project is not None:
-            dirs = [base / project_digest(project)]
+            pdirs = [project_digest(project)]
         else:
-            dirs = sorted(p for p in base.iterdir() if p.is_dir() and not assets.is_link(p))
-        for pdir in dirs:
-            if not pdir.exists() or assets.is_link(pdir) or not pdir.is_dir():
+            pdirs = sorted(name for name in os.listdir(standalone_fd) if _HEX16_RE.fullmatch(name))
+        for pdig in pdirs:
+            pdir_fd = _open_descendant_dir_nofollow(state_root, ("observations", "surfaces", "_standalone", pdig), create=False)
+            if pdir_fd is None:
                 continue
-            for entry in sorted(pdir.iterdir()):
+            try:
+                names = sorted(os.listdir(pdir_fd))
+            finally:
+                with suppress(OSError):
+                    os.close(pdir_fd)
+            for name in names:
                 if len(results) >= limit:
                     return results
-                if not entry.name.endswith(".json") or assets.is_link(entry):
+                if not name.endswith(".json") or "-" not in name:
                     continue
-                parsed = _read_json_best_effort(entry)
+                stem = name[:-5]
+                kind, _, rid = stem.partition("-")
+                if kind not in STANDALONE_KINDS or _SAFE_SEGMENT_RE.fullmatch(rid) is None:
+                    continue
+                parsed = _read_json_nofollow(state_root, ("observations", "surfaces", "_standalone", pdig), name)
                 if parsed is None:
                     continue
-                if parsed.get("kind") not in STANDALONE_KINDS or parsed.get("origin") not in ORIGINS:
+                try:
+                    validated = _sanitize_standalone_fact(
+                        parsed, expected_project_digest=pdig, expected_kind=kind, expected_run_id=rid,
+                    )
+                except (ValueError, TypeError):
                     continue
-                results.append(parsed)
+                results.append(validated)
     except (OSError, ValueError, TypeError, RecursionError):
         return results
+    finally:
+        with suppress(OSError):
+            os.close(standalone_fd)
     return results

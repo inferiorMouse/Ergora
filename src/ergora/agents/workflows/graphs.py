@@ -63,20 +63,31 @@ def _execute_graph(run):
     run.save()
     with suppress(Exception):
         by_instance = {item["instance"]: item for item in receipt.get("leaves", ())}
+        tool_by_instance = {item["instance"]: item for item in receipt.get("tool_runs", ())}
         nodes_summary = []
         for node in run.composition.get("instances", ()):
             path = node["path"]
             kind = node["kind"]
             if kind == "workflow":
                 continue
-            leaf_rec = by_instance.get(path)
-            nodes_summary.append({
-                "node": path,
-                "role": node.get("role") or kind,
-                "kind": kind,
-                "status": leaf_rec["status"] if leaf_rec else "not_recorded",
-                "attempt_id": leaf_rec["run_id"] if leaf_rec else None,
-            })
+            if kind == "tool":
+                tool_rec = tool_by_instance.get(path)
+                nodes_summary.append({
+                    "node": path,
+                    "role": "tool",
+                    "kind": "tool",
+                    "status": tool_rec["status"] if tool_rec else "not_recorded",
+                    "attempt_id": tool_rec.get("operation_id") if tool_rec else None,
+                })
+            else:
+                leaf_rec = by_instance.get(path)
+                nodes_summary.append({
+                    "node": path,
+                    "role": node.get("role") or kind,
+                    "kind": kind,
+                    "status": leaf_rec["status"] if leaf_rec else "not_recorded",
+                    "attempt_id": leaf_rec["run_id"] if leaf_rec else None,
+                })
         tool_summary = [
             {
                 "node": item.get("instance"),
@@ -86,6 +97,7 @@ def _execute_graph(run):
             for item in receipt.get("tool_runs", ())
         ]
         root_ref = receipt.get("root") or {}
+        project_id = receipt["project"]
         graph_run_id = agent_sources.sha({
             "manifest_digest": receipt.get("manifest_digest"),
             "leaves": [item.get("run_id") for item in receipt.get("leaves", ())],
@@ -94,7 +106,7 @@ def _execute_graph(run):
         })[:32]
         surface_facts.write_standalone_fact(
             run.state.root,
-            project=run.project,
+            project=project_id,
             kind="graph",
             run_id=graph_run_id,
             payload={

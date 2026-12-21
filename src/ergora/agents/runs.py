@@ -201,7 +201,8 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
               post_validate: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any] | None] | None = None,
               _fixed_check_proof: dict | None = None, _allow_omitted_response: bool = False,
               _trusted_report_envelope: bool = False,
-              _parent_effort: tuple[str | None, str | None] | None = None) -> dict:
+              _parent_effort: tuple[str | None, str | None] | None = None,
+              _execution_origin: str | None = None) -> dict:
     """Run a restricted leaf through explicit admission and retain its original authority."""
     started = time.monotonic()
     external_artifacts, repo_view = copy.deepcopy((external_artifacts, repo_view))
@@ -266,6 +267,7 @@ def run_input(state: State, project_id: str, source: Path, timeout: int | None =
         on_progress=on_progress,
         external_artifacts=external_artifacts, repo_view=repo_view,
         post_validate=post_validate, _trusted_report_envelope=_trusted_report_envelope,
+        _execution_origin=_execution_origin,
         **({'allow_omitted_response': True} if _allow_omitted_response else {}))
 
 
@@ -303,7 +305,8 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
                   record_lifecycle=False, deadline=None, cancel_before_launch=False, check_unstarted_stop=False,
                   observe_direct_child_start=False,
                   allow_omitted_response=False, inactivity_timeout=None, on_progress=None,
-                  external_artifacts=None, repo_view=None, post_validate=None, _trusted_report_envelope=False):
+                  external_artifacts=None, repo_view=None, post_validate=None, _trusted_report_envelope=False,
+                  _execution_origin=None):
     """One immutable snapshot, MCP lifecycle and native invocation evidence owner."""
     run_id = document.get("id") or uuid.uuid4().hex
     output = state.root / "runs" / run_id
@@ -353,38 +356,45 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
         if record_lifecycle or mode in ("task-mcp", "workspace-task-mcp"):
             run_inspection.confirm_original_input(saved, active=active)
         document.update(input_path=str(snapshot))
-        if not (saved.get("leaf_envelope") or {}).get("parent_run_id"):
-            with suppress(Exception):
-                req = saved["request"]
-                task_raw = (snapshot / "task.txt").read_bytes()
-                sections, skills = workflow_definitions.measure_prompt_sections(
-                    saved["composition"],
-                    req["instance"],
-                    task_raw,
-                    shared_task_bytes=req.get("shared_task_bytes"),
-                    compact_sources=bool(req.get("compact_sources")),
-                    input_origin=req.get("input_origin", "operator-supplied"),
-                )
-                root_ref = saved["composition"].get("root") or {}
-                origin = "standalone_graph" if req.get("input_origin") == "workflow-port" else "standalone_agent"
-                surface_facts.write_attempt_fact(
-                    state.root,
-                    project=document["project"],
-                    run_id=run_id,
-                    attempt_id=run_id,
-                    payload={
-                        "origin": origin,
-                        "node": req["instance"],
-                        "round": 1,
-                        "workflow_id": root_ref.get("id"),
-                        "workflow_version": root_ref.get("version"),
-                        "input_digest": saved["digest"],
-                        "prompt_sha256": req.get("prompt_sha256"),
-                        "prompt_bytes": req.get("prompt_bytes"),
-                        "prompt_sections": sections,
-                        "skills": skills,
-                    },
-                )
+        if _execution_origin != "autopilot" and not (saved.get("leaf_envelope") or {}).get("parent_run_id"):
+            def _publish_standalone() -> None:
+                with suppress(Exception):
+                    req = saved["request"]
+                    task_raw = (snapshot / "task.txt").read_bytes()
+                    sections, skills = workflow_definitions.measure_prompt_sections(
+                        saved["composition"],
+                        req["instance"],
+                        task_raw,
+                        shared_task_bytes=req.get("shared_task_bytes"),
+                        compact_sources=bool(req.get("compact_sources")),
+                        input_origin=req.get("input_origin", "operator-supplied"),
+                    )
+                    root_ref = saved["composition"].get("root") or {}
+                    origin = (
+                        _execution_origin
+                        if _execution_origin in ("standalone_graph", "standalone_agent")
+                        else ("standalone_graph" if req.get("input_origin") == "workflow-port" else "standalone_agent")
+                    )
+                    surface_facts.write_attempt_fact(
+                        state.root,
+                        project=document["project"],
+                        run_id=run_id,
+                        attempt_id=run_id,
+                        payload={
+                            "origin": origin,
+                            "node": req["instance"],
+                            "round": 1,
+                            "workflow_id": root_ref.get("id"),
+                            "workflow_version": root_ref.get("version"),
+                            "input_digest": saved["digest"],
+                            "prompt_sha256": req.get("prompt_sha256"),
+                            "prompt_bytes": req.get("prompt_bytes"),
+                            "prompt_sections": sections,
+                            "skills": skills,
+                        },
+                    )
+
+            surface_facts.enqueue_best_effort(_publish_standalone)
         native_mcp = None
         scope = None
         native_audit = None

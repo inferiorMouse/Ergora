@@ -41,6 +41,7 @@ _CARD_HEADING_ALIASES: dict[str, tuple[str, ...]] = {
 }
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
 _LABEL_RE = re.compile(r"^\s*(?:[-*]\s+)?(?:\*\*)?([A-Za-z][A-Za-z0-9 _-]{1,40})(?:\*\*)?\s*:\s*(.+)$")
+_FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 _REVISION = re.compile(r"[1-9][0-9]{0,8}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _WORDS = re.compile(r"[^\W_]+")
@@ -499,7 +500,24 @@ def _match_card_field(label: str) -> str | None:
 def _extract_card_sections(body: str) -> dict[str, str]:
     extracted: dict[str, list[str]] = {}
     current_field: str | None = None
+    fence_char: str | None = None
+    fence_len = 0
     for raw_line in body.splitlines():
+        stripped = raw_line.lstrip()
+        if fence_char is not None:
+            if stripped.startswith(fence_char * fence_len) and stripped.strip(fence_char).strip() == "":
+                fence_char = None
+                fence_len = 0
+            if current_field is not None:
+                extracted[current_field].append(raw_line)
+            continue
+        if fence := _FENCE_OPEN_RE.match(raw_line):
+            marker = fence.group(1)
+            fence_char = marker[0]
+            fence_len = len(marker)
+            if current_field is not None:
+                extracted[current_field].append(raw_line)
+            continue
         if heading := _HEADING_RE.match(raw_line):
             current_field = _match_card_field(heading.group(1))
             if current_field is not None:
@@ -530,8 +548,8 @@ def _default_evidence_pointer(metadata: dict) -> str:
 
 
 def _build_decision_card(case: _Case, *, max_bytes: int = MAX_DECISION_CARD_BYTES) -> dict:
-    if type(max_bytes) is not int or max_bytes < 512 or max_bytes > MAX_MARKDOWN_BYTES:
-        raise ValueError("Decision card byte budget must be an integer between 512 and 65536")
+    if type(max_bytes) is not int or not 512 <= max_bytes <= MAX_DECISION_CARD_BYTES:
+        raise ValueError(f"Decision card byte budget must be an integer between 512 and {MAX_DECISION_CARD_BYTES}")
     sections = _extract_card_sections(case.body)
     fields: dict[str, str | None] = {
         "scope": sections.get("scope") or _default_scope(case.metadata),
@@ -565,25 +583,36 @@ def _build_decision_card(case: _Case, *, max_bytes: int = MAX_DECISION_CARD_BYTE
             "byte_length": 0,
             **current_fields,
         }
-        card["byte_length"] = len(canonical_json_bytes(card))
-        # Account for digit-width growth of byte_length itself.
-        card["byte_length"] = len(canonical_json_bytes(card))
+        for _ in range(4):
+            measured = len(canonical_json_bytes(card))
+            if measured == card["byte_length"]:
+                break
+            card["byte_length"] = measured
         return card
 
     card = assemble(fields, truncated)
     while card["byte_length"] > max_bytes:
         longest_key = max(
-            (k for k, v in fields.items() if isinstance(v, str) and len(v.encode("utf-8")) > 32),
+            (k for k, v in fields.items() if isinstance(v, str) and len(v.encode("utf-8")) > 0),
             key=lambda k: len((fields[k] or "").encode("utf-8")),
             default=None,
         )
         if longest_key is None:
-            break
+            raise ValueError(f"Decision card envelope exceeds {max_bytes} UTF-8 bytes")
         raw_val = (fields[longest_key] or "").encode("utf-8")
         overflow = card["byte_length"] - max_bytes
-        target_len = max(16, len(raw_val) - max(overflow, len(raw_val) // 4) - 4)
-        trimmed = decode_utf8_prefix(raw_val[:target_len], allow_tail_trim=True) or ""
-        fields[longest_key] = trimmed.rstrip() + "..."
+        if len(raw_val) <= 3:
+            fields[longest_key] = ""
+        else:
+            suffix = b"..."
+            # Target strictly fewer bytes than raw_val so the loop always makes progress.
+            cut = min(len(raw_val) - 1, max(0, len(raw_val) - overflow - len(suffix)))
+            trimmed = decode_utf8_prefix(raw_val[:cut], allow_tail_trim=True) or ""
+            candidate = trimmed.rstrip() + ("..." if cut > 0 else "")
+            if len(candidate.encode("utf-8")) >= len(raw_val):
+                shorter = decode_utf8_prefix(raw_val[:max(0, len(raw_val) - 4)], allow_tail_trim=True) or ""
+                candidate = shorter.rstrip()
+            fields[longest_key] = candidate
         truncated = True
         card = assemble(fields, truncated)
     return card

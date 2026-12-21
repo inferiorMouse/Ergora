@@ -83,6 +83,7 @@ class LeafTask:
     section_spans: tuple[tuple[str, int], ...] = ()
     spilled_bytes: int = 0
     knowledge_observation: dict[str, Any] | None = None
+    delivered_lessons: tuple[dict[str, Any], ...] = ()
 
 
 def _compiled_prompt_bytes(composition: dict[str, Any], path: str, task: LeafTask) -> int:

@@ -191,50 +191,72 @@ def _recover_reservation_locked(ctx: ExecContext, run: dict, leaves: list[dict])
 
 
 def _emit_surface_observations(ctx: ExecContext, run: dict[str, Any], composition: dict[str, Any], prepared_items: list) -> None:
-    """Publish optional numeric surface observations after dispatch commits. Never raises."""
+    """Hand off optional surface observations non-blockingly off the timed dispatch path."""
     workflow = run.get("workflow") or {}
     wf_id = workflow.get("id")
     wf_ver = workflow.get("version")
     project = run.get("project")
     run_id = run.get("run_id")
+    round_num = run.get("round")
+    manifest_digest = run.get("manifest_digest")
+    state_root = ctx.state.root
     if not isinstance(project, str) or not isinstance(run_id, str):
         return
+    snapshots: list[tuple[dict[str, Any], _routing.LeafTask, dict[str, Any], str, tuple[Any, ...]]] = []
     for leaf, _input_dir, task_obj, prepared, attempt_id, _spilled, _ws, _drop in prepared_items:
         if "capability" in leaf:
             continue
-        try:
-            req = prepared["request"]
-            prompt_sections, skills = workflow_definitions.measure_prompt_sections(
-                composition,
-                leaf["path"],
-                task_obj.content,
-                shared_task_bytes=req.get("shared_task_bytes"),
-                compact_sources=bool(req.get("compact_sources")),
-                input_origin=req.get("input_origin", "operator-supplied"),
-                operator_evidence=_agent_receipts.scoped_evidence(run, leaf["path"]),
-                task_spans=task_obj.section_spans,
-                spilled_bytes=task_obj.spilled_bytes,
-            )
-            payload: dict[str, Any] = {
-                "origin": "autopilot",
-                "node": leaf["path"],
-                "round": run.get("round"),
-                "workflow_id": wf_id,
-                "workflow_version": wf_ver,
-                "manifest_digest": run.get("manifest_digest"),
-                "input_digest": str(prepared["digest"]),
-                "prompt_sha256": req.get("prompt_sha256"),
-                "prompt_bytes": req.get("prompt_bytes"),
-                "prompt_sections": prompt_sections,
-                "skills": skills,
-            }
-            if task_obj.knowledge_observation is not None:
-                payload["knowledge"] = task_obj.knowledge_observation
-            surface_facts.write_attempt_fact(
-                ctx.state.root, project=project, run_id=run_id, attempt_id=attempt_id, payload=payload,
-            )
-        except Exception:
-            continue
+        snapshots.append((
+            leaf,
+            task_obj,
+            {"digest": str(prepared["digest"]), "request": dict(prepared["request"])},
+            attempt_id,
+            _agent_receipts.scoped_evidence(run, leaf["path"]),
+        ))
+    if not snapshots:
+        return
+
+    def _publish() -> None:
+        for leaf, task_obj, prep_snap, attempt_id, scoped_ev in snapshots:
+            try:
+                req = prep_snap["request"]
+                prompt_sections, skills = workflow_definitions.measure_prompt_sections(
+                    composition,
+                    leaf["path"],
+                    task_obj.content,
+                    shared_task_bytes=req.get("shared_task_bytes"),
+                    compact_sources=bool(req.get("compact_sources")),
+                    input_origin=req.get("input_origin", "operator-supplied"),
+                    operator_evidence=scoped_ev,
+                    task_spans=task_obj.section_spans,
+                    spilled_bytes=task_obj.spilled_bytes,
+                )
+                payload: dict[str, Any] = {
+                    "origin": "autopilot",
+                    "node": leaf["path"],
+                    "round": round_num,
+                    "workflow_id": wf_id,
+                    "workflow_version": wf_ver,
+                    "manifest_digest": manifest_digest,
+                    "input_digest": prep_snap["digest"],
+                    "prompt_sha256": req.get("prompt_sha256"),
+                    "prompt_bytes": req.get("prompt_bytes"),
+                    "prompt_sections": prompt_sections,
+                    "skills": skills,
+                }
+                knowledge_obs = dict(task_obj.knowledge_observation) if task_obj.knowledge_observation is not None else {}
+                delivered_lessons = [dict(item) for item in task_obj.delivered_lessons]
+                knowledge_obs["delivered_lessons"] = delivered_lessons
+                knowledge_obs.setdefault("lessons_offered", len(delivered_lessons))
+                knowledge_obs.setdefault("lessons_delivered_bytes", sum(int(item.get("bytes") or 0) for item in delivered_lessons))
+                payload["knowledge"] = knowledge_obs
+                surface_facts.write_attempt_fact(
+                    state_root, project=project, run_id=run_id, attempt_id=attempt_id, payload=payload,
+                )
+            except Exception:
+                continue
+
+    surface_facts.enqueue_best_effort(_publish)
 
 
 def prepare_tickets_locked(

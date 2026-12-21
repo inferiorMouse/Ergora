@@ -517,9 +517,11 @@ def _verify_factual_task_tail(
 
 
 def _with_factual_tail_digest(candidate_run: dict[str, Any], leaf: dict[str, Any], task: _routing.LeafTask) -> _routing.LeafTask:
-    if _projections.effective_run_projection(candidate_run, leaf).mode != _projections.PROJECTION_REVIEWER_FACTUAL:
-        return task
-    return replace(task, factual_tail_sha256=_projections.factual_tail_sha256(candidate_run, leaf))
+    projection = _projections.effective_run_projection(candidate_run, leaf)
+    delivered = _task_context._delivered_lesson_handles(candidate_run, leaf, projection)
+    if projection.mode != _projections.PROJECTION_REVIEWER_FACTUAL:
+        return replace(task, delivered_lessons=delivered)
+    return replace(task, factual_tail_sha256=_projections.factual_tail_sha256(candidate_run, leaf), delivered_lessons=delivered)
 
 
 def _fit_retry_diagnostic(run, composition, leaf, context, sizing):

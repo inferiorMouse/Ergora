@@ -454,15 +454,19 @@ def bucketed_telemetry(state: State, *, project=None, window_runs=50, workflow=N
         clipped |= truncated
         for key, summaries in cohorts.items():
             links[key].extend(summaries)
+    surfaces_raw = fold.summarize()
+    reserved = len(canonical_json_bytes({"surfaces": surface_telemetry.surfaces_skeleton(surfaces_raw)})) + 64
     result = incident_clusters.bounded_lists({
         "execution_authorized": False,
         "anti_goodhart": dict(surface_telemetry.ANTI_GOODHART_METADATA),
         "cohort_links_truncated": clipped,
         "buckets": [_bucket(key, rows, links[key]) for key, rows in groups.items()],
-    })
-    surfaces_raw = fold.summarize()
-    remaining = MAX_OUTPUT_BYTES - len(canonical_json_bytes(result)) - 256
-    result["surfaces"] = surface_telemetry.bound_surfaces(surfaces_raw, max(1024, remaining))
+    }, max_bytes=max(1024, MAX_OUTPUT_BYTES - reserved))
+    remaining = MAX_OUTPUT_BYTES - len(canonical_json_bytes(result)) - 32
+    result["surfaces"] = surface_telemetry.bound_surfaces(surfaces_raw, max(0, remaining))
+    while len(canonical_json_bytes(result)) >= MAX_OUTPUT_BYTES and result["buckets"]:
+        result["buckets"].pop()
+        result["truncated"] = True
     return result
 
 

@@ -341,6 +341,7 @@ def _invoke_agent_backend(
                 deadline=deadline,
                 post_validate=post_validate,
                 _trusted_report_envelope=ticket.evidence_report,
+                _execution_origin="autopilot",
                 **extra_kwargs,
             )
     except (OSError, ValueError, RuntimeError) as error:
