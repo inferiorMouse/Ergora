@@ -140,6 +140,11 @@ def trial_slots(run: dict) -> graph_contracts.TrialRoles | None:
     )
 
 
+def is_unsettled_trial(run: dict) -> bool:
+    """Return True when a trial workflow round has not yet recorded a settlement."""
+    return bool(trial_slots(run) and "settlement" not in run)
+
+
 def _capture_exclusion(receipt: dict) -> dict:
     check = receipt.get("acceptance_check") or {}
     exclusion = {**evidence_exclusion(receipt), **evidence_exclusion(check)}

@@ -312,7 +312,7 @@ def finish_round_or_loop(
     if slots := trial_slots(run):
         try:
             review = next(row for row in report["leaf_results"] if row["node"] == slots.reviewer)
-            pure_review_gap = findings.contract_gap(review) and _acceptance._integrity_failure(report) is None
+            pure_review_gap = _acceptance._receipt_failure(report) is not None and _acceptance._integrity_failure(report) is None
             if not pure_review_gap:
                 if hold := _challenges.hold(ctx, run, review):
                     return hold

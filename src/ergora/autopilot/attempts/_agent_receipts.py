@@ -675,24 +675,9 @@ def _verified_response(run: dict, leaf: dict, document: dict, task: bytes, envel
         raise ReceiptVerificationError(leaf["path"], str(error)) from error
 
 
-def _bind_review(
-    run: dict,
-    receipt: dict,
-    response: str | None,
-    provenance: dict,
-    *,
-    leaf: dict | None = None,
-) -> None:
+def _bind_review(run: dict, leaf: dict, receipt: dict, response: str | None, provenance: dict) -> None:
     path, verdict = receipt["node"], receipt["verdict"]
-    target_leaf = leaf if leaf is not None else next(
-        (item for item in run.get("leaves", ()) if isinstance(item, dict) and item.get("path") == path),
-        None,
-    )
-    checklist = (
-        _projections.leaf_acceptance_checklist(run, target_leaf)
-        if target_leaf is not None
-        else _projections.admitted_acceptance_checklist(run)
-    )
+    checklist = _projections.leaf_acceptance_checklist(run, leaf)
     receipt.update(findings.contract_fields(run, path, response, verdict, acceptance_checklist=checklist))
     if (response and verdict and findings.engineering_leaf(run, path) and not receipt.get("review_contract_gap")
             and (packet := run["initial_context"].get("review_packet"))):
@@ -791,7 +776,7 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, replaced_review: b
         if observed["run"].get("trusted_report_envelope") is not True:
             raise ReceiptVerificationError(path, "report was not bound to the host projection")
         receipt.update(evidence_report.provenance(observed["result"]))
-    _bind_review(run, receipt, response_text(document), provenance, leaf=leaf)
+    _bind_review(run, leaf, receipt, response_text(document), provenance)
     if path == tiering.TRIAGE_LEAF and findings.triaged(run["workflow"]):
         locations = findings.triage_locations(receipt.get("review_observation", {}))
         if locations:

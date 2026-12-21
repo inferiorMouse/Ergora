@@ -357,23 +357,19 @@ def validate_loop_controls(run: dict, leaves: list[dict]) -> None:
             if fb_leaf is not None and fb_leaf.get("role") == "reviewer":
                 raise ValueError("inputs.acceptance_checklist is incompatible with loop.feedback_node reviewer responses")
         run_with_leaves = {**run, "leaves": leaves}
+        has_non_blind_required_reviewer = False
         for leaf in leaves:
             if leaf.get("role") != "reviewer":
                 continue
-            if _projections.effective_run_projection(run_with_leaves, leaf).mode in _projections._BLIND_PROJECTION_MODES:
+            if _projections.is_blind_projection_mode(_projections.effective_run_projection(run_with_leaves, leaf).mode):
                 continue
             if evidence_report.is_evidence_report_leaf(leaf):
                 raise ValueError(
                     f"inputs.acceptance_checklist is incompatible with evidence-report-v1 reviewer leaf {leaf['path']}"
                 )
-        required_reviewers = [
-            leaf for leaf in leaves
-            if leaf.get("role") == "reviewer" and leaf.get("review_requirement", "required") == "required"
-        ]
-        if required_reviewers and all(
-            _projections.effective_run_projection(run_with_leaves, leaf).mode in _projections._BLIND_PROJECTION_MODES
-            for leaf in required_reviewers
-        ):
+            if leaf.get("review_requirement", "required") == "required":
+                has_non_blind_required_reviewer = True
+        if not has_non_blind_required_reviewer:
             raise ValueError("inputs.acceptance_checklist requires at least one non-blind required reviewer leaf")
 
 

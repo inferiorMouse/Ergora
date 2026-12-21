@@ -1,6 +1,5 @@
 """Address a run's database from its frozen artifact directory."""
 
-import json
 import sqlite3
 from collections.abc import Callable
 from contextlib import contextmanager, suppress
@@ -56,12 +55,22 @@ def database(directory: Path, *, write: bool = False) -> State:
     return State(directory.parents[2], read_only=not write, existing_only=True)
 
 
-def admission(directory: Path, *, timeout: bool = False) -> dict | None:
+def admission_tx(db: sqlite3.Connection, run_id: str, *, timeout: bool = False) -> dict | None:
     column = "timeout_policy" if timeout else "admission_bindings"
-    row = database(directory).read_query(
-        lambda db: db.execute(f"SELECT {column} FROM autopilot_runs WHERE run_id=?", (directory.name,)).fetchone()
-    )
-    return json.loads(row[0]) if row and row[0] else None
+    row = db.execute(f"SELECT {column} FROM autopilot_runs WHERE run_id=?", (run_id,)).fetchone()
+    if not row or not row[0]:
+        return None
+    try:
+        parsed = parse_json(row[0], f"Autopilot {column} {run_id}", finite=True, bounded=True)
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"Corrupted Autopilot {column} for {run_id}: {error}") from error
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Corrupted Autopilot {column} for {run_id}: expected mapping")
+    return parsed
+
+
+def admission(directory: Path, *, timeout: bool = False) -> dict | None:
+    return database(directory).read_query(lambda db: admission_tx(db, directory.name, timeout=timeout))
 
 
 def projection(state: State, run_id: str, *, strict_round: bool = True) -> dict:

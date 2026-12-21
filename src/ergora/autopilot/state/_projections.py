@@ -2134,12 +2134,17 @@ def admitted_acceptance_checklist(run: dict[str, Any]) -> list[dict[str, str]] |
     return None
 
 
+def is_blind_projection_mode(mode: str) -> bool:
+    """Return True for strict blind_problem_brief or opt-in fact_rich_narrative_blind."""
+    return mode in _BLIND_PROJECTION_MODES
+
+
 def leaf_acceptance_checklist(run: dict[str, Any], leaf: dict[str, Any]) -> list[dict[str, str]] | None:
     """Return the admitted acceptance checklist only for non-blind leaves permitted to receive it."""
     checklist = admitted_acceptance_checklist(run)
     if checklist is None:
         return None
-    if effective_run_projection(run, leaf).mode in _BLIND_PROJECTION_MODES:
+    if is_blind_projection_mode(effective_run_projection(run, leaf).mode):
         return None
     return checklist
 

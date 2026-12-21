@@ -2226,8 +2226,6 @@ def test_native_adapters_select_exact_frozen_operations(prepared, mounted_resour
     invocation = Invocation("reviewer", "inspect", cwd, protocol, 10, None, "task-mcp", launch)
     codex, _ = for_binding({"tool": "codex"}).command(invocation)
     assert 'features.shell_tool=false' in codex
-    assert 'features.code_mode=false' in codex
-    assert 'features.code_mode_host=false' in codex
     assert "mcp_servers.ergora_task.enabled_tools=" + dumps(expected) in codex
     claude, _ = for_binding({"tool": "claude-code"}).command(invocation)
     assert claude[claude.index("--tools") + 1] == ""

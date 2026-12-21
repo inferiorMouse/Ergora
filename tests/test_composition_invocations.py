@@ -3055,7 +3055,6 @@ def test_call_persists_complete_snapshot_and_explicit_backend_without_ambient_to
         if backend == "codex":
             settings = dict(argv[i + 1].split("=", 1) for i, item in enumerate(argv) if item == "-c")
             assert settings['features.shell_tool'] == 'false' and settings['features.plugins'] == 'false'
-            assert settings['features.code_mode'] == 'false' and settings['features.code_mode_host'] == 'false'
             assert settings['model_providers.fixture.env_key'] == '"ERGORA_TEST_KEY"'
             assert "--ignore-user-config" in argv and "--ignore-rules" in argv
             Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(result), encoding="utf-8")

@@ -36,7 +36,7 @@ def _can_extend_budget(run: dict[str, Any], *, kind: str | None = None) -> bool:
         elapsed_ceil = math.ceil(float(run.get("execution_elapsed_seconds") or 0.0))
         return int(budget["wall_seconds"]) < profiles.MAX_WALL_SECONDS and elapsed_ceil < profiles.MAX_WALL_SECONDS
     if kind == "final_acceptance":
-        return int(budget["max_rounds"]) < profiles.MAX_ROUNDS
+        return int(budget["max_rounds"]) < profiles.MAX_ROUNDS and not _rounds.is_unsettled_trial(run)
     return True
 
 
@@ -91,7 +91,7 @@ def _can_rollback(run: dict[str, Any], *, kind: str) -> bool:
         or "benchmark" in run["config"].get("loop", {})
         or not run["config"].get("workspace_dir")
         or int(run["round"]) >= int(run["config"]["budget"]["max_rounds"])
-        or (kind == "final_acceptance" and _rounds.trial_slots(run) and "settlement" not in run)
+        or (kind == "final_acceptance" and _rounds.is_unsettled_trial(run))
     ):
         return False
     ws_paths = [leaf["path"] for leaf in run.get("leaves", ()) if ws_identity.workspace_authorized(run["config"], leaf)]
@@ -144,24 +144,22 @@ def _final_acceptance_reason_and_options(
     evidence_trust: dict[str, Any] | None,
 ) -> tuple[str, list[str]]:
     at_max = "benchmark_sha256" in run or run["round"] >= run["config"]["budget"]["max_rounds"]
+    unsettled_trial = _rounds.is_unsettled_trial(run)
     failure = _acceptance._receipt_failure(report)
     if evidence_trust is not None and not evidence_trust["measured_adoption_eligible"]:
         reason = (
             f"Measured-adoption review retained evidence_trust_level={evidence_trust['evidence_trust_level']} "
             f"(measured_adoption_eligible=false); {evidence_trust['reason']}"
         )
-        base = ["abort"] if at_max else ["revise", "abort"]
+        base = ["abort"] if (at_max or unsettled_trial) else ["revise", "abort"]
         return (f"{failure}. {reason}" if failure else reason), _with_extend_option(base, run, at_max=at_max)
     if failure is not None:
-        unsettled_trial = bool(_rounds.trial_slots(run) and "settlement" not in run)
         base = ["abort"] if (at_max or unsettled_trial) else ["revise", "abort"]
         if _acceptance.retryable_review_gaps(run, report):
             base.insert(0, "retry")
-        if unsettled_trial:
-            return failure, base
         return failure, _with_extend_option(base, run, at_max=at_max)
     if evidence_trust is not None and not report["all_reviews_approved"]:
-        base = ["abort"] if at_max else ["revise", "abort"]
+        base = ["abort"] if (at_max or unsettled_trial) else ["revise", "abort"]
         return "Measured-adoption acceptance requires independent reviewer approval.", _with_extend_option(base, run, at_max=at_max)
     if run.get("loop_stop_reason") == "max_rounds" and not rejected:
         options = _with_extend_option(["approve", "abort"], run, at_max=at_max)

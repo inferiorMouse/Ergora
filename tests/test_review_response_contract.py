@@ -83,7 +83,7 @@ def test_followup_error_cannot_clear_a_prior_finding():
     def receipt_for(raw: str, verdict: str, attempt: str) -> dict:
         receipt: dict = {"node": _PATH, "agent_run_id": attempt, "result_sha256": hashlib.sha256(raw.encode()).hexdigest(),
                          "verdict": verdict}
-        _agent_receipts._bind_review(run, receipt, raw, route)
+        _agent_receipts._bind_review(run, run["leaves"][0], receipt, raw, route)
         return receipt
 
     original = receipt_for(_response(_ROW), "request-changes", "first")

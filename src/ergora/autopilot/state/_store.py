@@ -445,29 +445,35 @@ def load_run_state(state: State, run_id: str) -> tuple[Path, dict[str, Any]]:
 
 
 def load_handoff_source(state: State, run_id: str) -> tuple[Path, dict, list[dict] | None]:
-    """Read the run, owner history and mutable shot journal at the same SQLite epoch."""
+    """Read the run, owner history, admission bindings and mutable shot journal at the same SQLite epoch."""
     def snapshot(db):
         db.execute("BEGIN")
         record = _records.projection_tx(db, run_id)
+        admitted = _records.admission_tx(db, run_id)
         journal = external_ops.measurement_journal(db, run_id) if record.get("admission", {}).get("measurement_contract") else {}
-        return record, journal
+        return record, admitted, journal
 
     directory = run_dir(state, run_id)
-    record, journal = state.read_query(snapshot)
+    record, admitted, journal = state.read_query(snapshot)
     history = record.get("owner_history")
-    run = _expand_projection(directory, _checked_projection(directory, record), journal)
+    run = _expand_projection(directory, _checked_projection(directory, record), journal, admitted_record=admitted)
     return directory, run, history
 
 
-def _expand_projection(directory: Path, record: dict, journal: dict) -> dict:
+def _expand_projection(
+    directory: Path,
+    record: dict,
+    journal: dict,
+    *,
+    admitted_record: dict | None = None,
+) -> dict:
     workflow_definitions.require_render_policy(record.get("render_policy"))
     _projections.require_projection_policy(record)
     if type(record.get("dependency_graph_version")) is not int or record["dependency_graph_version"] != 2:
         raise ValueError("Unsupported Autopilot dependency graph")
     expanded = _evidence.expand(directory, _rounds.resolve_round_history(directory, record))
     _projections.admitted_acceptance_checklist(expanded)
-    admitted_record = _records.admission(directory)
-    if isinstance(admitted_record, dict) and admitted_record.get("acceptance_checklist_sha256") != (
+    if admitted_record is not None and admitted_record.get("acceptance_checklist_sha256") != (
         expanded.get("admission") or {}
     ).get("acceptance_checklist_sha256"):
         raise ValueError("Acceptance checklist differs from admission")
