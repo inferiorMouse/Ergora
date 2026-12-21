@@ -507,6 +507,7 @@ def _premise(ctx: dict, packet: dict) -> str:
         "repo_view_paths": packet.get("repo_view_paths"),
         "preflight": {k: preflight[k] for k in ("evidence_sha256", "unavailable", "summary") if k in preflight},
         "context": context, **{k: ctx.get(k) for k in ("goal", "task_text", "task_file", "problem_brief")},
+        **({"acceptance_checklist": ctx["acceptance_checklist"]} if "acceptance_checklist" in ctx else {}),
         "excerpts": [(row["path"], row["file_sha256"], row["start_line"], row["end_line"])
                      for row in ctx.get("source_excerpts", ())],
         # A declared projection already forces its own reviewer active.

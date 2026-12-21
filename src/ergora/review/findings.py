@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Sequence
 from typing import Any
 
 from ergora.configuration import validation
@@ -196,15 +197,127 @@ def interpret_leaf(run: dict, path: str, response: str | None, verdict: str | No
     return rows, issue is not None
 
 
-def diagnose_leaf(run: dict, path: str, response: str | None, verdict: str | None) -> dict | None:
-    """Receipt extraction marks missing reviewer decisions unknown. Other roles have no vote."""
-    if not engineering_leaf(run, path):
+CHECKLIST_GAP_KIND = "acceptance_checklist_incomplete"
+_CHECKLIST_STATUSES = frozenset({"passed", "failed", "unverified"})
+_CHECKLIST_RESULT_KEYS = frozenset({"id", "status", "evidence"})
+
+
+def _leaf_role(run: dict, path: str) -> str | None:
+    leaf = next((item for item in run.get("leaves", ()) if isinstance(item, dict) and item.get("path") == path), None)
+    return leaf.get("role") if isinstance(leaf, dict) else None
+
+
+def diagnose_acceptance_checklist(
+    checklist: Sequence[dict[str, str]] | None,
+    response: str | None,
+    verdict: str | None,
+) -> dict[str, Any] | None:
+    """Enforce the host-frozen acceptance checklist hard gate on reviewer approvals."""
+    if not checklist or verdict != "approve":
         return None
-    return inspect_leaf(run, path, response, verdict)[1]
+    expected_ids = [item["id"] for item in checklist]
+    expected_set = set(expected_ids)
+    document, parse_issue = _parse(response)
+    if document is None:
+        return {
+            "kind": CHECKLIST_GAP_KIND,
+            "reason": "missing_json_response",
+            "parse_issue": (parse_issue or {}).get("kind", "not_json_object"),
+            "missing_ids": expected_ids,
+        }
+    raw_results = document.get("checklist_results")
+    if not isinstance(raw_results, list):
+        return {
+            "kind": CHECKLIST_GAP_KIND,
+            "reason": "missing_checklist_results",
+            "missing_ids": expected_ids,
+        }
+    try:
+        json.dumps(raw_results, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return {
+            "kind": CHECKLIST_GAP_KIND,
+            "reason": "invalid_checklist_utf8",
+            "missing_ids": expected_ids,
+        }
+    seen: set[str] = set()
+    duplicate_ids: list[str] = []
+    unknown_ids: list[str] = []
+    unpassed_ids: list[str] = []
+    missing_evidence_ids: list[str] = []
+    malformed_indices: list[int] = []
+    for idx, entry in enumerate(raw_results):
+        if not isinstance(entry, dict) or set(entry) != _CHECKLIST_RESULT_KEYS:
+            malformed_indices.append(idx)
+            continue
+        item_id = entry.get("id")
+        status = entry.get("status")
+        evidence = entry.get("evidence")
+        if not isinstance(item_id, str) or not item_id.strip():
+            malformed_indices.append(idx)
+            continue
+        item_id = item_id.strip()
+        if item_id in seen:
+            if item_id not in duplicate_ids:
+                duplicate_ids.append(item_id)
+            continue
+        seen.add(item_id)
+        if item_id not in expected_set:
+            unknown_ids.append(item_id)
+            continue
+        if not isinstance(status, str) or status not in _CHECKLIST_STATUSES:
+            malformed_indices.append(idx)
+            continue
+        if status != "passed":
+            unpassed_ids.append(item_id)
+        if not isinstance(evidence, str) or not evidence.strip():
+            missing_evidence_ids.append(item_id)
+    missing_ids = [item_id for item_id in expected_ids if item_id not in seen]
+    if not (malformed_indices or duplicate_ids or unknown_ids or missing_ids or unpassed_ids or missing_evidence_ids):
+        return None
+    diagnostic: dict[str, Any] = {"kind": CHECKLIST_GAP_KIND, "reason": "checklist_verification_failed"}
+    if malformed_indices:
+        diagnostic["malformed_indices"] = malformed_indices
+    if missing_ids:
+        diagnostic["missing_ids"] = missing_ids
+    if unknown_ids:
+        diagnostic["unknown_ids"] = unknown_ids
+    if duplicate_ids:
+        diagnostic["duplicate_ids"] = duplicate_ids
+    if unpassed_ids:
+        diagnostic["unpassed_ids"] = unpassed_ids
+    if missing_evidence_ids:
+        diagnostic["missing_evidence_ids"] = missing_evidence_ids
+    return diagnostic
 
 
-def contract_fields(run: dict, path: str, response: str | None, verdict: str | None) -> dict:
-    issue = diagnose_leaf(run, path, response, verdict)
+def diagnose_leaf(
+    run: dict,
+    path: str,
+    response: str | None,
+    verdict: str | None,
+    *,
+    acceptance_checklist: Sequence[dict[str, str]] | None = None,
+) -> dict | None:
+    """Receipt extraction marks missing reviewer decisions unknown. Other roles have no vote."""
+    if engineering_leaf(run, path):
+        issue = inspect_leaf(run, path, response, verdict)[1]
+        if issue is not None:
+            return issue
+    if acceptance_checklist and _leaf_role(run, path) == "reviewer":
+        return diagnose_acceptance_checklist(acceptance_checklist, response, verdict)
+    return None
+
+
+def contract_fields(
+    run: dict,
+    path: str,
+    response: str | None,
+    verdict: str | None,
+    *,
+    acceptance_checklist: Sequence[dict[str, str]] | None = None,
+) -> dict:
+    issue = diagnose_leaf(run, path, response, verdict, acceptance_checklist=acceptance_checklist)
     return {"review_contract_gap": True, "review_contract_diagnostic": issue} if issue else {}
 
 

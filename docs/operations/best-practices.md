@@ -7,7 +7,7 @@ English · [简体中文](../zh-CN/operations/best-practices.md) · [Documentati
 | What you need | Preset | What to prepare |
 |---|---|---|
 | Independent review of a frozen change | `engineering-review` | Exact base, head, requirements and check output |
-| Implement a known change and review it | `dev-loop` | A writable workspace and observable acceptance criteria |
+| Implement a known change and review it | `dev-loop` | A writable workspace, observable acceptance criteria, and optional [`inputs.acceptance_checklist`](autopilot.md#host-frozen-acceptance-checklist) |
 | Diagnose a failure before editing | `troubleshoot-loop` | The smallest reproduction and original failure logs |
 | Compare training improvements | `training-optimization-loop` | A fixed workload, quality floor, measurement method and resource budget |
 

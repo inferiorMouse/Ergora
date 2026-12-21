@@ -49,7 +49,7 @@ from ergora.autopilot.policy._types import (
     ResponseJSONMode,
     RunVerificationPolicy,
 )
-from ergora.autopilot.state import external_ops
+from ergora.autopilot.state import _projections, external_ops
 from ergora.autopilot.state._rounds import check_review_entry, load_round_history_entry, trial_slots
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.definitions import evidence_report, graph_contracts
@@ -308,6 +308,7 @@ def validate_trial_review_document(
     *,
     expected_candidate: str | None = None,
     expected_comparator: str | None = None,
+    allow_checklist: bool = False,
 ) -> dict[str, Any]:
     """Validate the independent measurement review against the captured commits."""
     _, verdict, _ = extract_structured_fields(document, "reviewer")
@@ -328,7 +329,8 @@ def validate_trial_review_document(
         )
     required = {"candidate_disposition", "measurement_ref", "measured_delta_summary", "falsified_constraints"}
     extensions = {"assumption_challenge", "salvageable_candidate"}
-    if not required <= payload.keys() <= required | extensions:
+    allowed_fields = required | extensions | ({"checklist_results"} if allow_checklist else set())
+    if not required <= payload.keys() <= allowed_fields:
         raise InvalidTrialFeedbackError(
             "Invalid trial feedback: supply only the trial response fields and optional challenge",
             field="artifacts.response", reason="invalid_fields",
@@ -425,6 +427,7 @@ def host_verification_policy(run: dict, leaf: dict, dispatch: dict) -> RunVerifi
         trial_review=reviewing,
         evidence_report=report, public_audience=report and dispatch["public_audience"],
         expected_trial_candidate=candidate, expected_trial_comparator=comparator,
+        has_acceptance_checklist=bool(_projections.admitted_acceptance_checklist(run)),
         allow_external_wait=ws_identity.workspace_authorized(run["config"], leaf),
     )
 
@@ -465,8 +468,12 @@ def _response_rejection(state: State | None, record: dict, result: dict, policy:
     if not policy.trial_review or not policy.expected_trial_candidate or not policy.expected_trial_comparator:
         raise ValueError("Missing original trial review identities")
     try:
-        validate_trial_review_document(result["document"], expected_candidate=policy.expected_trial_candidate,
-                                       expected_comparator=policy.expected_trial_comparator)
+        validate_trial_review_document(
+            result["document"],
+            expected_candidate=policy.expected_trial_candidate,
+            expected_comparator=policy.expected_trial_comparator,
+            allow_checklist=policy.has_acceptance_checklist,
+        )
     except InvalidTrialFeedbackError as error:
         return str(error), error.diagnostic()
     raise ValueError("Valid trial feedback contradicts recorded failure")
@@ -572,8 +579,12 @@ def trial_observations(document: dict) -> dict:
 
 
 def validate_review_delivery(result: dict, role: str, policy: DispatchTicket | RunVerificationPolicy, delivery: dict) -> None:
-    trial = validate_trial_review_document(result, expected_candidate=policy.expected_trial_candidate,
-        expected_comparator=policy.expected_trial_comparator) if policy.trial_review else None
+    trial = validate_trial_review_document(
+        result,
+        expected_candidate=policy.expected_trial_candidate,
+        expected_comparator=policy.expected_trial_comparator,
+        allow_checklist=policy.has_acceptance_checklist,
+    ) if policy.trial_review else None
     if delivery:
         verify_workspace_artifact_reads(delivery, delivery["workspace_artifacts"], role=role,
             verdict=extract_dict_fields(result)[1], trial=trial)
@@ -653,7 +664,12 @@ def _verified_response(run: dict, leaf: dict, document: dict, task: bytes, envel
             public = evidence_report.public_audience_from_input(task, envelope, trusted_envelope=True)
             evidence_report.validate_evidence_report_document(document, public_audience=public)
         if reviewing:
-            return validate_trial_review_document(document, expected_candidate=candidate, expected_comparator=comparator)
+            return validate_trial_review_document(
+                document,
+                expected_candidate=candidate,
+                expected_comparator=comparator,
+                allow_checklist=bool(_projections.admitted_acceptance_checklist(run)),
+            )
         return None
     except (InvalidTrialFeedbackError, evidence_report.InvalidEvidenceReportError) as error:
         raise ReceiptVerificationError(leaf["path"], str(error)) from error
@@ -661,7 +677,8 @@ def _verified_response(run: dict, leaf: dict, document: dict, task: bytes, envel
 
 def _bind_review(run: dict, receipt: dict, response: str | None, provenance: dict) -> None:
     path, verdict = receipt["node"], receipt["verdict"]
-    receipt.update(findings.contract_fields(run, path, response, verdict))
+    checklist = _projections.admitted_acceptance_checklist(run)
+    receipt.update(findings.contract_fields(run, path, response, verdict, acceptance_checklist=checklist))
     if (response and verdict and findings.engineering_leaf(run, path) and not receipt.get("review_contract_gap")
             and (packet := run["initial_context"].get("review_packet"))):
         observation = ledger.observation(response, {

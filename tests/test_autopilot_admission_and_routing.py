@@ -1030,7 +1030,7 @@ def test_blind_and_workspace_modes_precede_capability_default(tmp_path, monkeypa
     for mode in (None, "task-mcp"):
         admission = run_admission.check_input(state, "demo-proj", source, mode=mode)
         assert admission["policy"]["mode"] == "text-only"
-    with pytest.raises(ValueError, match="full workspace write"):
+    with pytest.raises(ValueError, match="Blind problem brief requires offline text-only permissions without workspace access"):
         run_admission.check_input(state, "demo-proj", source, mode="workspace-task-mcp")
     doc = _import_project_skill(state, tmp_path)
     source = tmp_path / "blind-only"

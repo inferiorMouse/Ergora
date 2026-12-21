@@ -654,6 +654,8 @@ def freeze_inputs(
     }
     if "problem_brief" in inputs:
         context["problem_brief"] = deepcopy(inputs["problem_brief"])
+    if "acceptance_checklist" in inputs:
+        context["acceptance_checklist"] = deepcopy(inputs["acceptance_checklist"])
     if excerpt_snapshots:
         context["source_excerpts"] = excerpt_snapshots
     raw_ws = config.get("workspace_dir")

@@ -341,6 +341,7 @@ def read_bound_leaf_task(
     path = leaf["path"]
     try:
         _projections.require_projection_policy(run)
+        _projections.admitted_acceptance_checklist(run)
         workflow_definitions.require_render_policy(run.get("render_policy"))
     except ValueError as error:
         raise ReceiptVerificationError(path, str(error)) from error

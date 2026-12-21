@@ -163,7 +163,17 @@ _BACKEND_CONFIG_KEYS = frozenset({"codex"})
 _NODE_OVERRIDE_KEYS = TIMEOUT_FIELDS | {"backend", "model", "effort", "mode", "mode_defaulted"}
 _INSTANCE_PATH_SCHEMA = contracts.COMPOSITION_INPUT["properties"]["instance"]
 _INSTANCE_PATH_RE = re.compile(_INSTANCE_PATH_SCHEMA["pattern"])
-_INPUT_KEYS = frozenset({"problem_brief", "repo_view", "task_text", "task_file", "context_files", "source_excerpts", "carryover_blockers", "extra"})
+_INPUT_KEYS = frozenset({
+    "problem_brief",
+    "acceptance_checklist",
+    "repo_view",
+    "task_text",
+    "task_file",
+    "context_files",
+    "source_excerpts",
+    "carryover_blockers",
+    "extra",
+})
 _SOURCE_EXCERPT_KEYS = frozenset({"path", "start_line", "end_line", "source_commit"})
 _CARRYOVER_BLOCKER_KEYS = frozenset({
     "producer_leaf",
@@ -1040,6 +1050,60 @@ def _problem_brief(value: Any) -> dict[str, Any]:
     return result
 
 
+MAX_ACCEPTANCE_CHECKLIST_ITEMS = 64
+MAX_ACCEPTANCE_CHECKLIST_BYTES = MAX_EXTRA_BYTES
+_CHECKLIST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+_ACCEPTANCE_CHECKLIST_ITEM_KEYS = frozenset({"id", "requirement", "verification"})
+
+
+def normalize_acceptance_checklist(raw: Any) -> list[dict[str, str]]:
+    """Validate and canonicalize an optional host-frozen acceptance checklist."""
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("inputs.acceptance_checklist must be a non-empty list")
+    if len(raw) > MAX_ACCEPTANCE_CHECKLIST_ITEMS:
+        raise ValueError(
+            f"inputs.acceptance_checklist supports at most {MAX_ACCEPTANCE_CHECKLIST_ITEMS} items"
+        )
+    items: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    for idx, entry in enumerate(raw):
+        label = f"inputs.acceptance_checklist[{idx}]"
+        if isinstance(entry, str):
+            item_id = f"item-{idx + 1}"
+            item: dict[str, str] = {
+                "id": item_id,
+                "requirement": _require_str(entry, label, max_len=2048),
+            }
+        elif isinstance(entry, dict):
+            _check_allowed_keys(entry, _ACCEPTANCE_CHECKLIST_ITEM_KEYS, label)
+            item_id = _require_str(entry.get("id"), f"{label}.id", max_len=64)
+            if _CHECKLIST_ID_RE.fullmatch(item_id) is None:
+                raise ValueError(
+                    f"{label}.id must match ^[A-Za-z0-9][A-Za-z0-9._:-]{{0,63}}$"
+                )
+            item = {
+                "id": item_id,
+                "requirement": _require_str(entry.get("requirement"), f"{label}.requirement", max_len=2048),
+            }
+            if "verification" in entry:
+                item["verification"] = _require_str(
+                    entry["verification"], f"{label}.verification", max_len=1024
+                )
+        else:
+            raise ValueError(f"{label} must be a non-empty string or mapping")
+        if item_id in seen_ids:
+            raise ValueError(f"Duplicate acceptance_checklist item id: {item_id!r}")
+        seen_ids.add(item_id)
+        items.append(item)
+    try:
+        encoded = canonical_json_bytes(items)
+    except (TypeError, ValueError, UnicodeEncodeError) as error:
+        raise ValueError(f"inputs.acceptance_checklist must be valid UTF-8 JSON: {error}") from error
+    if len(encoded) > MAX_ACCEPTANCE_CHECKLIST_BYTES:
+        raise ValueError("inputs.acceptance_checklist exceeds the context budget")
+    return items
+
+
 def _normalize_inputs(raw: Any) -> dict[str, Any]:
     if raw is None:
         return {"task_text": None, "task_file": None, "context_files": [], "extra": {}}
@@ -1079,6 +1143,8 @@ def _normalize_inputs(raw: Any) -> dict[str, Any]:
         result["extra"] = {**result["extra"], "problem_brief": brief}
     elif "problem_brief" in raw:
         result["problem_brief"] = _problem_brief(raw["problem_brief"])
+    if "acceptance_checklist" in raw:
+        result["acceptance_checklist"] = normalize_acceptance_checklist(raw["acceptance_checklist"])
     if "repo_view" in raw:
         result["repo_view"] = _normalize_repo_view(raw["repo_view"])
     if source_excerpts:

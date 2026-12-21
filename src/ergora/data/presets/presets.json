@@ -31,7 +31,7 @@
         "ergora-orthogonal-review-compact",
         "ergora-orthogonal-review-triaged"
       ],
-      "bundle_sha256": "d3827ef6dc009a6e47b045331715106ec1460087700f1bf86a074d3dd9f8f74b"
+      "bundle_sha256": "1522e54203a4ec6bb47c489e947c4eb96843f4129230e5aa69766456357f5b70"
     },
     "template-forge": {
       "design_council": "ergora-design-council",
@@ -64,7 +64,7 @@
       "workflows": [
         "ergora-training-optimization-loop"
       ],
-      "bundle_sha256": "d014af5af8128c75066a52bbbfb04538c1fab8923f765298f8836c91667507a7",
+      "bundle_sha256": "91903ead07b29b5c212318e820d5c0b6650c30a3d61c78472a41ef8d7ae71096",
       "leaf_projections": {
         "root/review": "reviewer_factual_manifest"
       }
@@ -87,7 +87,7 @@
       "workflows": [
         "ergora-training-optimization-fork"
       ],
-      "bundle_sha256": "1648b8ee69e247764960e93b3c848547b9898fbf4812b1756e0bc4c6eeff1973",
+      "bundle_sha256": "9d695bf1d674a19d71f6983621d4514c53282217539881fcc872b7a53b6e4893",
       "trial_roles": {
         "writer": "root/calibrate",
         "reviewer": "root/review"
@@ -105,7 +105,7 @@
       "workflows": [
         "ergora-dev-loop"
       ],
-      "bundle_sha256": "4a5a33224095b10954fb7a7b507be9a4c093491640363130ebf35500cb57af77"
+      "bundle_sha256": "7b7e21ae51782974499d69778f58e7641e95e6d803ff2d0333843ae734788c0a"
     },
     "troubleshoot-loop": {
       "revise_from": "root/develop",
@@ -119,7 +119,7 @@
       "workflows": [
         "ergora-troubleshoot-loop"
       ],
-      "bundle_sha256": "73f690bd859f8edd1f1069da6a0a59036a98ac6d6139274ef9c478f6935e8917"
+      "bundle_sha256": "26b85cb19c057f7408a176086ffe7bc82ea6dd497e52dd6eb0f6827debe193e1"
     },
     "ergora-design-council": {
       "common_premise": true,

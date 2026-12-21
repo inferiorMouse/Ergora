@@ -34,6 +34,7 @@ _PRESET_ALLOWED_OVERRIDES = workflow_definitions.PRESET_ALLOWED_PROJECTION_OVERR
 
 REVIEWER_MANIFEST_HEADING = "Reviewer Factual Manifest (Host-Projected):"
 BLIND_BRIEF_HEADING = "Problem Brief (Host-Projected, Blind):"
+ACCEPTANCE_CHECKLIST_HEADING = "Acceptance Checklist (Host-Frozen, Read-Only):"
 ADVISORY_HEADING = "Advisory Blocker Handoffs (read-only; authority_effect=none):"
 FEEDBACK_HEADING = "Feedback & Revision Notes:"
 _FACTUAL_EXTRA_KEYS = frozenset({
@@ -2106,6 +2107,59 @@ def admitted_problem_brief(run: dict[str, Any]) -> dict[str, Any] | None:
             raise ValueError("Problem brief differs from admission")
         return frozen
     return None
+
+
+def admitted_acceptance_checklist(run: dict[str, Any]) -> list[dict[str, str]] | None:
+    """Authenticate the host-frozen acceptance checklist against admission metadata."""
+    ctx = run.get("initial_context") or {}
+    digest = (run.get("admission") or {}).get("acceptance_checklist_sha256")
+    supplied = (run.get("config") or {}).get("inputs", {}).get("acceptance_checklist")
+    if "acceptance_checklist" in ctx or supplied is not None or digest is not None:
+        frozen = ctx.get("acceptance_checklist")
+        if (
+            not isinstance(frozen, list)
+            or not frozen
+            or not isinstance(digest, str)
+            or digest != canonical_sha256(frozen)
+            or digest != canonical_sha256(supplied)
+        ):
+            raise ValueError("Acceptance checklist differs from admission")
+        try:
+            normalized = profiles.normalize_acceptance_checklist(frozen)
+        except ValueError as error:
+            raise ValueError(f"Acceptance checklist differs from admission: {error}") from error
+        if canonical_sha256(normalized) != digest:
+            raise ValueError("Acceptance checklist differs from admission")
+        return frozen
+    return None
+
+
+def render_acceptance_checklist_lines(run: dict[str, Any], leaf: dict[str, Any]) -> list[str]:
+    """Project the host-frozen acceptance checklist into non-blind writer and reviewer leaves."""
+    checklist = admitted_acceptance_checklist(run)
+    if checklist is None:
+        return []
+    digest = run["admission"]["acceptance_checklist_sha256"]
+    lines = [
+        "",
+        ACCEPTANCE_CHECKLIST_HEADING,
+        f"Checklist-SHA-256: {digest}",
+        json.dumps(checklist, sort_keys=True, ensure_ascii=False),
+    ]
+    if leaf.get("role") == "reviewer":
+        lines.append(
+            "Reviewer checklist gate: verify every admitted item independently against the actual diff and "
+            'host/round evidence. To approve, artifacts.response must be a JSON object containing '
+            '"checklist_results": [{"id": "<item id>", "status": "passed"|"failed"|"unverified", '
+            '"evidence": "<non-empty citation>"}] covering every admitted item ID with status="passed" '
+            "and non-empty evidence."
+        )
+    else:
+        lines.append(
+            "Host-frozen deliverables (read-only; cannot be edited by the writer). Satisfy every item and "
+            "leave verifiable evidence for independent review."
+        )
+    return lines
 
 
 def render_blind_problem_brief_lines(run: dict[str, Any], *, require_admitted: bool = False) -> list[str]:

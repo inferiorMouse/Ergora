@@ -332,6 +332,7 @@ def _verify_succeeded_with_mcp_reads(
                         observed["result"]["document"],
                         expected_candidate=target.policy.expected_trial_candidate if target.policy else None,
                         expected_comparator=target.policy.expected_trial_comparator if target.policy else None,
+                        allow_checklist=bool(target.policy and target.policy.has_acceptance_checklist),
                     )
                     if trial_review
                     else None

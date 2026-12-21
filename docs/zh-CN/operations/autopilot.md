@@ -259,6 +259,21 @@ ergora run start forge.yaml --evidence-file ./design-dossier.json --no-advance
 - 启用 `auto_accept: true` 时，必须至少有一位 `required` 审查者，且每位必需审查者都须明确给出 `approve`。`advisory`（建议性）结论供操作者参考，不触发自动修订，也不阻止自动验收。格式无效的建议性结论标为 `unknown` 并注明契约缺口。交接时仍须核验每位已执行审查者的回执。
 - 所有叶节点完成后默认停在最终验收门禁 `final_accept`（`status: awaiting_acceptance`），生成结构化 `acceptance_report` 供操作者最终确认。
 
+### 宿主冻结的验收清单
+
+对于多需求里程碑（如 `dev-loop` 或 `troubleshoot-loop`），可选配置 `inputs.acceptance_checklist`，传入最多 64 项的非空列表。每项可以是纯字符串（自动规范化为 `item-1`、`item-2` 等），也可以是包含 `id`、`requirement` 及可选 `verification` 的映射：
+
+```yaml
+inputs:
+  acceptance_checklist:
+    - id: req-api
+      requirement: 准入阶段按 fail-closed 拒绝非法载荷格式
+      verification: pytest tests/test_acceptance_checklist.py
+    - 省略 inputs.acceptance_checklist 时保持零额外开销
+```
+
+准入阶段按 fail-closed 校验清单（拒绝空列表、重复 ID、空白需求、未知字段或超限载荷），并将 `initial_context.acceptance_checklist` 与 `admission.acceptance_checklist_sha256` 一并冻结，在冷恢复和回执核验时复核摘要一致性。宿主向非盲写入叶与审查叶只读投影 `Acceptance Checklist (Host-Frozen, Read-Only):`，同时严格排除 `blind_problem_brief` 与 `fact_rich_narrative_blind` 盲节点。启用清单后，必需审查者只有在 `artifacts.response` 中返回包含 `checklist_results: [{"id": "...", "status": "passed"|"failed"|"unverified", "evidence": "..."}]` 的 JSON 对象，且覆盖全部已准入条目 ID、每项均为 `status: "passed"` 并附带非空 `evidence`（不得缺失、重复、夹带未知 ID 或存在 `failed`/`unverified` 项）时，才能获得已接受的 `approve` 结论；否则宿主按 fail-closed 阻止批准并记录 `review_contract_gap`（`kind: "acceptance_checklist_incomplete"`）。省略 `inputs.acceptance_checklist` 时零开销，既有审查行为完全不变。
+
 如需在编译后的 Agent 叶节点（执行前 `before`、执行后 `after` 或前后 `both`）暂停等待人工决策，可在配置文件中使用 `human_gates` / `checkpoints`，或在启动时传入 `--human-gate`：
 
 ```yaml

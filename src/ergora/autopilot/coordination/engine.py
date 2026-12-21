@@ -802,6 +802,8 @@ def _freeze_start_context(config, project, stub_run, opts, artifacts):
     view = config["inputs"].get("repo_view")
     if admission_meta is not None and "problem_brief" in initial_context:
         admission_meta["problem_brief_sha256"] = canonical_sha256(initial_context["problem_brief"])
+    if admission_meta is not None and "acceptance_checklist" in initial_context:
+        admission_meta["acceptance_checklist_sha256"] = canonical_sha256(initial_context["acceptance_checklist"])
     if view and view["commit"] == "packet-head":
         view["commit"] = initial_context["review_packet"]["repository"]["head"]
     if opts.preflight is not None:

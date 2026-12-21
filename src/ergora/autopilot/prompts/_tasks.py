@@ -380,6 +380,7 @@ def verify_opening_rendering(
         and ("owner_clock" not in run or (isinstance(attempt, OpeningAttempt) and attempt.context_bound))
         and not needs_projection_opening
         and not _projections.admitted_problem_brief(run)
+        and not _projections.admitted_acceptance_checklist(run)
         and not _views.receives_trial_ledger(run, leaf)
         and not _views.is_pre_writer_workspace_reader(run, leaf)
     ):

@@ -444,6 +444,9 @@ def review_outcome(reviews: Sequence[dict], leaves: Sequence[dict] = ()) -> Revi
     for row in reviews:
         if row.get("review_requirement", "required") == "required":
             if findings.contract_gap(row):
+                diag = row.get("review_contract_diagnostic")
+                if isinstance(diag, dict) and diag.get("kind") == findings.CHECKLIST_GAP_KIND:
+                    return ReviewOutcome(False, "Reviewer approval blocked by incomplete acceptance checklist verification")
                 return ReviewOutcome(False, "Incomplete or contradictory engineering review response")
             if row.get("verdict") not in ("approve", "request-changes"):
                 return ReviewOutcome(False, "Missing required reviewer verdict")

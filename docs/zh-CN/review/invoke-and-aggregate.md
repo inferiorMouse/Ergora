@@ -130,18 +130,18 @@ ergora review manual verify-input ./reviews/candidate-01 \
 
 `verify-input` 会使用独立来源摘要重新读取完整材料，再与固定输入中的任务和 `input_digest` 核对。`manifest_digest` 保留任务中的原始选择声明；该命令不重新读取原始 manifest，也不独立认证其来源。首次 prepare 会直接检查原始 manifest 和编译后的图；共享时请提供可信的输入摘要。如果仅剩输入目录，可使用 `ergora workflow plumbing verify-input` 校验其自身完整性，而无需复核原始来源材料包。
 
-实际调用前，请先按[单叶调用](../definitions/workflows/leaf-calls.md#调用准备好的叶)登记项目并配置可用后端，用 `ergora workflow plumbing check-input` 检查准入，再用 `ergora review manual run-input` 在派发前复核来源。内置 `engineering-review` 默认采用 2+2 异构组合：`architecture` 与 `code-quality` 默认绑定 `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: "xhigh"`，要求 Linux 或 WSL2），`correctness` 与 `test-quality` 默认绑定 `codex`（`gpt-6.3-astra`、`reasoning_effort: "xhigh"`）。在原生 Windows 或需要切换后端时，须同时传入 `--allow-provider-switch`、目标模型、满足映射下限的 `--effort` 与 `--backend-reason`——例如为已登记项目 `demo` 显式切换至 Codex：
+实际调用前，请先按[单叶调用](../definitions/workflows/leaf-calls.md#调用准备好的叶)登记项目并配置可用后端，用 `ergora workflow plumbing check-input` 检查准入，再用 `ergora review manual run-input` 在派发前复核来源。内置 `engineering-review` 默认采用 2+2 异构组合：`architecture` 与 `code-quality` 默认绑定 `antigravity-cli`（`gemini-4-neon-xhigh`、`effort: "xhigh"`，要求 Linux 或 WSL2），`correctness` 与 `test-quality` 默认绑定 `codex`（`gpt-6.3-astra`、`reasoning_effort: "xhigh"`）。在原生 Windows 上，或当更换叶节点的提供方或选择不同于其 `invocation_minimum` 的替代模型时，须同时传入 `--allow-provider-switch`、目标模型、满足映射下限的 `--effort` 与 `--backend-reason`——例如在已登记项目 `demo` 中将默认使用 `antigravity-cli` 的 `architecture` 叶切换至 Codex：
 
 ```bash
-ergora workflow plumbing check-input demo ./reviews/correctness-input \
+ergora workflow plumbing check-input demo ./reviews/architecture-input \
   --mode text-only \
-  --backend codex --model gpt-6.2-astra --effort xhigh \
+  --backend codex --model gpt-6.3-astra --effort xhigh \
   --allow-provider-switch --backend-reason "操作者选择了可用的审查后端"
 ergora review manual run-input demo ./reviews/candidate-01 \
   --source-kind local --source-sha256 PACKET_SHA256 --manifest-digest MANIFEST_DIGEST \
-  --input ./reviews/correctness-input --input-digest INPUT_DIGEST \
+  --input ./reviews/architecture-input --input-digest INPUT_DIGEST \
   --mode text-only \
-  --backend codex --model gpt-6.2-astra --effort xhigh \
+  --backend codex --model gpt-6.3-astra --effort xhigh \
   --allow-provider-switch --backend-reason "操作者选择了可用的审查后端" --timeout 240
 ```
 

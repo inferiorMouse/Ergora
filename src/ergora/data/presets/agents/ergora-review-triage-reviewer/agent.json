@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-review-triage-reviewer",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "Screen large drafts for verified blockers before independent review.",
   "roles": [
     "reviewer"
@@ -25,7 +25,7 @@
       "id": "ergora-review-triage-reviewer-skill",
       "kind": "skill",
       "path": "skills/ergora-review-triage-reviewer",
-      "digest": "829723b0307c2c7ba04f03196ea369f8c8f66df3b9a0149763462477f7430d24"
+      "digest": "2ab7f28957e3fe7910956a779218900cefce69329ee6617fa30026e2be0cfc53"
     }
   ],
   "invocation_minimum": {

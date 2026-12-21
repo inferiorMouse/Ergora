@@ -19,6 +19,8 @@ For reproducible bugs, prefer a product RED at the cheapest real caller on the b
 
 Use the smallest real workload that exercises relevant failure modes under default settings (scale, topology, hot-path hardware costs, real data and concurrent storage access), isolate profiling from timed runs and state any coverage gaps.
 
+For multi-requirement or multi-round work, establish a minimal reusable check or smoke command on Round 1 so later rounds and revisions do not re-discover setup and test invocations from scratch. When resuming after context compaction or a review-triggered revision reopen, run a quick baseline health check before stacking new edits so pre-existing breakage stays separated from new regressions.
+
 Remove temporary probes and leave a clean tree. Match the evidence to the outcome.
 
 - **repair** — Show the defect or unmet requirement and commit the change atomically (`round_end_head != baseline_head`). After the final commit, capture GREEN results for all task-required checks.

@@ -551,6 +551,7 @@ def _context_lines(
         lines.extend(["", "Problem Brief:", json.dumps(brief, sort_keys=True, ensure_ascii=False)])
     if ctx["task_text"]:
         lines.extend(["", "Task Instructions:", ctx["task_text"]])
+    lines.extend(_projections.render_acceptance_checklist_lines(run, leaf))
     if ctx["task_file"] and _projections.attachment_entry_visible_for_leaf(
         run, leaf, ctx["task_file"], projection=projection,
     ):

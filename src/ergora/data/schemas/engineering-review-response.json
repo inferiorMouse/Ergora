@@ -36,6 +36,15 @@
         "evidence_refs": {"type": "array", "maxItems": 128, "minItems": 1, "items": {"type": "string", "pattern": "\\S"}}
       }
     }},
-    "limitations": {"type": "array", "maxItems": 128, "items": {"type": "string"}}
+    "limitations": {"type": "array", "maxItems": 128, "items": {"type": "string"}},
+    "checklist_results": {"type": "array", "maxItems": 64, "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "status", "evidence"],
+      "properties": {
+        "id": {"type": "string", "pattern": "\\S"},
+        "status": {"enum": ["passed", "failed", "unverified"]},
+        "evidence": {"type": "string"}
+      }
+    }}
   }
 }

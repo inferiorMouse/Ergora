@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-optimization-executor",
-  "version": "1.0.17",
+  "version": "1.0.18",
   "description": "Investigate training bottlenecks, implement candidate changes and collect comparable observations within a granted workspace.",
   "roles": [
     "implementer"
@@ -23,7 +23,7 @@
       "id": "ergora-optimization-executor-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "e9d3610c49ed122f121577145ff5c14ae8cd7d48f7c5f5f4e31b6660123072b4"
+      "sha256": "0bfff4c8e8bbe7c7b3b5389a572c12eaccdee17cb09118a9bfd7326f89b51e0d"
     },
     {
       "id": "ergora-optimization-executor-skill",

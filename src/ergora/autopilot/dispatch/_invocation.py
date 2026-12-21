@@ -151,6 +151,7 @@ def _validate_custom_response(ticket: DispatchTicket, outcome: LeafOutcome, docu
                 document,
                 expected_candidate=ticket.expected_trial_candidate,
                 expected_comparator=ticket.expected_trial_comparator,
+                allow_checklist=ticket.has_acceptance_checklist,
             )
             outcome = replace(outcome, trial_fields={"trial": trial})
         except _agent_receipts.InvalidTrialFeedbackError as error:

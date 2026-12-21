@@ -446,6 +446,7 @@ def _dispatch_ticket(
         public_audience=report and evidence_report.public_audience_from_initial_context(run["initial_context"]),
         expected_trial_candidate=expected_trial_candidate,
         expected_trial_comparator=expected_trial_comparator,
+        has_acceptance_checklist=bool(_projections.admitted_acceptance_checklist(run)),
         acceptance_command=command,
         measurement_enabled=bool(ws_dir and run["admission"].get("measurement_contract")),
         strip_commit_subjects=_projections.has_factual_reviewer_downstream(run, leaf),
