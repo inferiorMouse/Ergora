@@ -7,14 +7,15 @@ import html
 import os
 import stat
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from ergora.autopilot.coordination import engine
 from ergora.definitions import evidence_report
 from ergora.operations import surface_telemetry
 from ergora.storage import assets
 
-_OPEN_EXTERNAL_STATES = frozenset({"waiting_external", "running_external", "unknown_resolution_required"})
 _MAX_ITEMS = 24
 _MAX_TEXT_CHARS = 320
 
@@ -24,6 +25,7 @@ body{background:var(--bg);color:var(--text);max-width:78rem;padding:1.25rem}
 h1,h2,h3{margin:0 0 .5rem 0;line-height:1.3}
 h1{font-size:1.45rem}h2{font-size:1.15rem;margin-top:1.25rem}h3{font-size:1rem;margin-top:.9rem}
 .meta{color:var(--muted);font-size:.9rem;margin-bottom:.75rem}
+.notice-warn{background:#2a2112;border:1px solid var(--warn);color:#f3d28f;border-radius:.4rem;padding:.65rem .85rem;margin:.75rem 0;font-size:.9rem}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(11rem,1fr));gap:.65rem;margin:.75rem 0 1rem}
 .stat,.card{background:var(--card);border:1px solid var(--border);border-radius:.45rem;padding:.75rem .9rem}
 .card{margin:1rem 0}
@@ -55,12 +57,6 @@ def _int_or_none(value: Any) -> int | None:
     return value if type(value) is int else None
 
 
-def _float_or_none(value: Any) -> float | None:
-    if isinstance(value, int | float) and not isinstance(value, bool):
-        return float(value)
-    return None
-
-
 def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
@@ -69,19 +65,93 @@ def _as_list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
-def _extract_lineage(run: dict[str, Any]) -> dict[str, Any]:
+def _leaf_roles(run: dict[str, Any]) -> tuple[set[str], set[str], str | None]:
+    """Identify writer paths, reviewer paths, and primary candidate writer path."""
+    admission = _as_dict(run.get("admission"))
+    trial_roles = _as_dict(admission.get("trial_roles"))
+    primary_writer: str | None = (
+        str(trial_roles["writer"]) if isinstance(trial_roles.get("writer"), str) and trial_roles["writer"] else None
+    )
+    writers: set[str] = {primary_writer} if primary_writer else set()
+    reviewers: set[str] = set()
+    if isinstance(trial_roles.get("reviewer"), str) and trial_roles["reviewer"]:
+        reviewers.add(str(trial_roles["reviewer"]))
+
+    for leaf in _as_list(run.get("leaves")):
+        if not isinstance(leaf, dict) or not isinstance(leaf.get("path"), str):
+            continue
+        path = leaf["path"]
+        role = str(leaf.get("role") or "")
+        perms = _as_dict(leaf.get("permissions"))
+        if role == "reviewer" or leaf.get("review_requirement") in {"required", "advisory"}:
+            reviewers.add(path)
+        elif perms.get("write") or role in {"implementer", "kernel-tuner", "experiment-planner"}:
+            writers.add(path)
+            if primary_writer is None:
+                primary_writer = path
+    if primary_writer is None:
+        for leaf in _as_list(run.get("leaves")):
+            if isinstance(leaf, dict):
+                leaf_path = leaf.get("path")
+                if isinstance(leaf_path, str) and leaf_path not in reviewers:
+                    primary_writer = leaf_path
+                    writers.add(leaf_path)
+                    break
+    return writers, reviewers, primary_writer
+
+
+def _writer_attempt_for_entry(
+    entry: dict[str, Any],
+    *,
+    primary_writer: str | None,
+    writers: set[str],
+    reviewers: set[str],
+) -> tuple[str | None, str | None]:
+    """Return `(writer_attempt_id, retry_previous_attempt_id)` using writer bindings only."""
+    nodes = _as_dict(entry.get("node_states"))
+    ordered_paths: list[str] = []
+    if primary_writer and primary_writer in nodes:
+        ordered_paths.append(primary_writer)
+    ordered_paths.extend(p for p in sorted(writers) if p in nodes and p not in ordered_paths)
+    if not ordered_paths:
+        ordered_paths.extend(p for p in nodes if p not in reviewers)
+
+    for path in ordered_paths:
+        node = nodes.get(path)
+        if not isinstance(node, dict):
+            continue
+        attempt = str(node["last_run_id"]) if isinstance(node.get("last_run_id"), str) and node["last_run_id"] else None
+        retry_ctx = _as_dict(node.get("retry_context"))
+        prev_retry = (
+            str(retry_ctx["previous_run_id"])
+            if isinstance(retry_ctx.get("previous_run_id"), str) and retry_ctx["previous_run_id"]
+            else (
+                str(node["parent_attempt"])
+                if isinstance(node.get("parent_attempt"), str) and node["parent_attempt"]
+                else None
+            )
+        )
+        if attempt or prev_retry:
+            return attempt, prev_retry
+    return None, None
+
+
+def _extract_lineage(run: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Build incumbent-aware lineage using writer/incumbent bindings (never reviewer attempts or discarded parents)."""
     initial_context = _as_dict(run.get("initial_context"))
     config = _as_dict(run.get("config"))
+    writers, reviewers, primary_writer = _leaf_roles(run)
+
     raw_rollbacks = _as_list(run.get("rollback_history"))
     rollbacks: list[dict[str, Any]] = []
-    rollback_by_new_round: dict[int, int] = {}
+    rollback_by_new_round: dict[int, tuple[int, Any]] = {}
     for item in raw_rollbacks[:_MAX_ITEMS]:
         if not isinstance(item, dict):
             continue
         new_round = _int_or_none(item.get("new_round"))
         to_round = _int_or_none(item.get("to_round"))
         if new_round is not None and to_round is not None:
-            rollback_by_new_round[new_round] = to_round
+            rollback_by_new_round[new_round] = (to_round, item.get("target_head"))
         rollbacks.append(
             {
                 "from_round": _int_or_none(item.get("from_round")),
@@ -92,107 +162,137 @@ def _extract_lineage(run: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
-    steps: list[dict[str, Any]] = []
-    prev_round: int | None = None
-    prev_attempt: str | None = None
-    raw_parent_attempt = run.get("parent_attempt")
-    latest_parent_attempt: str | None = (
-        raw_parent_attempt if isinstance(raw_parent_attempt, str) and raw_parent_attempt else None
-    )
+    baseline_head = initial_context.get("workspace_baseline_head")
+    surviving_round: int | None = None
+    surviving_attempt: str | None = None
+    surviving_head: Any = baseline_head
+    round_attempts: dict[int, str | None] = {}
 
+    steps: list[dict[str, Any]] = []
     history = _as_list(run.get("round_history"))
-    for entry in (*history, run):
+    all_entries = [*history, run]
+
+    for entry in all_entries:
         if not isinstance(entry, dict):
             continue
         rnum = _int_or_none(entry.get("round"))
         raw_settlement = entry.get("settlement")
         settlement = raw_settlement if isinstance(raw_settlement, dict) else None
-        nodes = _as_dict(entry.get("node_states"))
+        writer_attempt, retry_prev = _writer_attempt_for_entry(
+            entry,
+            primary_writer=primary_writer,
+            writers=writers,
+            reviewers=reviewers,
+        )
 
-        step_parent_round = rollback_by_new_round.get(rnum) if rnum is not None else None
-        if step_parent_round is None and settlement and _int_or_none(settlement.get("parent_round")) is not None:
-            step_parent_round = _int_or_none(settlement.get("parent_round"))
-        if step_parent_round is None:
-            step_parent_round = prev_round
+        # Parent linkage respects explicit rollbacks and surviving incumbent (discarded rounds do NOT become parents).
+        if rnum is not None and rnum in rollback_by_new_round:
+            step_parent_round, rb_head = rollback_by_new_round[rnum]
+            step_parent_attempt = round_attempts.get(step_parent_round)
+            if rb_head is not None:
+                surviving_head = rb_head
+        else:
+            step_parent_round = (
+                _int_or_none(settlement.get("parent_round"))
+                if settlement and _int_or_none(settlement.get("parent_round")) is not None
+                else surviving_round
+            )
+            if retry_prev:
+                step_parent_attempt = retry_prev
+            elif settlement and isinstance(settlement.get("parent_attempt"), str) and settlement["parent_attempt"]:
+                step_parent_attempt = settlement["parent_attempt"]
+            else:
+                step_parent_attempt = surviving_attempt
 
-        step_parent_attempt: str | None = None
-        current_attempt: str | None = None
-        for node in nodes.values():
-            if not isinstance(node, dict):
-                continue
-            raw_retry_ctx = node.get("retry_context")
-            retry_ctx = raw_retry_ctx if isinstance(raw_retry_ctx, dict) else None
-            if retry_ctx and isinstance(retry_ctx.get("previous_run_id"), str) and retry_ctx["previous_run_id"]:
-                step_parent_attempt = retry_ctx["previous_run_id"]
-            elif isinstance(node.get("parent_attempt"), str) and node["parent_attempt"]:
-                step_parent_attempt = node["parent_attempt"]
-            if isinstance(node.get("last_run_id"), str) and node["last_run_id"]:
-                current_attempt = node["last_run_id"]
-        if step_parent_attempt is None and settlement and isinstance(settlement.get("parent_attempt"), str):
-            step_parent_attempt = settlement["parent_attempt"]
-        if step_parent_attempt is None:
-            step_parent_attempt = prev_attempt
-        if step_parent_attempt:
-            latest_parent_attempt = step_parent_attempt
+        candidate_id: Any = None
+        if settlement is not None and settlement.get("measured_candidate"):
+            candidate_id = settlement.get("measured_candidate")
+        else:
+            candidate_id = writer_attempt
 
-        if settlement is not None or entry is run or rnum is not None:
-            step: dict[str, Any] = {
-                "round": rnum,
-                "parent_round": step_parent_round,
-                "parent_attempt": step_parent_attempt,
-                "attempt": current_attempt,
-            }
-            if settlement is not None:
-                for key in (
-                    "candidate_disposition",
-                    "measured_candidate",
-                    "comparator_commit",
-                    "measured_delta_summary",
-                    "outcome_reason",
-                    "verdict",
-                    "measurement_sha256",
-                ):
-                    if settlement.get(key) is not None:
-                        step[key] = _clip(settlement[key]) if isinstance(settlement[key], str) else settlement[key]
-            steps.append(step)
+        step: dict[str, Any] = {
+            "round": rnum,
+            "parent_round": step_parent_round,
+            "parent_attempt": step_parent_attempt,
+            "writer_attempt": writer_attempt,
+            "candidate": candidate_id,
+            "comparator_commit": (
+                settlement.get("comparator_commit")
+                if settlement and settlement.get("comparator_commit")
+                else surviving_head
+            ),
+        }
+        if settlement is not None:
+            for key in (
+                "candidate_disposition",
+                "measured_candidate",
+                "measured_delta_summary",
+                "outcome_reason",
+                "verdict",
+                "measurement_sha256",
+            ):
+                if settlement.get(key) is not None:
+                    step[key] = _clip(settlement[key]) if isinstance(settlement[key], str) else settlement[key]
+        steps.append(step)
 
         if rnum is not None:
-            prev_round = rnum
-        if current_attempt is not None:
-            prev_attempt = current_attempt
+            round_attempts[rnum] = writer_attempt
 
-    current_round = _int_or_none(run.get("round"))
+        # Advance surviving incumbent ONLY when the round was NOT discarded.
+        if entry is not run:
+            disposition = settlement.get("candidate_disposition") if settlement else None
+            verdict = settlement.get("verdict") if settlement else None
+            discarded = disposition == "discard_to_incumbent" or (
+                settlement is not None and verdict == "request-changes" and disposition != "advance_incumbent"
+            )
+            if not discarded:
+                surviving_round = rnum
+                if writer_attempt:
+                    surviving_attempt = writer_attempt
+                if settlement and settlement.get("working_incumbent_head"):
+                    surviving_head = settlement["working_incumbent_head"]
+                elif settlement and settlement.get("measured_candidate") and disposition == "advance_incumbent":
+                    surviving_head = settlement["measured_candidate"]
+
+    current_step = steps[-1] if steps else {}
     explicit_parent_round = _int_or_none(run.get("parent_round"))
-    if explicit_parent_round is not None:
-        parent_round: int | None = explicit_parent_round
-    elif current_round is not None and current_round in rollback_by_new_round:
-        parent_round = rollback_by_new_round[current_round]
-    elif current_round is not None and current_round > 1:
-        parent_round = current_round - 1
-    else:
-        parent_round = None
+    parent_round = explicit_parent_round if explicit_parent_round is not None else current_step.get("parent_round")
+    raw_parent_attempt = run.get("parent_attempt")
+    parent_attempt = (
+        raw_parent_attempt
+        if isinstance(raw_parent_attempt, str) and raw_parent_attempt
+        else current_step.get("parent_attempt")
+    )
 
     prior_review = initial_context.get("prior_review_run_id") or config.get("prior_review")
-    return {
-        "parent_round": parent_round,
-        "parent_attempt": latest_parent_attempt,
-        "baseline_head": initial_context.get("workspace_baseline_head"),
-        "working_incumbent_head": run.get("working_incumbent_head"),
-        "prior_review_run_id": str(prior_review) if isinstance(prior_review, str) and prior_review else None,
-        "rollbacks": rollbacks,
-        "steps": steps[-_MAX_ITEMS:],
-    }
+    truncated = len(steps) > _MAX_ITEMS
+    return (
+        {
+            "parent_round": parent_round,
+            "parent_attempt": parent_attempt,
+            "writer_leaf": primary_writer,
+            "baseline_head": baseline_head,
+            "working_incumbent_head": run.get("working_incumbent_head"),
+            "prior_review_run_id": str(prior_review) if isinstance(prior_review, str) and prior_review else None,
+            "rollbacks": rollbacks,
+            "steps": steps[-_MAX_ITEMS:],
+        },
+        truncated,
+    )
 
 
-def _extract_alternatives(run: dict[str, Any]) -> list[dict[str, Any]]:
+def _extract_alternatives(run: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
     items: list[dict[str, Any]] = []
+    truncated = False
 
     def add(source: str, label: Any, reason: Any = None, *, round_num: int | None = None, options: Any = None) -> None:
-        if len(items) >= _MAX_ITEMS:
-            return
+        nonlocal truncated
         clean_label = _clip(label)
         clean_reason = _clip(reason)
         if not clean_label and not clean_reason:
+            return
+        if len(items) >= _MAX_ITEMS:
+            truncated = True
             return
         entry: dict[str, Any] = {"source": source, "label": clean_label, "reason": clean_reason or None}
         if round_num is not None:
@@ -237,7 +337,7 @@ def _extract_alternatives(run: dict[str, Any]) -> list[dict[str, Any]]:
         add(
             "decision",
             f"{node}: {action}",
-            entry.get("note") or entry.get("reason") or entry.get("summary"),
+            entry.get("note") or entry.get("reason"),
             round_num=_int_or_none(entry.get("round")),
             options=entry.get("options"),
         )
@@ -247,7 +347,7 @@ def _extract_alternatives(run: dict[str, Any]) -> list[dict[str, Any]]:
         add(
             "pending_gate",
             pending.get("short_node") or pending.get("node") or "gate",
-            pending.get("summary"),
+            pending.get("kind") or "checkpoint",
             round_num=_int_or_none(pending.get("round")),
             options=pending.get("options"),
         )
@@ -272,51 +372,103 @@ def _extract_alternatives(run: dict[str, Any]) -> list[dict[str, Any]]:
             round_num=_int_or_none(rev.get("round")),
         )
 
-    return items
+    return items, truncated
 
 
-def _extract_rejected_candidates(run: dict[str, Any]) -> list[dict[str, Any]]:
+def _extract_candidates_failures_and_verdicts(
+    run: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, bool]]:
+    """Separate rejected candidates (writer/measured identity), failed leaf attempts, and reviewer verdicts."""
+    writers, reviewers, primary_writer = _leaf_roles(run)
     rejected: list[dict[str, Any]] = []
-    seen: set[tuple[Any, ...]] = set()
+    rejected_keys: set[tuple[Any, str]] = set()
+    failed_attempts: list[dict[str, Any]] = []
+    failed_keys: set[tuple[Any, str, str]] = set()
+    reviewer_verdicts: list[dict[str, Any]] = []
+    verdict_keys: set[tuple[Any, str, str, str]] = set()
+    truncated = {"rejected_candidates": False, "failed_attempts": False, "reviewer_verdicts": False}
 
-    def add(
+    def add_rejected(
         *,
         round_num: int | None,
         candidate: Any,
         disposition: Any,
         reason: Any,
-        leaf: Any = None,
         abandoned_ref: Any = None,
         falsified_constraints: Any = None,
+        source: str,
     ) -> None:
-        if len(rejected) >= _MAX_ITEMS:
-            return
         cand_s = _clip(candidate, 128) or "unknown"
-        disp_s = _clip(disposition, 64) or "rejected"
-        reason_s = _clip(reason)
-        key = (round_num, cand_s, disp_s, reason_s)
-        if key in seen:
+        key = (round_num, cand_s)
+        if key in rejected_keys:
             return
-        seen.add(key)
+        rejected_keys.add(key)
+        if len(rejected) >= _MAX_ITEMS:
+            truncated["rejected_candidates"] = True
+            return
         entry: dict[str, Any] = {
             "round": round_num,
             "candidate": cand_s,
-            "disposition": disp_s,
-            "reason": reason_s or None,
+            "disposition": _clip(disposition, 64) or "rejected",
+            "reason": _clip(reason) or None,
+            "source": source,
         }
-        if leaf:
-            entry["leaf"] = _clip(leaf, 128)
         if isinstance(abandoned_ref, str) and abandoned_ref:
             entry["abandoned_ref"] = _clip(abandoned_ref, 160)
         if isinstance(falsified_constraints, list) and falsified_constraints:
             entry["falsified_constraints"] = [_clip(c, 120) for c in falsified_constraints[:8]]
         rejected.append(entry)
 
+    def add_failed(round_num: int | None, leaf: str, attempt: Any, reason: Any) -> None:
+        att_s = _clip(attempt, 128) or leaf
+        key = (round_num, leaf, att_s)
+        if key in failed_keys:
+            return
+        failed_keys.add(key)
+        if len(failed_attempts) >= _MAX_ITEMS:
+            truncated["failed_attempts"] = True
+            return
+        failed_attempts.append(
+            {
+                "round": round_num,
+                "leaf": _clip(leaf, 128),
+                "attempt": att_s,
+                "reason": _clip(reason) or "failed",
+            }
+        )
+
+    def add_verdict(round_num: int | None, leaf: str, attempt: Any, verdict: str, constraints: Any = None) -> None:
+        att_s = _clip(attempt, 128) or leaf
+        key = (round_num, leaf, att_s, verdict)
+        if key in verdict_keys:
+            return
+        verdict_keys.add(key)
+        if len(reviewer_verdicts) >= _MAX_ITEMS:
+            truncated["reviewer_verdicts"] = True
+            return
+        row: dict[str, Any] = {
+            "round": round_num,
+            "leaf": _clip(leaf, 128),
+            "attempt": att_s,
+            "verdict": _clip(verdict, 64),
+        }
+        if isinstance(constraints, list) and constraints:
+            row["falsified_constraints"] = [_clip(c, 120) for c in constraints[:8]]
+        reviewer_verdicts.append(row)
+
     history = _as_list(run.get("round_history"))
     for entry in (*history, run):
         if not isinstance(entry, dict):
             continue
         rnum = _int_or_none(entry.get("round"))
+        writer_attempt, _ = _writer_attempt_for_entry(
+            entry,
+            primary_writer=primary_writer,
+            writers=writers,
+            reviewers=reviewers,
+        )
+
+        # 1. Trial settlements (authoritative measured candidate rejections).
         raw_settlement = entry.get("settlement")
         settlement = raw_settlement if isinstance(raw_settlement, dict) else None
         if settlement is not None:
@@ -324,59 +476,71 @@ def _extract_rejected_candidates(run: dict[str, Any]) -> list[dict[str, Any]]:
             verdict = settlement.get("verdict")
             falsified = settlement.get("falsified_constraints")
             downgrade = settlement.get("downgrade_reason")
-            if disp == "discard_to_incumbent" or verdict == "request-changes" or downgrade or falsified:
-                add(
+            cand = settlement.get("measured_candidate") or writer_attempt or settlement.get("artifact_sha256")
+            if disp == "discard_to_incumbent" or (
+                verdict == "request-changes" and disp not in {"advance_incumbent", "diagnostic_only"}
+            ):
+                add_rejected(
                     round_num=rnum,
-                    candidate=settlement.get("measured_candidate")
-                    or settlement.get("artifact_sha256")
-                    or f"round-{rnum}",
-                    disposition=disp or verdict or "rejected",
+                    candidate=cand or f"round-{rnum}",
+                    disposition=disp or verdict or "discard_to_incumbent",
                     reason=settlement.get("outcome_reason") or downgrade or settlement.get("review_summary") or verdict,
                     abandoned_ref=settlement.get("abandoned_ref"),
                     falsified_constraints=falsified,
+                    source="settlement",
                 )
 
+        # 2. Per-round `trial_measurements` shot history (per _measurement_history.shots).
+        for shot in _as_list(entry.get("trial_measurements")):
+            if not isinstance(shot, dict):
+                continue
+            status = shot.get("status")
+            quality = shot.get("quality_passed")
+            disposition = shot.get("disposition") or shot.get("candidate_disposition")
+            if (
+                status in {"failed", "rejected", "timed_out", "cancelled"}
+                or quality is False
+                or disposition == "discard_to_incumbent"
+                or shot.get("rejection_reason")
+            ):
+                add_rejected(
+                    round_num=_int_or_none(shot.get("round")) or rnum,
+                    candidate=shot.get("candidate_commit")
+                    or shot.get("measured_candidate")
+                    or writer_attempt
+                    or shot.get("op_id"),
+                    disposition=disposition or status or "rejected_measurement",
+                    reason=shot.get("rejection_reason") or shot.get("error") or status or "quality_failed",
+                    source="trial_measurement",
+                )
+
+        # 3. Node states -> separate failed leaf attempts and reviewer verdicts (NEVER mix reviewer IDs into rejected candidates!).
         nodes = _as_dict(entry.get("node_states"))
         for path, node in nodes.items():
             if not isinstance(node, dict):
                 continue
             status = node.get("status")
             verdict = node.get("verdict")
-            if status == "failed" or verdict == "request-changes":
+            if status == "failed":
                 raw_diag = node.get("failure_diagnostic")
                 diag = raw_diag if isinstance(raw_diag, dict) else None
                 reason = (
-                    node.get("failure_kind")
-                    or (diag.get("reason") if diag else None)
-                    or node.get("error")
-                    or node.get("summary")
-                    or verdict
-                    or status
+                    node.get("failure_kind") or (diag.get("reason") if diag else None) or node.get("error") or "failed"
                 )
-                add(
-                    round_num=rnum,
-                    candidate=node.get("last_run_id") or path,
-                    disposition=verdict if verdict == "request-changes" else status,
-                    reason=reason,
-                    leaf=path,
-                )
+                add_failed(rnum, str(path), node.get("last_run_id"), reason)
+            if str(path) in reviewers and isinstance(verdict, str) and verdict:
+                add_verdict(rnum, str(path), node.get("last_run_id"), verdict)
+                # If a non-trial round has a reviewer request-changes without a settlement, link rejection to writer candidate if present!
+                if verdict == "request-changes" and settlement is None and writer_attempt is not None:
+                    add_rejected(
+                        round_num=rnum,
+                        candidate=writer_attempt,
+                        disposition="request-changes",
+                        reason=f"reviewer {path} requested changes",
+                        source="review_verdict",
+                    )
 
-    for measurement in _as_list(run.get("measurements")):
-        if not isinstance(measurement, dict):
-            continue
-        status = measurement.get("status")
-        if (
-            status in {"failed", "rejected", "timed_out", "cancelled"}
-            or measurement.get("quality_passed") is False
-            or measurement.get("rejection_reason")
-        ):
-            add(
-                round_num=_int_or_none(measurement.get("round")),
-                candidate=measurement.get("candidate_commit") or measurement.get("op_id") or "measurement",
-                disposition=status or "rejected_measurement",
-                reason=measurement.get("rejection_reason") or measurement.get("error") or status,
-            )
-
+    # 4. Explicit rejected_candidates evidence (e.g. operator/extra metadata).
     initial_context = _as_dict(run.get("initial_context"))
     extra = _as_dict(initial_context.get("extra"))
     for source_list in (run.get("rejected_candidates"), extra.get("rejected_candidates")):
@@ -384,21 +548,29 @@ def _extract_rejected_candidates(run: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         for item in source_list:
             if isinstance(item, dict):
-                add(
+                add_rejected(
                     round_num=_int_or_none(item.get("round")),
                     candidate=item.get("candidate") or item.get("label") or item.get("id"),
                     disposition=item.get("disposition") or "rejected",
                     reason=item.get("reason") or item.get("rejection_reason"),
+                    source="evidence",
                 )
             elif isinstance(item, str):
-                add(round_num=None, candidate=item, disposition="rejected", reason=None)
+                add_rejected(
+                    round_num=None,
+                    candidate=item,
+                    disposition="rejected",
+                    reason=None,
+                    source="evidence",
+                )
 
-    return rejected
+    return rejected, failed_attempts, reviewer_verdicts, truncated
 
 
-def _extract_open_attempts(run: dict[str, Any]) -> list[dict[str, Any]]:
+def _extract_open_attempts(run: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
     open_items: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
+    truncated = False
 
     raw_in_flight = run.get("in_flight_leaves")
     entries: list[dict[str, Any]] = []
@@ -418,6 +590,9 @@ def _extract_open_attempts(run: dict[str, Any]) -> list[dict[str, Any]]:
         if key in seen:
             continue
         seen.add(key)
+        if len(open_items) >= _MAX_ITEMS:
+            truncated = True
+            continue
         open_items.append(
             {
                 "node": node,
@@ -436,6 +611,9 @@ def _extract_open_attempts(run: dict[str, Any]) -> list[dict[str, Any]]:
         if key in seen:
             continue
         seen.add(key)
+        if len(open_items) >= _MAX_ITEMS:
+            truncated = True
+            continue
         open_items.append(
             {
                 "node": str(path),
@@ -445,50 +623,45 @@ def _extract_open_attempts(run: dict[str, Any]) -> list[dict[str, Any]]:
             }
         )
 
-    return open_items[:_MAX_ITEMS]
+    return open_items, truncated
 
 
 def _extract_debits(run: dict[str, Any]) -> dict[str, Any]:
-    config = _as_dict(run.get("config"))
-    budget = _as_dict(config.get("budget"))
-    admission = _as_dict(run.get("admission"))
-    revised = run.get("revised_contract")
-    contract_dict = _as_dict(revised if isinstance(revised, dict) else admission.get("measurement_contract"))
-
-    shot_limit = _int_or_none(contract_dict.get("shot_limit"))
-    raw_shots_spent = _int_or_none(run.get("shots_spent"))
-    if raw_shots_spent is None and shot_limit is not None:
-        raw_shots_spent = len(_as_list(run.get("measurements")))
-    shots_remaining = (
-        max(0, shot_limit - raw_shots_spent) if shot_limit is not None and raw_shots_spent is not None else None
-    )
-
-    wall_limit = _float_or_none(budget.get("wall_seconds"))
-    wall_elapsed = _float_or_none(run.get("execution_elapsed_seconds"))
-    wall_remaining = (
-        max(0.0, round(wall_limit - wall_elapsed, 3)) if wall_limit is not None and wall_elapsed is not None else None
-    )
-
-    rounds_current = _int_or_none(run.get("round"))
-    rounds_limit = _int_or_none(budget.get("max_rounds"))
-    rounds_remaining = (
-        max(0, rounds_limit - rounds_current) if rounds_limit is not None and rounds_current is not None else None
-    )
-
-    return {
-        "shots_spent": raw_shots_spent,
-        "shot_limit": shot_limit,
-        "shots_remaining": shots_remaining,
-        "wall_seconds_elapsed": wall_elapsed,
-        "wall_seconds_limit": wall_limit,
-        "wall_seconds_remaining": wall_remaining,
-        "rounds_current": rounds_current,
-        "rounds_limit": rounds_limit,
-        "rounds_remaining": rounds_remaining,
+    """Reuse Autopilot's live wall, tool-clock, sprint-budget, and shot accounting."""
+    grants = engine.remaining_grant_balances(run)
+    result: dict[str, Any] = {
+        "shots_spent": grants["shots_spent"],
+        "shot_limit": grants["shots_limit"],
+        "shots_remaining": grants["shots_remaining"],
+        "wall_seconds_elapsed": grants["wall_seconds_elapsed"],
+        "pending_window_seconds": grants["pending_window_seconds"],
+        "wall_seconds_effective_elapsed": grants["wall_seconds_effective_elapsed"],
+        "wall_seconds_limit": grants["wall_seconds_total"],
+        "wall_seconds_remaining": grants["wall_seconds_remaining"],
+        "sprint_budget": grants["sprint_budget"],
+        "rounds_current": grants["rounds_current"],
+        "rounds_limit": grants["rounds_max"],
+        "rounds_remaining": grants["rounds_remaining"],
     }
+    if "tool_clock_status" in grants:
+        result["tool_clock_status"] = grants["tool_clock_status"]
+        result["tool_clock_remaining_seconds"] = grants["tool_clock_remaining_seconds"]
+    return result
 
 
-def _extract_outcomes(run: dict[str, Any], snap: dict[str, Any], review: dict[str, Any]) -> dict[str, Any]:
+def _has_required_reviewer(run: dict[str, Any]) -> bool:
+    for leaf in _as_list(run.get("leaves")):
+        if not isinstance(leaf, dict):
+            continue
+        if leaf.get("role") == "reviewer" and leaf.get("review_requirement", "required") == "required":
+            return True
+    return False
+
+
+def _extract_outcomes(
+    run: dict[str, Any], snap: dict[str, Any], review: dict[str, Any], *, complete: bool
+) -> dict[str, Any]:
+    """Keep completion, acceptance, review approval, measured adoption, and landing strictly distinct."""
     checks: list[dict[str, Any]] = []
     history = _as_list(run.get("round_history"))
     for entry in (*history, run):
@@ -513,34 +686,64 @@ def _extract_outcomes(run: dict[str, Any], snap: dict[str, Any], review: dict[st
     admission = _as_dict(run.get("admission"))
     trust = _as_dict(admission.get("evidence_trust"))
     status = str(snap.get("status") or run.get("status") or "unknown")
-    landed = bool(status == "completed" and (review.get("all_reviews_approved") is not False or bool(report)))
+    completed = status == "completed"
+    accepted = bool(complete and completed and bool(report))
+
+    review_outcome = review.get("review_outcome") if complete else None
+    all_approved = review.get("all_reviews_approved") if complete else None
+    unresolved_blockers = review.get("unresolved_blockers") if (complete and review_outcome) else None
+    acceptance_source = review.get("acceptance_source") if complete else None
+    measured_eligible = (
+        report.get("measured_adoption_eligible")
+        if complete and isinstance(report.get("measured_adoption_eligible"), bool)
+        else None
+    )
+
+    # Landing requires affirmative verified evidence: incomplete receipts or unknown review stays None (unknown);
+    # unapproved manual acceptance or non-completed status is False.
+    landed: bool | None
+    if not complete:
+        landed = None
+    elif not completed or all_approved is False:
+        landed = False
+    elif (all_approved is True and accepted) or (all_approved is None and accepted and not _has_required_reviewer(run)):
+        landed = True
+    else:
+        landed = None
 
     return {
         "run_status": status,
-        "review_outcome": review.get("review_outcome"),
-        "all_reviews_approved": review.get("all_reviews_approved"),
-        "unresolved_blockers": review.get("unresolved_blockers") if review.get("review_outcome") else None,
-        "acceptance_source": review.get("acceptance_source"),
+        "completed": completed,
+        "receipts_complete": bool(complete),
+        "accepted": accepted,
+        "review_outcome": review_outcome,
+        "all_reviews_approved": all_approved,
+        "unresolved_blockers": unresolved_blockers,
+        "acceptance_source": acceptance_source,
+        "measured_adoption_eligible": measured_eligible,
+        "manual_acceptance_unapproved": bool(complete and completed and all_approved is False),
         "verification_checks": checks[-_MAX_ITEMS:],
         "landing": {
             "landed": landed,
-            "acceptance_status": report.get("status") or status,
+            "acceptance_status": (report.get("status") if complete else None) or status,
             "working_incumbent_head": run.get("working_incumbent_head"),
             "committed_loop_round": _int_or_none(run.get("committed_loop_round")),
             "loop_stop_reason": run.get("loop_stop_reason"),
             "stop_reason": _clip(run.get("stop_reason")) or None,
-            "evidence_trust_level": report.get("evidence_trust_level") or trust.get("evidence_trust_level"),
-            "measured_adoption_eligible": (
-                report.get("measured_adoption_eligible")
-                if isinstance(report.get("measured_adoption_eligible"), bool)
-                else None
-            ),
+            "evidence_trust_level": (report.get("evidence_trust_level") if complete else None)
+            or trust.get("evidence_trust_level"),
+            "measured_adoption_eligible": measured_eligible,
         },
     }
 
 
-def summarize_surface_coverage(surfaces: dict[str, Any], *, reconstruction_warnings: int = 0) -> dict[str, Any]:
-    """Project a compact coverage & missingness summary from SurfaceFold.summarize()."""
+def summarize_surface_coverage(
+    surfaces: dict[str, Any],
+    *,
+    reconstruction_warnings: int = 0,
+    external_ops_unavailable: bool = False,
+) -> dict[str, Any]:
+    """Project compact coverage and explicit missingness (including unknown compaction attempts)."""
     skills = surfaces.get("skills") or ()
     nodes = surfaces.get("nodes") or ()
     knowledge = surfaces.get("knowledge") or ()
@@ -551,11 +754,44 @@ def summarize_surface_coverage(surfaces: dict[str, Any], *, reconstruction_warni
     coverage = surfaces.get("coverage") or {}
 
     compaction_unknown_nodes = sum(1 for n in nodes if (n.get("compaction") or {}).get("status") == "unknown")
+    compaction_unknown_attempts = sum(int((n.get("compaction") or {}).get("unknown_attempts") or 0) for n in nodes)
     clipped_audits = sum(int((t.get("coverage") or {}).get("clipped_audits") or 0) for t in tools)
     incomplete_attempts = int(coverage.get("incomplete_attempts") or 0)
     sidecar_missing = int(prompt_summary.get("missing_sidecar_attempts") or 0)
     missing_pre_trunc = int(knowledge_summary.get("missing_pre_truncation_runs") or 0)
     missing_lesson_proof = int(knowledge_summary.get("missing_lesson_proof_attempts") or 0)
+
+    reasons: list[str] = []
+    if incomplete_attempts > 0:
+        reasons.append("incomplete_attempts")
+    if sidecar_missing > 0:
+        reasons.append("sidecar_missing_attempts")
+    if missing_pre_trunc > 0:
+        reasons.append("missing_pre_truncation_runs")
+    if missing_lesson_proof > 0:
+        reasons.append("missing_lesson_proof_attempts")
+    if clipped_audits > 0:
+        reasons.append("clipped_audits")
+    if reconstruction_warnings > 0:
+        reasons.append("reconstruction_warnings")
+    if external_ops_unavailable:
+        reasons.append("external_ops_unavailable")
+    if compaction_unknown_nodes > 0 or compaction_unknown_attempts > 0:
+        reasons.append("compaction_unknown")
+
+    surface_telemetry_complete = not any(
+        v > 0
+        for v in (
+            incomplete_attempts,
+            sidecar_missing,
+            missing_pre_trunc,
+            missing_lesson_proof,
+            clipped_audits,
+            reconstruction_warnings,
+            int(external_ops_unavailable),
+        )
+    )
+    compaction_complete = compaction_unknown_nodes == 0 and compaction_unknown_attempts == 0
 
     return {
         "skills": {
@@ -568,6 +804,7 @@ def summarize_surface_coverage(surfaces: dict[str, Any], *, reconstruction_warni
             "dispatched_attempts": sum(int(n.get("dispatched_attempts") or 0) for n in nodes),
             "incomplete_attempts": sum(int(n.get("incomplete_attempts") or 0) for n in nodes),
             "compaction_unknown_nodes": compaction_unknown_nodes,
+            "compaction_unknown_attempts": compaction_unknown_attempts,
         },
         "knowledge": {
             "count": len(knowledge),
@@ -594,19 +831,14 @@ def summarize_surface_coverage(surfaces: dict[str, Any], *, reconstruction_warni
             "missing_pre_truncation_runs": missing_pre_trunc,
             "missing_lesson_proof_attempts": missing_lesson_proof,
             "compaction_unknown_nodes": compaction_unknown_nodes,
+            "compaction_unknown_attempts": compaction_unknown_attempts,
             "clipped_audits": clipped_audits,
             "reconstruction_warnings": int(reconstruction_warnings),
-            "has_missing_data": any(
-                v > 0
-                for v in (
-                    incomplete_attempts,
-                    sidecar_missing,
-                    missing_pre_trunc,
-                    missing_lesson_proof,
-                    clipped_audits,
-                    reconstruction_warnings,
-                )
-            ),
+            "external_ops_unavailable": bool(external_ops_unavailable),
+            "surface_telemetry_complete": surface_telemetry_complete,
+            "compaction_telemetry_complete": compaction_complete,
+            "has_missing_data": not (surface_telemetry_complete and compaction_complete),
+            "reasons": reasons,
         },
     }
 
@@ -615,13 +847,15 @@ def build_run_search_path(
     *,
     run: dict[str, Any],
     snap: dict[str, Any],
+    complete: bool,
     classification: surface_telemetry.DispatchClassification,
     review: dict[str, Any],
     counts: Counter[str],
-    external_ops: list[dict[str, Any]],
+    external_ops_info: dict[str, Any],
     surfaces: dict[str, Any],
 ) -> dict[str, Any]:
     """Assemble unified read-only Search-Path facts for a single run."""
+    ops_status = str(external_ops_info.get("status") or "available")
     open_ops = [
         {
             "op_id": str(op["op_id"]),
@@ -632,21 +866,41 @@ def build_run_search_path(
             "fencing_epoch": _int_or_none(op.get("fencing_epoch")),
             "updated_at": op.get("updated_at"),
         }
-        for op in external_ops
-        if op.get("state") in _OPEN_EXTERNAL_STATES
-    ][:_MAX_ITEMS]
+        for op in _as_list(external_ops_info.get("active"))
+        if isinstance(op, dict)
+    ]
+
+    lineage, lineage_truncated = _extract_lineage(run)
+    alternatives, alternatives_truncated = _extract_alternatives(run)
+    rejected, failed_attempts, reviewer_verdicts, cand_truncated = _extract_candidates_failures_and_verdicts(run)
+    open_attempts, open_attempts_truncated = _extract_open_attempts(run)
 
     dispatch_causes = {cause: int(counts[f"cause:{cause}"]) for cause in surface_telemetry.DISPATCH_CAUSES}
     exploration = dispatch_causes["trial_continuation"] + dispatch_causes["amendment_remeasurement"]
 
+    truncation_flags = {
+        "lineage": lineage_truncated,
+        "alternatives": alternatives_truncated,
+        "rejected_candidates": cand_truncated["rejected_candidates"],
+        "failed_attempts": cand_truncated["failed_attempts"],
+        "reviewer_verdicts": cand_truncated["reviewer_verdicts"],
+        "open_attempts": open_attempts_truncated,
+        "open_external_operations": bool(external_ops_info.get("truncated")),
+    }
+
     return {
-        "lineage": _extract_lineage(run),
-        "alternatives": _extract_alternatives(run),
-        "rejected_candidates": _extract_rejected_candidates(run),
-        "open_attempts": _extract_open_attempts(run),
+        "lineage": lineage,
+        "alternatives": alternatives,
+        "rejected_candidates": rejected,
+        "failed_attempts": failed_attempts,
+        "reviewer_verdicts": reviewer_verdicts,
+        "open_attempts": open_attempts,
         "waits": {
+            "status": ops_status,
             "open_external_operations": open_ops,
-            "external_operations_total": len(external_ops),
+            "open_external_operations_total": external_ops_info.get("active_count"),
+            "open_external_operations_truncated": bool(external_ops_info.get("truncated")),
+            "external_operations_total": external_ops_info.get("total"),
             "external_wait_events": int(classification.waits.total()),
             "by_leaf": dict(classification.waits),
         },
@@ -659,11 +913,13 @@ def build_run_search_path(
             "raw_excess_dispatches": int(counts["raw_excess_dispatches"]),
             "dispatch_causes": dispatch_causes,
         },
-        "outcomes": _extract_outcomes(run, snap, review),
+        "outcomes": _extract_outcomes(run, snap, review, complete=complete),
         "surface_coverage": summarize_surface_coverage(
             surfaces,
             reconstruction_warnings=int(counts["reconstruction_warnings"]),
+            external_ops_unavailable=(ops_status != "available"),
         ),
+        "truncation": {**truncation_flags, "any_truncated": any(truncation_flags.values())},
     }
 
 
@@ -698,12 +954,19 @@ def _render_run_card(row: dict[str, Any]) -> str:
     landing = _as_dict(outcomes.get("landing"))
     surf = _as_dict(sp.get("surface_coverage"))
     miss = _as_dict(surf.get("missingness"))
+    trunc = _as_dict(sp.get("truncation"))
 
     status = str(row.get("status") or "unknown")
     wall_s = row.get("wall_s")
     wall_text = f"{wall_s:.2f}s" if isinstance(wall_s, int | float) and not isinstance(wall_s, bool) else "n/a"
     shots_text = (
         f"{debits.get('shots_spent')}/{debits.get('shot_limit')}" if debits.get("shot_limit") is not None else "n/a"
+    )
+    sprint = _as_dict(debits.get("sprint_budget"))
+    sprint_text = (
+        f"{sprint.get('active_remaining_seconds')}s/{sprint.get('active_limit_seconds')}s"
+        if sprint.get("active_limit_seconds") is not None
+        else None
     )
 
     badges = [
@@ -716,17 +979,22 @@ def _render_run_card(row: dict[str, Any]) -> str:
         f'<span class="badge">exploration: {_e(rve.get("exploration", 0))}</span>',
         f'<span class="badge">shots: {_e(shots_text)}</span>',
     ]
+    if sprint_text is not None:
+        badges.append(f'<span class="badge">sprint_left: {_e(sprint_text)}</span>')
+    if trunc.get("any_truncated"):
+        badges.append('<span class="badge badge-warn">partial lists clipped</span>')
 
     lineage_rows = [
         [
             str(step.get("round") if step.get("round") is not None else "—"),
             str(step.get("parent_round") if step.get("parent_round") is not None else "—"),
             str(step.get("parent_attempt") or "—"),
-            str(step.get("attempt") or "—"),
+            str(step.get("writer_attempt") or "—"),
+            str(step.get("candidate") or "—"),
             str(step.get("candidate_disposition") or step.get("verdict") or "—"),
             str(step.get("outcome_reason") or step.get("measured_delta_summary") or "—"),
         ]
-        for step in (lineage.get("steps") or ())
+        for step in _as_list(lineage.get("steps"))
         if isinstance(step, dict)
     ]
 
@@ -735,10 +1003,10 @@ def _render_run_card(row: dict[str, Any]) -> str:
             str(alt.get("source") or "—"),
             str(alt.get("round") if alt.get("round") is not None else "—"),
             str(alt.get("label") or "—"),
-            ", ".join(str(o) for o in (alt.get("options") or ())) or "—",
+            ", ".join(str(o) for o in _as_list(alt.get("options"))) or "—",
             str(alt.get("reason") or "—"),
         ]
-        for alt in (sp.get("alternatives") or ())
+        for alt in _as_list(sp.get("alternatives"))
         if isinstance(alt, dict)
     ]
 
@@ -747,11 +1015,34 @@ def _render_run_card(row: dict[str, Any]) -> str:
             str(rej.get("round") if rej.get("round") is not None else "—"),
             str(rej.get("candidate") or "—"),
             str(rej.get("disposition") or "—"),
+            str(rej.get("source") or "—"),
             str(rej.get("reason") or "—"),
             str(rej.get("abandoned_ref") or "—"),
         ]
-        for rej in (sp.get("rejected_candidates") or ())
+        for rej in _as_list(sp.get("rejected_candidates"))
         if isinstance(rej, dict)
+    ]
+
+    failed_rows = [
+        [
+            str(f.get("round") if f.get("round") is not None else "—"),
+            str(f.get("leaf") or "—"),
+            str(f.get("attempt") or "—"),
+            str(f.get("reason") or "—"),
+        ]
+        for f in _as_list(sp.get("failed_attempts"))
+        if isinstance(f, dict)
+    ]
+
+    verdict_rows = [
+        [
+            str(v.get("round") if v.get("round") is not None else "—"),
+            str(v.get("leaf") or "—"),
+            str(v.get("attempt") or "—"),
+            str(v.get("verdict") or "—"),
+        ]
+        for v in _as_list(sp.get("reviewer_verdicts"))
+        if isinstance(v, dict)
     ]
 
     open_rows = [
@@ -761,7 +1052,7 @@ def _render_run_card(row: dict[str, Any]) -> str:
             str(op.get("round") if op.get("round") is not None else "—"),
             str(op.get("status") or "—"),
         ]
-        for op in (sp.get("open_attempts") or ())
+        for op in _as_list(sp.get("open_attempts"))
         if isinstance(op, dict)
     ]
 
@@ -773,9 +1064,12 @@ def _render_run_card(row: dict[str, Any]) -> str:
             str(w.get("state") or "—"),
             str(w.get("fencing_epoch") if w.get("fencing_epoch") is not None else "—"),
         ]
-        for w in (waits.get("open_external_operations") or ())
+        for w in _as_list(waits.get("open_external_operations"))
         if isinstance(w, dict)
     ]
+    waits_empty = (
+        "External operations query unavailable." if waits.get("status") != "available" else "No open external waits."
+    )
 
     check_rows = [
         [
@@ -784,7 +1078,7 @@ def _render_run_card(row: dict[str, Any]) -> str:
             str(c.get("status") or "—"),
             str(c.get("certifies_candidate") if c.get("certifies_candidate") is not None else "—"),
         ]
-        for c in (outcomes.get("verification_checks") or ())
+        for c in _as_list(outcomes.get("verification_checks"))
         if isinstance(c, dict)
     ]
 
@@ -799,7 +1093,8 @@ def _render_run_card(row: dict[str, Any]) -> str:
             "nodes",
             str((surf.get("nodes") or {}).get("count", 0)),
             f"dispatched={(surf.get('nodes') or {}).get('dispatched_attempts', 0)}",
-            f"compaction_unknown={(surf.get('nodes') or {}).get('compaction_unknown_nodes', 0)}",
+            f"compaction_unknown_nodes={(surf.get('nodes') or {}).get('compaction_unknown_nodes', 0)}, "
+            f"unknown_attempts={(surf.get('nodes') or {}).get('compaction_unknown_attempts', 0)}",
         ],
         [
             "knowledge",
@@ -821,13 +1116,16 @@ def _render_run_card(row: dict[str, Any]) -> str:
         ],
     ]
 
+    landed_val = landing.get("landed")
+    landed_str = "unknown" if landed_val is None else str(landed_val).lower()
     meta_parts = [
         f"project={row.get('project')}",
         f"parent_round={lineage.get('parent_round')}",
         f"parent_attempt={lineage.get('parent_attempt')}",
         f"incumbent={lineage.get('working_incumbent_head')}",
+        f"accepted={outcomes.get('accepted')}",
         f"review_outcome={outcomes.get('review_outcome')}",
-        f"landed={landing.get('landed')}",
+        f"landed={landed_str}",
     ]
 
     return "".join(
@@ -838,7 +1136,15 @@ def _render_run_card(row: dict[str, Any]) -> str:
             f'<div class="meta">{_e(" · ".join(meta_parts))}</div>',
             "<h3>Lineage &amp; Parent Linkage</h3>",
             _render_table(
-                ["Round", "Parent Round", "Parent Attempt", "Attempt", "Disposition / Verdict", "Reason / Delta"],
+                [
+                    "Round",
+                    "Parent Round",
+                    "Parent Attempt",
+                    "Writer Attempt",
+                    "Candidate",
+                    "Disposition / Verdict",
+                    "Reason / Delta",
+                ],
                 lineage_rows,
                 "No lineage entries recorded.",
             ),
@@ -848,21 +1154,28 @@ def _render_run_card(row: dict[str, Any]) -> str:
             ),
             "<h3>Rejected Candidates</h3>",
             _render_table(
-                ["Round", "Candidate", "Disposition", "Reason", "Abandoned Ref"],
+                ["Round", "Candidate", "Disposition", "Source", "Reason", "Abandoned Ref"],
                 rej_rows,
                 "No rejected candidates recorded.",
             ),
+            "<h3>Failed Leaf Attempts</h3>",
+            _render_table(["Round", "Leaf", "Attempt", "Reason"], failed_rows, "No failed leaf attempts."),
+            "<h3>Reviewer Verdicts</h3>",
+            _render_table(["Round", "Leaf", "Attempt", "Verdict"], verdict_rows, "No reviewer verdicts recorded."),
             "<h3>Open Attempts &amp; External Waits</h3>",
             _render_table(["Node", "Attempt", "Round", "State"], open_rows, "No open attempts."),
-            _render_table(["Operation ID", "Leaf", "Provider", "State", "Fence"], wait_rows, "No open external waits."),
+            _render_table(["Operation ID", "Leaf", "Provider", "State", "Fence"], wait_rows, waits_empty),
             "<h3>Verification, Review &amp; Landing Outcomes</h3>",
-            f'<p class="meta">status={_e(outcomes.get("run_status"))} · review_outcome={_e(outcomes.get("review_outcome"))} · '
-            f'unresolved_blockers={_e(outcomes.get("unresolved_blockers"))} · landed={_e(landing.get("landed"))} · '
+            f'<p class="meta">status={_e(outcomes.get("run_status"))} · completed={_e(outcomes.get("completed"))} · '
+            f'accepted={_e(outcomes.get("accepted"))} · receipts_complete={_e(outcomes.get("receipts_complete"))} · '
+            f'review_outcome={_e(outcomes.get("review_outcome"))} · all_reviews_approved={_e(outcomes.get("all_reviews_approved"))} · '
+            f'unresolved_blockers={_e(outcomes.get("unresolved_blockers"))} · landed={_e(landed_str)} · '
             f'stop_reason={_e(landing.get("stop_reason"))}</p>',
             _render_table(
                 ["Round", "Check ID", "Status", "Certifies"], check_rows, "No host verification checks recorded."
             ),
             "<h3>Surface Coverage &amp; Missingness</h3>",
+            f'<p class="meta">has_missing_data={_e(miss.get("has_missing_data"))} · reasons={_e(", ".join(miss.get("reasons") or ()) or "none")}</p>',
             _render_table(
                 ["Surface", "Items", "Coverage", "Missingness"], surface_rows, "No surface coverage summary."
             ),
@@ -876,23 +1189,38 @@ def render_trajectories_html(
     *,
     title: str = "Ergora Search-Path Trajectory Dashboard",
 ) -> str:
-    """Render a strict static escaped HTML dashboard for trajectory_view() output."""
+    """Render a strict static escaped HTML dashboard with explicit partial-window disclosure."""
     trajectories = _as_list(payload.get("trajectories"))
-    total_runs = len(trajectories)
+    coverage = _as_dict(payload.get("window_coverage"))
+    is_truncated = bool(payload.get("truncated") or coverage.get("truncated"))
+    returned_runs = len(trajectories)
+    matched_runs = _int_or_none(coverage.get("matched_runs"))
+    if matched_runs is not None and matched_runs > returned_runs:
+        is_truncated = True
+
+    any_item_clipped = any(
+        bool(_as_dict(_as_dict(r.get("search_path")).get("truncation")).get("any_truncated"))
+        for r in trajectories
+        if isinstance(r, dict)
+    )
+    partial = is_truncated or any_item_clipped
+
     total_retries = sum(int(r.get("retries") or 0) for r in trajectories if isinstance(r, dict))
     total_exploration = sum(
-        int(((r.get("search_path") or {}).get("retry_vs_exploration") or {}).get("exploration") or 0)
+        int((_as_dict(_as_dict(r.get("search_path")).get("retry_vs_exploration"))).get("exploration") or 0)
         for r in trajectories
         if isinstance(r, dict)
     )
     total_rejected = sum(
-        len((r.get("search_path") or {}).get("rejected_candidates") or ()) for r in trajectories if isinstance(r, dict)
+        len(_as_list(_as_dict(r.get("search_path")).get("rejected_candidates")))
+        for r in trajectories
+        if isinstance(r, dict)
     )
     total_open_attempts = sum(
-        len((r.get("search_path") or {}).get("open_attempts") or ()) for r in trajectories if isinstance(r, dict)
+        len(_as_list(_as_dict(r.get("search_path")).get("open_attempts"))) for r in trajectories if isinstance(r, dict)
     )
     total_open_waits = sum(
-        len(((r.get("search_path") or {}).get("waits") or {}).get("open_external_operations") or ())
+        int(_as_dict(_as_dict(r.get("search_path")).get("waits")).get("open_external_operations_total") or 0)
         for r in trajectories
         if isinstance(r, dict)
     )
@@ -901,34 +1229,54 @@ def render_trajectories_html(
         for r in trajectories
         if isinstance(r, dict)
         and bool(
-            (((r.get("search_path") or {}).get("surface_coverage") or {}).get("missingness") or {}).get(
+            _as_dict(_as_dict(_as_dict(r.get("search_path")).get("surface_coverage")).get("missingness")).get(
                 "has_missing_data"
             )
         )
     )
 
+    suffix = " (Displayed)" if partial else ""
+    runs_val = f"{returned_runs}/{matched_runs}" if matched_runs is not None and is_truncated else str(returned_runs)
     stats = [
-        ("Runs", str(total_runs)),
-        ("Exploration Dispatches", str(total_exploration)),
-        ("Error Retries", str(total_retries)),
-        ("Rejected Candidates", str(total_rejected)),
-        ("Open Attempts / Waits", f"{total_open_attempts} / {total_open_waits}"),
-        ("Runs With Missingness", str(missing_runs)),
+        (f"Runs{suffix}", runs_val),
+        (f"Exploration Dispatches{suffix}", str(total_exploration)),
+        (f"Error Retries{suffix}", str(total_retries)),
+        (f"Rejected Candidates{suffix}", str(total_rejected)),
+        (f"Open Attempts / Waits{suffix}", f"{total_open_attempts} / {total_open_waits}"),
+        (f"Runs With Missingness{suffix}", str(missing_runs)),
     ]
     stats_html = "".join(
         f'<div class="stat"><div class="stat-label">{_e(label)}</div><div class="stat-value">{_e(val)}</div></div>'
         for label, val in stats
     )
 
-    cards_html = (
-        "".join(_render_run_card(row) for row in trajectories if isinstance(row, dict))
-        if trajectories
-        else '<p class="empty">No matching trajectories in window.</p>'
-    )
+    notice_parts: list[str] = []
+    if is_truncated:
+        if matched_runs is not None:
+            notice_parts.append(
+                f"Partial window: displaying {returned_runs} of {matched_runs} matching runs (output truncated at byte limit)."
+            )
+        else:
+            notice_parts.append(f"Partial window: displaying {returned_runs} runs (output truncated at byte limit).")
+    if any_item_clipped:
+        notice_parts.append("One or more per-run detail lists were capped; totals reflect displayed items only.")
+    notice_html = f'<div class="notice-warn">{_e(" ".join(notice_parts))}</div>' if notice_parts else ""
+
+    if trajectories:
+        cards_html = "".join(_render_run_card(row) for row in trajectories if isinstance(row, dict))
+    elif is_truncated:
+        cards_html = (
+            '<p class="empty">Matching trajectories were omitted because the first entry exceeded the output size limit. '
+            "Narrow --project, --workflow, or --window.</p>"
+        )
+    else:
+        cards_html = '<p class="empty">No matching trajectories in window.</p>'
+
     body = "".join(
         [
             f"<h1>{_e(title)}</h1>",
             '<p class="meta">Read-only Search-Path projection (<code>execution_authorized=false</code>). Static offline HTML with zero scripts or network fetches.</p>',
+            notice_html,
             f'<div class="grid">{stats_html}</div>',
             cards_html,
         ]
@@ -953,8 +1301,13 @@ def _reject_symlink_target(target: Path, dir_fd: int | None) -> None:
         raise ValueError("HTML export target cannot be an existing directory")
 
 
-def write_static_html(path: Path | str, html_content: str) -> Path:
-    """Atomically write static HTML while rejecting symlinked targets or parent directories."""
+def write_static_html(
+    path: Path | str,
+    html_content: str,
+    *,
+    on_staged: Callable[[], None] | None = None,
+) -> Path:
+    """Atomically write static HTML anchored to the verified directory descriptor on POSIX."""
     raw_text = str(path)
     if not raw_text or "\x00" in raw_text:
         raise ValueError("HTML export path must be a non-empty path without NUL bytes")
@@ -968,7 +1321,12 @@ def write_static_html(path: Path | str, html_content: str) -> Path:
     try:
         with assets.fixed_directory(absolute.parent, "HTML export", create=True) as fd:
             _reject_symlink_target(absolute, fd)
-            assets.write_atomic_bytes(absolute, encoded, mode=0o600, exclusive=False)
+            if fd is not None:
+                assets.write_atomic_bytes_at(fd, absolute.name, encoded, mode=0o600, on_staged=on_staged)
+            else:
+                if on_staged is not None:
+                    on_staged()
+                assets.write_atomic_bytes(absolute, encoded, mode=0o600, exclusive=False)
     except OSError as error:
         if error.errno in {errno.ELOOP, errno.ENOTDIR}:
             raise ValueError("HTML export requires real non-symlink directories") from error

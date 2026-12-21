@@ -8,8 +8,10 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
+import time
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -19,11 +21,12 @@ import yaml
 from fixtures.autopilot_support import install_training_dag
 from fixtures.console import CONSOLE_DIR, run_console
 
-from ergora.autopilot.coordination import engine
+from ergora.autopilot.coordination import _session_projection, engine
+from ergora.autopilot.state import _store
 from ergora.configuration import projects
 from ergora.definitions import evidence_report
 from ergora.interfaces import cli
-from ergora.operations import rsi_observability
+from ergora.operations import _search_path, rsi_observability
 from ergora.storage.state import SCHEMA_VERSION, State
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,12 +49,15 @@ def _snapshot_tree(root: Path) -> dict[str, bytes]:
     }
 
 
-def _make_demo_state(tmp_path: Path, *, require_flow_map: bool = False) -> tuple[State, Path, str]:
+def _make_demo_state(
+    tmp_path: Path, *, require_flow_map: bool = False, home_name: str = "home"
+) -> tuple[State, Path, str]:
     repo = tmp_path / "repo"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
-    (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
-    state = State(tmp_path / "home")
+    repo.mkdir(exist_ok=True)
+    if not (repo / ".git").exists():
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+    state = State(tmp_path / home_name)
     projects.create(state, "demo", repo)
     wf_id = install_training_dag(state, tmp_path / "workflows", require_flow_map=require_flow_map)
     return state, repo, wf_id
@@ -65,8 +71,8 @@ def _seed_trajectory_run(
     workflow_id: str = "test-loop",
     project: str = "demo",
     doc_extra: dict[str, Any] | None = None,
-    events: list[tuple[str, dict[str, Any]]] = (),
-    external_ops: list[dict[str, Any]] = (),
+    events: list[tuple[str, dict[str, Any]]] | None = None,
+    external_ops: list[dict[str, Any]] | None = None,
 ) -> str:
     ts = "2026-12-22T01:00:00+00:00"
     doc: dict[str, Any] = {
@@ -82,7 +88,12 @@ def _seed_trajectory_run(
             "budget": {"wall_seconds": 600, "max_rounds": 4},
         },
         "leaves": [
-            {"path": "root/execute", "short_path": "execute", "role": "implementer", "permissions": {"shell": True}}
+            {
+                "path": "root/execute",
+                "short_path": "execute",
+                "role": "implementer",
+                "permissions": {"shell": True, "write": ["workspace"]},
+            }
         ],
         "node_states": {"root/execute": {"status": "completed", "attempts": 1, "last_run_id": "att-final"}},
         "initial_context": {"goal": "Optimize step time", "context_files": ["a.py"]},
@@ -93,7 +104,7 @@ def _seed_trajectory_run(
         "cursor": 1,
         "status": status,
         "pending_decision": None,
-        "acceptance_report": None,
+        "acceptance_report": {"status": "completed", "manifest_digest": "a" * 64} if status == "completed" else None,
         "execution_elapsed_seconds": 42.5,
         "created_at": ts,
         "started_at": ts,
@@ -106,13 +117,13 @@ def _seed_trajectory_run(
             "INSERT INTO autopilot_runs(run_id, project, status, document, updated_at) VALUES(?, ?, ?, ?, ?)",
             (run_id, project, status, json.dumps(doc), ts),
         )
-        for seq, (event_name, details) in enumerate(events, 1):
+        for seq, (event_name, details) in enumerate(events or (), 1):
             payload = {"event": event_name, "details": details, "timestamp": ts, "seq": seq, "run_id": run_id}
             db.execute(
                 "INSERT INTO autopilot_events(run_id, seq, event, timestamp, document) VALUES(?, ?, ?, ?, ?)",
                 (run_id, seq, event_name, ts, json.dumps(payload)),
             )
-        for op in external_ops:
+        for op in external_ops or ():
             db.execute(
                 "INSERT INTO external_operations(op_id, run_id, leaf_path, attempt_id, operation_key, request_digest, "
                 "provider, state, external_handle, result_document, owner_epoch, fencing_epoch, created_at, updated_at) "
@@ -122,7 +133,7 @@ def _seed_trajectory_run(
                     run_id,
                     op.get("leaf_path", "root/execute"),
                     op.get("attempt_id", "att-1"),
-                    op.get("operation_key", op["op_id"]),
+                    op.get("operation_key", op["op_id"] + "-key"),
                     op.get("request_digest", "b" * 64),
                     op.get("provider", "local"),
                     op["state"],
@@ -137,14 +148,15 @@ def _seed_trajectory_run(
     return run_id
 
 
-def _assert_parsable_ergora_cmd(cmd_str: str) -> None:
+def _assert_parsable_ergora_cmd(cmd_str: str) -> list[str]:
     tokens = shlex.split(cmd_str)
     assert tokens and tokens[0] == "ergora", cmd_str
     cli.parser().parse_args(tokens[1:])
+    return tokens[1:]
 
 
 # ---------------------------------------------------------------------------
-# 1. Run-bound `ergora session next RUN_ID`
+# 1. Run-bound `ergora session next RUN_ID` (P1 #1-#6 + P2 #5)
 # ---------------------------------------------------------------------------
 
 
@@ -153,7 +165,6 @@ def test_session_next_runnable_gated_and_completed_runs_without_schema_change(tm
     assert SCHEMA_VERSION == 3
     state, _repo, wf_id = _make_demo_state(tmp_path)
 
-    # A. Runnable run (--no-advance)
     config = {
         "project": "demo",
         "workflow": wf_id,
@@ -186,17 +197,15 @@ def test_session_next_runnable_gated_and_completed_runs_without_schema_change(tm
     _assert_parsable_ergora_cmd(payload["next_command"])
     _assert_parsable_ergora_cmd(payload["telemetry_hint"])
     _assert_parsable_ergora_cmd(payload["trajectory_command"])
-    # Strictly read-only: zero mutation on state home
     assert _snapshot_tree(state.root) == before_files
 
-    # Human text mode (clean plain text, zero ANSI)
+    # Human output has zero ANSI escapes
     assert cli.main(["--home", str(state.root), "session", "next", run_id]) == 0
     human = capsys.readouterr()
     assert not human.err and "\x1b" not in human.out
     assert f"Session Next: {run_id}" in human.out
-    assert "run advance" in human.out
 
-    # B. Advance to human checkpoint (awaiting_decision)
+    # Advance to human checkpoint (awaiting_decision)
     def ok_runner(request: dict[str, Any]) -> dict[str, Any]:
         leaf = request["leaf"]
         if leaf.get("role") == "reviewer":
@@ -226,12 +235,17 @@ def test_session_next_runnable_gated_and_completed_runs_without_schema_change(tm
     assert gated["phase"] == "awaiting_checkpoint_before"
     assert gated["next_action"] == "decide"
     assert gated["pending_gate"]["decision_id"] == paused["pending_decision"]["decision_id"]
-    assert "approve" in gated["pending_gate"]["options"]
-    assert gated["original_operation"]["kind"] == "checkpoint_gate"
-    _assert_parsable_ergora_cmd(gated["next_command"])
+    # P1 #4: `revise` requires `--note`, so it MUST live in `input_required_actions`, NOT `action_commands`!
+    assert "revise" not in gated["action_commands"]
+    assert "revise" in gated["input_required_actions"]
+    assert "--note" in gated["input_required_actions"]["revise"]["required_flags"]
+    # Directly executable `inspect` runs against the real CLI handler with exit 0!
+    assert cli.main(_assert_parsable_ergora_cmd(gated["next_command"])) == 0
+    capsys.readouterr()
+    # Directly executable `approve` parses cleanly (we execute via engine with leaf_runner to advance)
     _assert_parsable_ergora_cmd(gated["action_commands"]["approve"])
+    _assert_parsable_ergora_cmd(gated["action_commands"]["abort"])
 
-    # Approve gate -> advances to awaiting_acceptance -> approve -> completed
     awaiting_accept = engine.decide_run(
         state,
         run_id,
@@ -259,77 +273,359 @@ def test_session_next_runnable_gated_and_completed_runs_without_schema_change(tm
     assert done["status"] == "completed"
     assert done["phase"] == "terminal_completed"
     assert done["pending_gate"] is None
-    assert "handoff_export" in done["permitted_actions"]
-    assert "exp show" in done["next_command"]
-    _assert_parsable_ergora_cmd(done["next_command"])
+    assert "handoff_export" in done["input_required_actions"]
+    assert "handoff_export" not in done["action_commands"]
+    assert "distill" in done["action_commands"]
+    # Real `exp show` emitted in `next_command` succeeds with exit 0!
+    assert cli.main(_assert_parsable_ergora_cmd(done["next_command"])) == 0
+    capsys.readouterr()
 
 
-def test_session_next_missing_run_and_absent_home(tmp_path: Path, capsys):
-    # Absent home must fail non-zero without creating directory
-    absent = tmp_path / "does-not-exist"
+def test_session_next_missing_run_and_absent_home_preserves_quoted_home(tmp_path: Path, capsys):
+    absent = tmp_path / "absent dir"
     assert cli.main(["--home", str(absent), "session", "next", "0000000000000001", "--json"]) != 0
     err = capsys.readouterr().err
     assert "No existing Ergora state" in err
     assert not absent.exists()
 
-    # Existing state with unknown RUN_ID must fail cleanly with actionable message
-    state = State(tmp_path / "home")
+    # P2 #5: spaced explicit `--home` is preserved quoted in the unknown-run recovery hint
+    spaced_home = tmp_path / "my ergora home"
+    state = State(spaced_home)
     assert cli.main(["--home", str(state.root), "session", "next", "0000000000000099", "--json"]) == 2
     err = capsys.readouterr().err
-    assert "Unknown Autopilot run" in err and "ergora run list" in err
+    expected_hint = shlex.join(["ergora", "--home", str(state.root), "run", "list"])
+    assert "Unknown Autopilot run" in err and expected_hint in err
 
 
 @pytest.mark.usefixtures("supported_headless_preflight")
-def test_session_next_external_wait_and_reconciliation_operations(tmp_path: Path, capsys):
+def test_session_next_stop_expiry_snapshot_race_grants_and_nonsecret_gate(tmp_path: Path, capsys, monkeypatch):
     state, _repo, wf_id = _make_demo_state(tmp_path)
     run = engine.start_run(
         state,
-        raw_config={"project": "demo", "workflow": wf_id, "goal": "Wait test"},
+        raw_config={
+            "project": "demo",
+            "workflow": wf_id,
+            "mode": "text-only",
+            "goal": "Gate security & STOP precedence",
+            "human_gates": ["flow/map"],
+            "budget": {"wall_seconds": 120, "max_rounds": 3, "checkpoint_ttl_seconds": 60},
+        },
+        options=engine.StartOptions(auto_advance=True),
+    )
+    run_id = run["run_id"]
+    assert run["status"] == "awaiting_decision"
+
+    # P1 #6: private canary inside raw pending_decision["summary"] must NEVER leak in JSON or human text!
+    canary = "CANARY-PRIVATE-SECRET-EXCERPT-9911"
+    directory, loaded = _store.load_run_state(state, run_id)
+    loaded["pending_decision"]["summary"] = f"Quota exceeded: {canary}"
+    loaded["pending_decision"]["options"] = ["approve", "revise", "extend", "rollback", "abort"]
+    loaded["pending_window_seconds"] = 12.5
+    loaded["sprint_budget"] = {"active_limit_ms": 60_000, "active_spent_ms": 10_000}
+    loaded["sprint_window"] = {"writer": "root/flow/map", "opening_spent_ms": 10_000}
+    with _store.state_lock(directory):
+        _store.save_run_state(directory, loaded)
+
+    assert cli.main(["--home", str(state.root), "session", "next", run_id, "--json"]) == 0
+    json_raw = capsys.readouterr().out
+    assert canary not in json_raw
+    proj = json.loads(json_raw)
+    assert canary not in (proj["pending_gate"].get("summary") or "")
+    # P1 #4: extend & rollback live in input_required_actions, NOT action_commands!
+    assert "extend" in proj["input_required_actions"] and "extend" not in proj["action_commands"]
+    assert "rollback" in proj["input_required_actions"] and "rollback" not in proj["action_commands"]
+    assert "--to-round" in proj["input_required_actions"]["rollback"]["required_flags"]
+    # P1 #5: pending_window_seconds & active sprint budget accounted separately!
+    assert proj["remaining_grants"]["pending_window_seconds"] == 12.5
+    assert proj["remaining_grants"]["wall_seconds_remaining"] == pytest.approx(107.5, abs=0.05)
+    sprint = proj["remaining_grants"]["sprint_budget"]
+    assert sprint is not None and sprint["active_limit_seconds"] == 60.0
+    assert sprint["active_spent_seconds"] == pytest.approx(22.5, abs=0.05)
+    assert sprint["active_remaining_seconds"] == pytest.approx(37.5, abs=0.05)
+
+    assert cli.main(["--home", str(state.root), "session", "next", run_id]) == 0
+    human_out = capsys.readouterr().out
+    assert canary not in human_out
+
+    # P1 #5: expired 1s live tool_clock reports 0.0s remaining (NEVER 1.0s!)
+    expired_clock_run = {
+        "config": {"budget": {"wall_seconds": 1, "max_rounds": 1}},
+        "execution_elapsed_seconds": 0.0,
+        "admission": {"tool_clock": {"utc": time.time() - 5.0, "monotonic": time.monotonic() - 5.0}},
+        "round": 1,
+    }
+    bal = engine.remaining_grant_balances(expired_clock_run)
+    assert bal["wall_seconds_remaining"] == 0.0
+    assert bal["tool_clock_remaining_seconds"] == 0.0
+
+    # P1 #1: overdue checkpoint blocks decide options and routes to expiry settlement!
+    directory, loaded = _store.load_run_state(state, run_id)
+    loaded["pending_decision"]["expires_at_epoch"] = 1
+    loaded["pending_decision"]["expires_at"] = "1970-01-01T00:00:01Z"
+    with _store.state_lock(directory):
+        _store.save_run_state(directory, loaded)
+    overdue_proj = engine.project_session_next(state, run_id, home=state.root)
+    assert overdue_proj["fence"]["checkpoint_overdue"] is True
+    assert overdue_proj["phase"] == "checkpoint_expired"
+    assert overdue_proj["next_action"] == "settle_expiry"
+    assert "approve" not in overdue_proj["permitted_actions"]
+    assert "revise" not in overdue_proj["permitted_actions"]
+
+    # P1 #1: STOP recorded at checkpoint (seq rises while fencing_epoch unchanged) overrides all gate actions!
+    with state.transaction() as db:
+        seq = (
+            int(
+                db.execute("SELECT COALESCE(MAX(seq), 0) FROM autopilot_events WHERE run_id=?", (run_id,)).fetchone()[0]
+            )
+            + 1
+        )
+        ev = {
+            "event": "stop_requested",
+            "details": {"reason": "operator halt"},
+            "timestamp": "2026-12-22T01:05:00+00:00",
+            "seq": seq,
+            "run_id": run_id,
+        }
+        db.execute(
+            "INSERT INTO autopilot_events(run_id, seq, event, timestamp, document) VALUES(?, ?, ?, ?, ?)",
+            (run_id, seq, "stop_requested", ev["timestamp"], json.dumps(ev)),
+        )
+    stopped_proj = engine.project_session_next(state, run_id, home=state.root)
+    assert stopped_proj["fence"]["stop_requested"] is True
+    assert stopped_proj["phase"] == "stopping"
+    assert stopped_proj["permitted_actions"] == ["inspect", "events"]
+    assert "approve" not in stopped_proj["action_commands"]
+
+    # P1 #1: concurrent event-seq drift during inspection raises AutopilotConflictError!
+    orig_read = _session_projection._read_snapshot_fence
+    calls = {"n": 0}
+
+    def drifting_fence(st, rid, *, include_ops):
+        snap = orig_read(st, rid, include_ops=include_ops)
+        calls["n"] += 1
+        if not include_ops:
+            snap["latest_seq"] += 1
+        return snap
+
+    monkeypatch.setattr(_session_projection, "_read_snapshot_fence", drifting_fence)
+    with pytest.raises(engine.AutopilotConflictError, match="changed concurrently"):
+        engine.project_session_next(state, run_id, home=state.root)
+
+    # P1 #4: expired run settles cleanly (`expired`), while explicitly `stopped` terminal run must NOT offer `distill`!
+    monkeypatch.setattr(_session_projection, "_read_snapshot_fence", orig_read)
+    with pytest.raises(engine.AutopilotConflictError, match="already expired"):
+        engine.stop_run(state, run_id, reason="halt")
+    expired_term_proj = engine.project_session_next(state, run_id, home=state.root)
+    assert expired_term_proj["status"] == "expired"
+
+    second_run = engine.start_run(
+        state,
+        raw_config={"project": "demo", "workflow": wf_id, "mode": "text-only", "goal": "Clean stop"},
+        options=engine.StartOptions(auto_advance=False),
+    )
+    engine.stop_run(state, second_run["run_id"], reason="halt")
+    stopped_term_proj = engine.project_session_next(state, second_run["run_id"], home=state.root)
+    assert stopped_term_proj["status"] == "stopped"
+    assert "distill" not in stopped_term_proj["permitted_actions"]
+    assert "distill" not in stopped_term_proj["action_commands"]
+
+
+@pytest.mark.usefixtures("supported_headless_preflight")
+def test_session_next_unclipped_ops_real_complete_reconciliation_and_remote_provider(tmp_path: Path, capsys):
+    state, _repo, wf_id = _make_demo_state(tmp_path)
+    run = engine.start_run(
+        state,
+        raw_config={"project": "demo", "workflow": wf_id, "mode": "text-only", "goal": "External op recovery"},
         options=engine.StartOptions(auto_advance=False),
     )
     run_id = run["run_id"]
+    first_leaf = run["leaves"][0]["path"]
+    ts = "2026-12-22T01:00:00+00:00"
+
+    # P1 #2: Insert 70 settled rows BEFORE the active `running_external` agent wait (would be clipped by LIMIT 64!).
     with state.transaction() as db:
         row = db.execute("SELECT document FROM autopilot_runs WHERE run_id=?", (run_id,)).fetchone()
         doc = json.loads(row[0])
         doc["status"] = "waiting_external"
+        doc["in_flight_leaves"] = [{"node": first_leaf, "agent_run_id": "att-active-wait", "round": 1}]
         db.execute(
             "UPDATE autopilot_runs SET status=?, document=? WHERE run_id=?",
             ("waiting_external", json.dumps(doc), run_id),
+        )
+        for i in range(70):
+            db.execute(
+                "INSERT INTO external_operations(op_id, run_id, leaf_path, attempt_id, operation_key, request_digest, "
+                "provider, state, external_handle, result_document, owner_epoch, fencing_epoch, created_at, updated_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    f"op-000-{i:03d}",
+                    run_id,
+                    first_leaf,
+                    f"att-old-{i}",
+                    f"key-old-{i}",
+                    "a" * 64,
+                    "local",
+                    "succeeded",
+                    None,
+                    None,
+                    json.dumps([1, 1, "boot-1"]),
+                    1,
+                    ts,
+                    ts,
+                ),
+            )
+        db.execute(
+            "INSERT INTO external_operations(op_id, run_id, leaf_path, attempt_id, operation_key, request_digest, "
+            "provider, state, external_handle, result_document, owner_epoch, fencing_epoch, created_at, updated_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "op-zzz-active-wait",
+                run_id,
+                first_leaf,
+                "att-active-wait",
+                "key-active-wait",
+                "c" * 64,
+                "slurm",
+                "running_external",
+                "job-42",
+                json.dumps({"kind": "agent_external_wait", "summary": "Queued job"}),
+                json.dumps([1, 1, "boot-1"]),
+                2,
+                ts,
+                ts,
+            ),
+        )
+
+    assert cli.main(["--home", str(state.root), "session", "next", run_id, "--json"]) == 0
+    proj = json.loads(capsys.readouterr().out)
+    assert proj["original_operation"]["kind"] == "agent_external_wait"
+    assert proj["original_operation"]["op_id"] == "op-zzz-active-wait"
+    assert proj["external_operations_summary"]["total"] == 71
+    assert proj["external_operations_summary"]["active_count"] == 1
+    # Execute the emitted `resolve_complete` command directly against the real CLI handler!
+    assert cli.main(_assert_parsable_ergora_cmd(proj["action_commands"]["resolve_complete"])) == 0
+    capsys.readouterr()
+
+    # P1 #3: Reconciliation (`unknown_resolution_required`) -> attach handle -> post-resolution `session next` offers `advance`!
+    with state.transaction() as db:
+        row = db.execute("SELECT document FROM autopilot_runs WHERE run_id=?", (run_id,)).fetchone()
+        doc = json.loads(row[0])
+        doc["status"] = "needs_reconciliation"
+        doc["in_flight_leaves"] = [{"node": first_leaf, "agent_run_id": "att-job-1", "round": 1}]
+        db.execute(
+            "UPDATE autopilot_runs SET status=?, document=? WHERE run_id=?",
+            ("needs_reconciliation", json.dumps(doc), run_id),
         )
         db.execute(
             "INSERT INTO external_operations(op_id, run_id, leaf_path, attempt_id, operation_key, request_digest, "
             "provider, state, external_handle, result_document, owner_epoch, fencing_epoch, created_at, updated_at) "
             "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
-                "op-agent-wait-1",
+                "op-unknown-job-1",
                 run_id,
-                doc["leaves"][0]["path"],
-                "att-w1",
-                "key-w1",
-                "c" * 64,
-                "slurm",
-                "waiting_external",
-                "job-42",
-                json.dumps({"kind": "agent_external_wait", "summary": "Queued job"}),
+                first_leaf,
+                "att-job-1",
+                "key-job-1",
+                "d" * 64,
+                "local",
+                "unknown_resolution_required",
+                None,
+                None,
                 json.dumps([1, 1, "boot-1"]),
-                2,
-                "2026-12-22T01:00:00+00:00",
-                "2026-12-22T01:00:00+00:00",
+                1,
+                ts,
+                ts,
             ),
         )
+    rec = engine.project_session_next(state, run_id, home=state.root)
+    assert rec["phase"] == "reconciliation_required"
+    assert rec["next_action"] == "resolve_external"
+    assert "resolve_attach" in rec["input_required_actions"]
+    assert "resolve_confirm_absent" in rec["action_commands"]
+    # Resolve via real CLI (`--attach`), then verify post-resolution transition recommends `advance`!
+    assert cli.main(["--home", str(state.root), "run", "resolve", "op-unknown-job-1", "--attach", "job-uid-77"]) == 0
+    capsys.readouterr()
+    post_rec = engine.project_session_next(state, run_id, home=state.root)
+    assert post_rec["phase"] == "reconciliation_resolved"
+    assert post_rec["next_action"] == "advance"
+    assert "run advance" in post_rec["next_command"]
 
-    assert cli.main(["--home", str(state.root), "session", "next", run_id, "--json"]) == 0
-    proj = json.loads(capsys.readouterr().out)
-    assert proj["status"] == "waiting_external"
-    assert proj["phase"] == "waiting_external_agent"
-    assert proj["original_operation"]["kind"] == "agent_external_wait"
-    assert proj["original_operation"]["op_id"] == "op-agent-wait-1"
-    assert "resolve_complete" in proj["permitted_actions"]
-    _assert_parsable_ergora_cmd(proj["action_commands"]["resolve_complete"])
+    # P1 #3: Pending remote measurement routes to safe `run status --events` + requires `--measurement-provider`!
+    with state.transaction() as db:
+        db.execute(
+            "INSERT INTO external_operations(op_id, run_id, leaf_path, attempt_id, operation_key, request_digest, "
+            "provider, state, external_handle, result_document, owner_epoch, fencing_epoch, created_at, updated_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "meas-op-1",
+                run_id,
+                first_leaf,
+                "att-meas-1",
+                "key-meas-1",
+                "e" * 64,
+                "remote_cluster_collector",
+                "running_external",
+                "remote-job-9",
+                None,
+                json.dumps([1, 1, "boot-1"]),
+                1,
+                ts,
+                ts,
+            ),
+        )
+    base_inspected = engine.inspect_run(state, run_id)
+    remote_inspected = dict(base_inspected)
+    remote_inspected["status"] = "running"
+    remote_inspected["in_flight_leaves"] = []
+    remote_inspected["pending_measurement"] = {
+        "op_id": "meas-op-1",
+        "leaf_path": first_leaf,
+        "attempt_id": "att-meas-1",
+        "provider": "remote_cluster_collector",
+        "configuration_ref": "cfg-a",
+    }
+    remote_proj = _session_projection.project_session_next(
+        state,
+        run_id,
+        home=state.root,
+        inspect_fn=lambda _st, _rid, clock=None: remote_inspected,
+        workflow_label_fn=lambda r: str(r.get("workflow", {}).get("id") or "test-loop"),
+        retry_eligible_fn=lambda _st, _run: False,
+    )
+    assert remote_proj["phase"] == "pending_remote_measurement"
+    assert remote_proj["original_operation"]["kind"] == "pending_measurement"
+    assert remote_proj["original_operation"]["requires_measurement_provider"] is True
+    assert "run status" in remote_proj["next_command"]
+    assert "advance" not in remote_proj["action_commands"]
+    assert "--measurement-provider" in remote_proj["input_required_actions"]["advance_with_provider"]["required_flags"]
+    assert "--measurement-provider" in remote_proj["input_required_actions"]["stop_with_provider"]["required_flags"]
+
+    # Local pinned measurement provider still offers direct `advance`.
+    local_inspected = dict(base_inspected)
+    local_inspected["status"] = "running"
+    local_inspected["in_flight_leaves"] = []
+    local_inspected["pending_measurement"] = {
+        "op_id": "meas-op-local",
+        "leaf_path": first_leaf,
+        "attempt_id": "att-meas-local",
+        "provider": "pinned_local_verifier",
+        "configuration_ref": "cfg-a",
+    }
+    local_proj = _session_projection.project_session_next(
+        state,
+        run_id,
+        home=state.root,
+        inspect_fn=lambda _st, _rid, clock=None: local_inspected,
+        workflow_label_fn=lambda r: str(r.get("workflow", {}).get("id") or "test-loop"),
+        retry_eligible_fn=lambda _st, _run: False,
+    )
+    assert local_proj["phase"] == "pending_measurement"
+    assert local_proj["next_action"] == "advance"
+    assert "run advance" in local_proj["next_command"]
 
 
 # ---------------------------------------------------------------------------
-# 2. Search-Path Trajectory Enrichment & Static Escaped HTML Export
+# 2. Search-Path Identity, Landing, HTML Truncation, Missingness & POSIX dir_fd (P1 #2, #7-#10, P2 #2)
 # ---------------------------------------------------------------------------
 
 
@@ -346,8 +642,24 @@ def test_trajectory_view_search_path_and_html_export_xss_csp_atomic(tmp_path: Pa
             "shots_spent": 2,
             "admission": {
                 "mode": "task-mcp",
+                "trial_roles": {"writer": "root/execute", "reviewer": "root/review"},
                 "measurement_contract": {"shot_limit": 5},
             },
+            "leaves": [
+                {
+                    "path": "root/execute",
+                    "short_path": "execute",
+                    "role": "implementer",
+                    "permissions": {"shell": True, "write": ["workspace"]},
+                },
+                {
+                    "path": "root/review",
+                    "short_path": "review",
+                    "role": "reviewer",
+                    "review_requirement": "required",
+                    "permissions": {},
+                },
+            ],
             "initial_context": {
                 "goal": f"Tune kernel {xss_script}",
                 "workspace_baseline_head": "11112222" * 5,
@@ -362,35 +674,62 @@ def test_trajectory_view_search_path_and_html_export_xss_csp_atomic(tmp_path: Pa
                 {
                     "round": 1,
                     "node_states": {
-                        "root/execute": {
-                            "status": "completed",
-                            "last_run_id": "att-r1",
-                            "verdict": "request-changes",
-                        }
+                        "root/execute": {"status": "completed", "last_run_id": "writer-r1"},
+                        "root/review": {"status": "completed", "last_run_id": "reviewer-r1", "verdict": "approve"},
                     },
                     "settlement": {
                         "round": 1,
+                        "candidate_disposition": "advance_incumbent",
+                        "measured_candidate": "cand-r1-good",
+                        "working_incumbent_head": "cand-r1-good",
+                        "comparator_commit": "11112222" * 5,
+                        "verdict": "approve",
+                    },
+                },
+                {
+                    "round": 2,
+                    "node_states": {
+                        "root/execute": {"status": "completed", "last_run_id": "writer-r2"},
+                        "root/review": {
+                            "status": "completed",
+                            "last_run_id": "reviewer-r2",
+                            "verdict": "request-changes",
+                        },
+                    },
+                    "trial_measurements": [
+                        {
+                            "round": 2,
+                            "candidate_commit": f"cand-{xss_script}",
+                            "status": "rejected",
+                            "quality_passed": False,
+                            "rejection_reason": f"Regressed latency {xss_attr}",
+                        }
+                    ],
+                    "settlement": {
+                        "round": 2,
                         "candidate_disposition": "discard_to_incumbent",
                         "measured_candidate": f"cand-{xss_script}",
-                        "comparator_commit": "11112222" * 5,
+                        "comparator_commit": "cand-r1-good",
                         "outcome_reason": f"Regressed latency {xss_attr}",
                         "verdict": "request-changes",
-                        "abandoned_ref": "refs/ergora/abandoned/0000000000000010/r1",
+                        "abandoned_ref": "refs/ergora/abandoned/0000000000000010/r2",
                         "falsified_constraints": ["p95_latency_ms"],
                     },
-                }
+                },
             ],
+            "round": 3,
             "node_states": {
-                "root/execute": {
+                "root/execute": {"status": "completed", "attempts": 3, "last_run_id": "writer-r3"},
+                "root/review": {
                     "status": "completed",
-                    "attempts": 2,
-                    "last_run_id": "att-r2",
-                    "retry_context": {"previous_run_id": "att-r1"},
-                }
+                    "attempts": 1,
+                    "last_run_id": "reviewer-r3",
+                    "verdict": "approve",
+                },
             },
             "decision_history": [
                 {
-                    "round": 1,
+                    "round": 2,
                     "node": "root/execute",
                     "short_node": "execute",
                     "action": "revise",
@@ -401,15 +740,22 @@ def test_trajectory_view_search_path_and_html_export_xss_csp_atomic(tmp_path: Pa
             "host_check_receipts": [
                 {"check_id": "bench.local", "status": "passed", "certifies_candidate": True},
             ],
+            "acceptance_report": {
+                "status": "completed",
+                "manifest_digest": "a" * 64,
+                "all_reviews_approved": True,
+                "review_verdicts": [{"node": "root/review", "verdict": "approve"}],
+            },
         },
         events=[
-            ("leaf_dispatched", {"node": "root/execute", "agent_run_id": "att-r1", "round": 1}),
+            ("leaf_dispatched", {"node": "root/execute", "agent_run_id": "writer-r1", "round": 1}),
             ("trial_writer_reopened", {"node": "root/execute", "round": 1}),
-            ("leaf_dispatched", {"node": "root/execute", "agent_run_id": "att-r2", "round": 1}),
-            ("leaf_completed", {"node": "root/execute", "agent_run_id": "att-r2", "round": 1}),
+            ("leaf_dispatched", {"node": "root/execute", "agent_run_id": "writer-r2", "round": 1}),
+            ("leaf_completed", {"node": "root/execute", "agent_run_id": "writer-r2", "round": 1}),
         ],
         external_ops=[
-            {"op_id": "op-wait-1", "state": "waiting_external", "provider": "local"},
+            *[{"op_id": f"op-done-{i:03d}", "state": "succeeded", "provider": "local"} for i in range(68)],
+            {"op_id": "op-zzz-wait-1", "state": "waiting_external", "provider": "local"},
         ],
     )
 
@@ -418,17 +764,27 @@ def test_trajectory_view_search_path_and_html_export_xss_csp_atomic(tmp_path: Pa
     (row,) = view["trajectories"]
     assert row["run_id"] == run_id
     sp = row["search_path"]
+    # P1 #7: Round 3 parent is surviving incumbent round 1 (`writer-r1`), NOT discarded round 2 (`writer-r2`) or reviewer!
     assert sp["lineage"]["parent_round"] == 1
-    assert sp["lineage"]["parent_attempt"] == "att-r1"
-    assert sp["lineage"]["working_incumbent_head"] == "deadbeef" * 5
-    assert any(xss_script in item["label"] for item in sp["alternatives"])
-    assert any(xss_script in item["candidate"] for item in sp["rejected_candidates"])
+    assert sp["lineage"]["parent_attempt"] == "writer-r1"
+    assert sp["lineage"]["writer_leaf"] == "root/execute"
+    # P1 #7: Rejected candidate is deduplicated once (not duplicated between settlement + trial_measurement) and NEVER a reviewer ID!
+    assert len(sp["rejected_candidates"]) == 1
+    assert sp["rejected_candidates"][0]["candidate"] == f"cand-{xss_script}"
+    assert all("reviewer" not in item["candidate"] for item in sp["rejected_candidates"])
+    assert any(v["attempt"] == "reviewer-r2" and v["verdict"] == "request-changes" for v in sp["reviewer_verdicts"])
+    # P1 #2: Active wait behind 68 settled rows is still found, with exact total=69 and active=1!
+    assert sp["waits"]["status"] == "available"
+    assert sp["waits"]["external_operations_total"] == 69
+    assert sp["waits"]["open_external_operations_total"] == 1
+    assert sp["waits"]["open_external_operations"][0]["op_id"] == "op-zzz-wait-1"
+    # P1 #5: Shot counts and exploration vs retries
     assert sp["debits"]["shots_spent"] == 2 and sp["debits"]["shot_limit"] == 5 and sp["debits"]["shots_remaining"] == 3
     assert sp["retry_vs_exploration"]["exploration"] == 1
     assert sp["retry_vs_exploration"]["retries"] == 0
-    assert len(sp["waits"]["open_external_operations"]) == 1
-    assert sp["outcomes"]["verification_checks"][0]["check_id"] == "bench.local"
-    assert "missingness" in sp["surface_coverage"]
+    # P2 #2: Unknown compaction nodes mark `has_missing_data` True with explicit reason!
+    assert sp["surface_coverage"]["missingness"]["has_missing_data"] is True
+    assert "compaction_unknown" in sp["surface_coverage"]["missingness"]["reasons"]
 
     # CLI export with --html and --json
     html_out = tmp_path / "dash" / "trajectories.html"
@@ -440,17 +796,14 @@ def test_trajectory_view_search_path_and_html_export_xss_csp_atomic(tmp_path: Pa
     )
     cli_res = json.loads(capsys.readouterr().out)
     assert Path(cli_res["html_path"]) == html_out.resolve()
-    assert html_out.is_file()
     rendered = html_out.read_text(encoding="utf-8")
 
-    # Strict CSP verification
     expected_csp = (
         '<meta http-equiv="Content-Security-Policy" '
         'content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; base-uri \'none\'; form-action \'none\'">'
     )
     assert expected_csp in rendered
 
-    # Strict XSS escaping: parse HTML DOM and prove zero script/img/iframe/form elements or inline event attrs
     class _SafetyParser(HTMLParser):
         def __init__(self) -> None:
             super().__init__()
@@ -478,9 +831,8 @@ def test_trajectory_view_search_path_and_html_export_xss_csp_atomic(tmp_path: Pa
     )
     yaml_res = yaml.safe_load(capsys.readouterr().out)
     assert Path(yaml_res["html_path"]) == html_out_2.resolve()
-    assert html_out_2.is_file()
 
-    # Overwriting existing regular file works atomically without leftover temp files
+    # Overwriting existing regular file leaves zero temp files
     rsi_observability.write_static_html(html_out, rendered)
     assert sorted(p.name for p in html_out.parent.iterdir()) == ["trajectories-yaml.html", "trajectories.html"]
 
@@ -509,15 +861,117 @@ def test_trajectory_view_search_path_and_html_export_xss_csp_atomic(tmp_path: Pa
         evidence_report.render_static_html_document("Title", "<p>ok</p>", csp='default-src "none"')
 
 
+def test_search_path_landing_semantics_html_truncation_and_dir_fd_parent_rename(tmp_path: Path, monkeypatch):
+    # P1 #8: Distinguish completion, acceptance, review approval, and landing!
+    base_snap = {"status": "completed"}
+    run_with_reviewer = {
+        "status": "completed",
+        "leaves": [{"path": "root/review", "role": "reviewer", "review_requirement": "required"}],
+        "acceptance_report": {"status": "completed", "all_reviews_approved": False},
+    }
+    # Incomplete receipts (fallback when archive damaged) -> landed MUST be None (unknown)!
+    incomplete_out = _search_path._extract_outcomes(run_with_reviewer, base_snap, {}, complete=False)
+    assert incomplete_out["completed"] is True
+    assert incomplete_out["accepted"] is False
+    assert incomplete_out["landing"]["landed"] is None
+
+    # Manual acceptance with unresolved blockers (`all_reviews_approved=False`) -> landed MUST be False!
+    unapproved_out = _search_path._extract_outcomes(
+        run_with_reviewer,
+        base_snap,
+        {"review_outcome": "completed_unapproved", "all_reviews_approved": False, "unresolved_blockers": 2},
+        complete=True,
+    )
+    assert unapproved_out["accepted"] is True
+    assert unapproved_out["manual_acceptance_unapproved"] is True
+    assert unapproved_out["landing"]["landed"] is False
+
+    # Approved completion with verified receipts -> landed is True!
+    approved_out = _search_path._extract_outcomes(
+        run_with_reviewer,
+        base_snap,
+        {"review_outcome": "approved", "all_reviews_approved": True, "unresolved_blockers": 0},
+        complete=True,
+    )
+    assert approved_out["landing"]["landed"] is True
+
+    # P1 #2: SQLite error on external_operations surfaces `status="unavailable"` instead of `[]`!
+    state = State(tmp_path / "err-state")
+    monkeypatch.setattr(state, "read_query", lambda _fn: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
+    ext_err = rsi_observability._external_ops_for_run(state, "0000000000000001")
+    assert ext_err["status"] == "unavailable" and ext_err["total"] is None
+
+    # P1 #9: Partial/truncated HTML dashboard discloses partial window and oversized-first-row omission!
+    partial_html = rsi_observability.render_trajectories_html(
+        {
+            "execution_authorized": False,
+            "truncated": True,
+            "window_coverage": {"window_limit": 50, "matched_runs": 50, "returned_runs": 2, "truncated": True},
+            "trajectories": [
+                {
+                    "run_id": "r1",
+                    "project": "p",
+                    "workflow_id": "w",
+                    "status": "completed",
+                    "retries": 0,
+                    "search_path": {},
+                },
+                {
+                    "run_id": "r2",
+                    "project": "p",
+                    "workflow_id": "w",
+                    "status": "completed",
+                    "retries": 1,
+                    "search_path": {},
+                },
+            ],
+        }
+    )
+    assert "Partial window: displaying 2 of 50 matching runs" in partial_html
+    assert "Runs (Displayed)" in partial_html
+
+    omitted_first_html = rsi_observability.render_trajectories_html(
+        {
+            "execution_authorized": False,
+            "truncated": True,
+            "window_coverage": {"window_limit": 50, "matched_runs": 1, "returned_runs": 0, "truncated": True},
+            "trajectories": [],
+        }
+    )
+    assert "No matching trajectories in window." not in omitted_first_html
+    assert "exceeded the output size limit" in omitted_first_html
+
+    # P1 #10: Controlled parent-directory rename during POSIX write_static_html lands in ORIGINAL pinned inode!
+    if sys.platform != "win32":
+        orig_parent = tmp_path / "export-parent"
+        moved_parent = tmp_path / "export-parent-moved"
+        decoy_parent = tmp_path / "export-decoy"
+        orig_parent.mkdir()
+        decoy_parent.mkdir()
+
+        def rename_parent_mid_write() -> None:
+            orig_parent.rename(moved_parent)
+            orig_parent.symlink_to(decoy_parent)
+
+        rsi_observability.write_static_html(
+            orig_parent / "dashboard.html",
+            "<!doctype html><html><body>pinned</body></html>",
+            on_staged=rename_parent_mid_write,
+        )
+        assert (moved_parent / "dashboard.html").read_text(
+            encoding="utf-8"
+        ) == "<!doctype html><html><body>pinned</body></html>"
+        assert not (decoy_parent / "dashboard.html").exists()
+
+
 # ---------------------------------------------------------------------------
-# 3. HTTP API & Console JS Safety + Rendering
+# 3. HTTP API & Console JS Safety + Async Lifecycle (P2 #1)
 # ---------------------------------------------------------------------------
 
 
-def test_http_trajectory_endpoints_and_console_js_safety(tmp_path: Path, supported_headless_preflight):
-    fastapi = pytest.importorskip("fastapi")
+def test_http_trajectory_endpoints_and_console_js_lifecycle(tmp_path: Path, supported_headless_preflight):
+    pytest.importorskip("fastapi")
     pytest.importorskip("httpx")
-    _ = fastapi
     from fastapi.testclient import TestClient
 
     from ergora.interfaces.http.web import create_app
@@ -539,8 +993,7 @@ def test_http_trajectory_endpoints_and_console_js_safety(tmp_path: Path, support
         assert "retry_vs_exploration" in single_body["trajectory"]["search_path"]
         assert "surface_coverage" in single_body["trajectory"]["search_path"]
 
-        missing = client.get("/api/autopilot/runs/0000000000000099/trajectory")
-        assert missing.status_code == 404
+        assert client.get("/api/autopilot/runs/0000000000000099/trajectory").status_code == 404
 
         listed = client.get("/api/autopilot/trajectories", params={"project": "demo", "window": 10})
         assert listed.status_code == 200
@@ -548,7 +1001,6 @@ def test_http_trajectory_endpoints_and_console_js_safety(tmp_path: Path, support
         assert listed_body["execution_authorized"] is False
         assert [t["run_id"] for t in listed_body["trajectories"]] == [run_id]
 
-    # Static XSS sink scan on autopilot.js
     js_text = (CONSOLE_DIR / "autopilot.js").read_text(encoding="utf-8")
     for pattern in (
         r"\.\s*innerHTML\b",
@@ -559,38 +1011,116 @@ def test_http_trajectory_endpoints_and_console_js_safety(tmp_path: Path, support
     ):
         assert not re.search(pattern, js_text), f"Forbidden sink {pattern} found in autopilot.js"
 
-    # Safe DOM rendering verification via Node console harness
+    # P2 #1: Exercise real async Load Search-Path button lifecycle, stale response/error guarding, and fence invalidation!
     node_out = run_console("""
-        const { renderSearchPathSection } = await import("./autopilot.js");
+        const { app } = await import("./state.js");
+        const { autopilotView, renderSearchPathSection } = await import("./autopilot.js");
+        app.bootstrap = { state_directory: "/tmp/scope-a", projects: [{ id: "demo" }] };
+        app.project = "demo";
+
         const xss = '<script>alert(1)</script>';
-        const el = renderSearchPathSection({
-          run_id: "r-1",
-          search_path: {
-            lineage: { parent_round: 1, parent_attempt: "abcdef1234567890" },
-            retry_vs_exploration: { exploration: 2, retries: 1 },
-            debits: { shots_spent: 2, shot_limit: 4 },
-            waits: { open_external_operations: [] },
-            open_attempts: [],
-            outcomes: { review_outcome: "approved" },
-            rejected_candidates: [{ round: 1, candidate: xss, disposition: "discard", reason: xss }],
-            alternatives: [{ source: "decision", round: 1, label: xss, reason: "tested" }],
-            surface_coverage: {
-              skills: { count: 1 }, nodes: { count: 2 }, knowledge: { count: 0 },
-              tools: { count: 1 }, prompt_sections: { count: 3 },
-              missingness: { has_missing_data: false, sidecar_missing_attempts: 0 },
+        const mkRun = (id, epoch) => ({
+          run_id: id, project: "demo", workflow: { id: "wf", version: "1.0.0" },
+          status: "running", round: 1, fencing_epoch: epoch, updated_at: `2026-12-22T00:00:0${epoch}Z`,
+          config: { budget: { max_rounds: 3, wall_seconds: 120 } }, leaves: [], node_states: {}, events: [],
+        });
+        const mkTraj = (id, label) => ({
+          execution_authorized: false,
+          trajectory: {
+            run_id: id,
+            search_path: {
+              lineage: { parent_round: 1, parent_attempt: "abcdef1234567890" },
+              retry_vs_exploration: { exploration: 2, retries: 1 },
+              debits: { shots_spent: 2, shot_limit: 4 },
+              waits: { status: "available", open_external_operations: [], open_external_operations_total: 0 },
+              open_attempts: [],
+              outcomes: { review_outcome: "approved", landing: { landed: true } },
+              rejected_candidates: [{ round: 1, candidate: label, disposition: "discard", reason: label }],
+              alternatives: [{ source: "decision", round: 1, label, reason: "tested" }],
+              surface_coverage: {
+                skills: { count: 1 }, nodes: { count: 2, compaction_unknown_nodes: 0, compaction_unknown_attempts: 0 },
+                knowledge: { count: 0 }, tools: { count: 1 }, prompt_sections: { count: 3 },
+                missingness: { has_missing_data: false, sidecar_missing_attempts: 0, reasons: [] },
+              },
             },
           },
         });
-        const text = el ? el.textContent : "";
+
+        let resolveTrajA = null;
+        let rejectTrajAFail = null;
+        let trajCalls = 0;
+        let runAEpoch = 1;
+        serve(async (req) => {
+          if (req.url === "/api/autopilot/profiles") return ok({ profiles: [] });
+          if (req.url.startsWith("/api/autopilot/runs?")) return ok({
+            runs: [
+              { run_id: "run-a", project: "demo", workflow: "wf", status: "running", round: 1 },
+              { run_id: "run-b", project: "demo", workflow: "wf", status: "running", round: 1 },
+            ],
+          });
+          if (req.url === "/api/autopilot/sessions") return ok({ sessions: [] });
+          if (req.url === "/api/autopilot/runs/run-a") return ok(mkRun("run-a", runAEpoch));
+          if (req.url === "/api/autopilot/runs/run-b") return ok(mkRun("run-b", 1));
+          if (req.url === "/api/autopilot/runs/run-a/trajectory") {
+            trajCalls += 1;
+            if (trajCalls === 1) {
+              return await new Promise((res) => { resolveTrajA = () => res(ok(mkTraj("run-a", xss))); });
+            }
+            return await new Promise((res) => { rejectTrajAFail = () => res(failure(500, "boom-from-run-a")); });
+          }
+          if (req.url === "/api/autopilot/runs/run-b/trajectory") return ok(mkTraj("run-b", "cand-b"));
+          return null;
+        });
+
+        const parts = autopilotView();
+        const root = parts[1];
+        document.body.append(root);
+        await settle(); await settle();
+
+        // 1. Trigger async trajectory load for run-a, then switch to run-b before run-a resolves.
+        const loadBtn1 = root.querySelector('[data-autopilot-load-trajectory="1"]');
+        const p1 = loadBtn1.dispatch("click");
+        const runBBtn = root.querySelector('[data-autopilot-run-id="run-b"]');
+        await runBBtn.dispatch("click");
+        await settle();
+        resolveTrajA();
+        await p1;
+        await settle();
+        const staleRunAInjectedIntoB = Boolean(root.querySelector('[data-autopilot-search-path="1"]'));
+
+        // 2. Load run-b trajectory cleanly, then switch back to run-a and trigger failing request,
+        //    then switch to run-b before failure returns -> run-b must NOT see run-a's error banner!
+        await root.querySelector('[data-autopilot-load-trajectory="1"]').dispatch("click");
+        await settle();
+        const runBLoaded = root.querySelector('[data-autopilot-search-path="1"]')?.textContent.includes("cand-b") || false;
+
+        await root.querySelector('[data-autopilot-run-id="run-a"]').dispatch("click");
+        await settle();
+        const pFail = root.querySelector('[data-autopilot-load-trajectory="1"]').dispatch("click");
+        await root.querySelector('[data-autopilot-run-id="run-b"]').dispatch("click");
+        await settle();
+        rejectTrajAFail();
+        await pFail;
+        await settle();
+        const staleErrorLeakedToB = Boolean(root.querySelector('[data-autopilot-error="1"]'));
+
+        // 3. Direct XSS literal rendering check
+        const directEl = renderSearchPathSection(mkRun("r-x", 1), mkTraj("r-x", xss).trajectory);
+        const directText = directEl ? directEl.textContent : "";
+
         console.log(JSON.stringify({
-          hasHook: el?.getAttribute("data-autopilot-search-path") === "1",
-          hasLiteralXss: text.includes(xss),
-          hasExploration: text.includes("exploration: 2"),
-          hasShots: text.includes("shots: 2/4"),
+          staleRunAInjectedIntoB,
+          runBLoaded,
+          staleErrorLeakedToB,
+          hasLiteralXss: directText.includes(xss),
+          hasExploration: directText.includes("exploration: 2"),
+          hasShots: directText.includes("shots: 2/4"),
         }));
     """)
     assert json.loads(node_out.strip()) == {
-        "hasHook": True,
+        "staleRunAInjectedIntoB": False,
+        "runBLoaded": True,
+        "staleErrorLeakedToB": False,
         "hasLiteralXss": True,
         "hasExploration": True,
         "hasShots": True,
@@ -598,11 +1128,11 @@ def test_http_trajectory_endpoints_and_console_js_safety(tmp_path: Path, support
 
 
 # ---------------------------------------------------------------------------
-# 4. Dual-Host Release Helper (`scripts/ci/release_deploy.py`)
+# 4. Dual-Host Release Helper (`scripts/ci/release_deploy.py`, P1 #11-#12, P2 #3-#4)
 # ---------------------------------------------------------------------------
 
 
-def test_release_deploy_cli_build_local_ssh_and_privacy(tmp_path: Path):
+def test_release_deploy_cli_build_local_ssh_isolation_concurrency_and_privacy(tmp_path: Path):
     mod = _load_release_deploy()
 
     # Privacy hygiene check: zero hardcoded private home paths, IPs, or SSH targets in script defaults
@@ -612,135 +1142,161 @@ def test_release_deploy_cli_build_local_ssh_and_privacy(tmp_path: Path):
     defaults = mod.build_parser().parse_args(["--build"])
     assert defaults.ssh is None and defaults.ssh_port is None and defaults.remote_home is None
 
-    # CLI arg parsing
-    parsed = mod.build_parser().parse_args(
-        [
-            "--build",
-            "--install-local",
-            "--ssh",
-            "operator@example-host",
-            "--ssh-port",
-            "2222",
-            "--remote-dir",
-            "/tmp/rel",
-            "--extras",
-            "task-mcp",
-            "--json",
-        ]
-    )
-    assert parsed.build is True and parsed.install_local is True
-    assert parsed.ssh == "operator@example-host" and parsed.ssh_port == 2222
+    # P2 #3: Relative --python is anchored via abspath without dereferencing symlinks!
+    venv_dir = tmp_path / "rel-venv" / "bin"
+    venv_dir.mkdir(parents=True)
+    py_link = venv_dir / "python"
+    py_link.symlink_to(Path(sys.executable))
+    rel_py = os.path.relpath(py_link, Path.cwd())
+    anchored = mod.anchor_executable(rel_py)
+    assert os.path.isabs(anchored) and anchored.endswith("rel-venv/bin/python")
 
-    # Build flow: creates detached worktree, runs reproducible wheel build, cleans up in finally
+    # P2 #3: Hard-link probe fails hard on stat/traversal errors (never silently prints MULTI_NLINK=0)!
+    assert "onerror=_on_error" in mod._MULTI_NLINK_PROBE
+    assert "except OSError" not in mod._MULTI_NLINK_PROBE
+
+    # Build flow: detached worktree, isolated env, owned cleanup checked, NO repo-wide `git worktree prune`!
     outdir = tmp_path / "dist"
     calls: list[list[str]] = []
 
     def fake_build_runner(argv, **kwargs):
         calls.append(list(argv))
         if len(argv) >= 2 and argv[1].endswith("build_wheel.py"):
+            assert "PYTHONPATH" not in (kwargs.get("env") or {})
             whl = outdir / "ergora-0.2.0-py3-none-any.whl"
-            whl.write_bytes(b"fake-wheel-bytes")
+            whl.write_bytes(b"wheel-build-one")
             return subprocess.CompletedProcess(argv, 0, stdout=f"{whl}\n", stderr="")
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
-    built = mod.build_reproducible_wheel(outdir, repo_root=tmp_path, ref="HEAD", runner=fake_build_runner)
+    built = mod.build_reproducible_wheel(
+        outdir, repo_root=tmp_path, ref="HEAD", python_bin=rel_py, runner=fake_build_runner
+    )
     assert built["wheel_filename"] == "ergora-0.2.0-py3-none-any.whl"
-    assert built["wheel_sha256"] == hashlib.sha256(b"fake-wheel-bytes").hexdigest()
+    assert built["wheel_sha256"] == hashlib.sha256(b"wheel-build-one").hexdigest()
     assert calls[0][:3] == ["git", "worktree", "add"] and "--detach" in calls[0]
-    assert "--verify-reproducible" in calls[1]
+    assert calls[1][0] == anchored and "--verify-reproducible" in calls[1]
     assert calls[2][:3] == ["git", "worktree", "remove"]
-    assert calls[3][:3] == ["git", "worktree", "prune"]
+    assert not any(c[:3] == ["git", "worktree", "prune"] for c in calls)
 
-    # Build cleanup still runs on failure
-    fail_calls: list[list[str]] = []
-
-    def failing_build_runner(argv, **kwargs):
-        fail_calls.append(list(argv))
+    # P2 #3: Worktree removal failure surfaces RuntimeError instead of being ignored!
+    def fail_remove_runner(argv, **kwargs):
+        if argv[:3] == ["git", "worktree", "remove"]:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="permission denied")
         if len(argv) >= 2 and argv[1].endswith("build_wheel.py"):
-            raise subprocess.CalledProcessError(1, argv, stderr="boom")
+            d = tmp_path / "dist-rm-fail"
+            d.mkdir(exist_ok=True)
+            whl = d / "ergora-0.2.0-py3-none-any.whl"
+            whl.write_bytes(b"wheel-rm-fail")
+            return subprocess.CompletedProcess(argv, 0, stdout=f"{whl}\n", stderr="")
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
-    with pytest.raises(subprocess.CalledProcessError):
-        mod.build_reproducible_wheel(tmp_path / "dist-fail", repo_root=tmp_path, runner=failing_build_runner)
-    assert any(c[:3] == ["git", "worktree", "remove"] for c in fail_calls)
+    with pytest.raises(RuntimeError, match="Failed to remove detached build worktree"):
+        mod.build_reproducible_wheel(tmp_path / "dist-rm-fail", repo_root=tmp_path, runner=fail_remove_runner)
 
-    # Local install flow: UV_LINK_MODE=copy, MULTI_NLINK=0, import ergora, mcp, doctor, dynamic presets
+    # P1 #12: Local install runs isolated `python -I`, scrubs PYTHONPATH, checks origin+RECORD BEFORE doctor & presets!
     wheel_file = Path(built["wheel_path"])
-    local_calls: list[tuple[list[str], dict[str, str] | None]] = []
+    local_calls: list[tuple[list[str], dict[str, str] | None, str | None]] = []
     dynamic_presets = [{"id": "alpha-preset"}, {"id": "beta-preset"}]
 
     def fake_local_runner(argv, **kwargs):
-        local_calls.append((list(argv), kwargs.get("env")))
+        local_calls.append((list(argv), kwargs.get("env"), kwargs.get("cwd")))
         if argv[-2:] == ["workflow", "presets"]:
             return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(dynamic_presets), stderr="")
-        if len(argv) >= 3 and argv[1] == "-c" and "MULTI_NLINK" in argv[2]:
+        if "-c" in argv and any("MULTI_NLINK" in tok for tok in argv):
             return subprocess.CompletedProcess(argv, 0, stdout="MULTI_NLINK=0\n", stderr="")
+        if "-c" in argv and any("VERIFIED_ORIGIN" in tok for tok in argv):
+            return subprocess.CompletedProcess(argv, 0, stdout="VERIFIED_ORIGIN=/site/ergora/__init__.py\n", stderr="")
         return subprocess.CompletedProcess(argv, 0, stdout="{}", stderr="")
 
     loc = mod.install_local_wheel(wheel_file, python_bin=sys.executable, extras="task-mcp", runner=fake_local_runner)
     assert loc["uv_link_mode"] == "copy" and loc["multi_nlink"] == 0
+    assert loc["verified_origin"] == "/site/ergora/__init__.py"
     assert loc["installed_presets"] == ["alpha-preset", "beta-preset"]
-    assert local_calls[0][1] is not None and local_calls[0][1]["UV_LINK_MODE"] == "copy"
-    assert local_calls[0][0][-1] == f"{wheel_file.resolve()}[task-mcp]"
-    assert any(c[0][-2:] == ["install-preset", "alpha-preset"] for c in local_calls)
-    assert any(c[0][-2:] == ["install-preset", "beta-preset"] for c in local_calls)
+    # Every verification and CLI command after install uses `-I`, scrubbed PYTHONPATH, and temp cwd outside repo!
+    for argv, env, cwd in local_calls[1:]:
+        assert "-I" in argv, argv
+        assert env is not None and "PYTHONPATH" not in env
+        assert cwd != str(ROOT)
+    origin_idx = next(i for i, (a, _, _) in enumerate(local_calls) if any("VERIFIED_ORIGIN" in t for t in a))
+    doctor_idx = next(i for i, (a, _, _) in enumerate(local_calls) if "doctor" in a)
+    preset_idx = next(i for i, (a, _, _) in enumerate(local_calls) if "install-preset" in a)
+    assert origin_idx < doctor_idx < preset_idx
 
-    # Atomic SSH upload & remote install command construction
-    mkdir_cmd, scp_cmd, mv_cmd, remote_final = mod.build_remote_upload_commands(
-        wheel_file,
-        target="operator@example-host",
-        remote_dir="/srv/ergora",
-        port=2222,
-        pid=4321,
-    )
-    assert mkdir_cmd == ["ssh", "-p", "2222", "operator@example-host", "mkdir -p /srv/ergora"]
-    assert scp_cmd == [
-        "scp",
-        "-P",
-        "2222",
-        str(wheel_file),
-        "operator@example-host:/srv/ergora/ergora-0.2.0-py3-none-any.whl.tmp.4321",
-    ]
-    assert mv_cmd == [
-        "ssh",
-        "-p",
-        "2222",
-        "operator@example-host",
-        "mv -f /srv/ergora/ergora-0.2.0-py3-none-any.whl.tmp.4321 /srv/ergora/ergora-0.2.0-py3-none-any.whl",
-    ]
-    assert remote_final == "/srv/ergora/ergora-0.2.0-py3-none-any.whl"
+    # P1 #11 + P2 #4: Two same-named wheels with different contents get distinct unique private staging dirs & bound SHA-256!
+    wheel_a = tmp_path / "a" / "ergora-0.2.0-py3-none-any.whl"
+    wheel_b = tmp_path / "b" / "ergora-0.2.0-py3-none-any.whl"
+    wheel_a.parent.mkdir()
+    wheel_b.parent.mkdir()
+    wheel_a.write_bytes(b"content-A")
+    wheel_b.write_bytes(b"content-B")
+    sha_a = hashlib.sha256(b"content-A").hexdigest()
+    sha_b = hashlib.sha256(b"content-B").hexdigest()
+    assert sha_a != sha_b
 
-    remote_script = mod.build_remote_install_script(remote_final, extras="task-mcp")
-    assert "UV_LINK_MODE=copy" in remote_script
-    assert "MULTI_NLINK" in remote_script
-    assert "import ergora, mcp" in remote_script
-    assert "doctor --json" in remote_script
-    assert "workflow presets" in remote_script
-    assert "install-preset" in remote_script
-
-    # SSH deploy end-to-end with mocked runner
-    ssh_calls: list[list[str]] = []
+    stage_seq = iter(["/tmp/my release dir/ergora-stage-AAAA", "/tmp/my release dir/ergora-stage-BBBB"])
+    ssh_records: list[tuple[list[str], str | None]] = []
 
     def fake_ssh_runner(argv, **kwargs):
-        ssh_calls.append(list(argv))
+        ssh_records.append((list(argv), kwargs.get("input")))
+        if argv[0] == "ssh" and "mktemp -d" in argv[-1]:
+            return subprocess.CompletedProcess(argv, 0, stdout=next(stage_seq) + "\n", stderr="")
         return subprocess.CompletedProcess(
-            argv, 0, stdout="MULTI_NLINK=0\nINSTALLED_PRESETS=alpha-preset,beta-preset\n", stderr=""
+            argv,
+            0,
+            stdout="MULTI_NLINK=0\nVERIFIED_ORIGIN=/remote/site/ergora/__init__.py\nINSTALLED_PRESETS=alpha-preset\n",
+            stderr="",
         )
 
-    deployed = mod.deploy_ssh_wheel(
-        wheel_file,
+    dep_a = mod.deploy_ssh_wheel(
+        wheel_a,
         target="operator@example-host",
-        remote_dir="/srv/ergora",
+        remote_dir="/tmp/my release dir",
         port=2222,
         runner=fake_ssh_runner,
     )
-    assert len(ssh_calls) == 4
-    assert deployed["installed_presets"] == ["alpha-preset", "beta-preset"]
-    assert deployed["remote_wheel"] == remote_final
+    dep_b = mod.deploy_ssh_wheel(
+        wheel_b,
+        target="operator@example-host",
+        remote_dir="/tmp/my release dir",
+        port=2222,
+        runner=fake_ssh_runner,
+    )
+    assert dep_a["stage_dir"] != dep_b["stage_dir"]
+    assert dep_a["wheel_sha256"] == sha_a and dep_b["wheel_sha256"] == sha_b
+    # Script passed on stdin to `bash -s` (no heredoc!) with exact SHA-256 bound to staged wheel & spaced path quoted!
+    script_a = next(inp for argv, inp in ssh_records[:4] if argv[-1] == "bash -s")
+    script_b = next(inp for argv, inp in ssh_records[4:] if argv[-1] == "bash -s")
+    assert (
+        script_a is not None and sha_a in script_a and "ergora-stage-AAAA" in script_a and "bash -s <<" not in script_a
+    )
+    assert script_b is not None and sha_b in script_b and "ergora-stage-BBBB" in script_b
+    assert "trap 'rm -rf -- \"$STAGE_DIR\"' EXIT" in script_a
+    assert " -I " in script_a and "VERIFIED_ORIGIN" in script_a
 
-    # Invalid SSH target and port rejected
+    # P2 #4: Failed scp transfer cleans up the created remote staging dir in finally!
+    cleanup_calls: list[list[str]] = []
+
+    def failing_scp_runner(argv, **kwargs):
+        cleanup_calls.append(list(argv))
+        if argv[0] == "ssh" and "mktemp -d" in argv[-1]:
+            return subprocess.CompletedProcess(argv, 0, stdout="/tmp/my release dir/ergora-stage-FAIL\n", stderr="")
+        if argv[0] == "scp":
+            raise subprocess.CalledProcessError(1, argv, stderr="network reset")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    with pytest.raises(subprocess.CalledProcessError):
+        mod.deploy_ssh_wheel(
+            wheel_a,
+            target="operator@example-host",
+            remote_dir="/tmp/my release dir",
+            runner=failing_scp_runner,
+        )
+    assert any(c[0] == "ssh" and "rm -rf -- '/tmp/my release dir/ergora-stage-FAIL'" in c[-1] for c in cleanup_calls)
+
+    # Invalid SSH target, port, and newline remote paths rejected
     with pytest.raises(ValueError, match="Invalid SSH target"):
-        mod.build_remote_upload_commands(wheel_file, target="-oProxyCommand=evil", remote_dir="/tmp/rel")
+        mod.build_remote_stage_command(target="-oProxyCommand=evil", remote_dir="/tmp/rel")
     with pytest.raises(ValueError, match="SSH port"):
-        mod.build_remote_upload_commands(wheel_file, target="operator@example-host", remote_dir="/tmp/rel", port=99999)
-    assert os.fspath(wheel_file)
+        mod.build_remote_stage_command(target="operator@example-host", remote_dir="/tmp/rel", port=99999)
+    with pytest.raises(ValueError, match="Invalid remote directory"):
+        mod.build_remote_stage_command(target="operator@example-host", remote_dir="/tmp/rel\nrm -rf /")

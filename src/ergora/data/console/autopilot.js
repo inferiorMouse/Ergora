@@ -42,6 +42,7 @@ const viewState = {
   selectedRunId: null,
   selectedRun: null,
   selectedTrajectoryRunId: null,
+  selectedTrajectoryFence: "",
   selectedTrajectory: null,
   selectedSessionId: null,
   selectedSession: null,
@@ -69,8 +70,30 @@ const viewState = {
   activeContainer: null,
   reloadSeq: 0,
   runSeq: 0,
+  trajectorySeq: 0,
   sessionSeq: 0,
 };
+
+function runFenceKey(run) {
+  if (!run || typeof run !== "object") return "";
+  return `${run.run_id || ""}:${run.fencing_epoch ?? ""}:${run.status || ""}:${run.updated_at || ""}`;
+}
+
+function invalidateTrajectory() {
+  viewState.trajectorySeq += 1;
+  viewState.selectedTrajectoryRunId = null;
+  viewState.selectedTrajectoryFence = "";
+  viewState.selectedTrajectory = null;
+}
+
+function setSelectedRun(run) {
+  const prevFence = runFenceKey(viewState.selectedRun);
+  const nextFence = runFenceKey(run);
+  viewState.selectedRun = run;
+  if (prevFence !== nextFence) {
+    invalidateTrajectory();
+  }
+}
 
 export function autopilotStatusTone(value) {
   if (["completed", "approved", "approve", "succeeded"].includes(value)) return "green";
@@ -346,18 +369,42 @@ export function renderSearchPathSection(run, trajectory = null) {
   const surf = sp.surface_coverage && typeof sp.surface_coverage === "object" ? sp.surface_coverage : {};
   const miss = surf.missingness && typeof surf.missingness === "object" ? surf.missingness : {};
   const rejected = Array.isArray(sp.rejected_candidates) ? sp.rejected_candidates : [];
+  const failedAttempts = Array.isArray(sp.failed_attempts) ? sp.failed_attempts : [];
   const alternatives = Array.isArray(sp.alternatives) ? sp.alternatives : [];
   const openAttempts = Array.isArray(sp.open_attempts) ? sp.open_attempts : [];
   const openWaits = Array.isArray(waits.open_external_operations) ? waits.open_external_operations : [];
+  const waitsUnavailable = waits.status && waits.status !== "available";
+  const openWaitsTotal =
+    typeof waits.open_external_operations_total === "number"
+      ? waits.open_external_operations_total
+      : openWaits.length;
+  const landing = outcomes.landing && typeof outcomes.landing === "object" ? outcomes.landing : {};
+  const landedLabel =
+    landing.landed === true ? "yes" : landing.landed === false ? "no" : "unknown";
+  const landedTone = landing.landed === true ? "green" : landing.landed === false ? "amber" : "gray";
+  const missReasons = Array.isArray(miss.reasons) ? miss.reasons.filter((item) => typeof item === "string" && item) : [];
+  const hasMissing = Boolean(
+    miss.has_missing_data ||
+      Number(surf.nodes?.compaction_unknown_nodes || 0) > 0 ||
+      Number(surf.nodes?.compaction_unknown_attempts || 0) > 0 ||
+      waitsUnavailable,
+  );
+  const sprint = debits.sprint_budget && typeof debits.sprint_budget === "object" ? debits.sprint_budget : null;
 
   const summaryBadges = [
     badge(`exploration: ${Number(rve.exploration || 0)}`, "gray"),
     badge(`retries: ${Number(rve.retries || 0)}`, Number(rve.retries || 0) > 0 ? "amber" : "gray"),
     badge(`rejected: ${rejected.length}`, rejected.length > 0 ? "amber" : "gray"),
+    failedAttempts.length > 0 ? badge(`failed_attempts: ${failedAttempts.length}`, "red") : null,
     badge(`open_attempts: ${openAttempts.length}`, openAttempts.length > 0 ? "amber" : "gray"),
-    badge(`open_waits: ${openWaits.length}`, openWaits.length > 0 ? "amber" : "gray"),
+    waitsUnavailable
+      ? badge("open_waits: unavailable", "amber")
+      : badge(`open_waits: ${openWaitsTotal}`, openWaitsTotal > 0 ? "amber" : "gray"),
     debits.shot_limit !== null && debits.shot_limit !== undefined
       ? badge(`shots: ${Number(debits.shots_spent || 0)}/${debits.shot_limit}`, "gray")
+      : null,
+    sprint && sprint.active_limit_seconds !== null && sprint.active_limit_seconds !== undefined
+      ? badge(`sprint_left: ${sprint.active_remaining_seconds}s/${sprint.active_limit_seconds}s`, "gray")
       : null,
     lineage.parent_round !== null && lineage.parent_round !== undefined
       ? badge(`parent_round: ${lineage.parent_round}`, "gray")
@@ -366,9 +413,12 @@ export function renderSearchPathSection(run, trajectory = null) {
     cleanText(outcomes.review_outcome)
       ? badge(`review: ${cleanText(outcomes.review_outcome)}`, autopilotStatusTone(outcomes.review_outcome))
       : null,
+    badge(`landed: ${landedLabel}`, landedTone),
     badge(
-      miss.has_missing_data ? "surface_missingness: partial" : "surface_missingness: complete",
-      miss.has_missing_data ? "amber" : "green",
+      hasMissing
+        ? `telemetry: partial${missReasons.length ? ` (${missReasons.join(",")})` : ""}`
+        : "telemetry: complete",
+      hasMissing ? "amber" : "green",
     ),
   ].filter(Boolean);
 
@@ -583,9 +633,7 @@ function resetScopeIfNeeded() {
     viewState.runs = [];
     viewState.sessions = [];
     viewState.selectedRunId = null;
-    viewState.selectedRun = null;
-    viewState.selectedTrajectoryRunId = null;
-    viewState.selectedTrajectory = null;
+    setSelectedRun(null);
     viewState.selectedSessionId = null;
     viewState.selectedSession = null;
     viewState.suggestedActions = [];
@@ -730,10 +778,10 @@ async function reloadAll(container, expectedScope, { preserveRun = true, preserv
     const detailErrors = [];
     if (runFetchSeq === viewState.runSeq && viewState.selectedRunId === matchedRun) {
       if (runOutcome.status === "fulfilled") {
-        viewState.selectedRun = runOutcome.value;
+        setSelectedRun(runOutcome.value);
         syncCheckpointDefaults(runOutcome.value);
       } else {
-        viewState.selectedRun = null;
+        setSelectedRun(null);
         detailErrors.push(runOutcome.reason?.message || "无法读取运行详情");
       }
     }
@@ -764,17 +812,16 @@ async function selectRun(container, expectedScope, runId, { preserveDraft = fals
   const seq = ++viewState.runSeq;
   const previousRunId = viewState.selectedRunId;
   viewState.selectedRunId = runId;
+  if (previousRunId !== runId) {
+    invalidateTrajectory();
+  }
   viewState.errorBanner = "";
   renderContainer(container, expectedScope);
   try {
     const detail = await fetchRunDetail(runId);
     if (!isMountActive(container, expectedScope) || seq !== viewState.runSeq || viewState.selectedRunId !== runId)
       return;
-    viewState.selectedRun = detail;
-    if (previousRunId !== runId) {
-      viewState.selectedTrajectoryRunId = null;
-      viewState.selectedTrajectory = null;
-    }
+    setSelectedRun(detail);
     if (!preserveDraft && previousRunId !== runId) {
       viewState.decisionNote = "";
     }
@@ -783,7 +830,7 @@ async function selectRun(container, expectedScope, runId, { preserveDraft = fals
   } catch (error) {
     if (!isMountActive(container, expectedScope) || seq !== viewState.runSeq || viewState.selectedRunId !== runId)
       return;
-    viewState.selectedRun = null;
+    setSelectedRun(null);
     viewState.errorBanner = error.message || "无法读取运行详情";
     renderContainer(container, expectedScope);
   }
@@ -1083,7 +1130,7 @@ function renderProfilesAndLaunchSection(container, expectedScope) {
             const created = await api("/api/autopilot/runs", payload);
             if (!isMountActive(container, expectedScope)) return;
             viewState.selectedRunId = created.run_id;
-            viewState.selectedRun = created;
+            setSelectedRun(created);
             syncCheckpointDefaults(created);
             notify(`已创建 Autopilot 运行 ${created.run_id} (${created.status})`);
             await reloadAll(container, expectedScope, { preserveRun: true, preserveSession: true });
@@ -1212,7 +1259,7 @@ function renderDecisionCard(container, expectedScope, run) {
         });
         if (!isMountActive(container, expectedScope)) return;
         if (viewState.selectedRunId === originRunId) {
-          viewState.selectedRun = updated;
+          setSelectedRun(updated);
           if (viewState.decisionNote.trim() === noteText) {
             viewState.decisionNote = "";
           }
@@ -1391,7 +1438,7 @@ function renderRunDetail(container, expectedScope, run) {
               const updated = await api(`/api/autopilot/runs/${encodeURIComponent(originRunId)}/advance`, {});
               if (!isMountActive(container, expectedScope)) return;
               if (viewState.selectedRunId === originRunId) {
-                viewState.selectedRun = updated;
+                setSelectedRun(updated);
                 syncCheckpointDefaults(updated);
               }
               notify(`运行 ${updated.run_id} 已推进 -> ${updated.status}`);
@@ -1429,7 +1476,7 @@ function renderRunDetail(container, expectedScope, run) {
               const updated = await api(`/api/autopilot/runs/${encodeURIComponent(originRunId)}/stop`, payload);
               if (!isMountActive(container, expectedScope)) return;
               if (viewState.selectedRunId === originRunId) {
-                viewState.selectedRun = updated;
+                setSelectedRun(updated);
                 if (viewState.stopReason.trim() === submittedReason) {
                   viewState.stopReason = "";
                 }
@@ -1471,7 +1518,7 @@ function renderRunDetail(container, expectedScope, run) {
         });
         if (!isMountActive(container, expectedScope)) return;
         if (viewState.selectedRunId === originRunId) {
-          viewState.selectedRun = updated;
+          setSelectedRun(updated);
           syncCheckpointDefaults(updated);
         }
         notify(`已更新检查点 ${targetNode} -> ${mode} (${effectiveWhen})`);
@@ -1643,21 +1690,41 @@ function renderRunDetail(container, expectedScope, run) {
     renderAdvisoryBlockersSection(run),
     renderSearchPathSection(
       run,
-      viewState.selectedTrajectoryRunId === run.run_id ? viewState.selectedTrajectory : null,
+      viewState.selectedTrajectoryRunId === run.run_id && viewState.selectedTrajectoryFence === runFenceKey(run)
+        ? viewState.selectedTrajectory
+        : null,
     ),
     row(
       button(
         "探索路径轨迹 / Load Search-Path",
         async () => {
           const originRunId = run.run_id;
+          const originFence = runFenceKey(run);
+          const trajSeq = ++viewState.trajectorySeq;
           try {
             const payload = await api(`/api/autopilot/runs/${encodeURIComponent(originRunId)}/trajectory`);
-            if (!isMountActive(container, expectedScope) || viewState.selectedRunId !== originRunId) return;
+            if (
+              !isMountActive(container, expectedScope) ||
+              viewState.selectedRunId !== originRunId ||
+              runFenceKey(viewState.selectedRun) !== originFence ||
+              viewState.trajectorySeq !== trajSeq
+            ) {
+              return;
+            }
+            viewState.errorBanner = "";
             viewState.selectedTrajectoryRunId = originRunId;
+            viewState.selectedTrajectoryFence = originFence;
             viewState.selectedTrajectory = payload?.trajectory || null;
             renderContainer(container, expectedScope);
           } catch (error) {
-            if (!isMountActive(container, expectedScope)) return;
+            if (
+              !isMountActive(container, expectedScope) ||
+              viewState.selectedRunId !== originRunId ||
+              runFenceKey(viewState.selectedRun) !== originFence ||
+              viewState.trajectorySeq !== trajSeq
+            ) {
+              return;
+            }
             viewState.errorBanner = error.message || "无法读取探索路径轨迹";
             renderContainer(container, expectedScope);
           }

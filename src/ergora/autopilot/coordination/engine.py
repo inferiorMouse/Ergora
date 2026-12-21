@@ -22,7 +22,14 @@ import ergora.definitions.workflows as workflow_definitions
 from ergora.agents.backend_adapters import registry as backends
 from ergora.agents.workflows import graph_bindings
 from ergora.autopilot.attempts import _agent_receipts, _completion, _receipts, _routing, tool_nodes
-from ergora.autopilot.coordination import _council, _dossier, _review_planning, _scheduler, observer_input
+from ergora.autopilot.coordination import (
+    _council,
+    _dossier,
+    _review_planning,
+    _scheduler,
+    _session_projection,
+    observer_input,
+)
 from ergora.autopilot.inputs import _admission, _grants, _provenance, _snapshots, _sources, _views
 from ergora.autopilot.policy import _isolation_hints, benchmark, profiles, slice_metrics
 from ergora.autopilot.policy._types import (
@@ -96,6 +103,7 @@ DECISION_ACTIONS = _checkpoints.DECISION_ACTIONS
 CARD_ACTIONS = _checkpoints.CARD_ACTIONS
 format_event_line = _events.format_event_line
 workflow_label = tiering.workflow_label
+remaining_grant_balances = _session_projection.remaining_grant_balances
 
 __all__ = [
     "CARD_ACTIONS",
@@ -128,9 +136,11 @@ __all__ = [
     "list_runs",
     "pause_run",
     "preview_start",
+    "project_session_next",
     "read_recent_run_events",
     "read_run_events",
     "read_run_events_range",
+    "remaining_grant_balances",
     "resolve_checkpoint_target",
     "set_checkpoint",
     "start_run",
@@ -2053,6 +2063,26 @@ def admitted_review_context(state: State, run: dict) -> dict:
     """Check the frozen assignments before a current-round ledger is available."""
     _provenance.read_admitted_leaf_bindings(_store.run_dir(state, run["run_id"]), run)
     return run["initial_context"]
+
+
+@without_publication_recovery()
+def project_session_next(
+    state: State,
+    run_id: str,
+    *,
+    home: Path | None = None,
+    clock: ClockFn | None = None,
+) -> dict[str, Any]:
+    """Project snapshot-consistent live fence, gate, grants, and safe next command for one run."""
+    return _session_projection.project_session_next(
+        state,
+        run_id,
+        home=home,
+        clock=clock,
+        inspect_fn=inspect_run,
+        workflow_label_fn=workflow_label,
+        retry_eligible_fn=is_run_retry_eligible,
+    )
 
 
 @without_publication_recovery()

@@ -1,4 +1,14 @@
-"""Stdlib-only reproducible wheel build and safe local/SSH deployment helper."""
+"""Stdlib-only reproducible wheel build and verified local/SSH deployment helper.
+
+Transport contract for ``--ssh``:
+- Requires OpenSSH ``ssh`` and SFTP-mode ``scp`` (default in OpenSSH 9+).
+- All remote shell commands use ``shlex.quote`` and pass multi-line scripts over ``stdin`` to ``bash -s``.
+- Remote paths reject NUL bytes, newlines, and control characters; spaces are supported.
+- Remote uploads stage into a unique private ``mktemp -d`` directory (mode 0700), verify the
+  pre-upload SHA-256 against the exact staged file before installation, verify isolated
+  site-packages origin and wheel RECORD integrity before installing presets, and clean up the
+  staging directory on exit.
+"""
 
 from __future__ import annotations
 
@@ -23,7 +33,7 @@ _SSH_TARGET_RE = re.compile(r"^[A-Za-z0-9._@:-]+$")
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 _MULTI_NLINK_PROBE = (
-    "import os, pathlib, sysconfig\n"
+    "import os, pathlib, sys, sysconfig\n"
     "roots = []\n"
     "for key in ('purelib', 'platlib'):\n"
     "    value = sysconfig.get_path(key)\n"
@@ -31,18 +41,66 @@ _MULTI_NLINK_PROBE = (
     "        resolved = pathlib.Path(value).resolve()\n"
     "        if resolved not in roots and resolved.is_dir():\n"
     "            roots.append(resolved)\n"
+    "if not roots:\n"
+    "    raise RuntimeError('No site-packages directories found for MULTI_NLINK check')\n"
+    "def _on_error(err):\n"
+    "    raise err\n"
     "multi = 0\n"
     "for base in roots:\n"
-    "    for dirpath, _dirs, files in os.walk(base):\n"
+    "    for dirpath, _dirs, files in os.walk(base, onerror=_on_error):\n"
     "        for name in files:\n"
     "            path = os.path.join(dirpath, name)\n"
-    "            try:\n"
-    "                if os.lstat(path).st_nlink > 1:\n"
-    "                    multi += 1\n"
-    "            except OSError:\n"
-    "                pass\n"
+    "            if os.lstat(path).st_nlink > 1:\n"
+    "                multi += 1\n"
     "print(f'MULTI_NLINK={multi}')\n"
     "raise SystemExit(0 if multi == 0 else 1)\n"
+)
+
+_ORIGIN_AND_RECORD_PROBE = (
+    "import base64, csv, hashlib, json, pathlib, site, sys, sysconfig, zipfile\n"
+    "from importlib.metadata import PackageNotFoundError, distribution\n"
+    "from importlib.util import find_spec\n"
+    "wheel = pathlib.Path(sys.argv[1]).resolve()\n"
+    "expected_sha = sys.argv[2]\n"
+    "with wheel.open('rb') as stream:\n"
+    "    actual_sha = hashlib.file_digest(stream, 'sha256').hexdigest()\n"
+    "if actual_sha != expected_sha:\n"
+    "    raise SystemExit(f'Wheel SHA-256 mismatch: expected {expected_sha}, got {actual_sha}')\n"
+    "try:\n"
+    "    installed = distribution('ergora')\n"
+    "except PackageNotFoundError:\n"
+    "    raise SystemExit('Installed ergora distribution not found') from None\n"
+    "directory = pathlib.Path(str(installed.locate_file(''))).resolve()\n"
+    "origin = directory / 'ergora' / '__init__.py'\n"
+    "spec = find_spec('ergora')\n"
+    "sites = {pathlib.Path(p).resolve() for p in [*site.getsitepackages(), site.getusersitepackages()] if p}\n"
+    "for k in ('purelib', 'platlib'):\n"
+    "    v = sysconfig.get_path(k)\n"
+    "    if v:\n"
+    "        sites.add(pathlib.Path(v).resolve())\n"
+    "direct_url = json.loads(installed.read_text('direct_url.json') or '{}')\n"
+    "if (directory not in sites or direct_url.get('dir_info', {}).get('editable')\n"
+    "        or spec is None or not spec.origin or pathlib.Path(spec.origin).resolve() != origin):\n"
+    "    raise SystemExit('Candidate wheel requires a non-editable ergora installation in site-packages')\n"
+    "with zipfile.ZipFile(wheel) as archive:\n"
+    "    records = [name for name in archive.namelist() if name.endswith('.dist-info/RECORD')]\n"
+    "    if len(records) != 1:\n"
+    "        raise SystemExit('Candidate wheel missing unique RECORD file')\n"
+    "    record_name = records[0]\n"
+    "    rows = csv.reader(archive.read(record_name).decode('utf-8').splitlines())\n"
+    "    expected = {name: digest for name, digest, _ in rows if name != record_name}\n"
+    "installed_record = installed.read_text('RECORD') or ''\n"
+    "installed_map = {name: digest for name, digest, _ in csv.reader(installed_record.splitlines())}\n"
+    "extra = installed_map.keys() - expected.keys()\n"
+    "if (not expected.items() <= installed_map.items()\n"
+    "        or any(name.startswith('ergora/') and not name.endswith('.pyc') for name in extra)):\n"
+    "    raise SystemExit('Installed ergora RECORD differs from the candidate wheel')\n"
+    "for name, digest in expected.items():\n"
+    "    with (directory / name).open('rb') as stream:\n"
+    "        actual = base64.urlsafe_b64encode(hashlib.file_digest(stream, 'sha256').digest()).decode().rstrip('=')\n"
+    "    if digest != f'sha256={actual}':\n"
+    "        raise SystemExit(f'Installed file differs from the candidate wheel: {name}')\n"
+    "print(f'VERIFIED_ORIGIN={origin}')\n"
 )
 
 
@@ -50,6 +108,20 @@ def sha256_file(path: Path) -> str:
     """Compute SHA-256 hex digest of a regular file."""
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def anchor_executable(executable: str) -> str:
+    """Anchor relative executable paths before cwd switches while preserving venv symlinks."""
+    if os.sep in executable or (os.altsep and os.altsep in executable) or executable.startswith("."):
+        return os.path.abspath(executable)
+    return executable
+
+
+def _isolated_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    if extra:
+        env.update(extra)
+    return env
 
 
 def _validate_extras(extras: str) -> str:
@@ -76,10 +148,10 @@ def _validate_ssh_port(port: int | None) -> int | None:
     return port
 
 
-def _validate_remote_dir(remote_dir: str) -> str:
-    cleaned = remote_dir.strip()
-    if not cleaned or "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned:
-        raise ValueError(f"Invalid remote directory: {remote_dir!r}")
+def _validate_remote_path(value: str, label: str = "remote directory") -> str:
+    cleaned = value.strip()
+    if not cleaned or cleaned.startswith("-") or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError(f"Invalid {label}: {value!r}")
     return cleaned
 
 
@@ -89,7 +161,7 @@ def _wheel_install_spec(wheel_path: str, extras: str) -> str:
 
 
 def parse_preset_ids(raw_json: str) -> list[str]:
-    """Extract sorted unique bundled preset IDs from `ergora workflow presets` JSON output."""
+    """Extract ordered unique bundled preset IDs from `ergora workflow presets` JSON output."""
     payload = json.loads(raw_json)
     items = payload.get("presets") if isinstance(payload, dict) else payload
     if not isinstance(items, list):
@@ -111,17 +183,20 @@ def _run_checked(
     argv: list[str],
     *,
     runner: Runner = subprocess.run,
-    cwd: Path | None = None,
+    cwd: Path | str | None = None,
     env: dict[str, str] | None = None,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    return runner(
-        argv,
-        cwd=str(cwd) if cwd is not None else None,
-        env=env,
-        text=True,
-        capture_output=True,
-        check=True,
-    )
+    kwargs: dict[str, Any] = {
+        "cwd": str(cwd) if cwd is not None else None,
+        "env": env,
+        "text": True,
+        "capture_output": True,
+        "check": True,
+    }
+    if input_text is not None:
+        kwargs["input"] = input_text
+    return runner(argv, **kwargs)
 
 
 def build_reproducible_wheel(
@@ -133,42 +208,48 @@ def build_reproducible_wheel(
     python_bin: str = sys.executable,
     runner: Runner = subprocess.run,
 ) -> dict[str, Any]:
-    """Create a detached git worktree, run reproducible wheel build, and always clean up."""
+    """Create a detached git worktree, run reproducible wheel build, and verify owned cleanup."""
+    anchored_python = anchor_executable(python_bin)
     outdir_resolved = outdir.resolve()
     outdir_resolved.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="ergora-release-wt-") as temp_root:
         wt_dir = Path(temp_root) / "worktree"
         added = False
+        primary_error: BaseException | None = None
+        proc: subprocess.CompletedProcess[str] | None = None
         try:
             _run_checked(["git", "worktree", "add", "--detach", str(wt_dir), ref], cwd=repo_root, runner=runner)
             added = True
             build_script = wt_dir / "scripts" / "ci" / "build_wheel.py"
-            cmd = [python_bin, str(build_script), "--outdir", str(outdir_resolved), "--verify-reproducible"]
+            cmd = [anchored_python, str(build_script), "--outdir", str(outdir_resolved), "--verify-reproducible"]
             if epoch is not None:
                 cmd.extend(["--epoch", str(epoch)])
-            proc = _run_checked(cmd, cwd=wt_dir, runner=runner)
+            proc = _run_checked(cmd, cwd=wt_dir, env=_isolated_env(), runner=runner)
+        except BaseException as error:
+            primary_error = error
+            raise
         finally:
             if added:
-                runner(
+                cleanup = runner(
                     ["git", "worktree", "remove", "--force", str(wt_dir)],
                     cwd=str(repo_root),
                     text=True,
                     capture_output=True,
                     check=False,
                 )
-                runner(
-                    ["git", "worktree", "prune"],
-                    cwd=str(repo_root),
-                    text=True,
-                    capture_output=True,
-                    check=False,
-                )
+                if cleanup.returncode != 0:
+                    detail = (cleanup.stderr or cleanup.stdout or f"exit {cleanup.returncode}").strip()
+                    if primary_error is None:
+                        raise RuntimeError(f"Failed to remove detached build worktree {wt_dir}: {detail}")
+                    print(f"WARNING: failed to remove detached worktree {wt_dir}: {detail}", file=sys.stderr)
 
     wheels = sorted(outdir_resolved.glob("*.whl"))
     if len(wheels) == 1:
         wheel = wheels[0]
     else:
-        lines = [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+        lines = [
+            line.strip() for line in ((proc.stdout if proc is not None else "") or "").splitlines() if line.strip()
+        ]
         candidate = Path(lines[-1]) if lines else None
         if candidate is None or not candidate.is_file():
             raise ValueError(f"Unable to locate built wheel in {outdir_resolved}")
@@ -192,42 +273,72 @@ def install_local_wheel(
     require_mcp: bool = True,
     runner: Runner = subprocess.run,
 ) -> dict[str, Any]:
-    """Install wheel locally with UV_LINK_MODE=copy, verify invariants, and install all presets."""
+    """Install wheel locally with UV_LINK_MODE=copy, verify isolated origin/RECORD/nlink, then install presets."""
+    anchored_python = anchor_executable(python_bin)
+    anchored_uv = anchor_executable(uv_bin)
     wheel_resolved = wheel.resolve()
     if not wheel_resolved.is_file():
         raise ValueError(f"Wheel file not found: {wheel_resolved}")
+    expected_sha256 = sha256_file(wheel_resolved)
 
     spec = _wheel_install_spec(str(wheel_resolved), extras)
-    install_env = {**os.environ, "UV_LINK_MODE": "copy"}
+    safe_cwd = Path(tempfile.gettempdir())
+    install_env = _isolated_env({"UV_LINK_MODE": "copy"})
+    verify_env = _isolated_env()
 
     _run_checked(
-        [uv_bin, "pip", "install", "--python", python_bin, "--reinstall-package", "ergora", spec],
+        [anchored_uv, "pip", "install", "--python", anchored_python, "--reinstall-package", "ergora", spec],
+        cwd=safe_cwd,
         env=install_env,
         runner=runner,
     )
 
-    nlink_proc = _run_checked([python_bin, "-c", _MULTI_NLINK_PROBE], runner=runner)
+    nlink_proc = _run_checked(
+        [anchored_python, "-I", "-c", _MULTI_NLINK_PROBE],
+        cwd=safe_cwd,
+        env=verify_env,
+        runner=runner,
+    )
     if "MULTI_NLINK=0" not in (nlink_proc.stdout or ""):
         raise RuntimeError(f"Expected MULTI_NLINK=0 in site-packages, got: {(nlink_proc.stdout or '').strip()}")
 
+    origin_proc = _run_checked(
+        [anchored_python, "-I", "-c", _ORIGIN_AND_RECORD_PROBE, str(wheel_resolved), expected_sha256],
+        cwd=safe_cwd,
+        env=verify_env,
+        runner=runner,
+    )
+    verified_origin = ""
+    for line in (origin_proc.stdout or "").splitlines():
+        if line.startswith("VERIFIED_ORIGIN="):
+            verified_origin = line.partition("=")[2].strip()
+
     import_stmt = "import ergora, mcp" if require_mcp else "import ergora"
-    _run_checked([python_bin, "-c", import_stmt], runner=runner)
+    _run_checked(
+        [anchored_python, "-I", "-c", import_stmt],
+        cwd=safe_cwd,
+        env=verify_env,
+        runner=runner,
+    )
 
-    ergora_prefix = [python_bin, "-m", "ergora"]
+    ergora_prefix = [anchored_python, "-I", "-m", "ergora"]
     if home is not None:
-        ergora_prefix.extend(["--home", str(home)])
+        ergora_prefix.extend(["--home", str(home.resolve())])
 
-    _run_checked([*ergora_prefix, "doctor", "--json"], runner=runner)
+    _run_checked([*ergora_prefix, "doctor", "--json"], cwd=safe_cwd, env=verify_env, runner=runner)
 
-    presets_proc = _run_checked([*ergora_prefix, "workflow", "presets"], runner=runner)
+    presets_proc = _run_checked([*ergora_prefix, "workflow", "presets"], cwd=safe_cwd, env=verify_env, runner=runner)
     preset_ids = parse_preset_ids(presets_proc.stdout)
     for preset_id in preset_ids:
-        _run_checked([*ergora_prefix, "workflow", "install-preset", preset_id], runner=runner)
+        _run_checked(
+            [*ergora_prefix, "workflow", "install-preset", preset_id], cwd=safe_cwd, env=verify_env, runner=runner
+        )
 
     return {
         "target": "local",
         "wheel_path": str(wheel_resolved),
-        "wheel_sha256": sha256_file(wheel_resolved),
+        "wheel_sha256": expected_sha256,
+        "verified_origin": verified_origin or None,
         "uv_link_mode": "copy",
         "multi_nlink": 0,
         "verified_imports": ["ergora", "mcp"] if require_mcp else ["ergora"],
@@ -243,68 +354,98 @@ def _ssh_base(target: str, port: int | None) -> list[str]:
     return cmd
 
 
+def build_remote_stage_command(*, target: str, remote_dir: str, port: int | None = None) -> list[str]:
+    """Create a unique mode-0700 staging directory under remote_dir."""
+    safe_target = _validate_ssh_target(target)
+    safe_port = _validate_ssh_port(port)
+    safe_dir = _validate_remote_path(remote_dir, "remote directory")
+    dir_q = shlex.quote(safe_dir)
+    cmd = f"umask 077 && mkdir -p {dir_q} && mktemp -d -p {dir_q} ergora-stage-XXXXXXXX"
+    return [*_ssh_base(safe_target, safe_port), cmd]
+
+
 def build_remote_upload_commands(
     wheel: Path,
     *,
     target: str,
-    remote_dir: str,
+    stage_dir: str,
     port: int | None = None,
     pid: int | None = None,
-) -> tuple[list[str], list[str], list[str], str]:
-    """Construct atomic remote upload commands (mkdir, scp to .tmp.<pid>, ssh mv -f)."""
+) -> tuple[list[str], list[str], str]:
+    """Construct atomic upload commands into a unique private staging directory (OpenSSH SFTP scp + ssh mv)."""
     safe_target = _validate_ssh_target(target)
     safe_port = _validate_ssh_port(port)
-    safe_dir = _validate_remote_dir(remote_dir)
+    safe_stage = _validate_remote_path(stage_dir, "remote staging directory")
     upload_pid = os.getpid() if pid is None else pid
-    remote_final = posixpath.join(safe_dir, wheel.name)
+    remote_final = posixpath.join(safe_stage, wheel.name)
     remote_tmp = f"{remote_final}.tmp.{upload_pid}"
 
-    mkdir_cmd = [*_ssh_base(safe_target, safe_port), f"mkdir -p {shlex.quote(safe_dir)}"]
     scp_cmd = ["scp"]
     if safe_port is not None:
         scp_cmd.extend(["-P", str(safe_port)])
-    scp_cmd.extend([str(wheel), f"{safe_target}:{remote_tmp}"])
-    mv_cmd = [*_ssh_base(safe_target, safe_port), f"mv -f {shlex.quote(remote_tmp)} {shlex.quote(remote_final)}"]
-    return mkdir_cmd, scp_cmd, mv_cmd, remote_final
+    scp_cmd.extend(["--", str(wheel), f"{safe_target}:{remote_tmp}"])
+    mv_cmd = [*_ssh_base(safe_target, safe_port), f"mv -f -- {shlex.quote(remote_tmp)} {shlex.quote(remote_final)}"]
+    return scp_cmd, mv_cmd, remote_final
 
 
 def build_remote_install_script(
     remote_wheel: str,
     *,
+    stage_dir: str,
+    expected_sha256: str,
     remote_python: str = "python3",
     remote_uv: str = "uv",
     extras: str = "task-mcp",
     remote_home: str | None = None,
     require_mcp: bool = True,
 ) -> str:
-    """Build a fail-fast POSIX shell script for remote copy-mode install and dynamic preset setup."""
-    spec = _wheel_install_spec(remote_wheel, extras)
-    py_q = shlex.quote(remote_python)
-    uv_q = shlex.quote(remote_uv)
+    """Build a fail-fast POSIX shell script passed over stdin to `bash -s` with digest & origin checks."""
+    safe_wheel = _validate_remote_path(remote_wheel, "remote wheel path")
+    safe_stage = _validate_remote_path(stage_dir, "remote staging directory")
+    safe_py = _validate_remote_path(remote_python, "remote python")
+    safe_uv = _validate_remote_path(remote_uv, "remote uv")
+    safe_home = _validate_remote_path(remote_home, "remote home") if remote_home else None
+    spec = _wheel_install_spec(safe_wheel, extras)
+
+    py_q = shlex.quote(safe_py)
+    uv_q = shlex.quote(safe_uv)
+    wheel_q = shlex.quote(safe_wheel)
+    stage_q = shlex.quote(safe_stage)
     spec_q = shlex.quote(spec)
-    home_flag = f" --home {shlex.quote(remote_home)}" if remote_home else ""
+    sha_q = shlex.quote(expected_sha256)
+    home_flag = f" --home {shlex.quote(safe_home)}" if safe_home else ""
     import_stmt = "import ergora, mcp" if require_mcp else "import ergora"
+    digest_check = (
+        "import hashlib, pathlib, sys; "
+        "actual = hashlib.file_digest(pathlib.Path(sys.argv[1]).open('rb'), 'sha256').hexdigest(); "
+        "sys.exit(0 if actual == sys.argv[2] else f'Remote wheel SHA-256 mismatch: {actual} != {sys.argv[2]}')"
+    )
     preset_extract = (
         "import json, sys; "
         "data = json.load(sys.stdin); "
         "items = data.get('presets', []) if isinstance(data, dict) else data; "
         "ids = [str(item['id']).strip() for item in items if isinstance(item, dict) and str(item.get('id', '')).strip()]; "
-        "assert_empty = len(ids) == 0; "
-        "sys.exit(1) if assert_empty else print('\\n'.join(dict.fromkeys(ids)))"
+        "sys.exit(1) if not ids else print('\\n'.join(dict.fromkeys(ids)))"
     )
     lines = [
         "set -euo pipefail",
+        f"STAGE_DIR={stage_q}",
+        'trap \'rm -rf -- "$STAGE_DIR"\' EXIT',
+        "unset PYTHONPATH || true",
+        "cd /tmp",
+        f"{py_q} -I -c {shlex.quote(digest_check)} {wheel_q} {sha_q}",
         f"UV_LINK_MODE=copy {uv_q} pip install --python {py_q} --reinstall-package ergora {spec_q}",
-        f"{py_q} -c {shlex.quote(_MULTI_NLINK_PROBE)}",
-        f"{py_q} -c {shlex.quote(import_stmt)}",
-        f"{py_q} -m ergora{home_flag} doctor --json >/dev/null",
-        f"PRESETS=$({py_q} -m ergora{home_flag} workflow presets | {py_q} -c {shlex.quote(preset_extract)})",
-        'for preset in $PRESETS; do',
-        f'  {py_q} -m ergora{home_flag} workflow install-preset "$preset" >/dev/null',
+        f"{py_q} -I -c {shlex.quote(_MULTI_NLINK_PROBE)}",
+        f"{py_q} -I -c {shlex.quote(_ORIGIN_AND_RECORD_PROBE)} {wheel_q} {sha_q}",
+        f"{py_q} -I -c {shlex.quote(import_stmt)}",
+        f"{py_q} -I -m ergora{home_flag} doctor --json >/dev/null",
+        f"PRESETS=$({py_q} -I -m ergora{home_flag} workflow presets | {py_q} -I -c {shlex.quote(preset_extract)})",
+        "for preset in $PRESETS; do",
+        f'  {py_q} -I -m ergora{home_flag} workflow install-preset "$preset" >/dev/null',
         "done",
         'printf "INSTALLED_PRESETS=%s\\n" "$(printf "%s" "$PRESETS" | tr "\\n" "," | sed "s/,$//")"',
     ]
-    return "\n".join(lines)
+    return "\n".join(lines) + "\n"
 
 
 def deploy_ssh_wheel(
@@ -320,43 +461,64 @@ def deploy_ssh_wheel(
     require_mcp: bool = True,
     runner: Runner = subprocess.run,
 ) -> dict[str, Any]:
-    """Atomically upload a built wheel over SSH and run verified remote installation."""
+    """Upload a built wheel into a unique private remote staging dir, verify digest/origin, and install."""
     wheel_resolved = wheel.resolve()
     if not wheel_resolved.is_file():
         raise ValueError(f"Wheel file not found: {wheel_resolved}")
+    expected_sha256 = sha256_file(wheel_resolved)
 
-    mkdir_cmd, scp_cmd, mv_cmd, remote_final = build_remote_upload_commands(
-        wheel_resolved,
-        target=target,
-        remote_dir=remote_dir,
-        port=port,
-    )
-    _run_checked(mkdir_cmd, runner=runner)
-    _run_checked(scp_cmd, runner=runner)
-    _run_checked(mv_cmd, runner=runner)
+    safe_target = _validate_ssh_target(target)
+    safe_port = _validate_ssh_port(port)
+    stage_cmd = build_remote_stage_command(target=safe_target, remote_dir=remote_dir, port=safe_port)
+    stage_proc = _run_checked(stage_cmd, runner=runner)
+    stage_dir = _validate_remote_path((stage_proc.stdout or "").strip(), "remote staging directory")
 
-    script = build_remote_install_script(
-        remote_final,
-        remote_python=remote_python,
-        remote_uv=remote_uv,
-        extras=extras,
-        remote_home=remote_home,
-        require_mcp=require_mcp,
-    )
-    install_cmd = [
-        *_ssh_base(_validate_ssh_target(target), _validate_ssh_port(port)),
-        f"bash -s <<'__ERGORA_DEPLOY__'\n{script}\n__ERGORA_DEPLOY__",
-    ]
-    proc = _run_checked(install_cmd, runner=runner)
+    install_started = False
+    try:
+        scp_cmd, mv_cmd, remote_final = build_remote_upload_commands(
+            wheel_resolved,
+            target=safe_target,
+            stage_dir=stage_dir,
+            port=safe_port,
+        )
+        _run_checked(scp_cmd, runner=runner)
+        _run_checked(mv_cmd, runner=runner)
+
+        script = build_remote_install_script(
+            remote_final,
+            stage_dir=stage_dir,
+            expected_sha256=expected_sha256,
+            remote_python=remote_python,
+            remote_uv=remote_uv,
+            extras=extras,
+            remote_home=remote_home,
+            require_mcp=require_mcp,
+        )
+        install_cmd = [*_ssh_base(safe_target, safe_port), "bash -s"]
+        install_started = True
+        proc = _run_checked(install_cmd, runner=runner, input_text=script)
+    finally:
+        if not install_started:
+            runner(
+                [*_ssh_base(safe_target, safe_port), f"rm -rf -- {shlex.quote(stage_dir)}"],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
 
     installed_presets: list[str] = []
+    verified_origin: str | None = None
     for line in (proc.stdout or "").splitlines():
         if line.startswith("INSTALLED_PRESETS="):
             installed_presets = [item for item in line.partition("=")[2].split(",") if item]
+        elif line.startswith("VERIFIED_ORIGIN="):
+            verified_origin = line.partition("=")[2].strip()
     return {
-        "target": target,
+        "target": safe_target,
+        "stage_dir": stage_dir,
         "remote_wheel": remote_final,
-        "wheel_sha256": sha256_file(wheel_resolved),
+        "wheel_sha256": expected_sha256,
+        "verified_origin": verified_origin,
         "uv_link_mode": "copy",
         "multi_nlink": 0,
         "verified_imports": ["ergora", "mcp"] if require_mcp else ["ergora"],
@@ -388,7 +550,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--python", dest="python_bin", default=sys.executable, help="Local Python interpreter for build/install"
     )
     parser.add_argument("--uv", dest="uv_bin", default="uv", help="Local uv executable (default: uv)")
-    parser.add_argument("--home", type=Path, help="Optional local --home for `ergora doctor` and preset installation")
+    parser.add_argument(
+        "--home", type=Path, help="Optional local writable --home for `ergora doctor` and preset installation"
+    )
     parser.add_argument(
         "--extras", default="task-mcp", help="Wheel extras to install (default: task-mcp; empty string for base only)"
     )
@@ -398,11 +562,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ssh", metavar="TARGET", help="Optional SSH destination (e.g. operator@example-host)")
     parser.add_argument("--ssh-port", type=int, help="Optional SSH/SCP port")
     parser.add_argument(
-        "--remote-dir", default="/tmp/ergora-release", help="Remote staging directory for atomic wheel upload"
+        "--remote-dir", default="/tmp/ergora-release", help="Remote parent directory for unique private staging"
     )
     parser.add_argument("--remote-python", default="python3", help="Remote Python interpreter (default: python3)")
     parser.add_argument("--remote-uv", default="uv", help="Remote uv executable (default: uv)")
-    parser.add_argument("--remote-home", help="Optional remote --home for `ergora doctor` and preset installation")
+    parser.add_argument(
+        "--remote-home", help="Optional remote writable --home for `ergora doctor` and preset installation"
+    )
     parser.add_argument("--json", action="store_true", help="Print structured JSON summary")
     return parser
 

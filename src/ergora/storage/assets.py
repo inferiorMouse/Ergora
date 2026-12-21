@@ -541,6 +541,32 @@ def write_exclusive_bytes_at(directory_fd: int, name: str, data: bytes) -> None:
                 os.unlink(temporary, dir_fd=directory_fd)
 
 
+def write_atomic_bytes_at(
+    directory_fd: int,
+    name: str,
+    data: bytes,
+    *,
+    mode: int = 0o600,
+    on_staged: Callable[[], None] | None = None,
+) -> None:
+    """Atomically write and replace a file anchored strictly to a pinned POSIX directory descriptor."""
+    temporary = make_publish_temp_name(name)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    descriptor = os.open(temporary, flags, 0o600, dir_fd=directory_fd)
+    published = False
+    try:
+        _write_synced_bytes(descriptor, data, mode)
+        if on_staged is not None:
+            on_staged()
+        os.replace(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        published = True
+        _fsync_dir_fd(directory_fd)
+    finally:
+        if not published:
+            with suppress(FileNotFoundError, OSError):
+                os.unlink(temporary, dir_fd=directory_fd)
+
+
 def publish_exclusive_file(
     temporary: Path,
     destination: Path,

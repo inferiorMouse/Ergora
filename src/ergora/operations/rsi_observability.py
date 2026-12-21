@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import json
 import math
+import sqlite3
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -302,16 +304,48 @@ def _workspace_write(receipt) -> bool | None:
     return bool(stat or status or paths)
 
 
-def _external_ops_for_run(state: State, rid: str) -> list[dict[str, Any]]:
+_OPEN_EXT_STATES = ("waiting_external", "running_external", "unknown_resolution_required")
+_EXT_ACTIVE_LIMIT = 24
+
+
+def _external_ops_for_run(state: State, rid: str) -> dict[str, Any]:
+    """Query active external operations unclipped within the run fence; surface errors explicitly."""
     try:
-        rows = state.read_query(lambda db: db.execute(
-            "SELECT op_id, leaf_path, attempt_id, provider, state, fencing_epoch, updated_at "
-            "FROM external_operations WHERE run_id=? ORDER BY op_id LIMIT 64",
-            (rid,),
-        ).fetchall())
-    except Exception:
-        return []
-    return [dict(row) for row in rows]
+
+        def query(db: sqlite3.Connection) -> dict[str, Any]:
+            counts = db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN state IN (?, ?, ?) THEN 1 ELSE 0 END), 0) "
+                "FROM external_operations WHERE run_id=?",
+                (*_OPEN_EXT_STATES, rid),
+            ).fetchone()
+            total = int(counts[0]) if counts else 0
+            active_count = int(counts[1]) if counts else 0
+            rows = db.execute(
+                "SELECT op_id, leaf_path, attempt_id, provider, state, fencing_epoch, updated_at "
+                "FROM external_operations WHERE run_id=? AND state IN (?, ?, ?) "
+                "ORDER BY CASE state WHEN 'unknown_resolution_required' THEN 0 "
+                "WHEN 'running_external' THEN 1 ELSE 2 END, updated_at DESC, op_id LIMIT ?",
+                (rid, *_OPEN_EXT_STATES, _EXT_ACTIVE_LIMIT + 1),
+            ).fetchall()
+            return {
+                "status": "available",
+                "total": total,
+                "active_count": active_count,
+                "displayed": min(len(rows), _EXT_ACTIVE_LIMIT),
+                "truncated": len(rows) > _EXT_ACTIVE_LIMIT,
+                "active": [dict(row) for row in rows[:_EXT_ACTIVE_LIMIT]],
+            }
+
+        return state.read_query(query)
+    except (sqlite3.Error, OSError, ValueError):
+        return {
+            "status": "unavailable",
+            "total": None,
+            "active_count": None,
+            "displayed": 0,
+            "truncated": False,
+            "active": [],
+        }
 
 
 def _observe_run(
@@ -354,6 +388,11 @@ def _observe_run(
             # Feedback can reopen the same archive or a separate evidence run.
             feedback = None
     review = engine.summarize_review_outcome(run) if complete else {}
+    ext_ops_info: dict[str, Any] | None = None
+    if include_search_path:
+        ext_ops_info = _external_ops_for_run(state, rid)
+        if ext_ops_info.get("status") != "available":
+            counts["incomplete"] += 1
     if not complete or feedback is None:
         counts["incomplete"] += 1
     experience._recheck(state, snap)
@@ -386,7 +425,7 @@ def _observe_run(
         "summary": {"manifest_digest": snap["manifest_digest"], "latest_seq": snap["latest_seq"],
                     "review_outcome": review.get("review_outcome"), "fencing_epoch": snap["fencing_epoch"]},
     }
-    if include_search_path and capture is not None:
+    if include_search_path and capture is not None and ext_ops_info is not None:
         run_fold = surface_telemetry.SurfaceFold()
         run_fold.observe_autopilot_run(
             state,
@@ -402,10 +441,11 @@ def _observe_run(
         row["search_path"] = _search_path.build_run_search_path(
             run=run,
             snap=snap,
+            complete=complete,
             classification=capture["classification"],
             review=review,
             counts=counts,
-            external_ops=_external_ops_for_run(state, rid),
+            external_ops_info=ext_ops_info,
             surfaces=run_fold.summarize(),
         )
     return row, leaves, signals, state, snap["updated_at"]
@@ -533,17 +573,41 @@ def bucketed_telemetry(state: State, *, project=None, window_runs=50, workflow=N
 
 @assets.without_publication_recovery()
 def trajectory_view(state: State, *, project=None, window_runs=50, include_success=True, workflow=None, extra_homes=()) -> dict:
-    """Return trace pointers and unified Search-Path facts for open-ended investigation."""
-    traces = _window(
-        state,
-        project,
-        window_runs,
-        workflow,
-        include_success=include_success,
-        extra_homes=extra_homes,
-        include_search_path=True,
+    """Return trace pointers, unified Search-Path facts, and explicit window coverage."""
+    rows = [
+        row
+        for row, _, _, _, _ in _window(
+            state,
+            project,
+            window_runs,
+            workflow,
+            include_success=include_success,
+            extra_homes=extra_homes,
+            include_search_path=True,
+        )
+    ]
+    coverage_placeholder = {
+        "window_limit": window_runs,
+        "matched_runs": len(rows),
+        "returned_runs": len(rows),
+        "truncated": True,
+    }
+    reserved = len(canonical_json_bytes({"window_coverage": coverage_placeholder})) + 64
+    result = incident_clusters.bounded_lists(
+        {"execution_authorized": False, "trajectories": rows},
+        max_bytes=max(1024, MAX_OUTPUT_BYTES - reserved),
     )
-    return incident_clusters.bounded_lists({"execution_authorized": False, "trajectories": (row for row, _, _, _, _ in traces)})
+    returned = len(result["trajectories"])
+    truncated = bool(result.get("truncated") or returned < len(rows))
+    if truncated:
+        result["truncated"] = True
+    result["window_coverage"] = {
+        "window_limit": window_runs,
+        "matched_runs": len(rows),
+        "returned_runs": returned,
+        "truncated": truncated,
+    }
+    return result
 
 
 @assets.without_publication_recovery()
@@ -572,9 +636,14 @@ def render_trajectories_html(
     return _search_path.render_trajectories_html(payload, title=title)
 
 
-def write_static_html(path: Path | str, html_content: str) -> Path:
-    """Atomically write static HTML while rejecting symlink targets or parent directories."""
-    return _search_path.write_static_html(path, html_content)
+def write_static_html(
+    path: Path | str,
+    html_content: str,
+    *,
+    on_staged: Callable[[], None] | None = None,
+) -> Path:
+    """Atomically write static HTML anchored to the pinned directory descriptor on POSIX."""
+    return _search_path.write_static_html(path, html_content, on_staged=on_staged)
 
 
 @assets.without_publication_recovery()

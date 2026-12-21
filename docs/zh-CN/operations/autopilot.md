@@ -374,9 +374,9 @@ ergora run chat --session sup-opt --profile opt-train -m "启动 优化显存占
 - **检查点审批卡片**：当运行暂停在叶节点检查点或 `final_accept` 时，界面展示带精确 `decision_id` CAS 校验的待决策卡片，支持一键提交 `approve`、`revise` 与 `abort`（`POST /api/autopilot/runs/{run_id}/decide`）。
 - **运行中无阻塞控制**：继续推进待推进运行（`POST /api/autopilot/runs/{run_id}/advance`）、按原运行身份动态切换叶节点或 `final_accept` 的 `human` / `auto` 检查点（`POST /api/autopilot/runs/{run_id}/checkpoint`），或在不阻塞运行中叶进程的情况下立即触发人工 `STOP`（`POST /api/autopilot/runs/{run_id}/stop`）。 向 advance 端点提交 `{"retry_failed":true}` 可重试符合条件的失败叶节点。
 - **监管者对话面板**：直接在浏览器中与中英双语持久化监管者交互（`GET /api/autopilot/sessions`、`POST /api/autopilot/chat`），与 CLI 及 TUI 共享同一会话与运行状态。
-- **探索路径轨迹面板**：在运行详情中按需加载探索路径谱系、被拒候选、备选方案、外部等待、预算扣减、重试与探索计数及遥测覆盖率（由只读端点 `GET /api/autopilot/trajectories` 与 `GET /api/autopilot/runs/{run_id}/trajectory` 提供）。可使用 `ergora exp trajectories --html FILE` 导出离线静态 HTML 面板，或使用 `ergora exp telemetry --window 50 --json` 查看五类被动遥测汇总。
+- **探索路径轨迹面板**：在运行详情中按需加载探索路径谱系、被拒候选、失败尝试、审查结论、备选方案、外部等待、预算扣减、重试与探索计数及遥测覆盖率（由只读端点 `GET /api/autopilot/trajectories` 与 `GET /api/autopilot/runs/{run_id}/trajectory` 提供）；切换运行或运行围栏更新时会自动失效旧视图。可使用 `ergora exp trajectories --html FILE` 导出离线静态 HTML 面板（受截断时会显式标注部分窗口），或使用 `ergora exp telemetry --window 50 --json` 查看五类被动遥测汇总。
 
-所有写入类 `/api/autopilot/*` 请求均沿用控制台同源校验与 `X-Ergora-Request: 1` 安全护栏。如需执行可复现 wheel 构建并完成无硬链接的本地或 SSH 发布核验（`UV_LINK_MODE=copy`、`MULTI_NLINK=0`、`ergora doctor` 与动态预设安装），可运行 `python3 scripts/ci/release_deploy.py --build --install-local`（并可按需附加 `--ssh TARGET`）。
+所有写入类 `/api/autopilot/*` 请求均沿用控制台同源校验与 `X-Ergora-Request: 1` 安全护栏。如需执行可复现 wheel 构建并完成无硬链接的本地或 SSH 发布核验（`UV_LINK_MODE=copy`、`MULTI_NLINK=0`、隔离 `python -I` 下的 `site-packages` 来源与 wheel `RECORD` 校验、`ergora doctor` 及向可写 `--home` 动态安装预设），请参阅[升级指南](../install/upgrades.md)并运行 `python3 scripts/ci/release_deploy.py --build --install-local`（可按需附加 `--ssh TARGET` 使用 OpenSSH SFTP 私有暂存；构建需 `git` 及 `build`/`setuptools`/`wheel`，部署需 `uv` 与可写状态目录）。
 
 ## 6. 提案到执行的交接桥接与实测证据回流
 
