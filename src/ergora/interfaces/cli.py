@@ -45,6 +45,7 @@ from ergora.agents.checks import check_operations
 from ergora.agents.sessions import continuations, session_dispatch, session_records
 from ergora.configuration import role_contracts
 from ergora.configuration import validation as contracts
+from ergora.evidence import surface_facts
 from ergora.stdio import emit_json, emit_utf8, write_all, write_utf8
 from ergora.storage.state import State, resolve_home
 from ergora.storage.urls import direct_https, parse_http_url
@@ -1586,6 +1587,8 @@ def _dispatch_parsed(command_parser: argparse.ArgumentParser, resolved_argv: tup
     finally:
         _structured_errors.reset(token)
         sys.stdout = original_stdout
+        with suppress(Exception):
+            surface_facts.flush_pending(timeout=0.5)
 
 
 def main(argv: list[str] | None = None) -> int:

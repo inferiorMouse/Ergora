@@ -10,6 +10,7 @@ so optional telemetry never stalls or expires a timed dispatch path.
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import math
 import os
@@ -85,10 +86,11 @@ _QUEUE_COND = threading.Condition()
 _PENDING_ITEMS: deque[Callable[[], None]] = deque()
 _IN_FLIGHT = 0
 _WORKER_THREAD: threading.Thread | None = None
+_ATEXIT_REGISTERED = False
 
 
 def _start_worker_locked() -> None:
-    global _WORKER_THREAD
+    global _WORKER_THREAD, _ATEXIT_REGISTERED
     if _WORKER_THREAD is not None and _WORKER_THREAD.is_alive():
         return
 
@@ -111,6 +113,9 @@ def _start_worker_locked() -> None:
 
     _WORKER_THREAD = threading.Thread(target=_loop, name="ergora-surface-facts", daemon=True)
     _WORKER_THREAD.start()
+    if not _ATEXIT_REGISTERED:
+        atexit.register(flush_pending, 0.5)
+        _ATEXIT_REGISTERED = True
 
 
 def has_queue_capacity() -> bool:
@@ -165,7 +170,14 @@ def _bounded_identifier(value: object, label: str, *, allow_none: bool = False) 
     return value
 
 
-def _validate_knowledge_uri(kind: str, item_id: str, revision: int, uri: object) -> str:
+def _validate_knowledge_uri(
+    kind: str,
+    item_id: str,
+    revision: int,
+    uri: object,
+    *,
+    expected_project: str | None = None,
+) -> str:
     if not isinstance(uri, str):
         raise ValueError("Invalid delivered lesson URI")
     if kind == "shared_case":
@@ -178,10 +190,11 @@ def _validate_knowledge_uri(kind: str, item_id: str, revision: int, uri: object)
         match is None
         or ".." in match.group(1)
         or ".." in match.group(2)
+        or (expected_project is not None and match.group(1) != expected_project)
         or match.group(2) != item_id
         or int(match.group(3)) != revision
     ):
-        raise ValueError("Delivered lesson URI disagrees with id or revision")
+        raise ValueError("Delivered lesson URI disagrees with project, id or revision")
     return uri
 
 
@@ -413,7 +426,7 @@ def _sanitize_prompt_sections(raw: object) -> dict[str, Any] | None:
     }
 
 
-def _sanitize_knowledge(raw: object) -> dict[str, Any] | None:
+def _sanitize_knowledge(raw: object, *, expected_project: str | None = None) -> dict[str, Any] | None:
     if raw is None:
         return None
     if not isinstance(raw, dict):
@@ -454,7 +467,7 @@ def _sanitize_knowledge(raw: object) -> dict[str, Any] | None:
             revision = _nonneg_int(item.get("revision"), "delivered lesson revision")
             if item_id is None or revision is None or revision < 1:
                 raise ValueError("Invalid delivered lesson identity")
-            uri = _validate_knowledge_uri(kind, item_id, revision, item.get("uri"))
+            uri = _validate_knowledge_uri(kind, item_id, revision, item.get("uri"), expected_project=expected_project)
             delivered.append({
                 "kind": kind,
                 "id": item_id,
@@ -537,7 +550,7 @@ def _sanitize_attempt_fact(
     }
     if sections is not None:
         record["prompt_sections"] = sections
-    if (knowledge := _sanitize_knowledge(payload.get("knowledge"))) is not None:
+    if (knowledge := _sanitize_knowledge(payload.get("knowledge"), expected_project=project)) is not None:
         record["knowledge"] = knowledge
     if (skills := _sanitize_skills(payload.get("skills"))) is not None:
         record["skills"] = skills
@@ -659,7 +672,7 @@ def write_run_knowledge_fact(
 ) -> bool:
     """Persist pre-truncation run-level lesson recall counts best-effort. Never raises."""
     try:
-        cleaned = _sanitize_knowledge(knowledge)
+        cleaned = _sanitize_knowledge(knowledge, expected_project=project)
         if cleaned is None:
             return False
         pdig = project_digest(project)
@@ -788,7 +801,7 @@ def read_run_knowledge_fact(
             return None
         if parsed.get("project_digest") != pdig or parsed.get("run_id") != rid:
             return None
-        cleaned = _sanitize_knowledge(parsed.get("knowledge"))
+        cleaned = _sanitize_knowledge(parsed.get("knowledge"), expected_project=project)
         if cleaned is None:
             return None
         return {**parsed, "knowledge": cleaned}

@@ -1383,4 +1383,84 @@ def test_r2_p2_stable_graph_id_route_node_join_and_staged_evidence_reuse(tmp_pat
     surface_facts.flush_pending(timeout=2.0)
 
 
+def test_r3_p1_cli_shutdown_drains_graph_facts_and_foreign_lesson_uri_rejected(base, tmp_path):
+    """R3 P1: Short-lived CLI workflow run drains queued graph facts before exit; foreign memory:// URI project rejected on write and read."""
+    import subprocess
+    import sys
+
+    from fixtures.review_support import make_packet_source
+
+    from ergora.review import packets
+
+    # 1. Foreign project in memory:// URI rejected on both write and read for project 'demo'
+    state, _, folder = base
+    pdig = surface_facts.project_digest("demo")
+    dig = "6" * 64
+    assert surface_facts.write_attempt_fact(
+        state.root, project="demo", run_id="rf1", attempt_id="af1",
+        payload={
+            "origin": "autopilot", "node": _WRITER, "round": 1,
+            "knowledge": {
+                "delivered_lessons": [{
+                    "kind": "lesson", "id": "case-f", "revision": 1,
+                    "sha256": dig, "uri": "memory://foreign/case-f/1", "bytes": 277,
+                }],
+            },
+        },
+    ) is False
+    adir = state.root / "observations" / "surfaces" / pdig / "rf1"
+    adir.mkdir(parents=True, exist_ok=True)
+    (adir / "af1.json").write_text(json.dumps({
+        "schema_version": 1, "origin": "autopilot", "project_digest": pdig,
+        "run_id": "rf1", "attempt_id": "af1",
+        "knowledge": {
+            "delivered_lessons": [{
+                "kind": "lesson", "id": "case-f", "revision": 1,
+                "sha256": dig, "uri": "memory://foreign/case-f/1", "bytes": 277,
+            }],
+        },
+    }), encoding="utf-8")
+    assert surface_facts.read_attempt_fact(state.root, project="demo", run_id="rf1", attempt_id="af1") is None
+
+    # 2. Short-lived subprocess `python -m ergora workflow plumbing run` persists its graph fact cleanly before exit
+    repo, _, options = make_packet_source(tmp_path)
+    packet_dir = tmp_path / "packet-cli"
+    packet_receipt = packets.prepare(repo, destination=packet_dir, **options)
+    projects.create(state, "demo", repo)
+    tool_wf = {
+        "schema_version": 1, "id": "cli-drain-wf", "version": "1.0.0", "description": "CLI drain graph check",
+        "resources": [], "permissions": {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []},
+        "limits": wf.LIMITS, "inputs": ["request"], "outputs": {"hotspots": {"node": "scan", "output": "result"}},
+        "nodes": [{"id": "scan", "operation": "tool", "capability": "review.hotspots", "depends_on": [], "inputs": {"request": {"input": "request"}}}],
+    }
+    workflows.import_bundle(state, wf.write_bundle(folder / "cli-drain-wf", tool_wf))
+    manifest_dir = tmp_path / "manifest-cli"
+    grant = {"schema_version": 1, "permissions": tool_wf["permissions"], "limits": wf.LIMITS}
+    manifest = workflows.prepare_manifest(state.root, "cli-drain-wf", "1.0.0", grant, manifest_dir)
+    inputs_file = tmp_path / "inputs.json"
+    inputs_file.write_text(json.dumps({
+        "request": {"directory": str(packet_dir), "packet_sha256": packet_receipt["packet_sha256"]},
+    }), encoding="utf-8")
+    out_dir = tmp_path / "cli-graph-out"
+    env = {**os.environ, "PYTHONPATH": str(os.path.abspath("src"))}
+    proc = subprocess.run(
+        [
+            sys.executable, "-m", "ergora", "--home", str(state.root),
+            "workflow", "plumbing", "run", "demo", str(manifest_dir),
+            "--manifest-digest", manifest["digest"],
+            "--inputs", str(inputs_file),
+            "--directory", str(out_dir),
+            "--max-prompt-bytes", "32768",
+            "--timeout", "30",
+            "--allow-tool", "review.hotspots",
+        ],
+        capture_output=True, text=True, check=False, env=env,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    facts = surface_facts.iter_standalone_facts(state.root, project="demo", workflow="cli-drain-wf")
+    assert len(facts) == 1
+    assert facts[0]["status"] == "succeeded"
+
+
+
 
