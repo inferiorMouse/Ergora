@@ -6,7 +6,7 @@ from ergora.autopilot.attempts import _agent_receipts, _completion
 from ergora.autopilot.inputs import _admission, _provenance, _review_rotation
 from ergora.autopilot.policy._types import StartOptions
 from ergora.autopilot.prompts import _tasks
-from ergora.autopilot.state import _store
+from ergora.autopilot.state import _projections, _store
 from ergora.definitions import workflows
 from ergora.review import findings, ledger, packets, tiering
 from ergora.storage.assets import without_publication_recovery
@@ -32,7 +32,9 @@ def _verified_context(state: State, prior: dict) -> dict:
     rounds = report["review_ledger"]["rounds"]
     combined = _completion.carried_adjudications(directory, prior, rounds)
     # Include carried reviewers from the original graph without expanding every archived observation.
-    contract = tiering.review_contract(prior, checked["composition"]["instances"])
+    all_instances = checked["composition"]["instances"]
+    checklist_req = _projections.checklist_required_reviewer_paths(prior, all_instances)
+    contract = tiering.review_contract(prior, all_instances, checklist_required=checklist_req)
     return {"prior_review": rounds, "prior_review_contract": contract,
             **({"prior_adjudications": combined} if combined else {})}
 

@@ -202,11 +202,20 @@ def select_review_plan(packet: dict | None, *, review_tier: str = "auto", triage
     return plan, diagnostics
 
 
-def review_contract(run: dict, leaves: list[dict]) -> dict:
+def review_contract(
+    run: dict,
+    leaves: list[dict],
+    *,
+    checklist_required: frozenset[str] | None = None,
+) -> dict:
     """Bind the complete declared coverage once, independent of active routes and model rotation."""
     reviewers = {
-        leaf["path"]: {"agent": leaf["ref"], "response_contract": leaf.get("response_contract"),
-                       "review_requirement": leaf.get("review_requirement", "required")}
+        leaf["path"]: {
+            "agent": leaf["ref"],
+            "response_contract": leaf.get("response_contract"),
+            "review_requirement": leaf.get("review_requirement", "required"),
+            **({"checklist_required": leaf["path"] in checklist_required} if checklist_required is not None else {}),
+        }
         for leaf in leaves if leaf.get("role") == "reviewer"
     }
     return {"workflow": run["workflow"], "root_digest": run["admission"]["coverage"]["root_digest"], "reviewers": reviewers}

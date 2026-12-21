@@ -180,7 +180,8 @@ def carried_verdicts(run: dict) -> list[dict]:
 def targeted_plan(run: dict, leaves: list[dict], context: dict) -> tuple[dict, list[dict]]:
     """Use the same declared obligations and operator selections at admission and replay."""
     config = run["config"]
-    contract = tiering.review_contract(run, leaves)
+    checklist_req = _projections.checklist_required_reviewer_paths(run, leaves)
+    contract = tiering.review_contract(run, leaves, checklist_required=checklist_req)
     forced = set(config.get("leaf_skills", {})) | set(config["checkpoints"])
     loop = config.get("loop", {})
     forced.update(loop[key] for key in ("feedback_node", "revise_from") if key in loop)

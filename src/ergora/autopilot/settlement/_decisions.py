@@ -175,7 +175,7 @@ def apply_final_decision(
         run["finished_at"] = now()
         return "run_completed", {"round": run["round"], "auto_accepted": False, "note": note}
     if _rounds.is_unsettled_trial(run):
-        raise ValueError("Cannot revise an unsettled trial round; retry the reviewer or abort")
+        raise ValueError("Cannot revise an unsettled trial round; abort or retry the reviewer if offered")
     if note is None:
         raise ValueError("Action 'revise' requires a non-empty --note describing what to change")
     if run["round"] >= run["config"]["budget"]["max_rounds"]:
@@ -327,8 +327,6 @@ def _apply_round_budget_extension(
     *,
     preverified_captures: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    if _rounds.is_unsettled_trial(run):
-        raise ValueError("Cannot extend rounds on an unsettled trial round; retry the reviewer or abort")
     previous_budget, updated_budget = _validated_budget_extension(run, request, "final_acceptance")
     # Validate carryover blocker IDs BEFORE mutating budget or decision state.
     _progression._select_carryover_blockers(run, request.carryover_blockers)
@@ -651,7 +649,7 @@ def apply_decision(
     planned: list[dict[str, Any]] = [{"event": "decision_recorded"}]
     if request.action == "rollback":
         if run["pending_decision"]["kind"] == "final_acceptance" and _rounds.is_unsettled_trial(run):
-            raise ValueError("Cannot roll back an unsettled trial round; retry the reviewer or abort")
+            raise ValueError("Cannot roll back an unsettled trial round; abort or retry the reviewer if offered")
         leaves = _admission.bind_frozen_review_requirements(ctx.run_dir, run, complete=False)
         for index, (name, details) in enumerate(_rollback._apply_rollback(ctx, run, request, leaves, entry)):
             planned.insert(index, {"event": name, "details": details})

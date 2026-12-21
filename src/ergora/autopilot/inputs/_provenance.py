@@ -33,7 +33,7 @@ from ergora.autopilot.inputs._review_rotation import (
     rotate_review_models as rotate_review_models,
 )
 from ergora.autopilot.policy import profiles
-from ergora.autopilot.state import _checkpoints, _events, _records
+from ergora.autopilot.state import _checkpoints, _events, _projections, _records
 from ergora.configuration.routing import model_family
 from ergora.definitions import evidence_report, graph_contracts
 from ergora.improvement.template_forge_eval import COUNTERFACTUAL_CHECK
@@ -157,6 +157,7 @@ def bind_context(bindings: dict, run: dict) -> None:
         bindings["design_sha256"] = design
     if checklist_sha := (run.get("admission") or {}).get("acceptance_checklist_sha256"):
         bindings["acceptance_checklist_sha256"] = checklist_sha
+        bindings["acceptance_checklist_leaves"] = _projections.checklist_recipient_leaves(run)
 
 
 def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any], *, verify_context: bool = False) -> dict[str, Any]:
@@ -186,6 +187,11 @@ def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any], *, verify_co
     admitted_checklist = admission.get("acceptance_checklist_sha256") if isinstance(admission, dict) else None
     if record.get("acceptance_checklist_sha256") != admitted_checklist:
         raise ValueError("Acceptance checklist differs from the original admission")
+    if (
+        (admitted_checklist is not None or "acceptance_checklist_leaves" in record)
+        and record.get("acceptance_checklist_leaves") != _projections.checklist_recipient_leaves(run)
+    ):
+        raise ValueError("Acceptance checklist recipient leaves differ from the original admission")
     return record["leaves"]
 
 

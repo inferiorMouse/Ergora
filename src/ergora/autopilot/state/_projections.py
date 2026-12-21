@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
@@ -2147,6 +2148,37 @@ def leaf_acceptance_checklist(run: dict[str, Any], leaf: dict[str, Any]) -> list
     if is_blind_projection_mode(effective_run_projection(run, leaf).mode):
         return None
     return checklist
+
+
+def checklist_recipient_leaves(
+    run: dict[str, Any],
+    leaves: Sequence[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Return sorted leaf paths eligible to receive the host-frozen acceptance checklist."""
+    if admitted_acceptance_checklist(run) is None:
+        return []
+    target_leaves = list(leaves) if leaves is not None else list(run.get("leaves") or ())
+    view = {**run, "leaves": target_leaves} if leaves is not None else run
+    return sorted(
+        leaf["path"] for leaf in target_leaves
+        if isinstance(leaf, dict) and isinstance(leaf.get("path"), str)
+        and not is_blind_projection_mode(effective_run_projection(view, leaf).mode)
+    )
+
+
+def checklist_required_reviewer_paths(
+    run: dict[str, Any],
+    leaves: Sequence[dict[str, Any]],
+) -> frozenset[str] | None:
+    """Return non-blind reviewer paths gated by acceptance_checklist, or None when no checklist is configured."""
+    if not (run.get("config") or {}).get("inputs", {}).get("acceptance_checklist"):
+        return None
+    view = {**run, "leaves": list(leaves)}
+    return frozenset(
+        leaf["path"] for leaf in leaves
+        if isinstance(leaf, dict) and leaf.get("role") == "reviewer" and isinstance(leaf.get("path"), str)
+        and not is_blind_projection_mode(effective_run_projection(view, leaf).mode)
+    )
 
 
 def render_acceptance_checklist_lines(run: dict[str, Any], leaf: dict[str, Any]) -> list[str]:

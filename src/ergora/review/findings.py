@@ -334,6 +334,10 @@ def diagnose_leaf(
         issue = inspect_leaf(run, path, response, verdict)[1]
         if issue is not None:
             return issue
+        if not acceptance_checklist:
+            document, _ = _parse(response)
+            if isinstance(document, dict) and "checklist_results" in document:
+                return {"kind": "schema_violation", "schema_path": "/checklist_results"}
     if acceptance_checklist and _leaf_role(run, path) == "reviewer":
         return diagnose_acceptance_checklist(acceptance_checklist, response, verdict)
     return None

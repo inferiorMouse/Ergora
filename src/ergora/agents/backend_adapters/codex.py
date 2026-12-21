@@ -53,6 +53,7 @@ _CODEX_RESTRICTED_PROVIDER_KEYS = (
 _CODEX_RESTRICTED_STRING_PROVIDER_KEYS = ("name", "base_url", "wire_api")
 _CODEX_RESTRICTED_BOOL_PROVIDER_KEYS = ("requires_openai_auth", "supports_websockets")
 _CODEX_BUILTIN_PROVIDERS = frozenset({"openai", "oss"})
+_CODEX_CODE_MODE_COMPANION_TOOLS = ("exec", "wait")
 _CODEX_RESTRICTED_DEFAULTS = {
     "features.goals": False,
     "features.hooks": False,
@@ -473,7 +474,9 @@ class CodexBackend(AgentBackend):
         if mode == "workspace-task-mcp":
             if self.binding.get("sandbox") != "current-container" or sys.platform != "linux":
                 raise ValueError("Workspace task MCP requires an explicit trusted Linux current-container binding (WSL2 uses Linux)")
-            policy = restricted_policy("task-mcp", ["command_execution", "apply_patch", "request_user_input"],
+            policy = restricted_policy(
+                "task-mcp",
+                ["command_execution", "apply_patch", "request_user_input", *_CODEX_CODE_MODE_COMPANION_TOOLS],
                 "Codex inference provider environment credentials; not checked",
                 {"status": "advisory", "requested": "current-container", "effective": "current-container",
                  "scope": "Explicit trusted current-user execution; no inter-agent OS isolation"})
@@ -487,7 +490,7 @@ class CodexBackend(AgentBackend):
             return policy
         native = ["request_user_input"]
         if mode == "task-mcp":
-            native += ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"]
+            native += ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource", *_CODEX_CODE_MODE_COMPANION_TOOLS]
         return restricted_policy(mode, native,
             "Codex login or explicit inference provider environment credential references; not checked",
             {"status": "advisory", "requested": self.binding.get("sandbox"), "effective": "read-only",
@@ -749,7 +752,7 @@ class CodexBackend(AgentBackend):
                     if item.get("error") is not None:
                         raise ValueError("Required task MCP transport failed; see native stdout.txt")
                 elif kind == "tool_call":
-                    if item.get("tool") not in ("exec", "wait"):
+                    if item.get("tool") not in _CODEX_CODE_MODE_COMPANION_TOOLS:
                         raise ValueError("Codex reported a tool outside the Task MCP grant")
                 elif kind in ("list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"):
                     if item.get("server", "ergora_task") != "ergora_task":

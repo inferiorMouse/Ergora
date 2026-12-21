@@ -251,6 +251,14 @@ def _integrity_failure(report: dict) -> str | None:
     return report.get("host_check_failure")
 
 
+def has_pure_review_contract_gap(report: dict) -> bool:
+    """Return True when only blocking review contract gaps prevent acceptance (no integrity failure)."""
+    return (
+        any(findings.contract_gap(row) for row in _blocking_contract_rows(report))
+        and _integrity_failure(report) is None
+    )
+
+
 def _receipt_failure(report: dict) -> str | None:
     for row in _blocking_contract_rows(report):
         if findings.contract_gap(row):
@@ -263,11 +271,17 @@ def _receipt_failure(report: dict) -> str | None:
 
 
 def retryable_review_gaps(run: dict, report: dict) -> list[str]:
-    """Select an entire safe retry set. A completed consumer cannot keep a replaced input."""
+    """Select an entire safe retry set of blocking reviewers. A completed consumer cannot keep a replaced input."""
     if ("owner_clock" in run or run.get("reconciliation") is not None or _store.active_in_flight_list(run)
             or "settlement" in run or _integrity_failure(report) is not None):
         return []
-    gaps = {row["node"] for row in report["review_verdicts"] if row.get("review_contract_gap")}
+    blocking_rows = _blocking_contract_rows(report)
+    if any(row.get("role", "reviewer") != "reviewer" and findings.contract_gap(row) for row in blocking_rows):
+        return []
+    gaps = {
+        row["node"] for row in report["review_verdicts"]
+        if row.get("review_requirement", "required") == "required" and findings.contract_gap(row)
+    }
     targets = [leaf for leaf in run["leaves"] if leaf["short_path"] in gaps]
     if not gaps or len(targets) != len(gaps) or not all(
         leaf.get("readonly_safe") is True and leaf["role"] == "reviewer"
@@ -276,12 +290,20 @@ def retryable_review_gaps(run: dict, report: dict) -> list[str]:
     ):
         return []
     paths = [leaf["path"] for leaf in targets]
+    by_path = {leaf["path"]: leaf for leaf in run["leaves"]}
+    blocking_result_gaps = {
+        row["node"] for row in report["leaf_results"]
+        if findings.contract_gap(row) and (
+            row.get("role") != "reviewer"
+            or by_path.get(row["node"], {}).get("review_requirement", "required") == "required"
+        )
+    }
+    if set(paths) != blocking_result_gaps:
+        return []
     completed = {row["node"] for row in report["leaf_results"]}
     # A callback result only exists in the invoking process. Every retained and
     # replaced attempt must remain independently verifiable after a restart.
     if any(run["node_states"][path].get("used_custom_runner") is not False for path in completed):
-        return []
-    if set(paths) != {row["node"] for row in report["leaf_results"] if row.get("review_contract_gap")}:
         return []
     retained = completed - set(paths)
     if any(leaf["path"] in retained and not retained.issuperset(leaf.get("depends_on", ())) for leaf in run["leaves"]):

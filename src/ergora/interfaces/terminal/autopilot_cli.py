@@ -488,15 +488,20 @@ def _inspect_review_reply(run: dict, path: str, node: dict, state: State | None)
     recorded = next((row for row in report.get("leaf_results", ()) if row.get("node") == path
                      and row.get("agent_run_id") == run_id and report.get("round") == run.get("round")), {})
     rows, issue = review_findings.inspect_leaf(run, path, response, node.get("verdict"))
-    if recorded and review_findings.engineering_leaf(run, path):
+    if recorded:
         if isinstance(diagnostic := recorded.get("review_contract_diagnostic"), dict):
             issue = diagnostic
-        elif not recorded.get("review_contract_gap"):
+        elif review_findings.engineering_leaf(run, path) and not recorded.get("review_contract_gap"):
             issue = None
     lines = []
     if issue:
         detail = json.dumps(issue, sort_keys=True, separators=(",", ":"))
-        lines.append(f"  Warning: malformed JSON findings from {_clean_inline(path)} ({_clean_inline(run_id)}) {detail}")
+        if issue.get("kind") == review_findings.CHECKLIST_GAP_KIND:
+            lines.append(
+                f"  Warning: acceptance checklist gate blocked {_clean_inline(path)} ({_clean_inline(run_id)}) {detail}"
+            )
+        else:
+            lines.append(f"  Warning: malformed JSON findings from {_clean_inline(path)} ({_clean_inline(run_id)}) {detail}")
         if issue.get("kind") == "json_decode_error":
             for item in review_findings.recover_preview(run, path, response):
                 preview = {**item, "leaf": path, "agent_run_id": run_id}

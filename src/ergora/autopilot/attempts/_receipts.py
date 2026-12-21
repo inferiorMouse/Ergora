@@ -12,7 +12,8 @@ from ergora.autopilot.state import _checkpoints, _events, _records, _rounds
 from ergora.evidence import agent_sources
 from ergora.identity import sha256
 from ergora.review import findings, tiering
-from ergora.storage.assets import canonical_json_bytes
+from ergora.storage import blobs
+from ergora.storage.assets import canonical_json_bytes, decode_record
 from ergora.storage.state import State
 
 
@@ -78,7 +79,24 @@ def verify_replaced_review(state: State, run: dict, leaf: dict, retry: dict,
         dispatch, end = events
         _verify_attempt_pair(path, dispatch, end)
         if same_round:
-            view["node_states"] = {**view["node_states"], path: _review_attempt_node(dispatch, end)}
+            nodes = {**view["node_states"], path: _review_attempt_node(dispatch, end)}
+            if slots := _rounds.trial_slots(view):
+                writer_id = (retry.get("preserved_attempts") or {}).get(slots.writer)
+                if (
+                    isinstance(writer_id, str)
+                    and nodes.get(slots.writer, {}).get("last_run_id") != writer_id
+                    and isinstance(retained := (view.get("sprint_attempts") or {}).get(writer_id), dict)
+                ):
+                    item = decode_record(blobs.get_blob(state, retained["snapshot"]))
+                    if (
+                        item.get("run_id") == view["run_id"]
+                        and item.get("round") == number
+                        and item.get("node") == slots.writer
+                        and isinstance(item.get("state"), dict)
+                        and item["state"].get("last_run_id") == writer_id
+                    ):
+                        nodes[slots.writer] = item["state"]
+            view["node_states"] = nodes
         else:
             _verify_completion(path, view["node_states"][path], end)
     if view["node_states"][path]["last_run_id"] != retry["previous_attempts"][path]:
@@ -321,7 +339,32 @@ def _replay_review_decisions(state, run, leaves, journal):
         elif name == _provenance.REVIEW_RETRY_EVENT:
             contexts = _retry_contexts(state, run, leaves, details, attempts)
             pending = {target: details for target in contexts}
-            preserved = details["preserved_attempts"]
+            preserved = dict(details["preserved_attempts"])
+        elif name == "challenge_resolved" and details.get("action") == "amend_contract":
+            if slots := _rounds.trial_slots(run):
+                revision = next(
+                    (
+                        item for item in run.get("contract_revisions", ())
+                        if isinstance(item, dict)
+                        and item.get("revision_sha256") == details.get("revision_sha256")
+                        and item.get("decision_id") == details.get("decision_id")
+                        and item.get("challenge_sha256") == details.get("challenge_sha256")
+                    ),
+                    None,
+                )
+                if revision is not None:
+                    reopened = [slots.reviewer]
+                    if (revision.get("grade") or {}).get("needs_remeasurement"):
+                        reopened.append(slots.writer)
+                    for target in reopened:
+                        preserved.pop(target, None)
+                        contexts.pop(target, None)
+                        pending.pop(target, None)
+        elif name == "trial_writer_reopened":
+            if (slots := _rounds.trial_slots(run)) and details.get("node") == slots.writer:
+                preserved.pop(slots.writer, None)
+                contexts.pop(slots.writer, None)
+                pending.pop(slots.writer, None)
         elif name == "leaf_completed":
             _record_completion(attempts, path, details)
             contexts.pop(path, None)

@@ -20,6 +20,7 @@
       "tests/test_ui_cli_tui.py"
     ],
     [
+      "tests/test_acceptance_checklist.py",
       "tests/test_autopilot_cli_tui_and_contracts.py",
       "tests/test_cli_hygiene.py",
       "tests/test_cluster_allocators.py",

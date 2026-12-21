@@ -29,14 +29,16 @@ from ergora.agents.backend_adapters import registry as backend_registry
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.agents.backend_adapters.base import Invocation
 from ergora.autopilot import handoff
+from ergora.autopilot.attempts import _receipts
 from ergora.autopilot.coordination import engine
 from ergora.autopilot.inputs import _provenance
 from ergora.autopilot.policy import profiles
 from ergora.autopilot.prompts import _task_context, _tasks
-from ergora.autopilot.state import _projections, _store
+from ergora.autopilot.state import _projections, _rounds, _store
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.definitions import agents, workflows
-from ergora.review import findings
+from ergora.interfaces.terminal import autopilot_cli
+from ergora.review import findings, tiering
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
 
@@ -88,6 +90,8 @@ def test_codex_task_mcp_allows_code_mode_exec_wait_and_rejects_other_tools(tmp_p
     opts = backend._options("task-mcp")
     assert "features.shell_tool=false" in opts
     assert "features.code_mode_host=false" not in opts
+    policy = backend.composition_policy("task-mcp")
+    assert set(codex_adapter._CODEX_CODE_MODE_COMPANION_TOOLS) <= set(policy["native_companion_tools"])
 
     cwd = tmp_path / "cwd"
     protocol = tmp_path / "protocol"
@@ -301,14 +305,15 @@ def test_diagnose_acceptance_checklist_enforces_all_failure_modes():
 @pytest.mark.parametrize(
     ("pathological_payload", "expected_reason"),
     [
-        (json.dumps({"checklist_results": [None] * 50_001}), "too_many_checklist_results"),
-        (
+        pytest.param(json.dumps({"checklist_results": [None] * 50_001}), "too_many_checklist_results", id="50k-nulls"),
+        pytest.param(
             json.dumps({
                 "checklist_results": [
                     {"id": "U" * 750_000, "status": "passed", "evidence": "huge id"},
                 ]
             }),
             "checklist_verification_failed",
+            id="750k-unknown-id",
         ),
     ],
 )
@@ -414,15 +419,44 @@ def test_admission_freezes_checklist_in_immutable_bindings_and_detects_coordinat
     with pytest.raises(ValueError, match="Acceptance checklist differs from admission"):
         engine.inspect_run(state, run["run_id"])
 
-    # 4. Malformed admission_bindings in SQLite fails closed on cold load instead of silently skipping.
+    # 4. Tampered acceptance_checklist_leaves in immutable bindings fails closed on cold load.
     with state.connect() as conn:
+        raw_bindings = json.loads(
+            conn.execute("SELECT admission_bindings FROM autopilot_runs WHERE run_id=?", (run["run_id"],)).fetchone()[0]
+        )
+        assert raw_bindings["acceptance_checklist_leaves"] == ["root/develop", "root/review"]
+        tampered_bindings = {**raw_bindings, "acceptance_checklist_leaves": ["root/develop"]}
         conn.execute(
             "UPDATE autopilot_runs SET admission_bindings=? WHERE run_id=?",
-            ("[]", run["run_id"]),
+            (json.dumps(tampered_bindings), run["run_id"]),
         )
         conn.commit()
-    with pytest.raises(ValueError, match="Corrupted Autopilot admission_bindings"):
+    mutate_run(
+        state,
+        run["run_id"],
+        lambda doc: (
+            doc["config"]["inputs"].update(acceptance_checklist=expected),
+            doc["initial_context"].update(acceptance_checklist=expected),
+            doc["admission"].update(acceptance_checklist_sha256=canonical_sha256(expected)),
+        ),
+    )
+    with pytest.raises(ValueError, match="recipient leaves differ from admission"):
         _store.load_run_state(state, run["run_id"])
+
+    # 5. SQL NULL, empty string, and malformed admission_bindings all fail closed on cold load.
+    for bad_sql_val, err_pat in (
+        (None, "admission bindings missing"),
+        ("", "admission bindings missing"),
+        ("[]", "Corrupted Autopilot admission_bindings"),
+    ):
+        with state.connect() as conn:
+            conn.execute(
+                "UPDATE autopilot_runs SET admission_bindings=? WHERE run_id=?",
+                (bad_sql_val, run["run_id"]),
+            )
+            conn.commit()
+        with pytest.raises(ValueError, match=err_pat):
+            _store.load_run_state(state, run["run_id"])
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace admission requires Linux")
@@ -1166,14 +1200,356 @@ def test_unsettled_trial_pause_under_measured_adoption_tier2_offers_only_abort(t
     assert paused["pending_decision"]["measured_adoption_eligible"] is False
     # Offered options MUST match accepted decisions: no revise, retry, extend, or rollback.
     assert paused["pending_decision"]["options"] == ["abort"]
-    for action, opts in (
-        ("revise", engine.DecisionOptions(note="try again")),
-        ("retry", engine.DecisionOptions()),
-        ("extend", engine.DecisionOptions(max_rounds=2, note="more rounds")),
-        ("rollback", engine.DecisionOptions(note="rollback")),
-    ):
-        with pytest.raises(ValueError):
-            engine.decide_run(state, paused["run_id"], action, options=opts)
+    with pytest.raises(ValueError, match="unsettled trial round"):
+        engine.decide_run(state, paused["run_id"], "revise", options=engine.DecisionOptions(note="try again"))
+    with pytest.raises(ValueError, match="retry"):
+        engine.decide_run(state, paused["run_id"], "retry")
+    with pytest.raises(ValueError, match="unsettled trial round"):
+        engine.decide_run(state, paused["run_id"], "rollback", options=engine.DecisionOptions(to_round=1, note="rollback"))
+
+    # At round == max_rounds on an unsettled trial, extend is also withheld and rejected.
+    mutate_run(state, paused["run_id"], lambda doc: doc["config"]["budget"].update(max_rounds=1))
+    with pytest.raises(ValueError, match="not offered|Cannot extend"):
+        engine.decide_run(state, paused["run_id"], "extend", options=engine.DecisionOptions(max_rounds=2, note="more rounds"))
+
+
+def test_is_unsettled_trial_rejects_empty_none_invalid_and_stale_settlement_records():
+    base = {
+        "round": 2,
+        "leaves": [
+            {
+                "path": "root/execute",
+                "role": "implementer",
+                "ref": {"id": "exec"},
+                "permissions": {"read": ["workspace"], "write": ["workspace"], "shell": True, "network": []},
+            },
+            {
+                "path": "root/review",
+                "role": "reviewer",
+                "ref": {"id": "rev"},
+                "review_requirement": "required",
+                "readonly_safe": True,
+                "depends_on": ["root/execute"],
+                "permissions": {"read": ["workspace"], "write": [], "shell": False, "network": []},
+            },
+        ],
+        "admission": {"trial_roles": {"writer": "root/execute", "reviewer": "root/review"}},
+    }
+    assert _rounds.is_unsettled_trial(base) is True
+    assert _rounds.is_unsettled_trial({**base, "settlement": None}) is True
+    assert _rounds.is_unsettled_trial({**base, "settlement": {}}) is True
+    assert _rounds.is_unsettled_trial({**base, "settlement": {"round": 1, "candidate_disposition": "advance_incumbent"}}) is True
+    assert _rounds.is_unsettled_trial({**base, "settlement": {"round": 2, "candidate_disposition": "bogus"}}) is True
+    assert _rounds.is_unsettled_trial({**base, "settlement": {"round": 2, "candidate_disposition": "advance_incumbent"}}) is False
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Workspace admission requires Linux")
+def test_advisory_upstream_gap_does_not_block_retrying_required_downstream_trial_reviewer(tmp_path, monkeypatch):
+    state, repo = _dev_loop_repo(tmp_path)
+    patch_supported_task_mcp_preflight(monkeypatch)
+    loop_recipe = workflows.install_preset(state, "training-optimization-loop")
+    workflows.install_preset(state, "engineering-review")
+    exec_ref = next(ref for ref in loop_recipe["agents"] if ref["id"] == "ergora-optimization-executor")
+    rev_ref = next(ref for ref in loop_recipe["agents"] if ref["id"] == "ergora-measurement-reviewer")
+    advisory_ref = workflows.preset_reference(workflows._PRESETS, "agent", "ergora-architecture-reviewer")
+    wf_doc = workflow_support.definition(
+        "advisory-upstream-trial-wf",
+        [
+            {
+                "id": "execute",
+                "ref": exec_ref,
+                "role": "implementer",
+                "depends_on": [],
+                "inputs": {"task": {"input": "task"}},
+                "permissions": {"read": ["workspace", "definitions"], "write": ["workspace"], "shell": True, "network": []},
+            },
+            {
+                "id": "advisory-note",
+                "ref": advisory_ref,
+                "role": "reviewer",
+                "review_requirement": "advisory",
+                "depends_on": ["execute"],
+                "inputs": {"task": {"fields": {"task": {"input": "task"}, "execute": {"node": "execute", "output": "result"}}}},
+                "permissions": {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []},
+            },
+            {
+                "id": "review",
+                "ref": rev_ref,
+                "role": "reviewer",
+                "review_requirement": "required",
+                "depends_on": ["execute", "advisory-note"],
+                "inputs": {"task": {"fields": {"task": {"input": "task"}, "execute": {"node": "execute", "output": "result"}}}},
+                "permissions": {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []},
+            },
+        ],
+    )
+    wf_doc["permissions"] = {"read": ["workspace", "definitions"], "write": ["workspace"], "shell": True, "network": []}
+    wf_doc["trial_roles"] = {"writer": "root/execute", "reviewer": "root/review"}
+    workflows.import_bundle(state, workflow_support.write_bundle(tmp_path / "advisory-upstream-wf", wf_doc))
+
+    checklist = [{"id": "req-1", "requirement": "Verify required trial review"}]
+    calls: list[str] = []
+    req_attempts = 0
+
+    def command(self, request):
+        nonlocal req_attempts
+        if request.role == "implementer":
+            calls.append("root/execute")
+            (repo / "model.py").write_text("VALUE = 5\n", encoding="utf-8")
+            subprocess.run(["git", "commit", "-qam", "Advisory upstream candidate"], cwd=repo, check=True)
+            head = ws_identity.git_head(repo)
+            reply = {"summary": "Committed", **measure_request(head)}
+        elif "Target Leaf: root/advisory-note " in request.prompt:
+            calls.append("root/advisory-note")
+            # Advisory upstream reviewer approves in plain prose (creates advisory contract gap).
+            reply = {"summary": "Advisory note", "decision": "approve", "artifacts": {"response": "Advisory prose"}}
+        else:
+            calls.append("root/review")
+            req_attempts += 1
+            if req_attempts == 1:
+                reply = {
+                    "summary": "Required review missing checklist",
+                    "decision": "approve",
+                    **trial_review(prompt=request.prompt, delta="14% faster"),
+                }
+            else:
+                reply = {
+                    "summary": "Required review passed checklist",
+                    "decision": "approve",
+                    **trial_review(
+                        prompt=request.prompt,
+                        delta="14% faster",
+                        checklist_results=[{"id": "req-1", "status": "passed", "evidence": "model.py:1"}],
+                    ),
+                }
+        return workspace_reply(request, reply)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    paused = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo-proj",
+            "workflow": "advisory-upstream-trial-wf",
+            "goal": "Advisory upstream plus required trial reviewer",
+            "workspace_dir": str(repo),
+            "auto_accept": True,
+            "budget": {"max_rounds": 2},
+            "acceptance_command": measurement_check(monkeypatch),
+            "measurement_contract": measurement_contract(),
+            "inputs": {
+                "acceptance_checklist": checklist,
+                "extra": {"leaf_projections": {"root/review": "reviewer_factual_manifest"}},
+            },
+            "routing": {
+                "backend": "antigravity-cli",
+                "model": "gemini-4-neon-xhigh",
+                "effort": "xhigh",
+                "allow_provider_switch": True,
+                "backend_reason": "Local advisory upstream trial fixture",
+            },
+        },
+    )
+    assert paused["status"] == "awaiting_acceptance", paused.get("stop_reason")
+    assert paused["pending_decision"]["options"] == ["retry", "abort"]
+
+    completed = engine.decide_run(state, paused["run_id"], "retry")
+    assert completed["status"] == "completed", completed.get("stop_reason")
+    assert calls == ["root/execute", "root/advisory-note", "root/review", "root/review"]
+    assert completed["acceptance_report"]["all_reviews_approved"] is True
+    assert completed["settlement"]["candidate_disposition"] == "advance_incumbent"
+
+
+def test_blind_exempt_approval_cannot_carry_into_non_blind_checklist_followup():
+    checklist = [{"id": "req-1", "requirement": "Verify architecture"}]
+    wf = {
+        "id": "ergora-orthogonal-review",
+        "version": "1.0.10",
+        "preset": "engineering-review",
+        "response_contract": "engineering-review-v1",
+    }
+    root_digest = "a" * 64
+    leaves = [
+        {
+            "path": path,
+            "role": "reviewer",
+            "ref": {"id": path.rsplit("/", 1)[-1]},
+            "response_contract": "engineering-review-v1",
+            "permissions": {"read": ["workspace"], "write": [], "shell": False, "network": []},
+        }
+        for path in sorted(tiering.FULL_LEAVES)
+    ]
+    prior_run = {
+        "workflow": wf,
+        "projection_policy": _projections.PROJECTION_POLICY_V1,
+        "admission": {"coverage": {"root_digest": root_digest}},
+        "config": {
+            "inputs": {
+                "problem_brief": {"problem": "Evaluate architecture cleanly"},
+                "acceptance_checklist": checklist,
+                "extra": {"leaf_projections": {"root/architecture": _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND}},
+            },
+        },
+    }
+    current_run = {
+        "workflow": wf,
+        "projection_policy": _projections.PROJECTION_POLICY_V1,
+        "admission": {"coverage": {"root_digest": root_digest}},
+        "config": {"inputs": {"acceptance_checklist": checklist, "extra": {}}},
+    }
+    prior_contract = tiering.review_contract(
+        prior_run,
+        leaves,
+        checklist_required=_projections.checklist_required_reviewer_paths(prior_run, leaves),
+    )
+    current_contract = tiering.review_contract(
+        current_run,
+        leaves,
+        checklist_required=_projections.checklist_required_reviewer_paths(current_run, leaves),
+    )
+    assert prior_contract["reviewers"]["root/architecture"]["checklist_required"] is False
+    assert current_contract["reviewers"]["root/architecture"]["checklist_required"] is True
+
+    packet = {
+        "packet_sha256": "b" * 64,
+        "requirements_sha256": "c" * 64,
+        "premise_sha256": "d" * 64,
+        "repository": {"id": "demo", "base": "0" * 40, "diff_base": "0" * 40, "head": "1" * 40},
+        "head_changes": {"tests/test_demo.py": "M"},
+    }
+    base_ctx = {"goal": "Check", "task_text": None, "task_file": None, "acceptance_checklist": checklist, "extra": {}, "review_packet": packet}
+    from ergora.review import ledger
+
+    premise = ledger.candidate(base_ctx)["premise_sha256"]
+    prior_rounds = [{
+        "premise_sha256": premise,
+        "changes": {"tests/test_demo.py": "A"},
+        "reviews": [
+            {
+                "reviewer_instance": path,
+                "run_id": f"r-{idx}",
+                "verdict": "approve",
+                "findings": [],
+                "dispositions": [],
+                "evidence": ["ok"],
+                "limitations": [],
+            }
+            for idx, path in enumerate(sorted(tiering.FULL_LEAVES))
+        ],
+    }]
+    # Control: when both prior and current require the checklist on the same axes, unaffected axes carry cleanly.
+    control_plan, _ = tiering.select_targeted_re_review(
+        {**base_ctx, "prior_review": prior_rounds, "prior_review_contract": current_contract},
+        current_contract,
+        forced_active_paths=set(),
+        re_review_mode="auto",
+    )
+    assert "root/architecture" in control_plan["carried_review_axes"]
+    plan, _ = tiering.select_targeted_re_review(
+        {**base_ctx, "prior_review": prior_rounds, "prior_review_contract": prior_contract},
+        current_contract,
+        forced_active_paths=set(),
+        re_review_mode="auto",
+    )
+    # Blind-exempt approval from prior round MUST NOT carry into non-blind checklist-gated follow-up.
+    assert plan["carried_review_axes"] == {}
+    assert set(plan["active_paths"]) == tiering.FULL_LEAVES
+
+
+def test_review_retry_replay_allows_subsequent_amend_contract_and_trial_writer_reopen(monkeypatch):
+    leaves = {
+        "root/execute": {
+            "path": "root/execute",
+            "role": "implementer",
+            "ref": {"id": "exec"},
+            "readonly_safe": False,
+            "permissions": {"read": ["workspace"], "write": ["workspace"], "shell": True, "network": []},
+        },
+        "root/review": {
+            "path": "root/review",
+            "role": "reviewer",
+            "ref": {"id": "rev"},
+            "review_requirement": "required",
+            "depends_on": ["root/execute"],
+            "readonly_safe": True,
+            "permissions": {"read": ["workspace"], "write": [], "shell": False, "network": []},
+        },
+        "root/sibling": {
+            "path": "root/sibling",
+            "role": "reviewer",
+            "ref": {"id": "sib"},
+            "review_requirement": "required",
+            "depends_on": ["root/execute"],
+            "readonly_safe": True,
+            "permissions": {"read": ["workspace"], "write": [], "shell": False, "network": []},
+        },
+    }
+    revision_sha = "r" * 64
+    challenge_sha = "c" * 64
+    run = {
+        "run_id": "run-replay-1",
+        "round": 1,
+        "workflow": {"id": "multi-rev-trial-wf"},
+        "leaves": list(leaves.values()),
+        "admission": {"trial_roles": {"writer": "root/execute", "reviewer": "root/review"}},
+        "contract_revisions": [{
+            "revision_sha256": revision_sha,
+            "decision_id": "dec-1",
+            "challenge_sha256": challenge_sha,
+            "grade": {"needs_remeasurement": True},
+        }],
+        "node_states": {
+            "root/execute": {"status": "completed", "completed_round": 1, "last_run_id": "e3", "last_input_digest": "d", "output_sha256": "o", "verdict": None},
+            "root/review": {"status": "completed", "completed_round": 1, "last_run_id": "r2", "last_input_digest": "d", "output_sha256": "o", "verdict": "approve"},
+            "root/sibling": {"status": "completed", "completed_round": 1, "last_run_id": "s2", "last_input_digest": "d", "output_sha256": "o", "verdict": "approve"},
+        },
+        "pending_decision": None,
+    }
+    monkeypatch.setattr(_receipts, "_retry_contexts", lambda *a, **kw: {"root/sibling": {"round": 1, "previous_run_id": "s1"}})
+    def disp(node: str, aid: str) -> dict[str, Any]:
+        return {
+            "event": "leaf_dispatched",
+            "details": {
+                "node": node, "round": 1, "agent_run_id": aid, "input_digest": "d",
+                "dispatch_budget": {"wall_seconds": 60, "max_rounds": 1},
+            },
+        }
+
+    def done(node: str, aid: str, v: str | None = None) -> dict[str, Any]:
+        return {
+            "event": "leaf_completed",
+            "details": {
+                "node": node, "round": 1, "agent_run_id": aid, "input_digest": "d",
+                "output_sha256": "o", "verdict": v, "elapsed_seconds": 1.0,
+                "resource_meter": {"prompt_bytes": 10},
+            },
+        }
+    journal = [
+        disp("root/execute", "e1"), done("root/execute", "e1"),
+        disp("root/review", "r1"), done("root/review", "r1", "approve"),
+        disp("root/sibling", "s1"), done("root/sibling", "s1", "approve"),
+        {
+            "event": _provenance.REVIEW_RETRY_EVENT,
+            "details": {
+                "round": 1,
+                "reopened_leaves": ["root/sibling"],
+                "previous_attempts": {"root/sibling": "s1"},
+                "preserved_attempts": {"root/execute": "e1", "root/review": "r1"},
+            },
+        },
+        disp("root/sibling", "s2"), done("root/sibling", "s2", "approve"),
+        {
+            "event": "challenge_resolved",
+            "details": {"action": "amend_contract", "decision_id": "dec-1", "challenge_sha256": challenge_sha, "revision_sha256": revision_sha},
+        },
+        disp("root/execute", "e2"), done("root/execute", "e2"),
+        {"event": "trial_writer_reopened", "details": {"round": 1, "node": "root/execute", "measurement_ref": "m" * 64}},
+        disp("root/execute", "e3"), done("root/execute", "e3"),
+        disp("root/review", "r2"), done("root/review", "r2", "approve"),
+    ]
+    attempts = _receipts._replay_review_decisions(None, run, leaves, journal)
+    assert attempts["root/execute"][1]["agent_run_id"] == "e3"
+    assert attempts["root/review"][1]["agent_run_id"] == "r2"
+    assert attempts["root/sibling"][1]["agent_run_id"] == "s2"
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace admission requires Linux")
@@ -1208,6 +1584,8 @@ def test_omitted_acceptance_checklist_has_zero_overhead_in_compiled_prompts(tmp_
     assert "acceptance_checklist" not in run["initial_context"]
     assert "acceptance_checklist_sha256" not in run["admission"]
     for leaf_path in ("root/develop", "root/review"):
+        leaf = next(item for item in run["leaves"] if item["path"] == leaf_path)
+        assert _projections.render_acceptance_checklist_lines(run, leaf) == []
         assert _projections.ACCEPTANCE_CHECKLIST_HEADING not in captured_tasks[leaf_path]
         assert "checklist_results" not in captured_tasks[leaf_path]
         assert _projections.ACCEPTANCE_CHECKLIST_HEADING not in captured_prompts[leaf_path]
@@ -1233,6 +1611,32 @@ def test_engineering_review_schema_allows_optional_checklist_results():
         "checklist_results": [{"id": "req-1", "status": "passed", "evidence": "file.py:1"}],
     })
     assert findings.diagnose_leaf(run, "root/correctness", with_checklist, "approve", acceptance_checklist=checklist) is None
+    # Unsolicited checklist_results when no checklist is active for the leaf fails closed.
+    unsolicited = findings.diagnose_leaf(run, "root/correctness", with_checklist, "approve", acceptance_checklist=None)
+    assert unsolicited == {"kind": "schema_violation", "schema_path": "/checklist_results"}
+
+
+def test_cli_surfaces_acceptance_checklist_warning_for_non_engineering_reviewers():
+    diag = {"kind": findings.CHECKLIST_GAP_KIND, "reason": "missing_checklist_results", "missing_ids": ["req-1"]}
+    run = {
+        "round": 1,
+        "leaves": [{"path": "root/review", "role": "reviewer"}],
+        "initial_context": {},
+        "acceptance_report": {
+            "round": 1,
+            "leaf_results": [{
+                "node": "root/review",
+                "agent_run_id": "rev-1",
+                "review_contract_gap": True,
+                "review_contract_diagnostic": diag,
+            }],
+        },
+    }
+    node = {"last_run_id": "rev-1", "verdict": "approve", "response_excerpt": "Looks good"}
+    _, warning_lines = autopilot_cli._inspect_review_reply(run, "root/review", node, None)
+    assert len(warning_lines) == 1
+    assert "acceptance checklist gate blocked root/review (rev-1)" in warning_lines[0]
+    assert findings.CHECKLIST_GAP_KIND in warning_lines[0]
 
 
 def test_dev_loop_skills_keep_concise_long_horizon_hygiene_and_zero_unconditional_checklist_bloat():

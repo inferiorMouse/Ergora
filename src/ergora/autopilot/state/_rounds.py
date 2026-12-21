@@ -140,9 +140,24 @@ def trial_slots(run: dict) -> graph_contracts.TrialRoles | None:
     )
 
 
+_VALID_SETTLEMENT_DISPOSITIONS = frozenset({"advance_incumbent", "discard_to_incumbent", "diagnostic_only"})
+
+
+def has_current_round_settlement(run: dict) -> bool:
+    """Return True only when the run carries a valid settlement record for its current round."""
+    settlement = run.get("settlement")
+    return (
+        isinstance(settlement, dict)
+        and type(settlement.get("round")) is int
+        and settlement.get("round") == run.get("round")
+        and isinstance(settlement.get("candidate_disposition"), str)
+        and settlement["candidate_disposition"] in _VALID_SETTLEMENT_DISPOSITIONS
+    )
+
+
 def is_unsettled_trial(run: dict) -> bool:
-    """Return True when a trial workflow round has not yet recorded a settlement."""
-    return bool(trial_slots(run) and "settlement" not in run)
+    """Return True when a trial workflow round has not yet recorded a valid current-round settlement."""
+    return bool(trial_slots(run) and not has_current_round_settlement(run))
 
 
 def _capture_exclusion(receipt: dict) -> dict:
