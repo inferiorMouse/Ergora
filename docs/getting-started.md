@@ -160,6 +160,8 @@ cat "$WORK_DIR/original-run.json"
 
 Read `run.status` even if inspection exits successfully. For a successful run, check `input.available`, `prompt.input_compared` and `result.available`. Decode `result.document.artifacts.response` as JSON and compare `sources` with the task before using the report. [Receipt fields](reference/contracts.md) · [Troubleshooting](reference/troubleshooting.md)
 
+![Ergora quickstart terminal session](assets/demos/quickstart-flow.svg)
+
 ## Choose your next task
 
 - `ergora run` manages [checkpointed workflows](operations/autopilot.md).

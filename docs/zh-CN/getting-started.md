@@ -160,6 +160,8 @@ cat "$WORK_DIR/original-run.json"
 
 即使回查命令成功，也要读取 `run.status`。运行成功后核对 `input.available`、`prompt.input_compared` 和 `result.available`。将 `result.document.artifacts.response` 解析为 JSON，比对 `sources` 与任务后再使用报告。[回执字段](reference/contracts.md) · [故障排查](reference/troubleshooting.md)
 
+![Ergora 快速上手终端示范](../assets/demos/quickstart-flow.svg)
+
 ## 选择下一项任务
 
 - 用 `ergora run` 管理[带检查点的工作流](operations/autopilot.md)。
