@@ -71,8 +71,13 @@ def validate_measurement_contract(raw: dict) -> dict:
     if "require_cold_final" in raw:
         if type(raw["require_cold_final"]) is not bool:
             raise ValueError("measurement_contract.require_cold_final must be a boolean")
-        if raw["require_cold_final"] is True and not (validated_roles and "final" in validated_roles.values()):
-            raise ValueError("measurement_contract.require_cold_final requires a configuration with role 'final'")
+        if raw["require_cold_final"] is True:
+            if not (validated_roles and "final" in validated_roles.values()):
+                raise ValueError("measurement_contract.require_cold_final requires a configuration with role 'final'")
+            if "comparable" not in validated_roles.values():
+                raise ValueError(
+                    "measurement_contract.require_cold_final requires a configuration with role 'comparable'"
+                )
     result = {"provider": "pinned_local_verifier", "amendable_rules": rules, **raw}
     if validated_roles is not None:
         result["measurement_roles"] = validated_roles

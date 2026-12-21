@@ -420,6 +420,15 @@ def test_trial_custody_excludes_search_only_and_requires_mixed_role_stagnation_b
         trial_custody.validate_measurement_contract(
             _base_contract(measurement_roles={"screen": "search_only", "full": "comparable"}, require_cold_final=True),
         )
+    # require_cold_final=True without any 'comparable' configuration MUST ALSO fail closed at admission (B3).
+    with pytest.raises(ValueError, match="requires a configuration with role 'comparable'"):
+        trial_custody.validate_measurement_contract(
+            _base_contract(
+                configurations={"screen": {"kind": "warm"}, "final_cold": {"kind": "cold"}},
+                measurement_roles={"screen": "search_only", "final_cold": "final"},
+                require_cold_final=True,
+            ),
+        )
 
     run_id = "a" * 32
     cand, comp = "b" * 40, "c" * 40
@@ -1554,3 +1563,60 @@ print(json.dumps(shot))
     assert cold["status"] == "completed"
     assert cold["working_incumbent_head"] == candidate_heads[0]
     _completion.verify_settled_incumbent(cold, cold["acceptance_report"], automatic=True)
+
+
+def test_b4_out_of_order_final_request_fails_cleanly_without_needs_reconciliation(monkeypatch, tmp_path):
+    """Out-of-order cold final request before comparable selection must NOT trap in needs_reconciliation."""
+    from ergora.autopilot.dispatch import _invocation
+    from ergora.autopilot.policy._types import DispatchTicket, ExecContext, LeafOutcome
+
+    def fake_submit(_ctx, _ticket, _req, _stop):
+        raise _measurements.MeasurementRequestRejected(
+            "Cold final confirmation requires a prior durable comparable selection"
+        )
+
+    monkeypatch.setattr(_measurements, "submit", fake_submit)
+    monkeypatch.setattr(_measurements, "referenced_check", lambda *_a, **_kw: None)
+
+    ticket = DispatchTicket(
+        leaf={"path": "root/execute", "role": "implementer"},
+        agent_run_id="a" * 32,
+        input_dir=tmp_path,
+        input_digest="b" * 64,
+        task_text="",
+        timeout=60,
+        hard_timeout_seconds=60.0,
+        inactivity_timeout=30,
+        mode="workspace",
+        routing={},
+        round_num=1,
+        project="demo",
+        run_id="c" * 16,
+        round_start_head="1" * 40,
+        workspace_dir=tmp_path,
+        acceptance_command={"argv": ["python3", "-c", "pass"]},
+        measurement_enabled=True,
+    )
+    ctx = ExecContext(state=State(tmp_path / "state"), run_dir=tmp_path / "run")
+    outcome = LeafOutcome(
+        status="succeeded",
+        summary="done",
+        verdict=None,
+        output_sha256="d" * 64,
+        response_excerpt="ok",
+        trial_fields={
+            "measure_request": {
+                "candidate_commit": "2" * 40,
+                "configuration_ref": "final_cold",
+                "purpose": "milestone",
+            }
+        },
+    )
+    import time
+
+    captured = _invocation._capture_workspace_outcome(ctx, ticket, outcome, started=time.monotonic(), stop_fn=lambda: False)
+    assert captured.status == "failed"
+    assert captured.needs_reconciliation is False
+    assert captured.failure_kind == "response_contract_invalid"
+    assert "prior durable comparable selection" in captured.summary
+

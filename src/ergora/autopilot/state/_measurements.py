@@ -20,6 +20,10 @@ from ergora.storage.assets import decode_record
 from ergora.storage.state import owner_epoch
 
 
+class MeasurementRequestRejected(ValueError):
+    """Raised before reservation/debit when a writer measure_request violates host role sequencing."""
+
+
 def _provider(ctx: ExecContext, provider: str):
     client = ctx.measurement_provider
     if client is None or client.provider != provider:
@@ -98,7 +102,7 @@ def _reservation(run: dict, ticket: DispatchTicket, request: dict, grant: dict) 
         )
         if prior_sel is None:
             if role != "comparable" or intent["purpose"] != "trial":
-                raise ValueError(
+                raise MeasurementRequestRejected(
                     "Amended final remeasurement requires a fresh comparable trial for the held candidate "
                     "under the amended contract before final confirmation"
                 )
@@ -117,7 +121,7 @@ def _reservation(run: dict, ticket: DispatchTicket, request: dict, grant: dict) 
             before_sequence=(run["round"], ordinal),
         )
         if selection is None:
-            raise ValueError(
+            raise MeasurementRequestRejected(
                 "Cold final confirmation requires a prior durable comparable selection for the same candidate, comparator, and contract"
             )
         sel_op_id = selection["op_id"]

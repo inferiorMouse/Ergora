@@ -468,25 +468,38 @@ def _project_pending_gate(run: dict[str, Any]) -> dict[str, Any] | None:
     return gate
 
 
-def _active_remote_measurement_provider(run: dict[str, Any], active_op: dict[str, Any] | None) -> str | None:
-    """Return remote provider name when a remote measurement is currently pending or active."""
+def _active_remote_measurement_provider(
+    run: dict[str, Any],
+    active_op: dict[str, Any] | None,
+    active_ops: list[dict[str, Any]] | None = None,
+) -> str | None:
+    """Return remote provider name when any remote measurement is currently pending or active."""
     pending_meas = _as_dict(run.get("pending_measurement"))
     provider = pending_meas.get("provider")
     if isinstance(provider, str) and provider and provider != "pinned_local_verifier":
         return provider
-    if (
-        active_op is not None
-        and active_op.get("op_id") == active_op.get("operation_key")
-        and isinstance(active_op.get("provider"), str)
-        and active_op["provider"] != "pinned_local_verifier"
-    ):
-        return str(active_op["provider"])
+    candidates: list[dict[str, Any]] = []
+    if active_op is not None:
+        candidates.append(active_op)
+    if active_ops:
+        candidates.extend(op for op in active_ops if isinstance(op, dict))
+    for op in candidates:
+        if (
+            op.get("op_id") == op.get("operation_key")
+            and isinstance(op.get("provider"), str)
+            and op["provider"] != "pinned_local_verifier"
+        ):
+            return str(op["provider"])
     return None
 
 
-def _requires_remote_measurement_provider(run: dict[str, Any], active_op: dict[str, Any] | None) -> str | None:
+def _requires_remote_measurement_provider(
+    run: dict[str, Any],
+    active_op: dict[str, Any] | None,
+    active_ops: list[dict[str, Any]] | None = None,
+) -> str | None:
     """Return remote provider name if either a pending/active measurement OR the admitted active contract requires one."""
-    active_remote = _active_remote_measurement_provider(run, active_op)
+    active_remote = _active_remote_measurement_provider(run, active_op, active_ops)
     if active_remote is not None:
         return active_remote
     contract = _safe_active_contract(run)
@@ -648,8 +661,9 @@ def _plan_actions(
     run_id = str(run["run_id"])
     status = str(run.get("status") or "unknown")
     in_flight = _store.active_in_flight_list(run)
-    active_remote_provider = _active_remote_measurement_provider(run, selected_op)
-    remote_provider = _requires_remote_measurement_provider(run, selected_op)
+    active_ops = [op for op in _as_list(ops_info.get("active")) if isinstance(op, dict)]
+    active_remote_provider = _active_remote_measurement_provider(run, selected_op, active_ops)
+    remote_provider = _requires_remote_measurement_provider(run, selected_op, active_ops)
 
     status_human = shlex.join([*prefix, "run", "status", run_id, "--format", "human"])
     status_events = shlex.join([*prefix, "run", "status", run_id, "--events"])
@@ -970,7 +984,7 @@ def _plan_actions(
                     action_commands,
                     input_required,
                 )
-            input_required["retry_failed_with_provider"] = {
+            input_required["retry_failed"] = {
                 "command_template": shlex.join(
                     [*prefix, "run", "advance", run_id, "--retry-failed", "--measurement-provider", "<PATH:SYMBOL>"]
                 ),

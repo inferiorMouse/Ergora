@@ -1334,7 +1334,9 @@ def test_bilingual_documentation_parity_purity_and_links():
 
     en_files = [ROOT / "README.md", *(docs_dir / r for r in en_docs)]
     zh_files = [ROOT / "README.zh-CN.md", *(docs_dir / r for r in zh_docs)]
-    example_readmes = sorted((ROOT / "examples").rglob("README.md"))
+    example_readmes = sorted(
+        path for path in (ROOT / "examples").rglob("README.md") if "node_modules" not in path.parts
+    )
 
     en_cjk: list[str] = []
     missing_en_switcher: list[str] = []

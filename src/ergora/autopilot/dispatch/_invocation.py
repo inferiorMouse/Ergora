@@ -514,6 +514,13 @@ def _capture_workspace_outcome(
         return outcome
     except _measurements.MeasurementPending as error:
         return replace(outcome, needs_reconciliation=True, status="waiting_external", summary=str(error))
+    except _measurements.MeasurementRequestRejected as error:
+        msg = f"Measurement request rejected before reservation: {error}"
+        return LeafOutcome(
+            status="failed", summary=msg, verdict=None, output_sha256=None,
+            response_excerpt=None, needs_reconciliation=False, error=msg,
+            failure_kind="response_contract_invalid",
+        )
     except ws_identity.CaptureStoppedError as error:
         status, msg, reason = "cancelled", str(error), None
     except ws_identity.CaptureTimeoutError as error:

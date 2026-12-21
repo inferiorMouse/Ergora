@@ -1935,7 +1935,7 @@ def test_r3_remote_contract_without_active_measurement_keeps_stop_and_retry_temp
     assert "stop" in cmds_rec
     assert "stop_with_provider" not in req_rec
 
-    # Retry-eligible failed run with remote contract offers `retry_failed_with_provider`.
+    # Retry-eligible failed run with remote contract uses aligned `"retry_failed"` key in BOTH sets (B1).
     _, perm_fail, _, _, cmds_fail, req_fail = _session_projection._plan_actions(
         state,
         {**base_run, "status": "failed", "finished_at": "2026-12-22T01:05:00+00:00"},
@@ -1948,7 +1948,28 @@ def test_r3_remote_contract_without_active_measurement_keeps_stop_and_retry_temp
     )
     assert "retry_failed" in perm_fail
     assert "retry_failed" not in cmds_fail
-    assert "retry_failed_with_provider" in req_fail
-    assert "--retry-failed" in req_fail["retry_failed_with_provider"]["command_template"]
-    assert "--measurement-provider" in req_fail["retry_failed_with_provider"]["required_flags"]
+    assert "retry_failed" in req_fail
+    assert "--retry-failed" in req_fail["retry_failed"]["command_template"]
+    assert "--measurement-provider" in req_fail["retry_failed"]["required_flags"]
+
+    # Mixed active operations: selected agent wait + separate active remote measurement MUST hide bare `stop` (B2).
+    remote_meas_op = {
+        "op_id": "meas-op-1",
+        "operation_key": "meas-op-1",
+        "provider": "simulated_queue_collector",
+        "state": "running_external",
+    }
+    _, perm_mixed, _, _, cmds_mixed, req_mixed = _session_projection._plan_actions(
+        state,
+        {**base_run, "status": "waiting_external"},
+        prefix=["ergora"],
+        pending_gate=None,
+        ops_info={"active": [agent_op, remote_meas_op]},
+        selected_op=agent_op,
+        stop_requested=False,
+        retry_eligible_fn=lambda _st, _r: False,
+    )
+    assert "stop" not in perm_mixed
+    assert "stop" not in cmds_mixed
+    assert "stop_with_provider" in req_mixed
 
