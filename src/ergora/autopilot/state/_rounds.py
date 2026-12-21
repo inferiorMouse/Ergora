@@ -140,6 +140,17 @@ def trial_slots(run: dict) -> graph_contracts.TrialRoles | None:
     )
 
 
+def amendment_targets(
+    slots: graph_contracts.TrialRoles,
+    *,
+    needs_remeasurement: bool,
+) -> tuple[str, ...]:
+    """Derive the ordered leaves invalidated by an approved contract amendment."""
+    if type(needs_remeasurement) is not bool:
+        raise ValueError("needs_remeasurement must be a boolean")
+    return (slots.reviewer, slots.writer) if needs_remeasurement else (slots.reviewer,)
+
+
 _VALID_SETTLEMENT_DISPOSITIONS = frozenset({"advance_incumbent", "discard_to_incumbent", "diagnostic_only"})
 
 

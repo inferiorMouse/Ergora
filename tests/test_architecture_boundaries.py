@@ -138,6 +138,7 @@ def test_directory_dag_detects_cycles_between_individually_acyclic_modules():
         "ergora.runtime.process", "ergora.runtime.process.process_identity", "ergora.runtime.process.process_streams", "ergora.runtime.process.process_tree",
         "ergora.runtime.process.subreaper", "ergora.runtime.process.windows_command",
     }),
+    ("ergora.autopilot.policy.confirmation", set()),
     ("ergora.storage.run_context", {"ergora.identity"}),
     ("ergora.configuration.verification", {"ergora.storage.assets"}),
     ("ergora.execution.verification", {
@@ -145,11 +146,17 @@ def test_directory_dag_detects_cycles_between_individually_acyclic_modules():
     }),
 ])
 def test_foundations_do_not_depend_on_application_modules(local_dependencies, module_imports, module, allowed):
-    assert local_dependencies[module] <= allowed, (module, local_dependencies[module] - allowed)
+    forbidden_local = sorted(local_dependencies[module] - allowed)
+    assert not forbidden_local, (
+        f"Architecture boundary violation: foundation module {module!r} imported forbidden project target(s) "
+        f"{forbidden_local} (allowed={sorted(allowed)}). "
+        f"Authoritative owner: keep {module!r} pure/foundational; pass verified facts from callers instead of "
+        f"importing higher layers. Re-run tests/test_architecture_boundaries.py."
+    )
     if module in {
         "ergora.identity", "ergora.stdio",
         "ergora._paths", "ergora.configuration.catalog", "ergora.definitions.graph_contracts", "ergora.review.dags",
-        "ergora.issues.identity",
+        "ergora.issues.identity", "ergora.autopilot.policy.confirmation",
         "ergora.agents.checks.action_observations", "ergora.runtime.budget_clock",
         "ergora.storage.git", "ergora.storage.git_repository", "ergora.storage.verification_cache",
         "ergora.storage.run_context",
@@ -157,7 +164,60 @@ def test_foundations_do_not_depend_on_application_modules(local_dependencies, mo
     }:
         external_roots = {name.split(".")[0] for name in module_imports[module]
                           if name.split(".")[0] != "ergora"}
-        assert external_roots <= sys.stdlib_module_names
+        disallowed_external = sorted(external_roots - sys.stdlib_module_names)
+        assert not disallowed_external, (
+            f"Architecture boundary violation: stdlib-only foundation {module!r} imported non-stdlib target(s) "
+            f"{disallowed_external}. Authoritative owner: {module!r} must use only the Python standard library; "
+            f"move third-party I/O or parsing to an outer adapter. Re-run tests/test_architecture_boundaries.py."
+        )
+
+
+def _find_core_reverse_import_violations(local_dependencies: dict[str, set[str]]) -> list[tuple[str, list[str]]]:
+    violations: list[tuple[str, list[str]]] = []
+    for module, dependencies in sorted(local_dependencies.items()):
+        if not (
+            module.startswith("ergora.autopilot.state.")
+            or module.startswith("ergora.autopilot.attempts.")
+        ):
+            continue
+        bad = sorted(
+            dep for dep in dependencies
+            if dep == "ergora.operations.surface_telemetry"
+            or dep.startswith("ergora.operations.surface_telemetry.")
+            or dep == "ergora.interfaces"
+            or dep.startswith("ergora.interfaces.")
+        )
+        if bad:
+            violations.append((module, bad))
+    return violations
+
+
+def test_autopilot_state_and_attempts_do_not_import_telemetry_or_interfaces(local_dependencies):
+    violations = _find_core_reverse_import_violations(local_dependencies)
+    assert not violations, (
+        f"Architecture boundary violation: core autopilot state/attempts module(s) imported forbidden telemetry or "
+        f"interface target(s): {violations}. Authoritative owner: ergora.operations.surface_telemetry and "
+        f"ergora.interfaces.* are outer read/entrypoint layers; emit facts from producers or fold in "
+        f"ergora.operations.rsi_observability instead of importing them into state/attempts. "
+        f"Re-run tests/test_architecture_boundaries.py."
+    )
+
+
+def test_core_reverse_import_boundary_detects_telemetry_and_interface_leaks():
+    clean = {
+        "ergora.autopilot.state._rounds": {"ergora.autopilot.policy.trial_custody"},
+        "ergora.autopilot.attempts._completion": {"ergora.autopilot.policy.confirmation"},
+        "ergora.operations.rsi_observability": {"ergora.operations.surface_telemetry"},
+    }
+    assert _find_core_reverse_import_violations(clean) == []
+    leaky = {
+        "ergora.autopilot.state._store": {"ergora.operations.surface_telemetry"},
+        "ergora.autopilot.attempts._receipts": {"ergora.interfaces.terminal.session_cli"},
+    }
+    assert _find_core_reverse_import_violations(leaky) == [
+        ("ergora.autopilot.attempts._receipts", ["ergora.interfaces.terminal.session_cli"]),
+        ("ergora.autopilot.state._store", ["ergora.operations.surface_telemetry"]),
+    ]
 
 
 def test_job_runner_foundation_imports_only_stdlib_and_runtime(module_imports):
@@ -182,7 +242,13 @@ def test_application_modules_do_not_import_entry_points(local_dependencies):
     }
     for module, dependencies in local_dependencies.items():
         if module not in entry_points:
-            assert not dependencies & entry_points, (module, dependencies & entry_points)
+            leaked = sorted(dependencies & entry_points)
+            assert not leaked, (
+                f"Architecture boundary violation: application module {module!r} imported entrypoint target(s) "
+                f"{leaked}. Authoritative owner: CLI/HTTP/TUI entrypoints live under ergora.interfaces.*; "
+                f"move shared contracts to policy/state/operations and pass callbacks in. "
+                f"Re-run tests/test_architecture_boundaries.py."
+            )
 
 
 def test_application_imports_only_public_dependencies(module_imports):
@@ -327,7 +393,11 @@ def test_authoritative_write_entrypoints_allow_only_authorized_callers(module_pa
             elif hits:
                 violations.extend((module, lineno, reason) for lineno, reason in hits)
 
-        assert not violations, f"Unauthorized caller(s) of {target_module}: {violations}"
+        assert not violations, (
+            f"Architecture boundary violation: unauthorized caller(s) of guarded write gate {target_module!r}: "
+            f"{violations}. Authoritative owner(s): {sorted(allowed_callers)}. Route writes through the authorized "
+            f"gateway instead of calling {sorted(guarded_symbols)} directly. Re-run tests/test_architecture_boundaries.py."
+        )
         present_guarded = guarded_symbols & defined_symbols
         if present_guarded:
             assert present_guarded <= authorized_hits, (
@@ -525,16 +595,30 @@ def _check_production_boundaries(root):
         module = "ergora." + ".".join(rel.with_suffix("").parts)
         names = _import_names(tree, module.rpartition(".")[0])
         private = _private_imports(module, names)
-        assert not private, (module, private)
+        assert not private, (
+            f"Architecture boundary violation: module {module!r} imported cross-package private target(s) "
+            f"{sorted(private)}. Authoritative owner: import only public symbols from sibling packages or move "
+            f"shared logic to a public helper. Re-run tests/test_architecture_boundaries.py."
+        )
         expired = _sunsets(source, today)
-        assert not expired, (module, expired)
+        assert not expired, (
+            f"Architecture boundary violation: module {module!r} has expired/malformed SUNSET marker(s) at lines "
+            f"{expired}. Remove the retired compatibility path or update the sunset plan."
+        )
         if _writes_version(tree):
             writers.add(rel.as_posix())
         if (rel.parts[0] in {"graph", "runtime", "storage", "execution", "autopilot", "review"}
                 or rel.parts[:2] == ("agents", "checks")):
             violations = _preset_control(tree, literals)
-            assert not violations, (module, violations)
-    assert writers == {"storage/state.py"}
+            assert not violations, (
+                f"Architecture boundary violation: core module {module!r} branched on bundled preset literal(s) at "
+                f"line(s) {sorted(violations)}. Authoritative owner: workflow/preset metadata in data/presets/ and "
+                f"definitions/graph_contracts.py; branch on admitted contract capabilities instead of preset names."
+            )
+    assert writers == {"storage/state.py"}, (
+        f"Architecture boundary violation: PRAGMA user_version writer(s)={sorted(writers)}. "
+        f"Authoritative owner: 'storage/state.py' only. Move schema migrations into src/ergora/storage/state.py."
+    )
 
 
 @pytest.mark.parametrize("source,blocked", [

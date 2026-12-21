@@ -6369,3 +6369,79 @@ def test_path_glob_filters_only_granted_uris_before_reads(tmp_path, monkeypatch)
 def test_path_glob_rejects_non_relative_or_oversized_patterns(tmp_path, pattern):
     with ResourceView(seal_repo_view(tmp_path, "invalid-globs", {})) as view, raises(ValueError, match="path_glob"):
         view.grep("x", path_glob=pattern)
+
+
+def test_codex_task_mcp_allows_code_mode_exec_wait_and_rejects_other_tools(tmp_path):
+    from ergora.agents.backend_adapters import codex as codex_adapter
+    from ergora.agents.backend_adapters import registry as backend_registry
+    from ergora.agents.backend_adapters.base import Invocation
+
+    assert "features.code_mode" not in codex_adapter._CODEX_RESTRICTED_DEFAULTS
+    assert "features.code_mode_host" not in codex_adapter._CODEX_RESTRICTED_DEFAULTS
+    backend = backend_registry.for_binding({"tool": "codex", "model": "gpt-6.3-astra"})
+    assert isinstance(backend, codex_adapter.CodexBackend)
+    opts = backend._options("task-mcp")
+    assert "features.shell_tool=false" in opts
+    assert "features.code_mode_host=false" not in opts
+    policy = backend.composition_policy("task-mcp")
+    assert set(codex_adapter._CODEX_CODE_MODE_COMPANION_TOOLS) <= set(policy["native_companion_tools"])
+
+    cwd = tmp_path / "cwd"
+    protocol = tmp_path / "protocol"
+    output = tmp_path / "output"
+    cwd.mkdir()
+    protocol.mkdir()
+    output.mkdir()
+    (protocol / "result.json").write_text(
+        dumps({"decision": "approve", "summary": "ok", "artifacts": {"response": "ok"}}),
+        encoding="utf-8",
+    )
+    scope_file = tmp_path / "scope.json"
+    scope_doc = {
+        "schema_version": 2,
+        "kind": "task-mcp-scope",
+        "run_id": "a" * 32,
+        "input_digest": "b" * 64,
+        "instance": "root/review",
+        "inventory_root": str(tmp_path),
+        "tools": ["list", "read"],
+        "files": {},
+    }
+    scope_bytes = dumps(scope_doc, sort_keys=True).encode("utf-8")
+    scope_file.write_bytes(scope_bytes)
+    scope_sha = hashlib.sha256(scope_bytes).hexdigest()
+    request = Invocation(
+        role="reviewer",
+        prompt="inspect",
+        cwd=cwd,
+        protocol=protocol,
+        timeout=10,
+        schema=None,
+        mode="task-mcp",
+        task_mcp={
+            "command": sys.executable,
+            "args": ["-I", "-B", "-m", "ergora.agents.mcp.server", str(scope_file), scope_sha, str(protocol / "native.jsonl")],
+        },
+    )
+
+    valid_events = [
+        {"type": "item.started", "item": {"id": "item_0", "type": "tool_call", "tool": "exec"}},
+        {"type": "item.completed", "item": {"id": "item_1", "type": "mcp_tool_call", "server": "ergora_task", "tool": "read", "error": None}},
+        {"type": "item.completed", "item": {"id": "item_2", "type": "tool_call", "tool": "wait"}},
+        {"type": "item.completed", "item": {"id": "item_0", "type": "tool_call", "tool": "exec"}},
+    ]
+    (output / "stdout.txt").write_text("\n".join(dumps(ev) for ev in valid_events) + "\n", encoding="utf-8")
+    parsed = backend.read_result(output, request)
+    assert parsed["decision"] == "approve"
+
+    for bad_tool in ("shell", "sleep", "browser_use", None):
+        bad_events = [{"type": "item.completed", "item": {"id": "item_0", "type": "tool_call", "tool": bad_tool}}]
+        (output / "stdout.txt").write_text("\n".join(dumps(ev) for ev in bad_events) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="outside the Task MCP grant"):
+            backend.read_result(output, request)
+
+    for bad_kind in ("command_execution", "file_change"):
+        bad_events = [{"type": "item.completed", "item": {"id": "item_0", "type": bad_kind}}]
+        (output / "stdout.txt").write_text("\n".join(dumps(ev) for ev in bad_events) + "\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="outside the Task MCP grant"):
+            backend.read_result(output, request)

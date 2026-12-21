@@ -349,27 +349,21 @@ def validate_loop_controls(run: dict, leaves: list[dict]) -> None:
             paths = {routes["source"], routes["default"], *routes["routes"].values()}
             if paths != {tiering.TRIAGE_LEAF}:
                 raise ValueError("Loop revise_routes cannot reference specialists skipped by triage")
-    if (run.get("config") or {}).get("inputs", {}).get("acceptance_checklist"):
+    scope = _projections.resolve_checklist_scope(run, leaves)
+    if scope is not None:
         if "benchmark" in rule:
             raise ValueError("inputs.acceptance_checklist is incompatible with benchmark loop reviews")
         if "feedback_node" in rule:
             fb_leaf = next((leaf for leaf in leaves if leaf["path"] == rule["feedback_node"]), None)
             if fb_leaf is not None and fb_leaf.get("role") == "reviewer":
                 raise ValueError("inputs.acceptance_checklist is incompatible with loop.feedback_node reviewer responses")
-        run_with_leaves = {**run, "leaves": leaves}
-        has_non_blind_required_reviewer = False
-        for leaf in leaves:
-            if leaf.get("role") != "reviewer":
-                continue
-            if _projections.is_blind_projection_mode(_projections.effective_run_projection(run_with_leaves, leaf).mode):
-                continue
-            if evidence_report.is_evidence_report_leaf(leaf):
+        by_path = {leaf["path"]: leaf for leaf in leaves}
+        for path in scope.applicable_reviewers:
+            if evidence_report.is_evidence_report_leaf(by_path[path]):
                 raise ValueError(
-                    f"inputs.acceptance_checklist is incompatible with evidence-report-v1 reviewer leaf {leaf['path']}"
+                    f"inputs.acceptance_checklist is incompatible with evidence-report-v1 reviewer leaf {path}"
                 )
-            if leaf.get("review_requirement", "required") == "required":
-                has_non_blind_required_reviewer = True
-        if not has_non_blind_required_reviewer:
+        if not scope.blocking_reviewers:
             raise ValueError("inputs.acceptance_checklist requires at least one non-blind required reviewer leaf")
 
 

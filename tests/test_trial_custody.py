@@ -360,7 +360,7 @@ def test_review_bypass_truth_table(purpose):
 
 @pytest.mark.parametrize("producer", ["pinned_local_verifier", "host_collector_verified"])
 def test_verifier_binds_a_host_receipt_or_a_matching_local_pin(producer):
-    from ergora.autopilot.policy import benchmark
+    from ergora.autopilot.workspace.receipts import acceptance
 
     original = _shot(producer_kind=producer)
     ref = custody.canonical_receipt_digest(original)
@@ -373,8 +373,8 @@ def test_verifier_binds_a_host_receipt_or_a_matching_local_pin(producer):
     options = {"admitted_contract": contract, "host_receipt": original if remote else None, "verifier_sha256": pin}
 
     def observe(data=raw, **changes):
-        return benchmark.verifier_observations(data, original["candidate_commit"], original["comparator_commit"],
-                                               **{**options, **changes})
+        return acceptance.verifier_observations(data, original["candidate_commit"], original["comparator_commit"],
+                                                **{**options, **changes})
 
     verified = observe()
     assert verified["producer_kind"] == producer
@@ -406,10 +406,10 @@ def test_verifier_binds_a_host_receipt_or_a_matching_local_pin(producer):
     {"status": "timed_out"}, {"status": "incomplete"},
 ])
 def test_verifier_preserves_authenticated_non_winners_without_conferring_gain(change):
-    from ergora.autopilot.policy import benchmark
+    from ergora.autopilot.workspace.receipts import acceptance
 
     shot = _shot(**change)
-    observed = benchmark.verifier_observations(
+    observed = acceptance.verifier_observations(
         canonical_json_bytes({"measurement_ref": canonical_sha256(shot)}), shot["candidate_commit"], shot["comparator_commit"],
         admitted_contract=_admission(shot, verifier_sha256="e" * 64), host_receipt=shot, verifier_sha256="e" * 64,
     )

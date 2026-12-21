@@ -1942,16 +1942,17 @@ def test_ambiguous_writer_evidence_never_silences_an_exclusion():
 
 
 def test_host_measurement_rejects_confounded_or_non_numeric_trials():
-    from ergora.autopilot.policy import benchmark
+    from ergora.autopilot.policy import paired
+    from ergora.autopilot.workspace.receipts import acceptance
 
     end, start = "a" * 40, "b" * 40
 
     def valid(**changes):
         raw = json.dumps(paired_measurement(end, start, **changes)).encode()
-        observation = benchmark.verifier_observations(raw, end, start)
+        observation = acceptance.verifier_observations(raw, end, start)
         assert observation["producer_kind"] == "unverified_observation"
         assert not observation["is_promotion_eligible_measurement"]
-        return benchmark.measured_workspace_gain(json.loads(raw), end, start)
+        return paired.measured_workspace_gain(json.loads(raw), end, start)
 
     assert valid() and valid(comparison="at_least", paired_samples=[[1, 2]])
     for change in ({"profiled": True}, {"confounded": True}, {"quality_passed": False}, {"window_sha256": ""},
@@ -1959,10 +1960,10 @@ def test_host_measurement_rejects_confounded_or_non_numeric_trials():
                    {"measured_candidate": start}, {"paired_samples": [[1, True]]}, {"paired_samples": [[2, 2]]},
                    {"paired_samples": [[1, float("nan")]]}, {"paired_samples": []}, {"comparison": "at_least"}):
         assert not valid(**change)
-    assert not benchmark.verifier_observations(b"verified gain", end, start).get("measured_gain")
+    assert not acceptance.verifier_observations(b"verified gain", end, start).get("measured_gain")
     raw = json.dumps(paired_measurement(end, start)).encode()
-    assert not benchmark.verifier_observations(raw[:-1] + b', "quality_passed": true}', end, start).get("measured_gain")
-    assert not benchmark.verifier_observations(raw, end, end).get("measured_gain")
+    assert not acceptance.verifier_observations(raw[:-1] + b', "quality_passed": true}', end, start).get("measured_gain")
+    assert not acceptance.verifier_observations(raw, end, end).get("measured_gain")
 
 
 @pytest.mark.parametrize(("remaining", "hard", "downstream", "command", "expected"), [

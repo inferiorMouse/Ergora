@@ -77,6 +77,35 @@ def round_evidence_dir(run_dir: Path, round_num: int, agent_run_id: str, *, excl
     return path
 
 
+_GPU_SUBMISSION_KEYS = frozenset({
+    "gpu", "gpus", "gpu_count", "gpu_ids", "gpu_type", "gpu_spec", "gpu_uuids",
+    "accelerator", "accelerators", "allocator", "cluster", "namespace",
+    "resource_pool", "pool", "queue", "partition", "node_count", "worker_count",
+    "provider", "scheduler", "gpu_lease_id", "lease_id", "job_uid",
+})
+_GPU_KIND_TOKENS = ("gpu", "cuda", "k8s", "slurm", "cluster", "remote")
+
+
+def _is_gpu_submission(intent: dict, receipt: dict) -> bool:
+    """Return True when either advisory record identifies a GPU or remote cluster allocation."""
+    for doc in (intent, receipt):
+        if not isinstance(doc, dict):
+            continue
+        for key, value in doc.items():
+            lowered = str(key).lower()
+            if (lowered in _GPU_SUBMISSION_KEYS or "gpu" in lowered or "cuda" in lowered) and value not in (
+                None, False, 0, "", [], {},
+            ):
+                return True
+            if (
+                lowered in ("kind", "resource_kind", "job_kind", "target", "runtime")
+                and isinstance(value, str)
+                and any(token in value.lower() for token in _GPU_KIND_TOKENS)
+            ):
+                return True
+    return False
+
+
 def unresolved_submission(run_dir: Path, round_num: int, attempt: str) -> bool:
     """Inspect only this writer's two advisory files. Never create or traverse a drop."""
     if not isinstance(attempt, str) or not ws_identity._RUN_ID_RE.fullmatch(attempt):
@@ -103,6 +132,13 @@ def unresolved_submission(run_dir: Path, round_num: int, attempt: str) -> bool:
         return True
     if job and (type(receipt.get("job_id")) is not type(job) or receipt["job_id"] != job):
         return True
+    if _is_gpu_submission(intent, receipt):
+        # Identifiable GPU/cluster submissions fail closed: release and reconciliation
+        # must be affirmatively confirmed, never defaulted to True/False when missing.
+        if receipt.get("gpu_release_confirmed") is not True or receipt.get("reconciliation_required") is not False:
+            return True
+        other_flags = ("cleanup_confirmed", "owned_workers_reaped", "teardown_verified")
+        return any(receipt.get(key, True) is not True for key in other_flags)
     confirmed = ("cleanup_confirmed", "owned_workers_reaped", "gpu_release_confirmed", "teardown_verified")
     return (receipt.get("reconciliation_required", False) is not False
             or any(receipt.get(key, True) is not True for key in confirmed))

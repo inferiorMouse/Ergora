@@ -7,7 +7,7 @@ from contextlib import suppress
 from dataclasses import asdict
 from pathlib import Path
 
-from ergora.autopilot.policy import profiles, trial_custody
+from ergora.autopilot.policy import confirmation, profiles, trial_custody
 from ergora.autopilot.policy._types import DispatchTicket, ExecContext, measure_tick
 from ergora.autopilot.state import _measurement_history, _store, external_ops
 from ergora.autopilot.workspace.execution import rollback
@@ -310,8 +310,36 @@ def referenced_check(ctx: ExecContext, ticket: DispatchTicket, fields: dict) -> 
     elif not isinstance(request, dict) or request.get("purpose") != "milestone":
         return None
     _, run = _store.load_run_state(ctx.state, ticket.run_id)
+    if run.get("remeasurement_due"):
+        return None
+    grant = active_contract(run)
+    role_map = grant.get("measurement_roles")
+    requested_role: str | None = None
+    if request is not None:
+        config_ref = request.get("configuration_ref")
+        if not isinstance(config_ref, str) or not config_ref.strip():
+            return None
+        try:
+            requested_role = confirmation.resolve_measurement_role(config_ref, role_map)
+        except ValueError:
+            return None
+        if not confirmation.role_allows_milestone_reuse(
+            requested_role, requested_role=requested_role, remeasurement_due=False,
+        ):
+            return None
+    grant_digest = canonical_sha256(grant)
     for shot in reversed(run.get("trial_measurements", ())):
-        if shot["contract_sha256"] != canonical_sha256(active_contract(run)):
+        if shot["contract_sha256"] != grant_digest:
+            continue
+        source_role = shot.get("measurement_role")
+        if source_role is None:
+            try:
+                source_role = confirmation.resolve_measurement_role(shot["configuration_ref"], role_map)
+            except ValueError:
+                continue
+        if not confirmation.role_allows_milestone_reuse(
+            source_role, requested_role=requested_role, remeasurement_due=False,
+        ):
             continue
         if request is not None:
             if request != {"candidate_commit": shot["candidate_commit"], "configuration_ref": shot["configuration_ref"],

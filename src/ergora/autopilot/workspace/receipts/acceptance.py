@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from ergora.autopilot.policy import benchmark, trial_custody
+from ergora.autopilot.policy import trial_custody
 from ergora.autopilot.workspace.execution import cleanup as ws_cleanup
 from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.execution import supervision as ws_supervision
@@ -19,6 +19,7 @@ from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.git import manifest as ws_manifest
 from ergora.autopilot.workspace.git import objects as ws_objects
 from ergora.autopilot.workspace.receipts import evidence as ws_evidence
+from ergora.evidence.workspace import evidence_exclusion
 from ergora.identity import sha256
 from ergora.storage.assets import (
     MAX_TREE_BYTES,
@@ -67,6 +68,63 @@ def _measurement_bytes(run_dir: Path, digest: str) -> bytes:
     return raw
 
 
+def verifier_observations(
+    stdout: bytes,
+    candidate: str,
+    comparator: str | None,
+    *,
+    admitted_contract: dict | None = None,
+    host_receipt: dict | None = None,
+    verifier_sha256: str | None = None,
+) -> dict:
+    """Authenticate a verifier's observation against host-only shot bindings, never its own assertions.
+
+    The pinned local program produces a complete receipt. For remote collection
+    it may instead echo the canonical digest of the independently sealed receipt.
+    """
+    unverified = {"producer_kind": "unverified_observation", "is_promotion_eligible_measurement": False}
+    try:
+        output = decode_record(stdout)
+    except ValueError:
+        return {**unverified, "evidence_incomplete": True}
+    excluded = evidence_exclusion(output)
+    if excluded or not isinstance(admitted_contract, dict):
+        return {**unverified, **excluded}
+    try:
+        observed = trial_custody.validate_measurement_receipt(host_receipt if host_receipt is not None else output)
+        digest = canonical_sha256(observed)
+    except (ValueError, RecursionError):
+        return {**unverified, "evidence_incomplete": True}
+    producer = observed["producer_kind"]
+    bindings = admitted_contract.get("authenticated_receipts", {})
+    if (not sha256(verifier_sha256) or admitted_contract.get("verifier_sha256") != verifier_sha256
+            or not isinstance(bindings, dict) or observed["candidate_commit"] != candidate
+            or observed["comparator_commit"] != comparator):
+        return {**unverified, "evidence_incomplete": True}
+    if host_receipt is not None:
+        if (producer != "host_collector_verified"
+                or (output != {"measurement_ref": digest} and canonical_sha256(output) != digest)):
+            return {**unverified, "evidence_incomplete": True}
+    elif producer != "pinned_local_verifier" or admitted_contract.get("producer_kind") != producer:
+        return {**unverified, "evidence_incomplete": True}
+    op_id = observed["op_id"]
+    if producer == "pinned_local_verifier" and op_id not in bindings:
+        # Only the host calls this branch after pin, sandbox and teardown verification.
+        bindings = {**bindings, op_id: digest}
+    bound = {**admitted_contract, "authenticated_receipts": bindings}
+    if not trial_custody.authenticated_measurement(observed, admitted_contract=bound):
+        return {**unverified, "evidence_incomplete": True}
+    eligible = trial_custody.is_promotion_eligible_measurement(observed, admitted_contract=bound)
+    return {
+        "producer_kind": producer, "measurement_ref": digest, "contract_sha256": observed["contract_sha256"],
+        "op_id": op_id, "ordinal": observed["ordinal"], "request_sha256": observed["request_sha256"],
+        "package_sha256": observed["package_sha256"],
+        "measurement_status": observed["status"], "is_promotion_eligible_measurement": eligible,
+        **trial_custody.measurement_exclusions(observed, admitted_contract=bound),
+        **({"measured_gain": True} if eligible else {}),
+    }
+
+
 def verify_measurement_evidence(run_dir: Path, receipt: dict) -> None:
     """Recompute the original comparison from the sealed contract and terminal receipt on cold read."""
     check = receipt.get("acceptance_check") or {}
@@ -83,7 +141,7 @@ def verify_measurement_evidence(run_dir: Path, receipt: dict) -> None:
             or refs.get("receipt") != (ref if remote else None)
             or not sha256(check.get("verifier_sha256")) or contract.get("verifier_sha256") != check["verifier_sha256"]):
         raise ValueError("Measurement evidence differs from its frozen verifier inputs")
-    result = benchmark.verifier_observations(
+    result = verifier_observations(
         observed, receipt["round_end_head"], receipt["round_start_head"],
         admitted_contract=contract, host_receipt=decode_record(observed) if remote else None,
         verifier_sha256=check["verifier_sha256"],
@@ -460,7 +518,7 @@ def _run_acceptance_command(
     if launch.verifier is not None:
         # An abort is evidence about the attempt even when the process reports no gain.
         verified = passed and not res.out_trunc
-        observations = benchmark.verifier_observations(
+        observations = verifier_observations(
             res.out_bytes, end_head, request.round_start_head,
             admitted_contract=inputs.get("contract") if verified else None,
             host_receipt=inputs.get("receipt"), verifier_sha256=spec["verifier_sha256"],

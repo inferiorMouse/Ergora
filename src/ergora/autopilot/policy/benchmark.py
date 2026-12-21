@@ -25,13 +25,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ergora.agents.tools import job_tool
-from ergora.autopilot.policy import trial_custody
 from ergora.autopilot.policy.experiment_cards import validate_ceiling
 from ergora.autopilot.policy.paired import _digest, _name, _paired_score, _positive, comparator_score
-from ergora.autopilot.policy.paired import measured_workspace_gain as measured_workspace_gain
-from ergora.autopilot.policy.trial_custody import is_promotion_eligible_measurement as is_promotion_eligible_measurement
 from ergora.definitions import graph_contracts
-from ergora.evidence.workspace import evidence_exclusion
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, read_raw
 
 _TRIAL_KEYS = {"experiment-planner": ["candidate"], "reviewer": ["candidate", "metrics"]}
@@ -320,57 +316,6 @@ def _trial(observed):
     if disposition != "measured" or trial["quality_passed"] is not True:
         raise ValueError("Unclassified benchmark outcome or missing quality result")
     return _paired_score(trial)
-
-
-def verifier_observations(stdout: bytes, candidate: str, comparator: str | None, *,
-                          admitted_contract: dict | None = None, host_receipt: dict | None = None,
-                          verifier_sha256: str | None = None) -> dict:
-    """Authenticate a verifier's observation against host-only shot bindings, never its own assertions.
-
-    The pinned local program produces a complete receipt. For remote collection
-    it may instead echo the canonical digest of the independently sealed receipt.
-    """
-    unverified = {"producer_kind": "unverified_observation", "is_promotion_eligible_measurement": False}
-    try:
-        output = decode_record(stdout)
-    except ValueError:
-        return {**unverified, "evidence_incomplete": True}
-    excluded = evidence_exclusion(output)
-    if excluded or not isinstance(admitted_contract, dict):
-        return {**unverified, **excluded}
-    try:
-        observed = trial_custody.validate_measurement_receipt(host_receipt if host_receipt is not None else output)
-        digest = canonical_sha256(observed)
-    except (ValueError, RecursionError):
-        return {**unverified, "evidence_incomplete": True}
-    producer = observed["producer_kind"]
-    bindings = admitted_contract.get("authenticated_receipts", {})
-    if (not _digest(verifier_sha256) or admitted_contract.get("verifier_sha256") != verifier_sha256
-            or not isinstance(bindings, dict) or observed["candidate_commit"] != candidate
-            or observed["comparator_commit"] != comparator):
-        return {**unverified, "evidence_incomplete": True}
-    if host_receipt is not None:
-        if (producer != "host_collector_verified"
-                or (output != {"measurement_ref": digest} and canonical_sha256(output) != digest)):
-            return {**unverified, "evidence_incomplete": True}
-    elif producer != "pinned_local_verifier" or admitted_contract.get("producer_kind") != producer:
-        return {**unverified, "evidence_incomplete": True}
-    op_id = observed["op_id"]
-    if producer == "pinned_local_verifier" and op_id not in bindings:
-        # Only the host calls this branch after pin, sandbox and teardown verification.
-        bindings = {**bindings, op_id: digest}
-    bound = {**admitted_contract, "authenticated_receipts": bindings}
-    if not trial_custody.authenticated_measurement(observed, admitted_contract=bound):
-        return {**unverified, "evidence_incomplete": True}
-    eligible = is_promotion_eligible_measurement(observed, admitted_contract=bound)
-    return {
-        "producer_kind": producer, "measurement_ref": digest, "contract_sha256": observed["contract_sha256"],
-        "op_id": op_id, "ordinal": observed["ordinal"], "request_sha256": observed["request_sha256"],
-        "package_sha256": observed["package_sha256"],
-        "measurement_status": observed["status"], "is_promotion_eligible_measurement": eligible,
-        **trial_custody.measurement_exclusions(observed, admitted_contract=bound),
-        **({"measured_gain": True} if eligible else {}),
-    }
 
 
 def candidates_sha256(grant):

@@ -2135,9 +2135,31 @@ def admitted_acceptance_checklist(run: dict[str, Any]) -> list[dict[str, str]] |
     return None
 
 
+@dataclass(frozen=True)
+class ChecklistScope:
+    """Resolved non-blind recipient and reviewer scope for a host-frozen acceptance checklist."""
+
+    recipients: tuple[str, ...]
+    applicable_reviewers: tuple[str, ...]
+    blocking_reviewers: tuple[str, ...]
+
+
 def is_blind_projection_mode(mode: str) -> bool:
     """Return True for strict blind_problem_brief or opt-in fact_rich_narrative_blind."""
     return mode in _BLIND_PROJECTION_MODES
+
+
+def _is_actual_checklist_leaf(item: Any) -> bool:
+    return (
+        isinstance(item, dict)
+        and isinstance(item.get("path"), str)
+        and item.get("kind") in (None, "agent", "tool")
+        and ("role" in item or "capability" in item)
+    )
+
+
+def _leaf_receives_checklist(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
+    return not is_blind_projection_mode(effective_run_projection(run, leaf).mode)
 
 
 def leaf_acceptance_checklist(run: dict[str, Any], leaf: dict[str, Any]) -> list[dict[str, str]] | None:
@@ -2145,9 +2167,45 @@ def leaf_acceptance_checklist(run: dict[str, Any], leaf: dict[str, Any]) -> list
     checklist = admitted_acceptance_checklist(run)
     if checklist is None:
         return None
-    if is_blind_projection_mode(effective_run_projection(run, leaf).mode):
+    if not _leaf_receives_checklist(run, leaf):
         return None
     return checklist
+
+
+def resolve_checklist_scope(
+    run: dict[str, Any],
+    leaves: Sequence[dict[str, Any]] | None = None,
+    *,
+    authenticate: bool = False,
+) -> ChecklistScope | None:
+    """Resolve checklist recipients, applicable reviewers, and blocking reviewers from actual leaf views."""
+    if authenticate:
+        if admitted_acceptance_checklist(run) is None:
+            return None
+    elif not (run.get("config") or {}).get("inputs", {}).get("acceptance_checklist"):
+        return None
+    raw_leaves = list(leaves) if leaves is not None else list(run.get("leaves") or ())
+    actual_leaves = [item for item in raw_leaves if _is_actual_checklist_leaf(item)]
+    view = {**run, "leaves": actual_leaves}
+    recipients = sorted(
+        leaf["path"] for leaf in actual_leaves
+        if _leaf_receives_checklist(view, leaf)
+    )
+    applicable_reviewers = sorted(
+        leaf["path"] for leaf in actual_leaves
+        if leaf.get("role") == "reviewer" and _leaf_receives_checklist(view, leaf)
+    )
+    blocking_reviewers = sorted(
+        leaf["path"] for leaf in actual_leaves
+        if leaf.get("role") == "reviewer"
+        and leaf.get("review_requirement", "required") == "required"
+        and _leaf_receives_checklist(view, leaf)
+    )
+    return ChecklistScope(
+        recipients=tuple(recipients),
+        applicable_reviewers=tuple(applicable_reviewers),
+        blocking_reviewers=tuple(blocking_reviewers),
+    )
 
 
 def checklist_recipient_leaves(
@@ -2155,15 +2213,8 @@ def checklist_recipient_leaves(
     leaves: Sequence[dict[str, Any]] | None = None,
 ) -> list[str]:
     """Return sorted leaf paths eligible to receive the host-frozen acceptance checklist."""
-    if admitted_acceptance_checklist(run) is None:
-        return []
-    target_leaves = list(leaves) if leaves is not None else list(run.get("leaves") or ())
-    view = {**run, "leaves": target_leaves} if leaves is not None else run
-    return sorted(
-        leaf["path"] for leaf in target_leaves
-        if isinstance(leaf, dict) and isinstance(leaf.get("path"), str)
-        and not is_blind_projection_mode(effective_run_projection(view, leaf).mode)
-    )
+    scope = resolve_checklist_scope(run, leaves, authenticate=True)
+    return list(scope.recipients) if scope is not None else []
 
 
 def checklist_required_reviewer_paths(
@@ -2171,20 +2222,29 @@ def checklist_required_reviewer_paths(
     leaves: Sequence[dict[str, Any]],
 ) -> frozenset[str] | None:
     """Return non-blind reviewer paths gated by acceptance_checklist, or None when no checklist is configured."""
-    if not (run.get("config") or {}).get("inputs", {}).get("acceptance_checklist"):
-        return None
-    actual_leaves = [
-        item for item in leaves
-        if isinstance(item, dict)
-        and item.get("kind") in (None, "agent", "tool")
-        and ("role" in item or "capability" in item)
-    ]
-    view = {**run, "leaves": actual_leaves}
-    return frozenset(
-        leaf["path"] for leaf in actual_leaves
-        if leaf.get("role") == "reviewer" and isinstance(leaf.get("path"), str)
-        and not is_blind_projection_mode(effective_run_projection(view, leaf).mode)
-    )
+    scope = resolve_checklist_scope(run, leaves, authenticate=False)
+    return frozenset(scope.applicable_reviewers) if scope is not None else None
+
+
+def verify_admitted_checklist_binding(
+    run: dict[str, Any],
+    admitted_record: dict[str, Any] | None,
+) -> list[dict[str, str]] | None:
+    """Verify the host-frozen checklist digest and recipient leaves against the original admission record."""
+    checklist = admitted_acceptance_checklist(run)
+    admission_meta = run.get("admission")
+    admitted_sha = admission_meta.get("acceptance_checklist_sha256") if isinstance(admission_meta, dict) else None
+    if admitted_record is None:
+        if checklist is not None or (isinstance(admission_meta, dict) and admission_meta.get("leaf_bindings_sha256")):
+            raise ValueError("Autopilot admission bindings missing from persisted run")
+        return checklist
+    if admitted_record.get("acceptance_checklist_sha256") != admitted_sha:
+        raise ValueError("Acceptance checklist differs from admission")
+    if (
+        admitted_sha is not None or "acceptance_checklist_leaves" in admitted_record
+    ) and admitted_record.get("acceptance_checklist_leaves") != checklist_recipient_leaves(run):
+        raise ValueError("Acceptance checklist recipient leaves differ from admission")
+    return checklist
 
 
 def render_acceptance_checklist_lines(run: dict[str, Any], leaf: dict[str, Any]) -> list[str]:

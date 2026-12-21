@@ -1,7 +1,12 @@
 """Shared numeric and identity checks for paired benchmark and workspace scoring."""
 
+from __future__ import annotations
+
+import math
 import re
 import statistics
+from collections.abc import Sequence
+from typing import Any
 
 from ergora.evidence.workspace import evidence_exclusion
 
@@ -50,3 +55,86 @@ def measured_workspace_gain(trial: dict, candidate: str, comparator: str | None)
         return score > reference if comparison == "at_least" else score < reference
     except (ValueError, RecursionError):
         return False
+
+
+def paired_median_ratio_ci(
+    pairs: Sequence[Sequence[float | int]],
+    *,
+    direction: str = "maximize",
+) -> dict[str, Any]:
+    """Compute a report-only exact nonparametric 95% sign-test CI for paired speed ratios.
+
+    In both directions ratios are oriented so values > 1.0 favor the candidate:
+    - ``maximize``: ``candidate / baseline``
+    - ``minimize``: ``baseline / candidate``
+
+    Requires independent finite positive pairs. With fewer than 6 pairs no two-sided
+    95% sign-test interval exists (2 * C(5, 0) / 2^5 = 0.0625 > 0.05) and the function
+    returns ``status="insufficient_pairs"``.
+    """
+    if direction not in ("maximize", "minimize"):
+        raise ValueError("direction must be 'maximize' or 'minimize'")
+    if isinstance(pairs, str | bytes) or not isinstance(pairs, Sequence):
+        raise ValueError("pairs must be a sequence of positive [baseline, candidate] pairs")
+    ratios: list[float] = []
+    for pair in pairs:
+        if isinstance(pair, str | bytes) or not isinstance(pair, Sequence) or len(pair) != 2:
+            raise ValueError("Each paired sample must contain exactly two finite positive numbers")
+        baseline, candidate = pair[0], pair[1]
+        if (
+            type(baseline) not in (int, float)
+            or type(candidate) not in (int, float)
+            or not math.isfinite(baseline)
+            or not math.isfinite(candidate)
+            or baseline <= 0
+            or candidate <= 0
+        ):
+            raise ValueError("Paired ratio CI requires finite strictly positive baseline and candidate values")
+        ratio = float(candidate) / float(baseline) if direction == "maximize" else float(baseline) / float(candidate)
+        if not math.isfinite(ratio) or ratio <= 0:
+            raise ValueError("Paired ratio CI produced a non-finite ratio")
+        ratios.append(ratio)
+
+    n = len(ratios)
+    ratios.sort()
+    median_ratio = float(statistics.median(ratios)) if n else None
+    if n < 6:
+        return {
+            "method": "paired_sign_order_statistic_95_v1",
+            "status": "insufficient_pairs",
+            "report_only": True,
+            "direction": direction,
+            "pair_count": n,
+            "achieved_confidence": None,
+            "order_statistic_rank": None,
+            "lower_ratio": None,
+            "upper_ratio": None,
+            "median_ratio": median_ratio,
+        }
+
+    denom = 1 << n
+    cum_comb = 0
+    best_k = 0
+    best_tail = 0
+    for k in range(1, (n // 2) + 1):
+        cum_comb += math.comb(n, k - 1)
+        # Exact test for 2 * cum_comb / 2^n <= 0.05 without floating-point rounding drift.
+        if 2 * cum_comb * 20 <= denom:
+            best_k = k
+            best_tail = cum_comb
+        else:
+            break
+
+    achieved_confidence = 1.0 - (2 * best_tail) / denom
+    return {
+        "method": "paired_sign_order_statistic_95_v1",
+        "status": "ok",
+        "report_only": True,
+        "direction": direction,
+        "pair_count": n,
+        "achieved_confidence": achieved_confidence,
+        "order_statistic_rank": best_k,
+        "lower_ratio": ratios[best_k - 1],
+        "upper_ratio": ratios[n - best_k],
+        "median_ratio": median_ratio,
+    }

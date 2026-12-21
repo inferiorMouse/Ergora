@@ -7,9 +7,9 @@ authenticated_receipts mapping (operation ID to verified blob SHA-256).
 Neither a writer nor a reviewer supplies that mapping.
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
-from ergora.autopilot.policy import paired
+from ergora.autopilot.policy import confirmation, paired
 from ergora.autopilot.policy._types import RUN_ID_RE
 from ergora.identity import canonical_sha256, git_oid, nonblank_text, sha256
 
@@ -44,7 +44,8 @@ def validate_measurement_contract(raw: dict) -> dict:
     """Normalize the operator's scientific grant. Configuration names have no path semantics."""
     required = {"shot_limit", "configurations", "workload_digest", "hardware_class", "scoring_window_digest",
                 "comparison_policy_digest", *_SCORE}
-    if (not isinstance(raw, dict) or not required <= raw.keys() <= required | {"provider", "amendable_rules"}
+    optional = {"provider", "amendable_rules", "measurement_roles", "require_cold_final"}
+    if (not isinstance(raw, dict) or not required <= raw.keys() <= required | optional
             or type(raw["shot_limit"]) is not int or raw["shot_limit"] < 1
             or not _line(raw["hardware_class"]) or not _line(raw.get("provider", "pinned_local_verifier"))
             or not all(sha256(raw[key]) for key in ("workload_digest", "scoring_window_digest", "comparison_policy_digest"))
@@ -64,7 +65,17 @@ def validate_measurement_contract(raw: dict) -> dict:
                 or not all(type(rule[k]) in (float, int) and 0 <= rule[k] < float("inf") for k in ("tolerance", "replacement"))
                 or rule["tolerance"] == rule["replacement"]):
             raise ValueError("Only admitted finite comparison tolerances can be amended")
+    validated_roles: dict[str, confirmation.MeasurementRole] | None = None
+    if "measurement_roles" in raw:
+        validated_roles = confirmation.validate_measurement_roles(raw["measurement_roles"], configs.keys())
+    if "require_cold_final" in raw:
+        if type(raw["require_cold_final"]) is not bool:
+            raise ValueError("measurement_contract.require_cold_final must be a boolean")
+        if raw["require_cold_final"] is True and not (validated_roles and "final" in validated_roles.values()):
+            raise ValueError("measurement_contract.require_cold_final requires a configuration with role 'final'")
     result = {"provider": "pinned_local_verifier", "amendable_rules": rules, **raw}
+    if validated_roles is not None:
+        result["measurement_roles"] = validated_roles
     canonical_sha256(result)
     return result
 
@@ -88,17 +99,40 @@ def validate_measure_request(request: dict, *, run_id: str, round: int, ordinal:
             "candidate_ref": ref, "request_sha256": canonical_sha256(bound)}
 
 
+def contract_measurement_role(contract: dict) -> confirmation.MeasurementRole:
+    """Resolve the host-frozen measurement role for a reserved or admitted contract."""
+    role = contract.get("measurement_role")
+    if role is not None:
+        return confirmation.resolve_measurement_role("_bound", {"_bound": role})
+    config_ref = contract.get("configuration_ref")
+    role_map = contract.get("measurement_roles")
+    if isinstance(config_ref, str) and config_ref:
+        return confirmation.resolve_measurement_role(config_ref, role_map)
+    return "comparable"
+
+
 def reserved_contract(grant: dict, intent: dict, comparator: str) -> dict:
     """Derive the same immutable scientific contract at reservation and on journal replay."""
     key = intent["operation_key"]
     configuration = intent["configuration_sha256"]
     provider = grant["provider"]
+    role_fields: dict = {}
+    if "measurement_roles" in grant or "require_cold_final" in grant:
+        role = confirmation.resolve_measurement_role(intent["configuration_ref"], grant.get("measurement_roles"))
+        if not confirmation.role_allows_purpose(role, intent["purpose"]):
+            raise ValueError(
+                f"Measurement purpose {intent['purpose']!r} is incompatible with host-frozen role {role!r}"
+            )
+        role_fields["measurement_role"] = role
+        if "require_cold_final" in grant:
+            role_fields["require_cold_final"] = grant["require_cold_final"]
     package = {"candidate_commit": intent["candidate_commit"], "configuration_sha256": configuration,
                "workload_digest": grant["workload_digest"]}
     return {
         **{k: grant[k] for k in ("metric", "unit", "direction", "evaluator_digest", "hardware_class",
                                  "workload_digest", "scoring_window_digest", "comparison_policy_digest", "amendable_rules")},
         **({"comparison_rules": grant["comparison_rules"]} if "comparison_rules" in grant else {}),
+        **role_fields,
         **intent, "op_id": key, "verifier_sha256": grant["evaluator_digest"], "contract_sha256": canonical_sha256(grant),
         "comparator_commit": comparator, "package_sha256": canonical_sha256(package),
         "producer_kind": "pinned_local_verifier" if provider == "pinned_local_verifier" else "host_collector_verified",
@@ -191,6 +225,8 @@ def _policy_digest(fields: dict) -> str:
 
 def comparable_gain(receipt: dict, contract: dict) -> bool | None:
     """Return a verified gain, verified non-improvement, or None for incomparable evidence."""
+    if not confirmation.role_is_comparable(contract_measurement_role(contract)):
+        return None
     if (receipt["status"] != "measured" or receipt.get("quality_passed") is not True
             or receipt.get("cleanup_confirmed") is not True or receipt.get("profiled") is not False
             or receipt["candidate_commit"] == receipt["comparator_commit"] or not receipt.get("paired_samples")
@@ -225,7 +261,9 @@ def measurement_exclusions(observed: dict, *, admitted_contract: dict) -> dict:
     if observed.get("cleanup_confirmed") is not True:
         return {"evidence_incomplete": True, "needs_reconciliation": True}
     if observed["status"] in _INFRA or (observed["status"] == "measured"
-            and observed["candidate_commit"] != observed["comparator_commit"] and comparable_gain(observed, admitted_contract) is None):
+            and observed["candidate_commit"] != observed["comparator_commit"]
+            and confirmation.role_is_comparable(contract_measurement_role(admitted_contract))
+            and comparable_gain(observed, admitted_contract) is None):
         return {"evidence_incomplete": True}
     return {}
 
@@ -281,11 +319,18 @@ def _cohort(fields: dict) -> str:
                                 _policy_digest(fields), fields["hardware_class"], fields["scoring_window_digest"])
 
 
-def evaluate_measurement_stagnation(receipts: Iterable[dict], *, admitted_contract: dict, threshold: int = 2) -> dict:
+def evaluate_measurement_stagnation(
+    receipts: Iterable[dict],
+    *,
+    admitted_contract: dict,
+    threshold: int = 2,
+    role_by_op: Mapping[str, str] | None = None,
+) -> dict:
     """Replay a run's ordered terminal shots. Only the active cohort's suffix contributes.
 
     Each old candidate is authenticated by its original blob binding. The
     current promotion candidate need not be the candidate of a previous shot.
+    ``search_only`` shots are excluded from comparable stagnation and streaks.
     """
     if type(threshold) is not int or threshold < 1:
         raise ValueError("Stagnation threshold must be a positive integer")
@@ -304,6 +349,13 @@ def evaluate_measurement_stagnation(receipts: Iterable[dict], *, admitted_contra
         seen[op] = digest
         if not _authenticated(observed, digest, admitted_contract):
             continue
+        op_role = (
+            role_by_op.get(op, "comparable")
+            if role_by_op is not None
+            else contract_measurement_role(admitted_contract)
+        )
+        if not confirmation.role_is_comparable(op_role):
+            continue
         if _cohort(observed) != active:
             count = oom = rejected = excluded = 0
             triggering = None
@@ -316,7 +368,7 @@ def evaluate_measurement_stagnation(receipts: Iterable[dict], *, admitted_contra
                 oom, rejected = oom + 1, 0
             elif status == "numerical_rejected":
                 oom, rejected = 0, rejected + 1
-            elif (improved := comparable_gain(observed, admitted_contract)) is not None:
+            elif (improved := comparable_gain(observed, {**admitted_contract, "measurement_role": op_role})) is not None:
                 oom = rejected = 0
                 count = 0 if improved else count + 1
                 if count == threshold:
@@ -385,6 +437,7 @@ def validate_assumption_challenge(response: dict, *, admitted_contract: dict, ob
     failure = observed.get("failed_comparison") or {}
     supported = bool(
         refs and candidate == {"measurement_ref": canonical_sha256(observed)}
+        and confirmation.role_is_comparable(contract_measurement_role(admitted_contract))
         and raw["contract_sha256"] == admitted_contract["contract_sha256"]
         and observed["status"] == "numerical_rejected" and observed["candidate_commit"] != observed["comparator_commit"]
         and failure.get("subject") == subject and failure["absolute_error"] > rule["tolerance"]
@@ -415,6 +468,8 @@ def amended_contract(grant: dict, subject: str) -> dict:
 
 def regrade(observed: dict, bound: dict, replacement: dict, subject: str) -> dict:
     """Re-evaluate the single failed finite comparison, retaining the original sealed observation."""
+    if not confirmation.role_is_comparable(contract_measurement_role(bound)):
+        raise ValueError("Cannot regrade a search_only measurement")
     failure = observed["failed_comparison"]
     if (not authenticated_measurement(observed, admitted_contract=bound) or failure["subject"] != subject
             or observed["status"] != "numerical_rejected" or failure["other_checks_passed"] is not True

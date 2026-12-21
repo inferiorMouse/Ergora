@@ -472,19 +472,7 @@ def _expand_projection(
     if type(record.get("dependency_graph_version")) is not int or record["dependency_graph_version"] != 2:
         raise ValueError("Unsupported Autopilot dependency graph")
     expanded = _evidence.expand(directory, _rounds.resolve_round_history(directory, record))
-    checklist = _projections.admitted_acceptance_checklist(expanded)
-    admission_meta = expanded.get("admission") or {}
-    admitted_sha = admission_meta.get("acceptance_checklist_sha256")
-    if admitted_record is None:
-        if checklist is not None or admission_meta.get("leaf_bindings_sha256"):
-            raise ValueError("Autopilot admission bindings missing from persisted run")
-    else:
-        if admitted_record.get("acceptance_checklist_sha256") != admitted_sha:
-            raise ValueError("Acceptance checklist differs from admission")
-        if (
-            admitted_sha is not None or "acceptance_checklist_leaves" in admitted_record
-        ) and admitted_record.get("acceptance_checklist_leaves") != _projections.checklist_recipient_leaves(expanded):
-            raise ValueError("Acceptance checklist recipient leaves differ from admission")
+    _projections.verify_admitted_checklist_binding(expanded, admitted_record)
     _measurement_history.verify(_records.database(directory), expanded, journal, directory=directory)
     return expanded
 

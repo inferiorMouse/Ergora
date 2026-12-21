@@ -184,14 +184,7 @@ def read_admitted_leaf_bindings(run_dir: Path, run: dict[str, Any], *, verify_co
     if (("review_carry_sha256" in record or findings.engineering(run.get("workflow")))
             and record.get("review_carry_sha256") != _review_carry_digest(run)):
         raise ValueError("Autopilot review history differs from the original admission")
-    admitted_checklist = admission.get("acceptance_checklist_sha256") if isinstance(admission, dict) else None
-    if record.get("acceptance_checklist_sha256") != admitted_checklist:
-        raise ValueError("Acceptance checklist differs from the original admission")
-    if (
-        (admitted_checklist is not None or "acceptance_checklist_leaves" in record)
-        and record.get("acceptance_checklist_leaves") != _projections.checklist_recipient_leaves(run)
-    ):
-        raise ValueError("Acceptance checklist recipient leaves differ from the original admission")
+    _projections.verify_admitted_checklist_binding(run, record)
     return record["leaves"]
 
 

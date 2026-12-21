@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from pathlib import Path
 
-from ergora.autopilot.policy import paired, trial_custody
+from ergora.autopilot.policy import confirmation, paired, trial_custody
 from ergora.autopilot.state import external_ops
 from ergora.autopilot.workspace.receipts import evidence
 from ergora.identity import canonical_json_bytes, canonical_sha256
@@ -76,6 +76,7 @@ def index_entry(contract: dict, pending: dict, observed: dict, bound: dict, arti
         "status": observed["status"], "verified_gain": comparison,
         **{key: contract[key] for key in ("candidate_commit", "candidate_ref", "comparator_commit", "contract_sha256",
                                           "configuration_ref", "package_sha256", "purpose", "round", "ordinal")},
+        **({"measurement_role": contract["measurement_role"]} if "measurement_role" in contract else {}),
     }
     if controls := trial_custody.contradictory_controls(observed, bound):
         row["control_refs"] = {ref: control["subject"] for ref, control in controls.items()}
@@ -209,9 +210,20 @@ def verify_attempt_bindings(run: dict, receipts: dict) -> None:
 def update_cohort(state: State, run: dict, contract: dict, changes: list[tuple[str, dict]]) -> None:
     entries = list(shots(run))
     receipts = {row["op_id"]: row["measurement_ref"] for row in entries}
+    grant = run.get("revised_contract") or run["admission"]["measurement_contract"]
+    role_map = grant.get("measurement_roles")
+    role_by_op = {
+        row["op_id"]: (
+            row["measurement_role"]
+            if "measurement_role" in row
+            else confirmation.resolve_measurement_role(row["configuration_ref"], role_map)
+        )
+        for row in entries
+    }
     stats = trial_custody.evaluate_measurement_stagnation(
         (decode_record(blobs.get_blob(state, row["measurement_ref"])) for row in entries),
         admitted_contract={**contract, "authenticated_receipts": receipts},
+        role_by_op=role_by_op,
     )
     previous = run.pop("stagnation_advisory", None)
     if advisory := stats.pop("stagnation_advisory"):
@@ -226,8 +238,19 @@ def inventory(run: dict, through: int, opening: dict, head: str | None) -> dict:
     rows = [row for entry in (*run.get("round_history", ()), run) if entry["round"] <= through
             for row in entry.get("trial_measurements", ())][:opening["count"]]
     contract = opening["contract_sha256"]
-    comparable = [row for row in rows if row["verified_gain"] is not None and row["contract_sha256"] == contract
-                  and row["comparator_commit"] == head]
+    role_map = (run.get("revised_contract") or run["admission"]["measurement_contract"]).get("measurement_roles")
+
+    def _is_comparable_row(row: dict) -> bool:
+        role = row.get("measurement_role") or confirmation.resolve_measurement_role(row["configuration_ref"], role_map)
+        return confirmation.role_is_comparable(role)
+
+    comparable = [
+        row for row in rows
+        if row["verified_gain"] is not None
+        and row["contract_sha256"] == contract
+        and row["comparator_commit"] == head
+        and _is_comparable_row(row)
+    ]
     direction = run["admission"]["measurement_contract"]["direction"]
     best = min if direction == "at_most" else max
     wins = [row for row in comparable if row["verified_gain"]]
@@ -237,8 +260,8 @@ def inventory(run: dict, through: int, opening: dict, head: str | None) -> dict:
         anchor = min(memory, key=lambda r: r["peak_hbm_gib"])
         anchors["memory_headroom_anchor"] = {key: anchor[key] for key in ("candidate_commit", "measurement_ref", "peak_hbm_gib")}
     window = run["admission"].get("ledger_window") or len(rows)
-    keys = ("op_id", "measurement_ref", "candidate_commit", "configuration_ref", "status", "score", "comparator_score",
-            "delta_score", "peak_hbm_gib",
+    keys = ("op_id", "measurement_ref", "candidate_commit", "configuration_ref", "measurement_role", "status",
+            "score", "comparator_score", "delta_score", "peak_hbm_gib",
             "verified_gain", "control_refs", "warning_signatures_sha256")
     return {**opening, "reference_anchors": anchors,
             "trial_measurements": [{k: row[k] for k in keys if k in row} for row in rows[-window:]]}

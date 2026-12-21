@@ -113,18 +113,20 @@ def decide(ctx: ExecContext, run: dict, request: _checkpoints.DecisionRequest,
         decision["revision_sha256"] = digest
         run.setdefault("contract_revisions", []).append({**revision, "revision_sha256": digest})
         run["revised_contract"] = replacement
-        reviewer = run["node_states"][slots.reviewer]
-        if reviewer["status"] == "completed":
-            _measurement_history.retain_attempt(ctx.state, run, slots.reviewer)
-        _admission.reset_node_outcome(reviewer, retry_round=run["round"])
-        reviewer["after_approved_round"] = 0
-        if grade["needs_remeasurement"]:
-            held = next(shot for shot in run["trial_measurements"] if shot["measurement_ref"] == grade["measurement_ref"])
-            run["remeasurement_due"] = {k: held[k] for k in ("candidate_commit", "configuration_ref")}
-            _measurement_history.retain_attempt(ctx.state, run, slots.writer)
-            writer.pop("timeout_grant", None)  # The cumulative sprint grant excludes external waiting.
-            _admission.reset_node_outcome(writer, retry_round=run["round"])
-            writer["workspace_round"]["interrupted_head"] = card["candidate_commit"]
+        for target in _rounds.amendment_targets(slots, needs_remeasurement=grade["needs_remeasurement"]):
+            if target == slots.reviewer:
+                reviewer = run["node_states"][slots.reviewer]
+                if reviewer["status"] == "completed":
+                    _measurement_history.retain_attempt(ctx.state, run, slots.reviewer)
+                _admission.reset_node_outcome(reviewer, retry_round=run["round"])
+                reviewer["after_approved_round"] = 0
+            elif target == slots.writer:
+                held = next(shot for shot in run["trial_measurements"] if shot["measurement_ref"] == grade["measurement_ref"])
+                run["remeasurement_due"] = {k: held[k] for k in ("candidate_commit", "configuration_ref")}
+                _measurement_history.retain_attempt(ctx.state, run, slots.writer)
+                writer.pop("timeout_grant", None)  # The cumulative sprint grant excludes external waiting.
+                _admission.reset_node_outcome(writer, retry_round=run["round"])
+                writer["workspace_round"]["interrupted_head"] = card["candidate_commit"]
     run["sprint_challenge"] = decision
     run.update(status="running", pending_decision=None, acceptance_report=None, stop_reason=None)
     _checkpoints.sync_cursor(run)

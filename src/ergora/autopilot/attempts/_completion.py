@@ -9,8 +9,8 @@ from typing import Any, NamedTuple
 
 from ergora.autopilot.attempts import _receipts
 from ergora.autopilot.inputs import _admission, _provenance, _receipt_inputs, _views
-from ergora.autopilot.policy import profiles, slice_metrics, trial_custody
-from ergora.autopilot.state import _counterfactual, _events, _projections, _records, _rounds
+from ergora.autopilot.policy import confirmation, profiles, slice_metrics, trial_custody
+from ergora.autopilot.state import _counterfactual, _events, _measurement_history, _projections, _records, _rounds
 from ergora.autopilot.state._rounds import (
     has_triage_exclusion as has_triage_exclusion,
 )
@@ -607,6 +607,72 @@ class FinalDecision(NamedTuple):
     provenance: tuple[dict[str, Any], ...]
 
 
+def _verify_cold_final_confirmation(run: dict, receipt: dict, settled: dict) -> None:
+    """Enforce cold final confirmation via policy/confirmation.py when require_cold_final is enabled."""
+    grant = run.get("revised_contract") or (run.get("admission") or {}).get("measurement_contract") or {}
+    if grant.get("require_cold_final") is not True:
+        return
+    check = receipt.get("acceptance_check") or {}
+    ref = check.get("measurement_ref")
+    all_shots = list(_measurement_history.shots(run))
+    shot = next(
+        (row for row in all_shots if row.get("op_id") == check.get("op_id") and row.get("measurement_ref") == ref),
+        None,
+    )
+    reconciliation_required = bool(check.get("needs_reconciliation") or run.get("reconciliation"))
+    if shot is None:
+        verdict = confirmation.evaluate_confirmation(
+            role="comparable",
+            status=str(check.get("measurement_status") or "incomplete"),
+            quality_passed=False,
+            cleanup_confirmed=not reconciliation_required,
+            profiled=None,
+            verified_gain=False,
+            reused_attempt=check.get("reused_attempt"),
+            op_id=check.get("op_id"),
+            reconciliation_required=reconciliation_required,
+        )
+        raise ValueError(f"Cold final confirmation required ({verdict.status}): {verdict.reason}")
+    prior_ops = tuple(row["op_id"] for row in all_shots if row is not shot)
+    role = shot.get("measurement_role") or confirmation.resolve_measurement_role(
+        shot["configuration_ref"], grant.get("measurement_roles"),
+    )
+    reused_attempt = check.get("reused_attempt")
+    if reused_attempt is None and shot.get("attempt_id") != receipt.get("agent_run_id"):
+        reused_attempt = shot.get("attempt_id")
+    advanced = settled.get("candidate_disposition") == "advance_incumbent"
+    expected_comparator = (
+        settled.get("comparator_commit")
+        if advanced
+        else (run.get("initial_context") or {}).get("workspace_baseline_head")
+    )
+    verified_gain = shot.get("verified_gain")
+    # verified_gain is non-None only when comparable_gain authenticated quality_passed=True,
+    # cleanup_confirmed=True, and profiled=False on the sealed host receipt.
+    quality_passed = verified_gain is not None
+    profiled = False if verified_gain is not None else None
+    verdict = confirmation.evaluate_confirmation(
+        role=role,
+        status=shot["status"],
+        quality_passed=quality_passed,
+        cleanup_confirmed=not reconciliation_required,
+        profiled=profiled,
+        verified_gain=verified_gain,
+        reused_attempt=reused_attempt,
+        prior_op_ids=prior_ops,
+        op_id=shot["op_id"],
+        candidate_commit=shot["candidate_commit"],
+        expected_candidate=settled.get("working_incumbent_head"),
+        comparator_commit=shot["comparator_commit"],
+        expected_comparator=expected_comparator,
+        contract_sha256=shot["contract_sha256"],
+        expected_contract_sha256=canonical_sha256(grant),
+        reconciliation_required=reconciliation_required,
+    )
+    if verdict.status != "eligible" or not verdict.cold_rerun_verified:
+        raise ValueError(f"Cold final confirmation failed ({verdict.status}): {verdict.reason}")
+
+
 def verify_settled_incumbent(run: dict, report: dict, *, automatic: bool = False) -> None:
     """Check the same settled trial against verified report rows at acceptance and on replay."""
     if not (slots := _rounds.trial_slots(run)):
@@ -642,6 +708,7 @@ def verify_settled_incumbent(run: dict, report: dict, *, automatic: bool = False
     _rounds.require_conclusive_check(run, receipt, trial, report)
     if settled.get("measurement_ref") != trial.get("measurement_ref"):
         raise ValueError("Settlement differs from original host measurement reference")
+    _verify_cold_final_confirmation(run, receipt, settled)
     if not advanced:
         return
     if (exclusion or evidence_exclusion(report)

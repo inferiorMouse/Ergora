@@ -322,6 +322,13 @@ def _verify_triage_release(run, waiting, decision, attempts):
 def _replay_review_decisions(state, run, leaves, journal):
     attempts, contexts, pending, preserved = {}, {}, {}, {}
     waiting, release, extension = {}, None, None
+
+    def invalidate_current(target: str) -> None:
+        preserved.pop(target, None)
+        contexts.pop(target, None)
+        pending.pop(target, None)
+        attempts.pop(target, None)
+
     for event in journal:
         name, details = event["event"], event["details"]
         path = details.get("node")
@@ -353,20 +360,14 @@ def _replay_review_decisions(state, run, leaves, journal):
                     None,
                 )
                 if revision is not None:
-                    reopened = [slots.reviewer]
-                    if (revision.get("grade") or {}).get("needs_remeasurement"):
-                        reopened.append(slots.writer)
-                    for target in reopened:
-                        preserved.pop(target, None)
-                        contexts.pop(target, None)
-                        pending.pop(target, None)
-                        attempts.pop(target, None)
+                    needs = (revision.get("grade") or {}).get("needs_remeasurement")
+                    if type(needs) is not bool:
+                        raise ValueError("needs_remeasurement must be a boolean")
+                    for target in _rounds.amendment_targets(slots, needs_remeasurement=needs):
+                        invalidate_current(target)
         elif name == "trial_writer_reopened":
             if (slots := _rounds.trial_slots(run)) and details.get("node") == slots.writer:
-                preserved.pop(slots.writer, None)
-                contexts.pop(slots.writer, None)
-                pending.pop(slots.writer, None)
-                attempts.pop(slots.writer, None)
+                invalidate_current(slots.writer)
         elif name == "leaf_completed":
             _record_completion(attempts, path, details)
             contexts.pop(path, None)
