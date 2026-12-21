@@ -296,13 +296,28 @@ def summarize_bucket_requests(
             else:
                 parsed_itls = [float(v) for v in raw_itls]
                 itl_sum_ms = math.fsum(parsed_itls)
-                span_tol = max(1e-3, 1e-3 * decode_span_ms)
-                if not math.isfinite(itl_sum_ms) or abs(itl_sum_ms - decode_span_ms) > span_tol:
-                    has_complete_itl = False
-                    itl_inconsistent_count += 1
+                if output_tokens == 2:
+                    # For a 2-token completion, the single ITL interval IS decode_span_ms.
+                    span_tol = 1e-9 * max(1.0, decode_span_ms)
+                    if not math.isfinite(itl_sum_ms) or abs(parsed_itls[0] - decode_span_ms) > span_tol:
+                        has_complete_itl = False
+                        itl_inconsistent_count += 1
+                    else:
+                        itls.append(decode_span_ms)
+                        req_worst_itl = decode_span_ms
                 else:
-                    itls.extend(parsed_itls)
-                    req_worst_itl = max(parsed_itls)
+                    span_tol = max(1e-3, 1e-3 * decode_span_ms)
+                    if not math.isfinite(itl_sum_ms) or abs(itl_sum_ms - decode_span_ms) > span_tol:
+                        has_complete_itl = False
+                        itl_inconsistent_count += 1
+                    else:
+                        gap = decode_span_ms - itl_sum_ms
+                        effective_itls = list(parsed_itls)
+                        if gap > 0.0:
+                            max_idx = max(range(len(effective_itls)), key=effective_itls.__getitem__)
+                            effective_itls[max_idx] += gap
+                        itls.extend(effective_itls)
+                        req_worst_itl = max(effective_itls)
         elif raw_itls not in (None, []):
             raise ValueError("Singleton output cannot have inter-token latencies")
 
@@ -900,9 +915,9 @@ def evaluate_serving_run(
         "package_sha256": _as_nonempty_str(ev.get("package_sha256")),
         "candidate_commit": _as_nonempty_str(ev.get("candidate_commit")),
         "comparator_commit": _as_nonempty_str(ev.get("comparator_commit")),
-        "workload_digest": _as_nonempty_str(ev.get("workload_digest") or contract.get("workload_digest")),
-        "comparison_policy_digest": _as_nonempty_str(ev.get("comparison_policy_digest") or contract.get("comparison_policy_digest")),
-        "scoring_window_digest": _as_nonempty_str(ev.get("scoring_window_digest") or contract.get("scoring_window_digest")),
+        "workload_digest": _as_nonempty_str(ev.get("workload_digest")),
+        "comparison_policy_digest": _as_nonempty_str(ev.get("comparison_policy_digest")),
+        "scoring_window_digest": _as_nonempty_str(ev.get("scoring_window_digest")),
     }
 
     return {

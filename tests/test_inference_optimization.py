@@ -1054,3 +1054,56 @@ def test_r2_p1_4_unhashable_measurement_role_without_teardown_preserves_recovery
     )
     assert observed["is_promotion_eligible_measurement"] is False
     assert observed["measurement_status"] == "incomplete"
+
+
+def test_r3_p1_1_evidence_binding_digests_do_not_fallback_to_serving_policy():
+    verifier = _load_verifier_module()
+    admitted = _sample_admitted_contract()
+    contract = {
+        **_load_contract(),
+        "workload_digest": admitted["workload_digest"],
+        "comparison_policy_digest": admitted["comparison_policy_digest"],
+        "scoring_window_digest": admitted["scoring_window_digest"],
+    }
+
+    for digest_key in ("workload_digest", "comparison_policy_digest", "scoring_window_digest"):
+        for bad_value in ("__MISSING__", [], ""):
+            ev = _passing_evidence(admitted)
+            if bad_value == "__MISSING__":
+                ev.pop(digest_key)
+            else:
+                ev[digest_key] = bad_value
+            verdict = verifier.evaluate_serving_run(contract, ev, requested_role="final")
+            assert verdict["binding"][digest_key] is None
+            with pytest.raises(ValueError, match=digest_key):
+                verifier.build_ergora_receipt(admitted, verdict)
+
+
+def test_r3_p1_2_two_token_itl_tolerance_cannot_cross_slo_ceiling():
+    verifier = _load_verifier_module()
+    contract = _load_contract()
+    admitted = _sample_admitted_contract()
+
+    # Exact R3 repro: 31 two-token requests at 10ms + 1 spanning 80.0625ms reporting [80.0] vs 80.0ms ceiling.
+    reqs = [
+        {"submit_ms": 0.0, "first_token_ms": 50.0, "last_token_ms": 60.0, "output_tokens": 2, "itl_ms": [10.0], "status": "ok"}
+        for _ in range(31)
+    ]
+    reqs.append(
+        {"submit_ms": 0.0, "first_token_ms": 50.0, "last_token_ms": 130.0625, "output_tokens": 2, "itl_ms": [80.0], "status": "ok"},
+    )
+    ev = _passing_evidence(admitted)
+    ev["buckets"]["short_text"] = {"window_seconds": 0.2, "peak_hbm_gib": 50.0, "requests": reqs}
+    verdict = verifier.evaluate_serving_run(contract, ev, requested_role="final")
+    assert verdict["verdict"] == "rejected"
+    assert verdict["qualified"] is False
+    short = verdict["bucket_results"]["short_text"]
+    assert "inconsistent_itl_span:1" in short["failures"]
+
+    # Reporting exact [80.0625] ALSO fails the 80.0ms ITL p99 ceiling.
+    reqs[-1]["itl_ms"] = [80.0625]
+    verdict_exact = verifier.evaluate_serving_run(contract, ev, requested_role="final")
+    assert verdict_exact["verdict"] == "rejected"
+    assert verdict_exact["qualified"] is False
+    assert any("itl_p99_ms:80.0625>80.0" in f for f in verdict_exact["bucket_results"]["short_text"]["failures"])
+
