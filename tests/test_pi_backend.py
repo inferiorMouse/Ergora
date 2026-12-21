@@ -553,7 +553,7 @@ def test_usage_sums_completed_assistant_messages_without_delta_or_turn_double_co
     assert metrics.usage == TokenUsage(17, 22, 14, False)
     assert metrics.total_tokens == 56
     assert metrics.normalized_tokens() == {
-        "uncached_input_tokens": 17, "cache_read_tokens": 22, "cache_write_tokens": 3, "output_tokens": 14,
+        "total_input_tokens": 42, "uncached_input_tokens": 17, "cache_read_tokens": 22, "cache_write_tokens": 3, "output_tokens": 14,
         "visible_output_tokens": 7, "reasoning_tokens": 7, "total_tokens": 56, "normalized_total": 56,
     }
 

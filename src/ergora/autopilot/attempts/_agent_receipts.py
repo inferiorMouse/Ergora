@@ -26,13 +26,16 @@ from ergora.autopilot.inputs._receipt_inputs import (
     effective_leaf_mode,
     mcp_identity,
     read_bound_leaf_task,
-    requires_candidate_repo_view,
     requires_mcp_receipt,
+    requires_repo_view,
 )
 from ergora.autopilot.inputs._receipt_inputs import _effective_budget_for_leaf as _effective_budget_for_leaf
 from ergora.autopilot.inputs._receipt_inputs import extended_wall_grant as extended_wall_grant
 from ergora.autopilot.inputs._receipt_inputs import inlined_packet_diff as inlined_packet_diff
 from ergora.autopilot.inputs._receipt_inputs import packet_diff_entries as packet_diff_entries
+from ergora.autopilot.inputs._receipt_inputs import (
+    requires_candidate_repo_view as requires_candidate_repo_view,
+)
 from ergora.autopilot.inputs._receipt_inputs import requires_leaf_envelope as requires_leaf_envelope
 from ergora.autopilot.inputs._receipt_inputs import scoped_evidence as scoped_evidence
 from ergora.autopilot.inputs._receipt_inputs import task_header as task_header
@@ -714,6 +717,9 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, replaced_review: b
             )
         except (OSError, ValueError) as error:
             raise ReceiptVerificationError(path, str(error)) from error
+        expected_rv_sha = envelope.get("required_repo_view_sha256")
+        if expected_rv_sha is not None and (not isinstance(repo, dict) or repo.get("materialization_sha256") != expected_rv_sha):
+            raise ReceiptVerificationError(path, "fact_rich_narrative_blind repository view differs from frozen envelope digest")
         grant = run_delivery.task_mcp_grant_digest(external_artifacts=external, repo_view=repo)
         if grant != node.get("grant_sha256"):
             raise ReceiptVerificationError(path, "Task MCP grant differs from the reservation")
@@ -725,7 +731,7 @@ def verify_agent_leaf(state: State, run: dict, leaf: dict, *, replaced_review: b
                 workspace_artifacts,
                 role=leaf["role"],
                 verdict=verdict,
-                require_repo_view=requires_candidate_repo_view(run, leaf),
+                require_repo_view=requires_repo_view(run, leaf),
                 repo_view_granted=repo is not None,
                 trial=trial,
             )

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from graphlib import TopologicalSorter
+from pathlib import PurePosixPath
 from typing import Any, NamedTuple
 
 ENGINEERING_REVIEW_CONTRACT = "engineering-review-v1"
@@ -60,6 +62,22 @@ def fact_rich_blind_permissions_forbidden(permissions: Any) -> bool:
         or "workspace" not in permissions["read"]
         or any(permissions.get(key) for key in ("write", "shell", "network"))
     )
+
+
+FACT_RICH_FORBIDDEN_REPO_PARTS = frozenset({".git", ".ergora"})
+
+
+def has_fact_rich_forbidden_repo_part(rel_path: str) -> bool:
+    """Return True if any path segment targets a forbidden control directory (.git or .ergora)."""
+    normalized = rel_path.replace("\\", "/").lstrip("/")
+    return any(part.lower() in FACT_RICH_FORBIDDEN_REPO_PARTS for part in PurePosixPath(normalized).parts)
+
+
+def check_fact_rich_repo_paths(paths: Iterable[str], *, label: str = "Repository view") -> None:
+    """Fail closed if any exposed repository path traverses .git or .ergora under fact_rich_narrative_blind."""
+    for item in paths:
+        if isinstance(item, str) and item and has_fact_rich_forbidden_repo_part(item):
+            raise ValueError(f"{label} exposes forbidden control directory path {item!r} for fact_rich_narrative_blind")
 
 
 def has_context_resource(doc: dict[str, Any] | None) -> bool:

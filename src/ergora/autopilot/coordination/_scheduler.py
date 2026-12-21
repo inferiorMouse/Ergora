@@ -185,7 +185,7 @@ def _verification_policy_for_entry(run: dict[str, Any], leaf: dict, entry: dict[
     return replace(
         _agent_receipts.host_verification_policy(run, leaf, entry),
         has_leaf_timeout_cap=bool(entry.get("has_leaf_timeout_cap", False)),
-        require_repo_view=_agent_receipts.requires_candidate_repo_view(run, leaf),
+        require_repo_view=_agent_receipts.requires_repo_view(run, leaf),
         allow_external_wait=ws_identity.workspace_authorized(run["config"], leaf),
     )
 

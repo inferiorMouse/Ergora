@@ -997,16 +997,29 @@ def normalize_extra(extra: Any, *, reviewer_only: bool = False) -> dict[str, Any
     return extra
 
 
-PROBLEM_BRIEF_STR_KEYS = frozenset({
+LEGACY_PROBLEM_BRIEF_KEYS = (
+    "objective",
+    "hard_constraints",
+    "measured_target",
+    "relevant_physics_summary",
+)
+PROBLEM_BRIEF_STR_KEYS = (
     "objective",
     "measured_target",
     "relevant_physics_summary",
     "profile_summary",
     "roofline_gap",
     "runtime_stack",
-})
+)
 PROBLEM_BRIEF_LIST_KEYS = frozenset({"hard_constraints", "falsified_leads"})
-PROBLEM_BRIEF_KEYS = PROBLEM_BRIEF_STR_KEYS | PROBLEM_BRIEF_LIST_KEYS
+PROBLEM_BRIEF_KEYS = frozenset(PROBLEM_BRIEF_STR_KEYS) | PROBLEM_BRIEF_LIST_KEYS
+PROBLEM_BRIEF_FACT_KEYS = (
+    *LEGACY_PROBLEM_BRIEF_KEYS,
+    "profile_summary",
+    "roofline_gap",
+    "runtime_stack",
+    "falsified_leads",
+)
 
 
 def _problem_brief(value: Any) -> dict[str, Any]:

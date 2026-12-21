@@ -229,7 +229,11 @@ def _apply_start_overrides(config: dict[str, Any], options: StartOptions) -> dic
         extra = dict(inputs["extra"])
         inputs["problem_brief"] = _projections.problem_brief_facts(extra.pop("problem_brief"))
         if not inputs["problem_brief"]:
-            raise ValueError("problem_brief requires an objective, constraints, target or physics summary")
+            raise ValueError(
+                "problem_brief requires at least one supported fact field "
+                "(objective, hard_constraints, measured_target, relevant_physics_summary, "
+                "profile_summary, roofline_gap, runtime_stack, or falsified_leads)"
+            )
         inputs["extra"] = extra
     if options.codex_config is not None:
         routing = normalized["routing"]
@@ -558,6 +562,10 @@ def _resolve_leaf_modes(project, previewed, options, stub_run, *, native):
         if _projections.is_blind_proposer_leaf(config, path, run=stub_run):
             overrides.setdefault(path, {}).update(mode="text-only", mode_defaulted=explicit is None)
         elif _projections.is_fact_rich_narrative_blind_leaf(config, path, run=stub_run):
+            if not native:
+                raise ValueError(
+                    f"{path}: fact_rich_narrative_blind requires an admitted native task-mcp leaf with workspace read permission"
+                )
             if explicit not in (None, "task-mcp"):
                 raise ValueError(f"{path}: fact_rich_narrative_blind requires 'task-mcp' mode, got {explicit!r}")
             if explicit is None:
@@ -567,13 +575,10 @@ def _resolve_leaf_modes(project, previewed, options, stub_run, *, native):
                         f"global mode {config['mode']!r}; set mode='task-mcp' or "
                         f"routing.node_overrides[{path!r}].mode='task-mcp'"
                     )
-                if native:
-                    mode, diagnostic = _default_readonly_mode(project, instances[path], options, required=True)
-                    defaults[path] = mode
-                    if diagnostic:
-                        diagnostics.append(diagnostic)
-                else:
-                    overrides.setdefault(path, {}).update(mode="task-mcp", mode_defaulted=True)
+                mode, diagnostic = _default_readonly_mode(project, instances[path], options, required=True)
+                defaults[path] = mode
+                if diagnostic:
+                    diagnostics.append(diagnostic)
         elif ws_identity.workspace_authorized(config, leaf):
             if explicit not in (None, "workspace-task-mcp"):
                 raise ValueError(f"{path}: workspace-authorized leaf requires mode='workspace-task-mcp', got {explicit!r}")
@@ -1090,25 +1095,42 @@ def _admit_repo_view_paths(run: dict, repo_paths: list[str], project: dict) -> l
             require_same_git_repository(admission["workspace_dir"], project["repo"])
     elif fact_rich and not explicit:
         initial.extend(path for path in fact_rich if path not in initial)
-        admission["fact_rich_repo_view_paths"] = sorted(fact_rich)
-        if admission.get("workspace_dir") and run["initial_context"].get("workspace_baseline_head"):
+        packet = run["initial_context"].get("review_packet")
+        if isinstance(packet, dict):
+            packet_repo = packet.get("repository")
+            packet_head = packet_repo.get("head") if isinstance(packet_repo, dict) else None
+            if not isinstance(packet_head, str) or not packet_head:
+                raise ValueError("Admitted review packet lacks repository.head commit for fact_rich_narrative_blind")
+            ws_rollback.verify_commit_exists(Path(project["repo"]), packet_head, label="review_packet.repository.head")
+        elif admission.get("workspace_dir") and run["initial_context"].get("workspace_baseline_head"):
             require_same_git_repository(admission["workspace_dir"], project["repo"])
     return initial
 
 
 def _publish_repo_view_grant(run_dir: Path, admitted: dict[str, Any], config: dict[str, Any], project: dict[str, Any]) -> None:
     context = admitted["initial_context"]
+    has_writers = any(ws_identity.workspace_authorized(config, leaf) for leaf in admitted["leaves"])
     if request := config["inputs"].get("repo_view"):
         repo, paths, commit = Path(project["repo"]), admitted["repo_paths"], request["commit"]
     elif (
-        (ws_dir := admitted["admission"].get("workspace_dir"))
+        has_writers
+        and (ws_dir := admitted["admission"].get("workspace_dir"))
         and (commit := context.get("workspace_baseline_head"))
         and (paths := admitted["repo_paths"])
     ):
         repo, request = Path(ws_dir), {"commit": commit}
-    elif paths := admitted["admission"].get("fact_rich_repo_view_paths"):
+    elif paths := admitted["repo_paths"]:
         repo = Path(project["repo"])
-        commit = ws_identity.git_head(repo)
+        if isinstance(packet := context.get("review_packet"), dict):
+            packet_repo = packet.get("repository")
+            commit = packet_repo.get("head") if isinstance(packet_repo, dict) else None
+            if not isinstance(commit, str) or not commit:
+                raise ValueError("Admitted review packet lacks repository.head commit for fact_rich_narrative_blind")
+            ws_rollback.verify_commit_exists(repo, commit, label="review_packet.repository.head")
+        elif (ws_dir := admitted["admission"].get("workspace_dir")) and (commit := context.get("workspace_baseline_head")):
+            repo = Path(ws_dir)
+        else:
+            commit = ws_identity.git_head(repo)
         request = {"commit": commit}
     else:
         return
@@ -1266,6 +1288,12 @@ def start_run(
             }
             admission["resolved_timeouts_sha256"] = canonical_sha256(timeout_record)
             _projections.validate_manifest_projections(run, checked["composition"], checked["manifest"]["root"])
+            for leaf in run["leaves"]:
+                if (
+                    "capability" not in leaf
+                    and _projections.is_fact_rich_narrative_blind_leaf(run["config"], leaf["path"], run=run)
+                ):
+                    _views.leaf_read_grants(run_dir, run, leaf, verify=True)
             _capacity.freeze_packet_diff_delivery_plan(run, checked["composition"])
             prompt_budgets = _capacity.compute_initial_prompt_budgets(run, checked["composition"])
             if run["initial_context"].get("recalled_lessons") and any(b["base_headroom_bytes"] < 0 for b in prompt_budgets.values()):

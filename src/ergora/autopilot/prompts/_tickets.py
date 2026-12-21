@@ -439,10 +439,7 @@ def _dispatch_ticket(
         workspace_branch=(run.get("initial_context") or {}).get("workspace_branch"),
         slice_policy=run.get("admission", {}).get("slice_policy"),
         round_start_head=round_start_head,
-        require_repo_view=(
-            _agent_receipts.requires_candidate_repo_view(run, leaf)
-            or _projections.effective_run_projection(run, leaf).mode == _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND
-        ),
+        require_repo_view=_agent_receipts.requires_repo_view(run, leaf),
         trial_review=is_trial_review,
         council_critic=_projections.opening_council_critic(run, leaf),
         evidence_report=report,

@@ -139,22 +139,26 @@ def _compile_leaf_tasks(
         task = _tasks._fit_leaf_task(run, composition, leaf, (upstream, diagnostic, drop_dir), run_dir=ctx.run_dir)
         _premise.verify(run, ctx.run_dir, composition, leaf, task)
         envelope = None
+        projection = _projections.effective_run_projection(run, leaf)
         if (
             _agent_receipts.requires_leaf_envelope(run, leaf, dispatch_budget=run["config"]["budget"])
+            or projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF
             or spilled_upstream
             or workspace_artifacts
         ):
             if "owner_clock" in run and [ref["instance"] for ref in references] != benchmark.upstream_paths(run, leaf):
                 raise _routing.LeafAdmissionRejectionError(leaf["path"], "requires verified original upstream evidence")
-            projection = _projections.effective_run_projection(run, leaf)
             projection_envelope: dict[str, Any] = {}
             if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
                 projection_envelope["leaf_projection"] = projection.mode
             elif projection.mode == _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND:
-                _, pinned_repo = _views.leaf_read_grants(ctx.run_dir, run, leaf, verify=True)
+                try:
+                    _, pinned_repo = _views.leaf_read_grants(ctx.run_dir, run, leaf, verify=True)
+                except (OSError, ValueError) as error:
+                    raise _routing.LeafAdmissionRejectionError(leaf["path"], str(error)) from error
                 if not isinstance(pinned_repo, dict) or not isinstance(pinned_repo.get("materialization_sha256"), str):
-                    raise ValueError(
-                        f"Leaf {leaf['path']} under fact_rich_narrative_blind lacks its verified pinned repository view"
+                    raise _routing.LeafAdmissionRejectionError(
+                        leaf["path"], "fact_rich_narrative_blind lacks its verified pinned repository view",
                     )
                 projection_envelope = {
                     "leaf_projection": projection.mode,

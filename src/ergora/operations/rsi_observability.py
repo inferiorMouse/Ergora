@@ -10,7 +10,7 @@ import json
 import math
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from statistics import median
 
 from ergora.agents.attempts import run_delivery
@@ -65,27 +65,45 @@ def _wall_seconds(run, *, last_completed_at: str | None = None):
     return elapsed if elapsed >= 0 else None
 
 
+def _timestamp_order_key(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
 def _normalized_usage(telemetry: dict) -> dict[str, int]:
-    usage = telemetry.get("usage") or {}
-    norm = telemetry.get("normalized_tokens") or {}
-    raw_input = usage.get("input_tokens")
-    cache_read = norm.get("cache_read_tokens") if "cache_read_tokens" in norm else usage.get("cached_input_tokens")
-    cache_write = norm.get("cache_write_tokens")
-    output = norm.get("output_tokens") if "output_tokens" in norm else usage.get("output_tokens")
-    cache_included = usage.get("cache_included_in_input")
-    uncached = norm.get("uncached_input_tokens")
-    total_input = None
-    if cache_included is True:
-        total_input = raw_input
-        if uncached is None and raw_input is not None and cache_read is not None and cache_read <= raw_input:
-            uncached = raw_input - cache_read
-    elif cache_included is False:
-        if uncached is None:
-            uncached = raw_input
-        if raw_input is not None:
-            total_input = raw_input + (cache_read or 0) + (cache_write or 0)
-    elif cache_read is None and cache_write is None:
-        total_input = raw_input
+    norm = telemetry.get("normalized_tokens")
+    if isinstance(norm, dict) and "total_input_tokens" in norm:
+        total_input = norm.get("total_input_tokens")
+        uncached = norm.get("uncached_input_tokens")
+        cache_read = norm.get("cache_read_tokens")
+        cache_write = norm.get("cache_write_tokens")
+        output = norm.get("output_tokens")
+    else:
+        usage = telemetry.get("usage") or {}
+        norm_map = norm if isinstance(norm, dict) else {}
+        raw_input = usage.get("input_tokens")
+        cache_read = norm_map.get("cache_read_tokens") if "cache_read_tokens" in norm_map else usage.get("cached_input_tokens")
+        cache_write = norm_map.get("cache_write_tokens")
+        output = norm_map.get("output_tokens") if "output_tokens" in norm_map else usage.get("output_tokens")
+        cache_included = usage.get("cache_included_in_input")
+        uncached = norm_map.get("uncached_input_tokens")
+        total_input = None
+        if cache_included is True:
+            total_input = raw_input
+            if uncached is None and raw_input is not None and cache_read is not None and cache_read <= raw_input:
+                uncached = raw_input - cache_read
+        elif cache_included is False:
+            if uncached is None:
+                uncached = raw_input
+            if raw_input is not None:
+                total_input = raw_input + (cache_read or 0) + (cache_write or 0)
+        elif cache_read is None and cache_write is None:
+            total_input = raw_input
     values = {
         "input_tokens": total_input,
         "total_input_tokens": total_input,
@@ -204,13 +222,16 @@ def _events(state, snap, leaves, signals):
     suspended = set()
     revisions = set()
     last_completed_at: str | None = None
+    last_completed_dt: datetime | None = None
     for event in experience._events(state, snap):
         name, details = event["event"], event["details"]
         path, aid = details.get("node"), details.get("agent_run_id")
         leaf = signals[path]
         if name == "leaf_completed":
             ts = event.get("timestamp")
-            if isinstance(ts, str) and (last_completed_at is None or ts > last_completed_at):
+            parsed_ts = _timestamp_order_key(ts)
+            if parsed_ts is not None and (last_completed_dt is None or parsed_ts > last_completed_dt):
+                last_completed_dt = parsed_ts
                 last_completed_at = ts
         if name == "leaf_dispatched" and aid:
             if aid in dispatches:

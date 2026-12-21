@@ -2010,6 +2010,51 @@ def test_colocation_never_self_clusters_same_leaf_and_unifies_heterogeneous_anch
     assert zero_group["anchor_kind"] == "symbol" and zero_group["anchor"] == "AsyncTrainer.step"
     assert zero_group["finding_ids"] == ["6" * 64, "7" * 64]
 
+    # 5. When two contributors match symbol S at lines 0 and 42 and a third flags line 42 without a
+    # conflicting symbol, both the symbol cluster and the exact line-42 co-location are preserved,
+    # and line clusters sort numerically (line 9 before line 10).
+    mixed_zero_and_line = json.loads(json.dumps(zero_line_round))
+    mixed_zero_and_line["reviews"].append({
+        "reviewer_instance": "root/code-quality",
+        "run_id": "run-z3",
+        "findings": [
+            {
+                "finding_id": "8" * 64, "severity": "P1", "file": "rl/train.py", "line": 42,
+                "reviewer_instance": "root/code-quality", "axis": "code-quality",
+                "summary": "Unchecked state", "trigger": "t3", "fix": "f3", "run_id": "run-z3",
+            },
+            {
+                "finding_id": "9" * 64, "severity": "P1", "file": "rl/train.py", "line": 9,
+                "reviewer_instance": "root/code-quality", "axis": "code-quality",
+                "summary": "Early bug", "trigger": "t4", "fix": "f4", "run_id": "run-z3",
+            },
+            {
+                "finding_id": "a" * 64, "severity": "P1", "file": "rl/train.py", "line": 10,
+                "reviewer_instance": "root/code-quality", "axis": "code-quality",
+                "summary": "Line 10 bug", "trigger": "t5", "fix": "f5", "run_id": "run-z3",
+            },
+        ],
+        "dispositions": [],
+        "evidence": ["run-z3"],
+    })
+    mixed_zero_and_line["reviews"][0]["findings"].extend([
+        {
+            "finding_id": "b" * 64, "severity": "P1", "file": "rl/train.py", "line": 9,
+            "reviewer_instance": "root/correctness", "axis": "correctness",
+            "summary": "Early bug peer", "trigger": "t4", "fix": "f4", "run_id": "run-z1",
+        },
+        {
+            "finding_id": "c" * 64, "severity": "P1", "file": "rl/train.py", "line": 10,
+            "reviewer_instance": "root/correctness", "axis": "correctness",
+            "summary": "Line 10 bug peer", "trigger": "t5", "fix": "f5", "run_id": "run-z1",
+        },
+    ])
+    groups = ledger.colocated_blocker_groups([mixed_zero_and_line])
+    assert len(groups) == 4
+    assert groups[0]["anchor_kind"] == "symbol" and groups[0]["finding_ids"] == ["6" * 64, "7" * 64]
+    assert [g["line"] for g in groups[1:]] == [9, 10, 42]
+    assert groups[3]["finding_ids"] == ["7" * 64, "8" * 64]
+
 
 @pytest.mark.parametrize(("updates", "error"), [
     ({"finding_id": "c" * 64}, "exclusively"), ({"finding_ids": "a" * 64}, "2 to 64"),

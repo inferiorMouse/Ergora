@@ -275,11 +275,36 @@ def _workspace_producers(run: dict, leaf: dict) -> dict:
                                               or _projections.is_workspace_producer_leaf(run, item, states.get(item["path"])))}
 
 
-def leaf_receives_initial_repo_view(run: dict, leaf: dict) -> bool:
+def _initial_repo_view_restricted_to_fact_rich(run: dict[str, Any]) -> bool:
+    """Return True when initial_context['repo_view'] was implicitly pinned solely for fact_rich_narrative_blind leaves."""
+    config = run.get("config") or {}
+    if (config.get("inputs") or {}).get("repo_view"):
+        return False
+    leaves = run.get("leaves") or ()
+    if any(isinstance(item, dict) and ws_identity.workspace_authorized(config, item) for item in leaves):
+        return False
+    admission = run.get("admission") or {}
+    if "fact_rich_repo_view_paths" in admission:
+        return True
+    return any(
+        isinstance(item, dict)
+        and "capability" not in item
+        and isinstance(item.get("path"), str)
+        and _projections.is_fact_rich_narrative_blind_leaf(config, item["path"], run=run)
+        for item in leaves
+    )
+
+
+def _eligible_for_initial_repo_view(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
     if "workspace" not in leaf["permissions"]["read"] or ws_identity.workspace_authorized(run["config"], leaf):
         return False
-    scoped = (run.get("admission") or {}).get("fact_rich_repo_view_paths")
-    if isinstance(scoped, list) and leaf["path"] not in scoped:
+    if _initial_repo_view_restricted_to_fact_rich(run):
+        return _projections.is_fact_rich_narrative_blind_leaf(run["config"], leaf["path"], run=run)
+    return True
+
+
+def leaf_receives_initial_repo_view(run: dict, leaf: dict) -> bool:
+    if not _eligible_for_initial_repo_view(run, leaf):
         return False
     return "repo_view" in (run.get("initial_context") or {})
 
@@ -293,9 +318,6 @@ def _resolve_leaf_repo_view(
     verify: bool,
 ) -> dict | None:
     if "workspace" not in leaf["permissions"]["read"] or ws_identity.workspace_authorized(run["config"], leaf):
-        return None
-    scoped = (run.get("admission") or {}).get("fact_rich_repo_view_paths")
-    if isinstance(scoped, list) and leaf["path"] not in scoped:
         return None
     context = run["initial_context"]
     directory, prior = views.directory, views.prior
@@ -313,6 +335,8 @@ def _resolve_leaf_repo_view(
     if producers or workspace_artifacts:
         return _workspace_artifact_repo_view(views, workspace_artifacts, producers, verify=verify) if (graph_contracts.is_readonly_agent(leaf) or graph_contracts.is_search_reader(leaf)) else None
     if "repo_view" in context:
+        if not _eligible_for_initial_repo_view(run, leaf):
+            return None
         view = decode_record(read_regular_bytes(directory / "artifacts/repo-view.json",
                              max_bytes=2 << 20, reject_symlink_ancestors=True))
         if (view["root"] != str(directory / "artifacts/repo")

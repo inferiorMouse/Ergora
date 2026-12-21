@@ -253,10 +253,15 @@ def colocated_blocker_groups(rounds: Sequence[dict], adjudications: Sequence[dic
                 symbols[file, line].add(anchor)
 
     claimed: set[str] = set()
+    seen_members: set[tuple[str, ...]] = set()
     sortable: list[tuple[tuple, dict]] = []
 
     def _record(file: str, address: dict, sort_key: tuple, ids: list[str]) -> None:
         ordered = sorted(ids)
+        key = tuple(ordered)
+        if key in seen_members:
+            return
+        seen_members.add(key)
         sortable.append((sort_key, {
             "file": file, **address, "cluster_id": _cluster_id(ordered),
             "finding_ids": ordered, "members": [states[fid] for fid in ordered],
@@ -270,29 +275,32 @@ def colocated_blocker_groups(rounds: Sequence[dict], adjudications: Sequence[dic
         has_zero_line = any(states[fid]["line"] <= 0 for fid in ids)
         lines = {states[fid]["line"] for fid in ids if states[fid]["line"] > 0}
         if has_zero_line or len(lines) != 1 or len(symbols[file, next(iter(lines))]) > 1:
-            _record(file, {"anchor_kind": kind, "anchor": anchor}, (file, kind, anchor, sorted(ids)), ids)
+            _record(file, {"anchor_kind": kind, "anchor": anchor}, (file, 0, 0, kind, anchor, sorted(ids)), ids)
             claimed.update(ids)
 
-    # 2. Unify remaining findings on the exact same (file, line) across heterogeneous anchor styles
-    # (omitted anchor, symbol, hunk) unless two distinct explicit symbols conflict on that line.
+    # 2. Unify findings on the exact same (file, line) across heterogeneous anchor styles
+    # (omitted anchor, symbol, hunk) unless two distinct explicit symbols conflict on that line
+    # or every member on that line was already claimed by an anchor cluster.
     line_buckets: dict[tuple[str, int], list[str]] = defaultdict(list)
     for fid in active:
-        if fid in claimed:
-            continue
         row = states[fid]
         if row["line"] > 0:
             line_buckets[row["file"], row["line"]].append(fid)
 
     for (file, line), ids in sorted(line_buckets.items()):
-        if len(symbols[file, line]) > 1 or not _has_cross_leaf_contributors(ids):
+        if (
+            len(symbols[file, line]) > 1
+            or not _has_cross_leaf_contributors(ids)
+            or all(fid in claimed for fid in ids)
+        ):
             continue
         members = [states[fid] for fid in ids]
         anchors = {(row["anchor_kind"], _normalized_anchor(row)) for row in members if row.get("anchor")}
         if len(anchors) == 1 and all(row.get("anchor") for row in members):
             kind, anchor = next(iter(anchors))
-            _record(file, {"anchor_kind": kind, "anchor": anchor}, (file, kind, anchor, sorted(ids)), ids)
+            _record(file, {"anchor_kind": kind, "anchor": anchor}, (file, 0, 0, kind, anchor, sorted(ids)), ids)
         else:
-            _record(file, {"line": line}, (file, "line", str(line), sorted(ids)), ids)
+            _record(file, {"line": line}, (file, 1, line, "", "", sorted(ids)), ids)
 
     sortable.sort(key=lambda item: item[0])
     return [group for _, group in sortable]

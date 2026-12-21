@@ -21,6 +21,7 @@ from ergora.definitions.graph_contracts import (
     blind_permissions_forbidden,
     fact_rich_blind_permissions_forbidden,
     fixed_check_review,
+    has_context_resource,
     web_search_granted,
 )
 from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
@@ -123,16 +124,12 @@ def _admit_input(state: State, project_id: str, source: Path, *, backend: str | 
                 or request['input_origin'] != 'workflow-port' or input_digest is None):
             raise ValueError('Fixed-check review input requires its gated graph coordinator')
     leaf = next(item for item in prepared["composition"]["instances"] if item["path"] == request["instance"])
-    projections = workflow_definitions.preset_leaf_projections_for_root(prepared["composition"]["root"], leaves=[leaf])
-    preset_mode = projections.get(leaf["path"]) if projections else None
-    envelope_mode = (prepared.get("leaf_envelope") or {}).get("leaf_projection")
-    if preset_mode == "blind_problem_brief" and envelope_mode not in (None, "blind_problem_brief"):
-        raise ValueError("Leaf envelope cannot widen preset-locked blind_problem_brief projection")
-    if preset_mode == "fact_rich_narrative_blind" and envelope_mode not in (
-        None, "fact_rich_narrative_blind", "blind_problem_brief",
-    ):
-        raise ValueError("Leaf envelope cannot widen preset-locked fact_rich_narrative_blind projection")
-    effective_projection = envelope_mode or preset_mode
+    effective_projection, preset_mode = workflow_definitions.resolve_prepared_projection(prepared)
+    if effective_projection in ("blind_problem_brief", "fact_rich_narrative_blind"):
+        if request.get("operator_evidence") or request.get("inlined_evidence"):
+            raise ValueError(f"{effective_projection} cannot receive operator_evidence or inlined_evidence")
+        if has_context_resource(leaf):
+            raise ValueError(f"{effective_projection} cannot declare or inherit context resources")
     if effective_projection == "blind_problem_brief":
         perms = leaf["permissions"]
         forbidden = (

@@ -135,7 +135,7 @@ def requires_leaf_envelope(
         "owner_clock" in run
         # A writer may suspend even on its first, otherwise attachment-free attempt.
         or ws_identity.workspace_authorized(run["config"], leaf)
-        or _projections.is_narrative_blind_leaf(run["config"], leaf["path"], run=run)
+        or _projections.is_fact_rich_narrative_blind_leaf(run["config"], leaf["path"], run=run)
         or evidence_report.is_evidence_report_leaf(leaf)
         or requires_mcp_receipt(run, leaf)
         or extended_wall_grant(run, leaf, dispatch_budget=dispatch_budget) is not None
@@ -296,16 +296,38 @@ def _verify_task_envelope(envelope: object, run: dict, leaf: dict, dispatch_roun
     mode = effective_leaf_mode(run["config"], path, run=run)
     if (spilled_upstream or workspace_artifacts) and mode not in _MCP_MODES:
         raise ReceiptVerificationError(path, "spilled upstream or workspace artifacts require task-mcp mode")
+    projection = _projections.effective_run_projection(run, leaf)
+    is_blind = projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF
+    is_fact_rich = projection.mode == _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND
     expects_envelope = requires_leaf_envelope(run, leaf, dispatch_budget=eff_budget) or (
         mode in _MCP_MODES and bool(spilled_upstream or workspace_artifacts)
     )
-    if expects_envelope:
+    if expects_envelope or (is_blind and envelope is not None):
         if not isinstance(envelope, dict) or type(envelope.get("dispatch_round")) is not int or (
             envelope.get("parent_run_id"), envelope.get("instance"), envelope.get("dispatch_round"),
         ) != (run["run_id"], path, dispatch_round):
             raise ReceiptVerificationError(path, "frozen input differs from its original owner, instance or dispatch round")
     elif envelope is not None:
         raise ReceiptVerificationError(path, "owner-bound input requires its original owner receipts")
+    if is_fact_rich:
+        if (
+            not isinstance(envelope, dict)
+            or envelope.get("leaf_projection") != _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND
+            or not isinstance(envelope.get("required_repo_view_sha256"), str)
+            or _SHA256.fullmatch(envelope["required_repo_view_sha256"]) is None
+        ):
+            raise ReceiptVerificationError(path, "fact_rich_narrative_blind input lacks its frozen projection envelope")
+    elif is_blind:
+        if isinstance(envelope, dict) and (
+            envelope.get("leaf_projection") not in (None, _projections.PROJECTION_BLIND_PROBLEM_BRIEF)
+            or "required_repo_view_sha256" in envelope
+        ):
+            raise ReceiptVerificationError(path, "blind_problem_brief input carries a mismatched leaf_projection envelope")
+    elif isinstance(envelope, dict) and (
+        envelope.get("leaf_projection") in (_projections.PROJECTION_BLIND_PROBLEM_BRIEF, _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND)
+        or "required_repo_view_sha256" in envelope
+    ):
+        raise ReceiptVerificationError(path, "non-blind leaf carries a blind leaf_projection envelope")
 
 
 class _DispatchOverrides(TypedDict, total=False):
@@ -424,6 +446,14 @@ def requires_candidate_repo_view(run: dict[str, Any], leaf: dict[str, Any]) -> b
         _views.is_candidate_reviewer(run, leaf)
         and leaf.get("review_requirement") == "required"
         and "workspace" in (leaf.get("permissions") or {}).get("read", ())
+    )
+
+
+def requires_repo_view(run: dict[str, Any], leaf: dict[str, Any]) -> bool:
+    """Return True when this leaf must receive an intact read-only repository view."""
+    return (
+        requires_candidate_repo_view(run, leaf)
+        or _projections.effective_run_projection(run, leaf).mode == _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND
     )
 
 

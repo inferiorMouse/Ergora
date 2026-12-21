@@ -19,6 +19,7 @@ import ergora.evidence.agent_sources as agent_sources
 from ergora.agents.attempts import invocation
 from ergora.agents.repository import repo_views
 from ergora.configuration import validation as contracts
+from ergora.definitions import graph_contracts
 from ergora.evidence import mcp_cleanup
 from ergora.evidence.mcp_cleanup import require_same_git_repository
 from ergora.identity import canonical_sha256
@@ -318,17 +319,11 @@ def _external_read_receipts(scope: dict, raw: bytes, delivered: frozenset[str] |
 
 def _bind_scope_grant(state, document, requested, external_artifacts, repo_view, *, prepared: dict | None = None):
     envelope = (prepared or {}).get("leaf_envelope") or {}
-    projection_mode = envelope.get("leaf_projection")
-    if projection_mode is None and prepared is not None:
-        leaf = next(
-            (item for item in prepared["composition"]["instances"] if item["path"] == prepared["request"]["instance"]),
-            None,
-        )
-        if leaf is not None:
-            preset_map = workflow_definitions.preset_leaf_projections_for_root(
-                prepared["composition"]["root"], leaves=[leaf],
-            )
-            projection_mode = preset_map.get(leaf["path"]) if preset_map else None
+    projection_mode = (
+        workflow_definitions.resolve_prepared_projection(prepared)[0]
+        if prepared is not None
+        else None
+    )
     if projection_mode == "blind_problem_brief":
         if external_artifacts or repo_view is not None:
             raise ValueError("blind_problem_brief cannot receive external artifacts or repository views")
@@ -350,6 +345,11 @@ def _bind_scope_grant(state, document, requested, external_artifacts, repo_view,
             raise ValueError("Repository view requires a workspace read grant")
         require_same_git_repository(repo_view.get("repository"), state.project(document["project"])["repo"])
         repo_views.verify_repo_materialization(repo_view, check_git=True)
+        if projection_mode == "fact_rich_narrative_blind":
+            graph_contracts.check_fact_rich_repo_paths(
+                repo_views.repo_view_inventory_paths(repo_view),
+                label="Repository view",
+            )
         view_cap = {
             "status": "enforced", "effective": "repo-ro", "commit": repo_view["commit"],
             "materialization_sha256": repo_view["materialization_sha256"],

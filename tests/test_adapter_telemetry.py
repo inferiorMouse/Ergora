@@ -176,7 +176,7 @@ def test_normalized_counters_do_not_mutate_or_double_count_native_evidence(tmp_p
     (output / "stdout.txt").write_bytes(raw)
     receipt, metrics = backend.decode_telemetry(output, "failed", 1.0, source="codex")
     assert metrics.normalized_tokens() == {
-        "uncached_input_tokens": 24, "cache_read_tokens": 7, "cache_write_tokens": None,
+        "total_input_tokens": 31, "uncached_input_tokens": 24, "cache_read_tokens": 7, "cache_write_tokens": None,
         "visible_output_tokens": 4, "reasoning_tokens": 5, "output_tokens": 9, "total_tokens": 40, "normalized_total": 40,
     }
     assert receipt.source_sha256 == hashlib.sha256(raw).hexdigest()
@@ -192,7 +192,7 @@ def test_normalized_counters_do_not_mutate_or_double_count_native_evidence(tmp_p
     raw = _jsonl([{"type": "result", "usage": {"input_tokens": 3, "cache_read_input_tokens": 21,
                                                "cache_creation_input_tokens": 6, "output_tokens": 2}}])
     split = separate.provider_metrics(raw).normalized_tokens()
-    assert (split["uncached_input_tokens"], split["cache_write_tokens"], split["total_tokens"]) == (3, 6, 32)
+    assert (split["total_input_tokens"], split["uncached_input_tokens"], split["cache_write_tokens"], split["total_tokens"]) == (30, 3, 6, 32)
 
 
 def test_inconsistent_provider_total_does_not_become_a_billed_count():

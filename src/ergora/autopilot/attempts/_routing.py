@@ -11,7 +11,7 @@ import ergora.agents.backend_adapters.registry as agent_backends
 import ergora.agents.mcp.scope as mcp_scope
 import ergora.definitions.workflows as workflow_definitions
 from ergora.autopilot.attempts import _agent_receipts
-from ergora.autopilot.inputs import _grants, _provenance
+from ergora.autopilot.inputs import _grants, _provenance, _views
 from ergora.autopilot.policy import profiles
 from ergora.configuration import validation as contracts
 from ergora.review import ledger
@@ -122,7 +122,7 @@ def _packet_prompt_tools(run: dict, leaf: dict) -> list[str]:
         grants["context/"] = True
     if context.get("review_packet", {}).get("inventory_sha256"):
         grants["packet/"] = True
-    repo = "repo_view" in context or _agent_receipts.requires_candidate_repo_view(run, leaf)
+    repo = _views.leaf_receives_initial_repo_view(run, leaf) or _agent_receipts.requires_repo_view(run, leaf)
     return mcp_scope.scope_tools(grants, {} if repo else None, web_search=leaf.get("permissions", {}).get("network") == ["web_search"])
 
 

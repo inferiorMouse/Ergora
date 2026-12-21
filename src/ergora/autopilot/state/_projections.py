@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
+from ergora.autopilot.policy import profiles
 from ergora.autopilot.state import _counterfactual, _rounds
 from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import acceptance
@@ -727,57 +728,39 @@ def _scope_targets_blind_leaf(rule: dict[str, Any], identities: set[str]) -> boo
     return False
 
 
-def _validate_preset_blind_leaf(
+def _validate_preset_narrative_blind_leaf(
     config: dict[str, Any],
     extra: dict[str, Any],
     leaf: dict[str, Any],
+    *,
+    locked_mode: str,
+    effective_mode: str,
     unique_role: bool = False,
 ) -> None:
     path = leaf["path"]
+    required_leaf_mode = "task-mcp" if effective_mode == PROJECTION_FACT_RICH_NARRATIVE_BLIND else "text-only"
     overrides = (config.get("routing") or {}).get("node_overrides")
     if isinstance(overrides, dict) and isinstance(overrides.get(path), dict):
         override_mode = overrides[path].get("mode")
-        if override_mode is not None and override_mode != "text-only":
+        if override_mode is not None and override_mode != required_leaf_mode:
+            label = "blind" if effective_mode == PROJECTION_BLIND_PROBLEM_BRIEF else "fact-rich blind"
             raise ValueError(
-                f"Cannot grant mode {override_mode!r} to preset-locked blind leaf {path}; only 'text-only' is permitted"
+                f"Cannot grant mode {override_mode!r} to preset-locked {label} leaf {path}; "
+                f"only {required_leaf_mode!r} is permitted"
             )
-    if graph_contracts.blind_permissions_forbidden(leaf.get("permissions", {})):
-        raise ValueError(f"Preset-locked blind leaf {path} cannot declare workspace, write, shell, or network permissions")
-    scopes = extra.get("attachment_scopes")
-    if isinstance(scopes, dict):
-        raw_short = leaf.get("short_path")
-        short = raw_short if isinstance(raw_short, str) and raw_short else path.removeprefix("root/")
-        identities = {path, short, PROJECTION_BLIND_PROBLEM_BRIEF}
-        if unique_role and isinstance(leaf.get("role"), str):
-            identities.add(leaf["role"])
-        for raw_key, rule in scopes.items():
-            if isinstance(rule, dict) and _scope_targets_blind_leaf(rule, identities):
-                raise ValueError(f"Cannot grant attachment scope {raw_key!r} to preset-locked blind leaf {path}")
-
-
-def _validate_preset_fact_rich_blind_leaf(
-    config: dict[str, Any],
-    extra: dict[str, Any],
-    leaf: dict[str, Any],
-    unique_role: bool = False,
-) -> None:
-    path = leaf["path"]
-    overrides = (config.get("routing") or {}).get("node_overrides")
-    if isinstance(overrides, dict) and isinstance(overrides.get(path), dict):
-        override_mode = overrides[path].get("mode")
-        if override_mode is not None and override_mode != "task-mcp":
-            raise ValueError(
-                f"Cannot grant mode {override_mode!r} to preset-locked fact-rich blind leaf {path}; only 'task-mcp' is permitted"
-            )
-    if graph_contracts.fact_rich_blind_permissions_forbidden(leaf.get("permissions", {})):
+    if locked_mode == PROJECTION_BLIND_PROBLEM_BRIEF:
+        if graph_contracts.blind_permissions_forbidden(leaf.get("permissions", {})):
+            raise ValueError(f"Preset-locked blind leaf {path} cannot declare workspace, write, shell, or network permissions")
+    elif graph_contracts.fact_rich_blind_permissions_forbidden(leaf.get("permissions", {})):
         raise ValueError(
-            f"Preset-locked fact-rich blind leaf {path} cannot declare write, shell, or network permissions"
+            f"Preset-locked fact-rich blind leaf {path} requires read-only 'workspace' permission and cannot declare "
+            "write, shell, or network permissions"
         )
     scopes = extra.get("attachment_scopes")
     if isinstance(scopes, dict):
         raw_short = leaf.get("short_path")
         short = raw_short if isinstance(raw_short, str) and raw_short else path.removeprefix("root/")
-        identities = {path, short, PROJECTION_FACT_RICH_NARRATIVE_BLIND}
+        identities = {path, short, locked_mode, effective_mode}
         if unique_role and isinstance(leaf.get("role"), str):
             identities.add(leaf["role"])
         for raw_key, rule in scopes.items():
@@ -800,20 +783,22 @@ def _validate_preset_locked_projections(
         leaf = by_path.get(path)
         if leaf is None:
             raise ValueError(f"Preset leaf_projections targets unknown leaf: {path!r}")
-        if locked_mode == PROJECTION_BLIND_PROBLEM_BRIEF:
+        if locked_mode in _BLIND_PROJECTION_MODES:
+            explicit = declared_projection_mode(run, path, leaf)
+            effective_mode = _merge_preset_and_explicit_mode(path, locked_mode, explicit) or locked_mode
             role = leaf.get("role")
             unique_role = isinstance(role, str) and not any(
-                other.get("role") == role and preset_map.get(other["path"]) != PROJECTION_BLIND_PROBLEM_BRIEF
+                other.get("role") == role and preset_map.get(other["path"]) not in _BLIND_PROJECTION_MODES
                 for other in leaves
             )
-            _validate_preset_blind_leaf(config, extra, leaf, unique_role=unique_role)
-        elif locked_mode == PROJECTION_FACT_RICH_NARRATIVE_BLIND:
-            role = leaf.get("role")
-            unique_role = isinstance(role, str) and not any(
-                other.get("role") == role and preset_map.get(other["path"]) != PROJECTION_FACT_RICH_NARRATIVE_BLIND
-                for other in leaves
+            _validate_preset_narrative_blind_leaf(
+                config,
+                extra,
+                leaf,
+                locked_mode=locked_mode,
+                effective_mode=effective_mode,
+                unique_role=unique_role,
             )
-            _validate_preset_fact_rich_blind_leaf(config, extra, leaf, unique_role=unique_role)
 
 
 def verify_preset_projection_binding(
@@ -1438,9 +1423,6 @@ def check_exposed_paths_for_leaf(
             raise ValueError(f"{label} exposes excluded attachment {item!r} for leaf {leaf['path']}")
 
 
-_FACT_RICH_FORBIDDEN_REPO_PARTS = frozenset({".git", ".ergora"})
-
-
 def repo_view_path_visible_for_leaf(
     run: dict[str, Any],
     leaf: dict[str, Any],
@@ -1455,7 +1437,7 @@ def repo_view_path_visible_for_leaf(
     if active.mode != PROJECTION_FACT_RICH_NARRATIVE_BLIND:
         return attachment_visible_for_leaf(run, leaf, name, projection=active)
     canon = canonical_attachment_path(name)
-    if any(part.lower() in _FACT_RICH_FORBIDDEN_REPO_PARTS for part in PurePosixPath(canon).parts):
+    if graph_contracts.has_fact_rich_forbidden_repo_part(canon):
         return False
     extra = _extract_policy_extra(run)
     _validate_attachment_policy(extra)
@@ -2110,30 +2092,14 @@ def sanitized_structured_extra(
     return {k: _strip_keys(v, _ADVICE_KEYS) for k, v in extra.items() if k not in _PROJECTION_INTERNAL_EXTRA_KEYS}
 
 
-_LEGACY_PROBLEM_BRIEF_FACT_KEYS = (
-    "objective",
-    "hard_constraints",
-    "measured_target",
-    "relevant_physics_summary",
-)
-_PROBLEM_BRIEF_FACT_KEYS = (
-    *_LEGACY_PROBLEM_BRIEF_FACT_KEYS,
-    "profile_summary",
-    "roofline_gap",
-    "runtime_stack",
-    "falsified_leads",
-)
-_PROBLEM_BRIEF_LIST_KEYS = frozenset({"hard_constraints", "falsified_leads"})
-
-
 def problem_brief_facts(source: dict, *, include_extended: bool = True) -> dict:
     """Keep only supported objective facts safe for both blind and factual projections."""
     forbidden = _REVIEWER_FORBIDDEN_NESTED_KEYS | _BLIND_FORBIDDEN_KEYS
-    keys = _PROBLEM_BRIEF_FACT_KEYS if include_extended else _LEGACY_PROBLEM_BRIEF_FACT_KEYS
+    keys = profiles.PROBLEM_BRIEF_FACT_KEYS if include_extended else profiles.LEGACY_PROBLEM_BRIEF_KEYS
     return {
         key: _strip_keys(source[key], forbidden)
         for key in keys
-        if source.get(key) is not None and (key not in _PROBLEM_BRIEF_LIST_KEYS or isinstance(source[key], list))
+        if source.get(key) is not None and (key not in profiles.PROBLEM_BRIEF_LIST_KEYS or isinstance(source[key], list))
     }
 
 

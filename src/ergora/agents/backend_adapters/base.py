@@ -86,6 +86,14 @@ class ProviderMetrics(_ReportedMetrics):
         if total is not None and total < (inputs or 0) + (output or 0):
             raise ValueError("Input and output exceed provider total")
         write_count = token(self.cache_write_tokens)
+        total_input: int | None = None
+        if usage.cache_included_in_input is True:
+            total_input = inputs
+        elif usage.cache_included_in_input is False:
+            if inputs is not None:
+                total_input = inputs + (reads or 0) + (write_count or 0)
+        elif reads is None and write_count is None:
+            total_input = inputs
         normalized = total
         if usage.cache_included_in_input is False:
             cached = (reads or 0) + (write_count or 0)
@@ -93,7 +101,7 @@ class ProviderMetrics(_ReportedMetrics):
                 normalized = total + cached if total is not None else None
             elif total is not None and total < (inputs or 0) + (output or 0) + cached:
                 raise ValueError("Input, cache and output exceed provider total")
-        return {"uncached_input_tokens": uncached, "cache_read_tokens": reads,
+        return {"total_input_tokens": total_input, "uncached_input_tokens": uncached, "cache_read_tokens": reads,
                 "cache_write_tokens": write_count, "output_tokens": output,
                 "visible_output_tokens": visible, "reasoning_tokens": reasoning,
                 "total_tokens": total, "normalized_total": normalized}

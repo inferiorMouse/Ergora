@@ -402,6 +402,35 @@ def preset_leaf_projections_for_root(
     return _active_shipped_root_projections(identity, _preset_catalog(), leaves or [])
 
 
+def resolve_prepared_projection(prepared: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Resolve (effective_projection, preset_projection) for a prepared input, rejecting widening conflicts."""
+    request = prepared.get("request")
+    composition = prepared.get("composition")
+    if not isinstance(request, dict) or not isinstance(composition, dict):
+        return None, None
+    instance = request.get("instance")
+    leaf = next(
+        (item for item in composition.get("instances", ()) if isinstance(item, dict) and item.get("path") == instance),
+        None,
+    )
+    root = composition.get("root")
+    projections = (
+        preset_leaf_projections_for_root(root, leaves=[leaf])
+        if leaf is not None and isinstance(root, dict)
+        else None
+    )
+    preset_mode = projections.get(leaf["path"]) if projections and leaf is not None else None
+    envelope = prepared.get("leaf_envelope")
+    envelope_mode = envelope.get("leaf_projection") if isinstance(envelope, dict) else None
+    if preset_mode == "blind_problem_brief" and envelope_mode not in (None, "blind_problem_brief"):
+        raise ValueError("Leaf envelope cannot widen preset-locked blind_problem_brief projection")
+    if preset_mode == "fact_rich_narrative_blind" and envelope_mode not in (
+        None, "fact_rich_narrative_blind", "blind_problem_brief",
+    ):
+        raise ValueError("Leaf envelope cannot widen preset-locked fact_rich_narrative_blind projection")
+    return envelope_mode or preset_mode, preset_mode
+
+
 def presets(*, skills: bool = True) -> list[dict]:
     """List shipped recipes without creating State or probing execution tools."""
     return inspect_preset_catalog(_PRESETS, _preset_catalog(), skills=skills)
@@ -1773,10 +1802,11 @@ def _read_leaf_envelope(path: Path, resource: dict, request: dict) -> dict:
         mode = envelope["leaf_projection"]
         if not isinstance(mode, str) or mode not in LEAF_PROJECTION_MODES:
             raise ValueError("Invalid leaf_projection in frozen leaf envelope")
-        if mode in ("blind_problem_brief", "fact_rich_narrative_blind") and (
-            envelope["inputs_extra"] or "spilled_upstream" in envelope or "workspace_artifacts" in envelope
-        ):
-            raise ValueError("Blind leaf envelope cannot carry inputs_extra, spilled_upstream, or workspace_artifacts")
+        if mode in ("blind_problem_brief", "fact_rich_narrative_blind"):
+            if envelope["inputs_extra"] or "spilled_upstream" in envelope or "workspace_artifacts" in envelope:
+                raise ValueError("Blind leaf envelope cannot carry inputs_extra, spilled_upstream, or workspace_artifacts")
+            if request.get("operator_evidence") or request.get("inlined_evidence"):
+                raise ValueError("Blind leaf envelope cannot carry operator_evidence or inlined_evidence")
         if mode == "fact_rich_narrative_blind" and "required_repo_view_sha256" not in envelope:
             raise ValueError("fact_rich_narrative_blind leaf envelope requires required_repo_view_sha256")
         if mode != "fact_rich_narrative_blind" and "required_repo_view_sha256" in envelope:

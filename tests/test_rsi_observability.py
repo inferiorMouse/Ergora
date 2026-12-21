@@ -777,7 +777,10 @@ def test_only_terminal_provider_rejections_are_attributed(tmp_path, source, fail
     ("codex", [{"type": "thread.compacted"}, {"type": "context.compacted"},
                {"type": "item.completed", "item": {"type": "compaction"}}], 3),
     ("pi", [{"type": "compaction_end", "reason": "threshold", "aborted": False, "result": {}},
-            {"type": "compaction_end", "reason": "overflow", "aborted": True},
+            {"type": "compaction_end", "reason": "overflow", "aborted": True, "result": {}},
+            {"type": "compaction_end", "reason": "overflow", "result": {}},
+            {"type": "compaction_end", "reason": "overflow", "aborted": False},
+            {"type": "compaction_end", "reason": "overflow", "aborted": False, "result": "bad"},
             {"type": "compaction_end", "reason": "overflow", "aborted": False, "result": None, "errorMessage": "overflow"},
             {"type": "compaction_end", "reason": "overflow", "aborted": False, "result": {}, "errorMessage": "failed"}], 1),
     ("claude-code", [{"type": "system", "subtype": "compact_boundary"},
@@ -834,14 +837,24 @@ def test_wall_time_includes_awaiting_acceptance_execution_span(tmp_path):
         updated_at="2026-01-01T02:00:00+00:00",
     )
     with state.transaction() as db:
-        ev = {
+        ev_early = {
             "seq": 1, "run_id": rid_events, "event": "leaf_completed",
+            # +02:00 offset: 03:00:20+02:00 == 01:00:20+00:00 (lexicographically greater than 01:00:25+00:00, chronologically earlier!)
+            "timestamp": "2026-01-01T03:00:20+02:00",
+            "details": {"node": _WRITER, "round": 1, "agent_run_id": "b" * 32},
+        }
+        ev = {
+            "seq": 2, "run_id": rid_events, "event": "leaf_completed",
             "timestamp": "2026-01-01T01:00:25+00:00",
             "details": {"node": _WRITER, "round": 1, "agent_run_id": "a" * 32},
         }
         db.execute(
             "INSERT INTO autopilot_events VALUES (?, ?, ?, ?, ?)",
-            (rid_events, 1, "leaf_completed", ev["timestamp"], json.dumps(ev)),
+            (rid_events, 1, "leaf_completed", ev_early["timestamp"], json.dumps(ev_early)),
+        )
+        db.execute(
+            "INSERT INTO autopilot_events VALUES (?, ?, ?, ?, ?)",
+            (rid_events, 2, "leaf_completed", ev["timestamp"], json.dumps(ev)),
         )
     # Running runs with finished_at=None still remain excluded from wall_s.
     rid_running = _seed(
