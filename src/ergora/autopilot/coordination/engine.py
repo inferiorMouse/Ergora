@@ -69,6 +69,7 @@ from ergora.autopilot.state._rounds import (
     RoundHistoryError,
     blind_paths,
     fact_rich_blind_paths,
+    incumbent_at,
     resolve_round_history,
     trial_slots,
 )
@@ -131,6 +132,7 @@ __all__ = [
     "decide_run",
     "distill_terminal_lessons",
     "format_event_line",
+    "incumbent_at",
     "inspect_run",
     "is_leaf_retry_eligible",
     "list_runs",
@@ -145,6 +147,7 @@ __all__ = [
     "set_checkpoint",
     "start_run",
     "stop_run",
+    "trial_slots",
 ]
 
 

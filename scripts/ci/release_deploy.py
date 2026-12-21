@@ -19,6 +19,7 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -199,6 +200,20 @@ def _run_checked(
     return runner(argv, **kwargs)
 
 
+def _publish_file_atomic(src: Path, dest: Path) -> None:
+    """Copy a file into dest's directory via a unique temp file and atomically replace dest."""
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.tmp.", dir=str(dest.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        os.close(tmp_fd)
+        shutil.copyfile(src, tmp_path)
+        os.replace(tmp_path, dest)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def build_reproducible_wheel(
     outdir: Path,
     *,
@@ -206,14 +221,17 @@ def build_reproducible_wheel(
     ref: str = "HEAD",
     epoch: int | None = None,
     python_bin: str = sys.executable,
+    stage_dir: Path | None = None,
     runner: Runner = subprocess.run,
 ) -> dict[str, Any]:
-    """Create a detached git worktree, run reproducible wheel build, and verify owned cleanup."""
+    """Create a detached git worktree, build in a private dir, publish atomically, and keep a staged copy."""
     anchored_python = anchor_executable(python_bin)
     outdir_resolved = outdir.resolve()
     outdir_resolved.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="ergora-release-wt-") as temp_root:
         wt_dir = Path(temp_root) / "worktree"
+        private_out = Path(temp_root) / "built"
+        private_out.mkdir(mode=0o700, parents=True, exist_ok=True)
         added = False
         primary_error: BaseException | None = None
         proc: subprocess.CompletedProcess[str] | None = None
@@ -221,7 +239,7 @@ def build_reproducible_wheel(
             _run_checked(["git", "worktree", "add", "--detach", str(wt_dir), ref], cwd=repo_root, runner=runner)
             added = True
             build_script = wt_dir / "scripts" / "ci" / "build_wheel.py"
-            cmd = [anchored_python, str(build_script), "--outdir", str(outdir_resolved), "--verify-reproducible"]
+            cmd = [anchored_python, str(build_script), "--outdir", str(private_out), "--verify-reproducible"]
             if epoch is not None:
                 cmd.extend(["--epoch", str(epoch)])
             proc = _run_checked(cmd, cwd=wt_dir, env=_isolated_env(), runner=runner)
@@ -243,24 +261,38 @@ def build_reproducible_wheel(
                         raise RuntimeError(f"Failed to remove detached build worktree {wt_dir}: {detail}")
                     print(f"WARNING: failed to remove detached worktree {wt_dir}: {detail}", file=sys.stderr)
 
-    wheels = sorted(outdir_resolved.glob("*.whl"))
-    if len(wheels) == 1:
-        wheel = wheels[0]
-    else:
-        lines = [
-            line.strip() for line in ((proc.stdout if proc is not None else "") or "").splitlines() if line.strip()
-        ]
-        candidate = Path(lines[-1]) if lines else None
-        if candidate is None or not candidate.is_file():
-            raise ValueError(f"Unable to locate built wheel in {outdir_resolved}")
-        wheel = candidate
+        wheels = sorted(private_out.glob("*.whl"))
+        if len(wheels) == 1:
+            built_wheel = wheels[0]
+        else:
+            lines = [
+                line.strip() for line in ((proc.stdout if proc is not None else "") or "").splitlines() if line.strip()
+            ]
+            candidate = Path(lines[-1]) if lines else None
+            if candidate is None or not candidate.is_file():
+                raise ValueError(f"Unable to locate built wheel in {private_out}")
+            built_wheel = candidate
 
-    return {
+        wheel_sha256 = sha256_file(built_wheel)
+        published_wheel = outdir_resolved / built_wheel.name
+        _publish_file_atomic(built_wheel, published_wheel)
+
+        staged_wheel_path: str | None = None
+        if stage_dir is not None:
+            stage_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            staged_copy = stage_dir / built_wheel.name
+            shutil.copyfile(built_wheel, staged_copy)
+            staged_wheel_path = str(staged_copy)
+
+    result: dict[str, Any] = {
         "ref": ref,
-        "wheel_path": str(wheel),
-        "wheel_filename": wheel.name,
-        "wheel_sha256": sha256_file(wheel),
+        "wheel_path": str(published_wheel),
+        "wheel_filename": published_wheel.name,
+        "wheel_sha256": wheel_sha256,
     }
+    if staged_wheel_path is not None:
+        result["staged_wheel_path"] = staged_wheel_path
+    return result
 
 
 def install_local_wheel(
@@ -271,15 +303,19 @@ def install_local_wheel(
     extras: str = "task-mcp",
     home: Path | None = None,
     require_mcp: bool = True,
+    expected_sha256: str | None = None,
     runner: Runner = subprocess.run,
 ) -> dict[str, Any]:
-    """Install wheel locally with UV_LINK_MODE=copy, verify isolated origin/RECORD/nlink, then install presets."""
+    """Install wheel locally with UV_LINK_MODE=copy, enforce exact digest and isolated origin/RECORD, then install presets."""
     anchored_python = anchor_executable(python_bin)
     anchored_uv = anchor_executable(uv_bin)
     wheel_resolved = wheel.resolve()
     if not wheel_resolved.is_file():
         raise ValueError(f"Wheel file not found: {wheel_resolved}")
-    expected_sha256 = sha256_file(wheel_resolved)
+    actual_sha256 = sha256_file(wheel_resolved)
+    if expected_sha256 is not None and actual_sha256 != expected_sha256:
+        raise RuntimeError(f"Local wheel SHA-256 mismatch: {actual_sha256} != {expected_sha256}")
+    digest = expected_sha256 or actual_sha256
 
     spec = _wheel_install_spec(str(wheel_resolved), extras)
     safe_cwd = Path(tempfile.gettempdir())
@@ -303,7 +339,7 @@ def install_local_wheel(
         raise RuntimeError(f"Expected MULTI_NLINK=0 in site-packages, got: {(nlink_proc.stdout or '').strip()}")
 
     origin_proc = _run_checked(
-        [anchored_python, "-I", "-c", _ORIGIN_AND_RECORD_PROBE, str(wheel_resolved), expected_sha256],
+        [anchored_python, "-I", "-c", _ORIGIN_AND_RECORD_PROBE, str(wheel_resolved), digest],
         cwd=safe_cwd,
         env=verify_env,
         runner=runner,
@@ -337,7 +373,7 @@ def install_local_wheel(
     return {
         "target": "local",
         "wheel_path": str(wheel_resolved),
-        "wheel_sha256": expected_sha256,
+        "wheel_sha256": digest,
         "verified_origin": verified_origin or None,
         "uv_link_mode": "copy",
         "multi_nlink": 0,
@@ -355,12 +391,14 @@ def _ssh_base(target: str, port: int | None) -> list[str]:
 
 
 def build_remote_stage_command(*, target: str, remote_dir: str, port: int | None = None) -> list[str]:
-    """Create a unique mode-0700 staging directory under remote_dir."""
+    """Create a unique mode-0700 staging directory under an anchored absolute remote_dir."""
     safe_target = _validate_ssh_target(target)
     safe_port = _validate_ssh_port(port)
     safe_dir = _validate_remote_path(remote_dir, "remote directory")
     dir_q = shlex.quote(safe_dir)
-    cmd = f"umask 077 && mkdir -p {dir_q} && mktemp -d -p {dir_q} ergora-stage-XXXXXXXX"
+    cmd = (
+        f'umask 077 && mkdir -p -- {dir_q} && DIR=$(cd -- {dir_q} && pwd) && mktemp -d -p "$DIR" ergora-stage-XXXXXXXX'
+    )
     return [*_ssh_base(safe_target, safe_port), cmd]
 
 
@@ -405,15 +443,15 @@ def build_remote_install_script(
     safe_py = _validate_remote_path(remote_python, "remote python")
     safe_uv = _validate_remote_path(remote_uv, "remote uv")
     safe_home = _validate_remote_path(remote_home, "remote home") if remote_home else None
-    spec = _wheel_install_spec(safe_wheel, extras)
+    clean_extras = extras.strip()
+    if clean_extras and not _EXTRAS_RE.fullmatch(clean_extras):
+        raise ValueError(f"Invalid extras specification: {extras!r}")
 
     py_q = shlex.quote(safe_py)
     uv_q = shlex.quote(safe_uv)
     wheel_q = shlex.quote(safe_wheel)
     stage_q = shlex.quote(safe_stage)
-    spec_q = shlex.quote(spec)
     sha_q = shlex.quote(expected_sha256)
-    home_flag = f" --home {shlex.quote(safe_home)}" if safe_home else ""
     import_stmt = "import ergora, mcp" if require_mcp else "import ergora"
     digest_check = (
         "import hashlib, pathlib, sys; "
@@ -427,24 +465,45 @@ def build_remote_install_script(
         "ids = [str(item['id']).strip() for item in items if isinstance(item, dict) and str(item.get('id', '')).strip()]; "
         "sys.exit(1) if not ids else print('\\n'.join(dict.fromkeys(ids)))"
     )
+    spec_expr = f'"$WHEEL_PATH[{clean_extras}]"' if clean_extras else '"$WHEEL_PATH"'
     lines = [
         "set -euo pipefail",
-        f"STAGE_DIR={stage_q}",
+        "ORIG_PWD=$(pwd)",
+        '_anchor() { case "$1" in /*) printf "%s\\n" "$1";; *) printf "%s/%s\\n" "$ORIG_PWD" "$1";; esac; }',
+        '_anchor_cmd() { case "$1" in */*) _anchor "$1";; *) printf "%s\\n" "$1";; esac; }',
+        f"STAGE_DIR=$(_anchor {stage_q})",
         'trap \'rm -rf -- "$STAGE_DIR"\' EXIT',
-        "unset PYTHONPATH || true",
-        "cd /tmp",
-        f"{py_q} -I -c {shlex.quote(digest_check)} {wheel_q} {sha_q}",
-        f"UV_LINK_MODE=copy {uv_q} pip install --python {py_q} --reinstall-package ergora {spec_q}",
-        f"{py_q} -I -c {shlex.quote(_MULTI_NLINK_PROBE)}",
-        f"{py_q} -I -c {shlex.quote(_ORIGIN_AND_RECORD_PROBE)} {wheel_q} {sha_q}",
-        f"{py_q} -I -c {shlex.quote(import_stmt)}",
-        f"{py_q} -I -m ergora{home_flag} doctor --json >/dev/null",
-        f"PRESETS=$({py_q} -I -m ergora{home_flag} workflow presets | {py_q} -I -c {shlex.quote(preset_extract)})",
-        "for preset in $PRESETS; do",
-        f'  {py_q} -I -m ergora{home_flag} workflow install-preset "$preset" >/dev/null',
-        "done",
-        'printf "INSTALLED_PRESETS=%s\\n" "$(printf "%s" "$PRESETS" | tr "\\n" "," | sed "s/,$//")"',
+        f"WHEEL_PATH=$(_anchor {wheel_q})",
+        f"REMOTE_PY=$(_anchor_cmd {py_q})",
+        f"REMOTE_UV=$(_anchor_cmd {uv_q})",
+        f"REMOTE_SPEC={spec_expr}",
     ]
+    if safe_home:
+        lines.extend(
+            [
+                f"REMOTE_HOME=$(_anchor {shlex.quote(safe_home)})",
+                'HOME_ARGS=(--home "$REMOTE_HOME")',
+            ]
+        )
+    else:
+        lines.append("HOME_ARGS=()")
+    lines.extend(
+        [
+            "unset PYTHONPATH || true",
+            "cd /tmp",
+            f'"$REMOTE_PY" -I -c {shlex.quote(digest_check)} "$WHEEL_PATH" {sha_q}',
+            'UV_LINK_MODE=copy "$REMOTE_UV" pip install --python "$REMOTE_PY" --reinstall-package ergora "$REMOTE_SPEC"',
+            f'"$REMOTE_PY" -I -c {shlex.quote(_MULTI_NLINK_PROBE)}',
+            f'"$REMOTE_PY" -I -c {shlex.quote(_ORIGIN_AND_RECORD_PROBE)} "$WHEEL_PATH" {sha_q}',
+            f'"$REMOTE_PY" -I -c {shlex.quote(import_stmt)}',
+            '"$REMOTE_PY" -I -m ergora "${HOME_ARGS[@]}" doctor --json >/dev/null',
+            f'PRESETS=$("$REMOTE_PY" -I -m ergora "${{HOME_ARGS[@]}}" workflow presets | "$REMOTE_PY" -I -c {shlex.quote(preset_extract)})',
+            "for preset in $PRESETS; do",
+            '  "$REMOTE_PY" -I -m ergora "${HOME_ARGS[@]}" workflow install-preset "$preset" >/dev/null',
+            "done",
+            'printf "INSTALLED_PRESETS=%s\\n" "$(printf "%s" "$PRESETS" | tr "\\n" "," | sed "s/,$//")"',
+        ]
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -459,13 +518,17 @@ def deploy_ssh_wheel(
     extras: str = "task-mcp",
     remote_home: str | None = None,
     require_mcp: bool = True,
+    expected_sha256: str | None = None,
     runner: Runner = subprocess.run,
 ) -> dict[str, Any]:
     """Upload a built wheel into a unique private remote staging dir, verify digest/origin, and install."""
     wheel_resolved = wheel.resolve()
     if not wheel_resolved.is_file():
         raise ValueError(f"Wheel file not found: {wheel_resolved}")
-    expected_sha256 = sha256_file(wheel_resolved)
+    actual_sha256 = sha256_file(wheel_resolved)
+    if expected_sha256 is not None and actual_sha256 != expected_sha256:
+        raise RuntimeError(f"Wheel SHA-256 mismatch before upload: {actual_sha256} != {expected_sha256}")
+    digest = expected_sha256 or actual_sha256
 
     safe_target = _validate_ssh_target(target)
     safe_port = _validate_ssh_port(port)
@@ -487,7 +550,7 @@ def deploy_ssh_wheel(
         script = build_remote_install_script(
             remote_final,
             stage_dir=stage_dir,
-            expected_sha256=expected_sha256,
+            expected_sha256=digest,
             remote_python=remote_python,
             remote_uv=remote_uv,
             extras=extras,
@@ -517,7 +580,7 @@ def deploy_ssh_wheel(
         "target": safe_target,
         "stage_dir": stage_dir,
         "remote_wheel": remote_final,
-        "wheel_sha256": expected_sha256,
+        "wheel_sha256": digest,
         "verified_origin": verified_origin,
         "uv_link_mode": "copy",
         "multi_nlink": 0,
@@ -582,43 +645,59 @@ def main(argv: list[str] | None = None) -> int:
     require_mcp = not args.no_require_mcp
     summary: dict[str, Any] = {}
     wheel_path: Path | None = args.wheel
+    expected_sha256: str | None = None
 
     try:
-        if args.build:
-            built = build_reproducible_wheel(
-                args.outdir,
-                ref=args.ref,
-                epoch=args.epoch,
-                python_bin=args.python_bin,
-            )
-            summary["build"] = built
-            wheel_path = Path(built["wheel_path"])
+        with tempfile.TemporaryDirectory(prefix="ergora-release-stage-") as deploy_stage:
+            stage_root = Path(deploy_stage)
+            if args.build:
+                built = build_reproducible_wheel(
+                    args.outdir,
+                    ref=args.ref,
+                    epoch=args.epoch,
+                    python_bin=args.python_bin,
+                    stage_dir=stage_root,
+                )
+                summary["build"] = {k: v for k, v in built.items() if k != "staged_wheel_path"}
+                wheel_path = Path(built["staged_wheel_path"])
+                expected_sha256 = str(built["wheel_sha256"])
 
-        if (args.install_local or args.ssh) and wheel_path is None:
-            raise ValueError("Provide --wheel PATH or combine with --build")
+            if (args.install_local or args.ssh) and wheel_path is None:
+                raise ValueError("Provide --wheel PATH or combine with --build")
 
-        if args.install_local and wheel_path is not None:
-            summary["local"] = install_local_wheel(
-                wheel_path,
-                python_bin=args.python_bin,
-                uv_bin=args.uv_bin,
-                extras=args.extras,
-                home=args.home,
-                require_mcp=require_mcp,
-            )
+            if (args.install_local or args.ssh) and wheel_path is not None and expected_sha256 is None:
+                src_wheel = wheel_path.resolve()
+                if not src_wheel.is_file():
+                    raise ValueError(f"Wheel file not found: {src_wheel}")
+                staged_copy = stage_root / src_wheel.name
+                shutil.copyfile(src_wheel, staged_copy)
+                wheel_path = staged_copy
+                expected_sha256 = sha256_file(staged_copy)
 
-        if args.ssh and wheel_path is not None:
-            summary["ssh"] = deploy_ssh_wheel(
-                wheel_path,
-                target=args.ssh,
-                remote_dir=args.remote_dir,
-                port=args.ssh_port,
-                remote_python=args.remote_python,
-                remote_uv=args.remote_uv,
-                extras=args.extras,
-                remote_home=args.remote_home,
-                require_mcp=require_mcp,
-            )
+            if args.install_local and wheel_path is not None:
+                summary["local"] = install_local_wheel(
+                    wheel_path,
+                    python_bin=args.python_bin,
+                    uv_bin=args.uv_bin,
+                    extras=args.extras,
+                    home=args.home,
+                    require_mcp=require_mcp,
+                    expected_sha256=expected_sha256,
+                )
+
+            if args.ssh and wheel_path is not None:
+                summary["ssh"] = deploy_ssh_wheel(
+                    wheel_path,
+                    target=args.ssh,
+                    remote_dir=args.remote_dir,
+                    port=args.ssh_port,
+                    remote_python=args.remote_python,
+                    remote_uv=args.remote_uv,
+                    extras=args.extras,
+                    remote_home=args.remote_home,
+                    require_mcp=require_mcp,
+                    expected_sha256=expected_sha256,
+                )
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         if isinstance(error, subprocess.CalledProcessError):
             detail = (error.stderr or error.stdout or str(error)).strip()

@@ -1300,3 +1300,596 @@ def test_release_deploy_cli_build_local_ssh_isolation_concurrency_and_privacy(tm
         mod.build_remote_stage_command(target="operator@example-host", remote_dir="/tmp/rel", port=99999)
     with pytest.raises(ValueError, match="Invalid remote directory"):
         mod.build_remote_stage_command(target="operator@example-host", remote_dir="/tmp/rel\nrm -rf /")
+
+
+# ---------------------------------------------------------------------------
+# 5. Round 2 Review Regressions (P1 #1-#8 Direct Reproductions)
+# ---------------------------------------------------------------------------
+
+
+def test_release_deploy_interleaved_shared_outdir_and_relative_remote_paths(tmp_path: Path, monkeypatch, capsys):
+    mod = _load_release_deploy()
+
+    # R2 P1 #1: Interleaved concurrent builds sharing --outdir MUST keep a private per-build wheel
+    # and enforce the original build SHA-256 on BOTH local and SSH installers!
+    shared_outdir = tmp_path / "shared_dist"
+    shared_outdir.mkdir()
+    wheel_name = "ergora-0.1.0-py3-none-any.whl"
+    bytes_a = b"wheel-build-A-5b4a43f1"
+    bytes_b = b"wheel-build-B-63d3a5a1-CONCURRENT-OVERWRITE"
+    sha_a = hashlib.sha256(bytes_a).hexdigest()
+    sha_b = hashlib.sha256(bytes_b).hexdigest()
+    assert sha_a != sha_b
+
+    observed_local: dict[str, Any] = {}
+    observed_ssh: dict[str, Any] = {}
+
+    def fake_build(outdir, *, ref="HEAD", epoch=None, python_bin=sys.executable, stage_dir=None, runner=subprocess.run):
+        assert stage_dir is not None
+        staged = Path(stage_dir) / wheel_name
+        staged.write_bytes(bytes_a)
+        published = Path(outdir) / wheel_name
+        published.write_bytes(bytes_a)
+        # Immediately simulate build B clobbering the shared outdir filename!
+        published.write_bytes(bytes_b)
+        return {
+            "ref": ref,
+            "wheel_path": str(published),
+            "wheel_filename": wheel_name,
+            "wheel_sha256": sha_a,
+            "staged_wheel_path": str(staged),
+        }
+
+    def fake_install_local(wheel, **kwargs):
+        observed_local["wheel"] = Path(wheel)
+        observed_local["bytes"] = Path(wheel).read_bytes()
+        observed_local["expected_sha256"] = kwargs.get("expected_sha256")
+        return {
+            "target": "local",
+            "wheel_path": str(wheel),
+            "wheel_sha256": kwargs["expected_sha256"],
+            "multi_nlink": 0,
+            "installed_presets": ["p1"],
+        }
+
+    def fake_deploy_ssh(wheel, **kwargs):
+        observed_ssh["wheel"] = Path(wheel)
+        observed_ssh["bytes"] = Path(wheel).read_bytes()
+        observed_ssh["expected_sha256"] = kwargs.get("expected_sha256")
+        return {
+            "target": kwargs["target"],
+            "remote_wheel": f"/tmp/stage/{wheel_name}",
+            "wheel_sha256": kwargs["expected_sha256"],
+            "multi_nlink": 0,
+            "installed_presets": ["p1"],
+        }
+
+    monkeypatch.setattr(mod, "build_reproducible_wheel", fake_build)
+    monkeypatch.setattr(mod, "install_local_wheel", fake_install_local)
+    monkeypatch.setattr(mod, "deploy_ssh_wheel", fake_deploy_ssh)
+
+    rc = mod.main(
+        [
+            "--build",
+            "--install-local",
+            "--ssh",
+            "operator@example-host",
+            "--outdir",
+            str(shared_outdir),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["build"]["wheel_sha256"] == sha_a
+    # Shared outdir now holds build B, yet BOTH local and SSH received build A's private bytes & digest!
+    assert (shared_outdir / wheel_name).read_bytes() == bytes_b
+    assert observed_local["bytes"] == bytes_a
+    assert observed_local["expected_sha256"] == sha_a
+    assert observed_ssh["bytes"] == bytes_a
+    assert observed_ssh["expected_sha256"] == sha_a
+    # Private staging copy is cleaned up after main() returns.
+    assert not observed_local["wheel"].exists()
+
+    # Mismatched expected_sha256 fails closed BEFORE installing locally or uploading via SSH.
+    real_install_local = _load_release_deploy().install_local_wheel
+    real_deploy_ssh = _load_release_deploy().deploy_ssh_wheel
+    tampered = shared_outdir / wheel_name
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        real_install_local(tampered, expected_sha256=sha_a)
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        real_deploy_ssh(tampered, target="operator@example-host", expected_sha256=sha_a)
+
+    # R2 P1 #2: Relative --remote-home / --remote-dir / --remote-python / --remote-uv MUST anchor
+    # against initial remote login cwd BEFORE `cd /tmp` (never installing presets under /tmp!).
+    stage_cmd = mod.build_remote_stage_command(target="operator@example-host", remote_dir="rel/stage parent")
+    assert "DIR=$(cd -- 'rel/stage parent' && pwd)" in stage_cmd[-1]
+
+    remote_cwd = tmp_path / "remote_login"
+    remote_cwd.mkdir()
+    rel_stage = remote_cwd / "rel_stage"
+    rel_stage.mkdir()
+    staged_whl = rel_stage / wheel_name
+    staged_whl.write_bytes(bytes_a)
+    bin_dir = remote_cwd / "rel_bin"
+    bin_dir.mkdir()
+    log_file = remote_cwd / "invocations.log"
+
+    fake_py = bin_dir / "python3"
+    fake_py.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "PY cwd=%s args=%s\\n" "$(pwd)" "$*" >> {shlex.quote(str(log_file))}\n'
+        'if [[ "$*" == *"workflow presets"* ]]; then\n'
+        '  printf \'{"presets":[{"id":"alpha"}]}\\n\'\n'
+        'elif [[ "$*" == *"json.load(sys.stdin)"* ]]; then\n'
+        '  cat >/dev/null\n'
+        '  printf "alpha\\n"\n'
+        'elif [[ "$*" == *"MULTI_NLINK="* ]]; then\n'
+        '  printf "MULTI_NLINK=0\\n"\n'
+        'elif [[ "$*" == *"VERIFIED_ORIGIN="* ]]; then\n'
+        '  printf "VERIFIED_ORIGIN=/remote/site/ergora/__init__.py\\n"\n'
+        "fi\n",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+    fake_uv = bin_dir / "uv"
+    fake_uv.write_text(
+        f"#!/usr/bin/env bash\nprintf \"UV cwd=%s args=%s\\n\" \"$(pwd)\" \"$*\" >> {shlex.quote(str(log_file))}\n",
+        encoding="utf-8",
+    )
+    fake_uv.chmod(0o755)
+
+    script = mod.build_remote_install_script(
+        f"rel_stage/{wheel_name}",
+        stage_dir="rel_stage",
+        expected_sha256=sha_a,
+        remote_python="rel_bin/python3",
+        remote_uv="rel_bin/uv",
+        remote_home="rel_home",
+        extras="task-mcp",
+    )
+    proc = subprocess.run(
+        ["bash", "-s"],
+        input=script,
+        cwd=str(remote_cwd),
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "INSTALLED_PRESETS=alpha" in proc.stdout
+    log_text = log_file.read_text(encoding="utf-8")
+    expected_home = str(remote_cwd / "rel_home")
+    assert f"--home {expected_home} doctor --json" in log_text
+    assert f"--home {expected_home} workflow install-preset alpha" in log_text
+    assert "/tmp/rel_home" not in log_text
+    assert f"{remote_cwd / 'rel_stage' / wheel_name}[task-mcp]" in log_text
+    assert not rel_stage.exists()
+
+
+@pytest.mark.usefixtures("supported_headless_preflight")
+def test_session_next_r2_provider_contract_slice_waiver_failed_distill_and_live_grants(tmp_path: Path):
+    state, _repo, wf_id = _make_demo_state(tmp_path)
+    run = engine.start_run(
+        state,
+        raw_config={"project": "demo", "workflow": wf_id, "mode": "text-only", "goal": "R2 checks"},
+        options=engine.StartOptions(auto_advance=False),
+    )
+    run_id = run["run_id"]
+    first_leaf = run["leaves"][0]["path"]
+    base_inspected = engine.inspect_run(state, run_id)
+
+    # R2 P1 #3: Pre-dispatch remote measurement contract (no pending_measurement yet!) must NOT emit bare `run advance`.
+    pre_dispatch = dict(base_inspected)
+    pre_dispatch["status"] = "running"
+    pre_dispatch["in_flight_leaves"] = []
+    pre_dispatch["pending_measurement"] = None
+    pre_dispatch["admission"] = {
+        **(base_inspected.get("admission") or {}),
+        "measurement_contract": {"provider": "simulated_queue_collector", "shot_limit": 4},
+    }
+    pre_proj = _session_projection.project_session_next(
+        state,
+        run_id,
+        home=state.root,
+        inspect_fn=lambda _st, _rid, clock=None: pre_dispatch,
+        workflow_label_fn=lambda r: str(r.get("workflow", {}).get("id") or "test-loop"),
+        retry_eligible_fn=lambda _st, _run: False,
+    )
+    assert pre_proj["phase"] == "runnable_remote_measurement"
+    assert pre_proj["next_action"] == "inspect"
+    assert "run status" in pre_proj["next_command"]
+    assert "advance" not in pre_proj["action_commands"]
+    assert "--measurement-provider" in pre_proj["input_required_actions"]["advance_with_provider"]["required_flags"]
+    assert "stop" in pre_proj["action_commands"]
+
+    # Non-final checkpoint on a remote-contract run requires `--measurement-provider` for `approve`,
+    # whereas final acceptance `approve` (no writer dispatch) does NOT.
+    pre_gate = dict(pre_dispatch)
+    pre_gate["status"] = "awaiting_decision"
+    pre_gate["pending_decision"] = {
+        "decision_id": "dec-remote-1",
+        "kind": "human_gate",
+        "node": first_leaf,
+        "short_node": "flow/map",
+        "phase": "before",
+        "round": 1,
+        "options": ["approve", "abort"],
+    }
+    pre_gate_proj = _session_projection.project_session_next(
+        state,
+        run_id,
+        home=state.root,
+        inspect_fn=lambda _st, _rid, clock=None: pre_gate,
+        workflow_label_fn=lambda r: str(r.get("workflow", {}).get("id") or "test-loop"),
+        retry_eligible_fn=lambda _st, _run: False,
+    )
+    assert "approve" not in pre_gate_proj["action_commands"]
+    assert "--measurement-provider" in pre_gate_proj["input_required_actions"]["approve"]["required_flags"]
+
+    # R2 P1 #4a: `slice_metrics.budget_exceeded(run)` triggers `--waive-slice-budget` on final approval!
+    exceeded_run = dict(base_inspected)
+    exceeded_run["status"] = "awaiting_acceptance"
+    exceeded_run["compaction_advisory"] = None
+    exceeded_run["admission"] = {
+        **(base_inspected.get("admission") or {}),
+        "slice_policy": {"caps": {"round": {"max_files": 2}}},
+    }
+    exceeded_run["node_states"] = {
+        first_leaf: {
+            "status": "completed",
+            "workspace_receipt": {
+                "change_metrics": {
+                    "round": {"status": "ok", "files": 5, "changed_lines": 100},
+                }
+            },
+        }
+    }
+    exceeded_run["pending_decision"] = {
+        "decision_id": "dec-slice-1",
+        "kind": "final_acceptance",
+        "node": "__final_acceptance__",
+        "short_node": "final_acceptance",
+        "phase": "after",
+        "round": 1,
+        "options": ["approve", "revise", "abort"],
+    }
+    exceeded_proj = _session_projection.project_session_next(
+        state,
+        run_id,
+        home=state.root,
+        inspect_fn=lambda _st, _rid, clock=None: exceeded_run,
+        workflow_label_fn=lambda r: str(r.get("workflow", {}).get("id") or "test-loop"),
+        retry_eligible_fn=lambda _st, _run: False,
+    )
+    assert "approve" not in exceeded_proj["action_commands"]
+    assert "--waive-slice-budget" in exceeded_proj["input_required_actions"]["approve"]["required_flags"]
+
+    # R2 P1 #4b: Settled failed run with failure `stop_reason` and NO operator STOP MUST offer `distill`!
+    failed_run = dict(base_inspected)
+    failed_run["status"] = "failed"
+    failed_run["finished_at"] = "2026-12-22T01:05:00+00:00"
+    failed_run["stop_reason"] = "Leaf root/execute failed: compiler error"
+    failed_run["stop_request"] = None
+    failed_run["pending_decision"] = None
+    failed_run["reconciliation"] = None
+    failed_run["in_flight_leaves"] = []
+    failed_proj = _session_projection.project_session_next(
+        state,
+        run_id,
+        home=state.root,
+        inspect_fn=lambda _st, _rid, clock=None: failed_run,
+        workflow_label_fn=lambda r: str(r.get("workflow", {}).get("id") or "test-loop"),
+        retry_eligible_fn=lambda _st, _run: False,
+    )
+    assert "distill" in failed_proj["permitted_actions"]
+    assert "distill" in failed_proj["action_commands"]
+    # Whereas an actual operator `stop_request` blocks `distill`.
+    failed_stopped = {**failed_run, "stop_request": {"reason": "operator halted"}}
+    failed_stopped_proj = _session_projection.project_session_next(
+        state,
+        run_id,
+        home=state.root,
+        inspect_fn=lambda _st, _rid, clock=None: failed_stopped,
+        workflow_label_fn=lambda r: str(r.get("workflow", {}).get("id") or "test-loop"),
+        retry_eligible_fn=lambda _st, _run: False,
+    )
+    assert "distill" not in failed_stopped_proj["permitted_actions"]
+    assert "distill" not in failed_stopped_proj["action_commands"]
+
+    # R2 P1 #5: Live grants during active writer count active elapsed ONCE (wall + sprint) and exclude idle waits!
+    now_mono = 1000.0
+    fixed_clock = lambda: now_mono  # noqa: E731
+    active_writer_run = {
+        "status": "running",
+        "round": 1,
+        "config": {"budget": {"wall_seconds": 2400, "max_rounds": 3}},
+        "execution_elapsed_seconds": 0.0,
+        "pending_window_seconds": 0.5,
+        "sprint_budget": {"active_limit_ms": 500_000, "active_spent_ms": 0},
+        "sprint_window": {"writer": first_leaf, "started": now_mono - 2.38, "opening_spent_ms": 0},
+        "in_flight_leaves": [{"node": first_leaf, "agent_run_id": "att-live-1", "round": 1}],
+        "node_states": {first_leaf: {"status": "dispatched", "last_run_id": "att-live-1"}},
+    }
+    live_bal = engine.remaining_grant_balances(active_writer_run, clock=fixed_clock)
+    assert live_bal["active_window_seconds"] == pytest.approx(2.38, abs=0.01)
+    assert live_bal["wall_seconds_remaining"] == pytest.approx(2397.62, abs=0.01)
+    assert live_bal["sprint_budget"]["active_remaining_seconds"] == pytest.approx(497.62, abs=0.01)
+
+    # Idle external wait excludes live ticking (only persisted pending_window_seconds=0.5 applies).
+    idle_wait_run = {**active_writer_run, "status": "waiting_external"}
+    idle_bal = engine.remaining_grant_balances(idle_wait_run, clock=fixed_clock)
+    assert idle_bal["active_window_seconds"] == pytest.approx(0.5, abs=0.01)
+    assert idle_bal["wall_seconds_remaining"] == pytest.approx(2399.5, abs=0.01)
+    assert idle_bal["sprint_budget"]["active_remaining_seconds"] == pytest.approx(499.5, abs=0.01)
+
+
+def test_r2_external_ops_single_snapshot_and_html_unknown_waits(tmp_path: Path, monkeypatch):
+    state = State(tmp_path / "state")
+    run_id = _seed_trajectory_run(
+        state,
+        "0000000000000041",
+        status="waiting_external",
+        external_ops=[{"op_id": "op-snap-1", "state": "running_external", "provider": "slurm"}],
+    )
+
+    # R2 P1 #6a: Commit a second active op from a separate connection BETWEEN query 1 (COUNT)
+    # and query 2 (SELECT rows) inside `_external_ops_for_run`; single BEGIN DEFERRED snapshot
+    # MUST keep total == active_count == len(active) == 1 (NEVER 2 rows with total=1!).
+    orig_connect = state.connect
+    inserted = {"done": False}
+
+    class _ProxyConn:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+        def execute(self, sql, params=()):
+            if "ORDER BY CASE state" in sql and not inserted["done"]:
+                inserted["done"] = True
+                ts = "2026-12-22T01:02:00+00:00"
+                with State(state.root).transaction() as writer_db:
+                    writer_db.execute(
+                        "INSERT INTO external_operations(op_id, run_id, leaf_path, attempt_id, operation_key, request_digest, "
+                        "provider, state, external_handle, result_document, owner_epoch, fencing_epoch, created_at, updated_at) "
+                        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            "op-snap-2",
+                            run_id,
+                            "root/execute",
+                            "att-2",
+                            "op-snap-2-key",
+                            "d" * 64,
+                            "slurm",
+                            "running_external",
+                            "job-2",
+                            None,
+                            json.dumps([1, 1, "boot-1"]),
+                            1,
+                            ts,
+                            ts,
+                        ),
+                    )
+            return self._conn.execute(sql, params)
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def wrapped_connect(*args, **kwargs):
+        with orig_connect(*args, **kwargs) as db:
+            yield _ProxyConn(db)
+
+    monkeypatch.setattr(state, "connect", wrapped_connect)
+    ops_snap = rsi_observability._external_ops_for_run(state, run_id)
+    assert inserted["done"] is True
+    assert ops_snap["status"] == "available"
+    assert ops_snap["total"] == 1
+    assert ops_snap["active_count"] == 1
+    assert len(ops_snap["active"]) == 1
+
+    # R2 P1 #6b: HTML summary preserves unknown wait counts explicitly instead of rendering 0!
+    all_unknown_html = rsi_observability.render_trajectories_html(
+        {
+            "trajectories": [
+                {
+                    "run_id": "run-unavail-1",
+                    "project": "demo",
+                    "status": "running",
+                    "search_path": {
+                        "waits": {
+                            "status": "unavailable",
+                            "open_external_operations_total": None,
+                            "open_external_operations": [],
+                        }
+                    },
+                }
+            ]
+        }
+    )
+    assert "0 / unknown" in all_unknown_html
+    assert "unavailable for 1 run(s)" in all_unknown_html
+
+    mixed_html = rsi_observability.render_trajectories_html(
+        {
+            "trajectories": [
+                {
+                    "run_id": "run-known-1",
+                    "project": "demo",
+                    "status": "running",
+                    "search_path": {
+                        "waits": {
+                            "status": "available",
+                            "open_external_operations_total": 2,
+                            "open_external_operations": [],
+                        }
+                    },
+                },
+                {
+                    "run_id": "run-unavail-2",
+                    "project": "demo",
+                    "status": "running",
+                    "search_path": {
+                        "waits": {
+                            "status": "unavailable",
+                            "open_external_operations_total": None,
+                            "open_external_operations": [],
+                        }
+                    },
+                },
+            ]
+        }
+    )
+    assert "0 / 2 (+1 unknown)" in mixed_html
+
+
+def test_r2_candidate_history_clean_skip_shot_rejections_and_diagnostic_only_landing():
+    # R2 P1 #7: Clean exploration skip in round 1 must NOT become round 2's parent, and a 3-shot sprint
+    # containing `oom`, `numerical_rejected`, and `measured` winner must report both rejections with commit IDs!
+    baseline = "1" * 40
+    commit_oom = "2" * 40
+    commit_num = "3" * 40
+    commit_win = "4" * 40
+    run_trial: dict[str, Any] = {
+        "run_id": "0000000000000042",
+        "project": "demo",
+        "status": "completed",
+        "round": 2,
+        "working_incumbent_head": commit_win,
+        "initial_context": {"workspace_baseline_head": baseline},
+        "admission": {"trial_roles": {"writer": "root/execute", "reviewer": "root/review"}},
+        "leaves": [
+            {
+                "path": "root/execute",
+                "short_path": "execute",
+                "role": "implementer",
+                "permissions": {"write": ["workspace"]},
+            },
+            {
+                "path": "root/review",
+                "short_path": "review",
+                "role": "reviewer",
+                "review_requirement": "required",
+                "permissions": {},
+            },
+        ],
+        "round_history": [
+            {
+                "round": 1,
+                "partial": True,
+                "review_skip": {
+                    "reason": "clean_unchanged_exploration",
+                    "round": 1,
+                    "working_incumbent_head": baseline,
+                },
+                "node_states": {
+                    "root/execute": {"status": "completed", "last_run_id": "writer-r1-skip"},
+                    "root/review": {"status": "pending", "last_run_id": None},
+                },
+                "trial_measurements": [
+                    {
+                        "round": 1,
+                        "ordinal": 1,
+                        "op_id": "m-r1-1",
+                        "candidate_commit": "a" * 40,
+                        "purpose": "trial",
+                        "status": "measured",
+                    }
+                ],
+            }
+        ],
+        "node_states": {
+            "root/execute": {"status": "completed", "last_run_id": "writer-r2"},
+            "root/review": {"status": "completed", "last_run_id": "reviewer-r2", "verdict": "approve"},
+        },
+        "trial_measurements": [
+            {
+                "round": 2,
+                "ordinal": 1,
+                "op_id": "m-r2-1",
+                "candidate_commit": commit_oom,
+                "purpose": "trial",
+                "status": "oom",
+            },
+            {
+                "round": 2,
+                "ordinal": 2,
+                "op_id": "m-r2-2",
+                "candidate_commit": commit_num,
+                "purpose": "trial",
+                "status": "numerical_rejected",
+            },
+            {
+                "round": 2,
+                "ordinal": 3,
+                "op_id": "m-r2-3",
+                "candidate_commit": commit_win,
+                "purpose": "milestone",
+                "status": "measured",
+            },
+        ],
+        "settlement": {
+            "round": 2,
+            "candidate_disposition": "advance_incumbent",
+            "measured_candidate": commit_win,
+            "comparator_commit": baseline,
+            "working_incumbent_head": commit_win,
+            "verdict": "approve",
+        },
+        "acceptance_report": {"status": "completed", "candidate_disposition": "advance_incumbent"},
+    }
+    lineage, _ = _search_path._extract_lineage(run_trial)
+    r2_step = next(step for step in lineage["steps"] if step["round"] == 2)
+    assert r2_step["parent_round"] is None
+    assert r2_step["parent_attempt"] is None
+    assert r2_step["comparator_commit"] == baseline
+
+    rejected, _, _, _ = _search_path._extract_candidates_failures_and_verdicts(run_trial)
+    by_commit = {item.get("candidate_commit"): item for item in rejected}
+    assert commit_oom in by_commit and by_commit[commit_oom]["status"] == "oom"
+    assert commit_num in by_commit and by_commit[commit_num]["status"] == "numerical_rejected"
+    assert commit_win not in by_commit
+
+    # R2 P1 #8: Approved, manually accepted `diagnostic_only` trial with unchanged baseline MUST report `landed=False`!
+    diag_run = {
+        "run_id": "0000000000000043",
+        "project": "demo",
+        "status": "completed",
+        "round": 1,
+        "working_incumbent_head": baseline,
+        "initial_context": {"workspace_baseline_head": baseline},
+        "admission": {"trial_roles": {"writer": "root/execute", "reviewer": "root/review"}},
+        "leaves": run_trial["leaves"],
+        "settlement": {
+            "round": 1,
+            "candidate_disposition": "diagnostic_only",
+            "measured_candidate": baseline,
+            "comparator_commit": baseline,
+            "working_incumbent_head": baseline,
+            "verdict": "approve",
+        },
+        "acceptance_report": {
+            "status": "completed",
+            "candidate_disposition": "diagnostic_only",
+            "working_incumbent_head": baseline,
+        },
+    }
+    snap = {"status": "completed"}
+    approved_review = {
+        "review_outcome": "approved",
+        "all_reviews_approved": True,
+        "acceptance_source": "human_final_accept",
+    }
+    diag_outcomes = _search_path._extract_outcomes(diag_run, snap, approved_review, complete=True)
+    assert diag_outcomes["completed"] is True
+    assert diag_outcomes["accepted"] is True
+    assert diag_outcomes["all_reviews_approved"] is True
+    assert diag_outcomes["landing"]["landed"] is False
+    assert diag_outcomes["landing"]["incumbent_advanced"] is False
+    assert diag_outcomes["landing"]["landing_evidence"] == "diagnostic_only"
+
+    # By contrast, verified `advance_incumbent` with changed incumbent reports `landed=True`.
+    adv_outcomes = _search_path._extract_outcomes(run_trial, snap, approved_review, complete=True)
+    assert adv_outcomes["landing"]["landed"] is True
+    assert adv_outcomes["landing"]["incumbent_advanced"] is True
+    assert adv_outcomes["landing"]["landing_evidence"] == "advance_incumbent"

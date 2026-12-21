@@ -313,20 +313,27 @@ def _external_ops_for_run(state: State, rid: str) -> dict[str, Any]:
     try:
 
         def query(db: sqlite3.Connection) -> dict[str, Any]:
-            counts = db.execute(
-                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN state IN (?, ?, ?) THEN 1 ELSE 0 END), 0) "
-                "FROM external_operations WHERE run_id=?",
-                (*_OPEN_EXT_STATES, rid),
-            ).fetchone()
-            total = int(counts[0]) if counts else 0
-            active_count = int(counts[1]) if counts else 0
-            rows = db.execute(
-                "SELECT op_id, leaf_path, attempt_id, provider, state, fencing_epoch, updated_at "
-                "FROM external_operations WHERE run_id=? AND state IN (?, ?, ?) "
-                "ORDER BY CASE state WHEN 'unknown_resolution_required' THEN 0 "
-                "WHEN 'running_external' THEN 1 ELSE 2 END, updated_at DESC, op_id LIMIT ?",
-                (rid, *_OPEN_EXT_STATES, _EXT_ACTIVE_LIMIT + 1),
-            ).fetchall()
+            started_tx = not db.in_transaction
+            if started_tx:
+                db.execute("BEGIN DEFERRED")
+            try:
+                counts = db.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(CASE WHEN state IN (?, ?, ?) THEN 1 ELSE 0 END), 0) "
+                    "FROM external_operations WHERE run_id=?",
+                    (*_OPEN_EXT_STATES, rid),
+                ).fetchone()
+                total = int(counts[0]) if counts else 0
+                active_count = int(counts[1]) if counts else 0
+                rows = db.execute(
+                    "SELECT op_id, leaf_path, attempt_id, provider, state, fencing_epoch, updated_at "
+                    "FROM external_operations WHERE run_id=? AND state IN (?, ?, ?) "
+                    "ORDER BY CASE state WHEN 'unknown_resolution_required' THEN 0 "
+                    "WHEN 'running_external' THEN 1 ELSE 2 END, updated_at DESC, op_id LIMIT ?",
+                    (rid, *_OPEN_EXT_STATES, _EXT_ACTIVE_LIMIT + 1),
+                ).fetchall()
+            finally:
+                if started_tx and db.in_transaction:
+                    db.execute("ROLLBACK")
             return {
                 "status": "available",
                 "total": total,

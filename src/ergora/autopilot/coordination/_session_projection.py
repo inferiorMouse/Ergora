@@ -6,13 +6,21 @@ import json
 import shlex
 import sqlite3
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from ergora.autopilot.attempts import tool_nodes
-from ergora.autopilot.policy import profiles
-from ergora.autopilot.policy._types import TERMINAL_STATUSES, AutopilotConflictError, AutopilotNotFoundError, ClockFn
-from ergora.autopilot.state import _measurement_history, _store, external_ops
+from ergora.autopilot.policy import profiles, slice_metrics
+from ergora.autopilot.policy._types import (
+    TERMINAL_STATUSES,
+    AutopilotConflictError,
+    AutopilotNotFoundError,
+    ClockFn,
+    current_epoch,
+    measure_tick,
+)
+from ergora.autopilot.state import _measurement_history, _measurements, _store, external_ops
 from ergora.storage.state import State
 
 _OPEN_EXTERNAL_STATES = (external_ops.WAITING, external_ops.RUNNING, external_ops.UNKNOWN)
@@ -108,7 +116,72 @@ def _active_sprint_balance(run: dict[str, Any], pending_window: float) -> dict[s
     }
 
 
-def remaining_grant_balances(run: dict[str, Any]) -> dict[str, Any]:
+def _parse_iso_epoch(value: Any) -> float | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.timestamp()
+
+
+def _live_active_window_seconds(run: dict[str, Any], *, clock: ClockFn | None = None) -> float:
+    """Measure live active execution elapsed time once, excluding idle waits and settled states."""
+    status = str(run.get("status") or "")
+    if status not in {"running", "stopping"}:
+        return 0.0
+    if run.get("pending_measurement"):
+        return 0.0
+    in_flight = _store.active_in_flight_list(run)
+    if not in_flight:
+        return 0.0
+    nodes = _as_dict(run.get("node_states"))
+    active_entries = [
+        entry
+        for entry in in_flight
+        if _as_dict(nodes.get(str(entry.get("node") or ""))).get("status") != external_ops.WAITING
+    ]
+    if not active_entries:
+        return 0.0
+
+    now_mono = measure_tick(clock)
+    sprint_window = _as_dict(run.get("sprint_window"))
+    sprint_started = _float_or_none(sprint_window.get("started"))
+    if sprint_started is not None and now_mono >= sprint_started:
+        return max(0.0, now_mono - sprint_started)
+
+    mono_starts: list[float] = []
+    epoch_starts: list[float] = []
+    for entry in active_entries:
+        booked_mono = _float_or_none(entry.get("booked_monotonic"))
+        grant = _as_dict(entry.get("timeout_grant"))
+        if booked_mono is None:
+            booked_mono = _float_or_none(grant.get("booked_monotonic"))
+        if booked_mono is not None and now_mono >= booked_mono:
+            mono_starts.append(booked_mono)
+        booked_epoch = _float_or_none(grant.get("booked_epoch"))
+        if booked_epoch is None:
+            booked_epoch = _parse_iso_epoch(entry.get("dispatched_at"))
+        if booked_epoch is not None:
+            epoch_starts.append(booked_epoch)
+
+    if mono_starts:
+        return max(0.0, now_mono - min(mono_starts))
+    if epoch_starts:
+        return max(0.0, current_epoch(clock) - min(epoch_starts))
+    return 0.0
+
+
+def _safe_active_contract(run: dict[str, Any]) -> dict[str, Any]:
+    if isinstance(run.get("admission"), dict):
+        return _as_dict(_measurements.active_contract(run))
+    return _as_dict(run.get("revised_contract"))
+
+
+def remaining_grant_balances(run: dict[str, Any], *, clock: ClockFn | None = None) -> dict[str, Any]:
     """Share read-only wall, tool-clock, active sprint, and shot accounting with Autopilot dispatch."""
     config = _as_dict(run.get("config"))
     budget = _as_dict(config.get("budget"))
@@ -117,7 +190,9 @@ def remaining_grant_balances(run: dict[str, Any]) -> dict[str, Any]:
     wall_total = _float_or_none(budget.get("wall_seconds"))
     settled_elapsed = _float_or_none(run.get("execution_elapsed_seconds")) or 0.0
     pending_window = _float_or_none(run.get("pending_window_seconds")) or 0.0
-    effective_elapsed = round(settled_elapsed + pending_window, 4)
+    live_window = _live_active_window_seconds(run, clock=clock)
+    active_window = max(pending_window, live_window)
+    effective_elapsed = round(settled_elapsed + active_window, 4)
 
     wall_remaining: float | None = max(0.0, wall_total - effective_elapsed) if wall_total is not None else None
     tool_clock_remaining: float | None = None
@@ -142,8 +217,7 @@ def remaining_grant_balances(run: dict[str, Any]) -> dict[str, Any]:
     rounds_max = _int_or_none(budget.get("max_rounds"))
     rounds_remaining = max(0, rounds_max - rounds_current) if rounds_max is not None else None
 
-    revised = run.get("revised_contract")
-    contract_dict = _as_dict(revised if isinstance(revised, dict) else admission.get("measurement_contract"))
+    contract_dict = _safe_active_contract(run)
     shots_limit = _int_or_none(contract_dict.get("shot_limit"))
     shots_spent = _int_or_none(run.get("shots_spent"))
     if shots_spent is None and shots_limit is not None:
@@ -161,12 +235,13 @@ def remaining_grant_balances(run: dict[str, Any]) -> dict[str, Any]:
                 tools.add(binding["capability"])
 
     max_conc = _int_or_none(admission.get("effective_max_concurrency")) or _int_or_none(budget.get("max_concurrency"))
-    sprint = _active_sprint_balance(run, pending_window)
+    sprint = _active_sprint_balance(run, active_window)
 
     result: dict[str, Any] = {
         "wall_seconds_total": wall_total,
         "wall_seconds_elapsed": settled_elapsed,
         "pending_window_seconds": pending_window,
+        "active_window_seconds": round(active_window, 4),
         "wall_seconds_effective_elapsed": effective_elapsed,
         "wall_seconds_remaining": wall_remaining,
         "sprint_budget": sprint,
@@ -195,79 +270,85 @@ def _read_snapshot_fence(
     """Read fencing_epoch, latest_seq, stop_requested, and unclipped active external_operations in one snapshot."""
 
     def query(db: sqlite3.Connection) -> dict[str, Any]:
-        db.execute("BEGIN")
-        run_row = db.execute(
-            "SELECT fencing_epoch, status FROM autopilot_runs WHERE run_id=?",
-            (run_id,),
-        ).fetchone()
-        if run_row is None:
-            raise AutopilotNotFoundError(f"Unknown Autopilot run: {run_id}")
-        seq_row = db.execute(
-            "SELECT COALESCE(MAX(seq), 0) FROM autopilot_events WHERE run_id=?",
-            (run_id,),
-        ).fetchone()
-        stop_row = db.execute(
-            "SELECT 1 FROM autopilot_events WHERE run_id=? AND event='stop_requested' LIMIT 1",
-            (run_id,),
-        ).fetchone()
-        snapshot: dict[str, Any] = {
-            "fencing_epoch": int(run_row[0]),
-            "status": str(run_row[1]),
-            "latest_seq": int(seq_row[0]) if seq_row is not None and seq_row[0] is not None else 0,
-            "stop_requested": stop_row is not None,
-        }
-        if not include_ops:
-            return snapshot
+        started_tx = not db.in_transaction
+        if started_tx:
+            db.execute("BEGIN DEFERRED")
+        try:
+            run_row = db.execute(
+                "SELECT fencing_epoch, status FROM autopilot_runs WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            if run_row is None:
+                raise AutopilotNotFoundError(f"Unknown Autopilot run: {run_id}")
+            seq_row = db.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM autopilot_events WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            stop_row = db.execute(
+                "SELECT 1 FROM autopilot_events WHERE run_id=? AND event='stop_requested' LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            snapshot: dict[str, Any] = {
+                "fencing_epoch": int(run_row[0]),
+                "status": str(run_row[1]),
+                "latest_seq": int(seq_row[0]) if seq_row is not None and seq_row[0] is not None else 0,
+                "stop_requested": stop_row is not None,
+            }
+            if not include_ops:
+                return snapshot
 
-        counts_row = db.execute(
-            "SELECT COUNT(*), "
-            "COALESCE(SUM(CASE WHEN state IN (?, ?, ?) THEN 1 ELSE 0 END), 0), "
-            "COALESCE(SUM(CASE WHEN state = ? THEN 1 ELSE 0 END), 0) "
-            "FROM external_operations WHERE run_id=?",
-            (*_OPEN_EXTERNAL_STATES, external_ops.UNKNOWN, run_id),
-        ).fetchone()
-        total_ops = int(counts_row[0]) if counts_row else 0
-        active_ops_count = int(counts_row[1]) if counts_row else 0
-        unknown_ops_count = int(counts_row[2]) if counts_row else 0
+            counts_row = db.execute(
+                "SELECT COUNT(*), "
+                "COALESCE(SUM(CASE WHEN state IN (?, ?, ?) THEN 1 ELSE 0 END), 0), "
+                "COALESCE(SUM(CASE WHEN state = ? THEN 1 ELSE 0 END), 0) "
+                "FROM external_operations WHERE run_id=?",
+                (*_OPEN_EXTERNAL_STATES, external_ops.UNKNOWN, run_id),
+            ).fetchone()
+            total_ops = int(counts_row[0]) if counts_row else 0
+            active_ops_count = int(counts_row[1]) if counts_row else 0
+            unknown_ops_count = int(counts_row[2]) if counts_row else 0
 
-        active_rows = db.execute(
-            "SELECT op_id, leaf_path, attempt_id, operation_key, provider, state, external_handle, "
-            "result_document, fencing_epoch, updated_at "
-            "FROM external_operations WHERE run_id=? AND state IN (?, ?, ?) "
-            "ORDER BY CASE state WHEN ? THEN 0 WHEN ? THEN 1 ELSE 2 END, updated_at DESC, op_id "
-            "LIMIT ?",
-            (
-                run_id,
-                *_OPEN_EXTERNAL_STATES,
-                external_ops.UNKNOWN,
-                external_ops.RUNNING,
-                _ACTIVE_OPS_DISPLAY_LIMIT + 1,
-            ),
-        ).fetchall()
+            active_rows = db.execute(
+                "SELECT op_id, leaf_path, attempt_id, operation_key, provider, state, external_handle, "
+                "result_document, fencing_epoch, updated_at "
+                "FROM external_operations WHERE run_id=? AND state IN (?, ?, ?) "
+                "ORDER BY CASE state WHEN ? THEN 0 WHEN ? THEN 1 ELSE 2 END, updated_at DESC, op_id "
+                "LIMIT ?",
+                (
+                    run_id,
+                    *_OPEN_EXTERNAL_STATES,
+                    external_ops.UNKNOWN,
+                    external_ops.RUNNING,
+                    _ACTIVE_OPS_DISPLAY_LIMIT + 1,
+                ),
+            ).fetchall()
 
-        active_ops: list[dict[str, Any]] = []
-        for op in active_rows[:_ACTIVE_OPS_DISPLAY_LIMIT]:
-            record = dict(op)
-            if isinstance(record.get("result_document"), str):
-                try:
-                    record["result_document"] = json.loads(record["result_document"])
-                except ValueError:
-                    record["result_document"] = None
-            active_ops.append(record)
+            active_ops: list[dict[str, Any]] = []
+            for op in active_rows[:_ACTIVE_OPS_DISPLAY_LIMIT]:
+                record = dict(op)
+                if isinstance(record.get("result_document"), str):
+                    try:
+                        record["result_document"] = json.loads(record["result_document"])
+                    except ValueError:
+                        record["result_document"] = None
+                active_ops.append(record)
 
-        resolved_row = db.execute(
-            "SELECT op_id, leaf_path, attempt_id, operation_key, provider, state, external_handle, "
-            "result_document, fencing_epoch, updated_at "
-            "FROM external_operations WHERE run_id=? AND state IN (?, ?, ?) "
-            "ORDER BY updated_at DESC, op_id LIMIT 1",
-            (run_id, *_POST_RESOLUTION_STATES),
-        ).fetchone()
-        resolved_event_row = db.execute(
-            "SELECT json_extract(document, '$.details.op_id'), json_extract(document, '$.details.action') "
-            "FROM autopilot_events WHERE run_id=? AND event='external_operation_resolved' "
-            "ORDER BY seq DESC LIMIT 1",
-            (run_id,),
-        ).fetchone()
+            resolved_row = db.execute(
+                "SELECT op_id, leaf_path, attempt_id, operation_key, provider, state, external_handle, "
+                "result_document, fencing_epoch, updated_at "
+                "FROM external_operations WHERE run_id=? AND state IN (?, ?, ?) "
+                "ORDER BY updated_at DESC, op_id LIMIT 1",
+                (run_id, *_POST_RESOLUTION_STATES),
+            ).fetchone()
+            resolved_event_row = db.execute(
+                "SELECT json_extract(document, '$.details.op_id'), json_extract(document, '$.details.action') "
+                "FROM autopilot_events WHERE run_id=? AND event='external_operation_resolved' "
+                "ORDER BY seq DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+        finally:
+            if started_tx and db.in_transaction:
+                db.execute("ROLLBACK")
 
         latest_resolved: dict[str, Any] | None = None
         if resolved_row is not None:
@@ -387,7 +468,8 @@ def _project_pending_gate(run: dict[str, Any]) -> dict[str, Any] | None:
     return gate
 
 
-def _requires_remote_measurement_provider(run: dict[str, Any], active_op: dict[str, Any] | None) -> str | None:
+def _active_remote_measurement_provider(run: dict[str, Any], active_op: dict[str, Any] | None) -> str | None:
+    """Return remote provider name when a remote measurement is currently pending or active."""
     pending_meas = _as_dict(run.get("pending_measurement"))
     provider = pending_meas.get("provider")
     if isinstance(provider, str) and provider and provider != "pinned_local_verifier":
@@ -399,6 +481,18 @@ def _requires_remote_measurement_provider(run: dict[str, Any], active_op: dict[s
         and active_op["provider"] != "pinned_local_verifier"
     ):
         return str(active_op["provider"])
+    return None
+
+
+def _requires_remote_measurement_provider(run: dict[str, Any], active_op: dict[str, Any] | None) -> str | None:
+    """Return remote provider name if either a pending/active measurement OR the admitted active contract requires one."""
+    active_remote = _active_remote_measurement_provider(run, active_op)
+    if active_remote is not None:
+        return active_remote
+    contract = _safe_active_contract(run)
+    c_provider = contract.get("provider")
+    if isinstance(c_provider, str) and c_provider and c_provider != "pinned_local_verifier":
+        return c_provider
     return None
 
 
@@ -494,18 +588,30 @@ def _project_original_operation(
     return None
 
 
-def _is_distill_eligible(run: dict[str, Any], *, stop_requested: bool) -> bool:
-    """Match observer_input.lesson_evidence settled-run eligibility strictly."""
+def _is_distill_eligible(state: State, run: dict[str, Any], *, stop_requested: bool) -> bool:
+    """Match observer_input.lesson_evidence settled-run eligibility strictly (failure reason alone is NOT a STOP)."""
     status = str(run.get("status") or "")
-    return (
-        status in {"completed", "failed"}
-        and bool(run.get("finished_at"))
-        and not run.get("pending_decision")
-        and not run.get("reconciliation")
-        and not _store.active_in_flight_list(run)
-        and not stop_requested
-        and not run.get("stop_reason")
-    )
+    if (
+        status not in {"completed", "failed"}
+        or not run.get("finished_at")
+        or run.get("pending_decision")
+        or run.get("reconciliation")
+        or _store.active_in_flight_list(run)
+        or stop_requested
+    ):
+        return False
+    run_id = str(run.get("run_id") or "")
+    if run_id:
+        try:
+            directory = _store.run_dir(state, run_id)
+            if _store.read_stop_reason(directory, run) is not None:
+                return False
+        except (OSError, ValueError):
+            if run.get("stop_request"):
+                return False
+    elif run.get("stop_request"):
+        return False
+    return True
 
 
 def _approval_extra_input_requirements(run: dict[str, Any], pending_gate: dict[str, Any]) -> list[str]:
@@ -514,7 +620,11 @@ def _approval_extra_input_requirements(run: dict[str, Any], pending_gate: dict[s
         return []
     required: list[str] = []
     advisory = _as_dict(run.get("compaction_advisory"))
-    if advisory.get("hard_violation") is True or advisory.get("blocks_acceptance") is True:
+    if (
+        slice_metrics.budget_exceeded(run)
+        or advisory.get("hard_violation") is True
+        or advisory.get("blocks_acceptance") is True
+    ):
         required.append("--waive-slice-budget")
     report = _as_dict(run.get("acceptance_report"))
     review_ledger = _as_dict(report.get("review_ledger"))
@@ -538,6 +648,7 @@ def _plan_actions(
     run_id = str(run["run_id"])
     status = str(run.get("status") or "unknown")
     in_flight = _store.active_in_flight_list(run)
+    active_remote_provider = _active_remote_measurement_provider(run, selected_op)
     remote_provider = _requires_remote_measurement_provider(run, selected_op)
 
     status_human = shlex.join([*prefix, "run", "status", run_id, "--format", "human"])
@@ -551,13 +662,16 @@ def _plan_actions(
                 [*prefix, "run", "advance", run_id, "--measurement-provider", "<PATH:SYMBOL>"]
             ),
             "required_flags": ["--measurement-provider"],
-            "reason": f"Pending remote measurement requires host collector for provider '{remote_provider}'",
+            "reason": f"Remote measurement contract requires host collector for provider '{remote_provider}'",
         }
-        input_required["stop_with_provider"] = {
-            "command_template": shlex.join([*prefix, "run", "stop", run_id, "--measurement-provider", "<PATH:SYMBOL>"]),
-            "required_flags": ["--measurement-provider"],
-            "reason": f"Cancelling remote measurement requires host collector for provider '{remote_provider}'",
-        }
+        if active_remote_provider is not None:
+            input_required["stop_with_provider"] = {
+                "command_template": shlex.join(
+                    [*prefix, "run", "stop", run_id, "--measurement-provider", "<PATH:SYMBOL>"]
+                ),
+                "required_flags": ["--measurement-provider"],
+                "reason": f"Cancelling remote measurement requires host collector for provider '{active_remote_provider}'",
+            }
 
     # 1. STOP precedence: blocks all pending decisions, wait completion, and normal advance.
     if stop_requested and status not in TERMINAL_STATUSES:
@@ -638,18 +752,30 @@ def _plan_actions(
                 }
             elif opt == "approve":
                 extra_req = _approval_extra_input_requirements(run, pending_gate)
+                if status != "awaiting_acceptance" and remote_provider is not None:
+                    extra_req = _dedupe([*extra_req, "--measurement-provider"])
                 if extra_req:
                     input_required["approve"] = {
                         "command_template": shlex.join([*base, *[f"{flag}=<VALUE>" for flag in extra_req]]),
                         "required_flags": extra_req,
-                        "reason": "Final approval requires explicit adjudication or slice-budget waiver flags",
+                        "reason": (
+                            f"Advancing past checkpoint requires host collector for provider '{remote_provider}'"
+                            if status != "awaiting_acceptance" and remote_provider is not None
+                            else "Final approval requires explicit adjudication or slice-budget waiver flags"
+                        ),
                     }
                 else:
                     action_commands["approve"] = shlex.join(base)
+            elif opt == "retry" and remote_provider is not None:
+                input_required["retry"] = {
+                    "command_template": shlex.join([*base, "--measurement-provider", "<PATH:SYMBOL>"]),
+                    "required_flags": ["--measurement-provider"],
+                    "reason": f"Retrying requires host collector for provider '{remote_provider}'",
+                }
             else:
                 action_commands[opt] = shlex.join(base)
 
-        if remote_provider is None:
+        if active_remote_provider is None:
             action_commands["stop"] = shlex.join([*prefix, "run", "stop", run_id])
             permitted = _dedupe([*options, "inspect", "stop"])
         else:
@@ -659,13 +785,21 @@ def _plan_actions(
     # 4. Running state
     if status == "running":
         action_commands["pause"] = shlex.join([*prefix, "run", "pause", run_id])
-        if remote_provider is None:
+        if active_remote_provider is None:
             action_commands["stop"] = shlex.join([*prefix, "run", "stop", run_id])
         if remote_provider is not None:
             action_commands["events"] = shlex.join([*prefix, "run", "events", run_id, "--after", "0"])
+            phase_name = (
+                "pending_remote_measurement"
+                if active_remote_provider is not None
+                else ("in_flight" if in_flight else "runnable_remote_measurement")
+            )
+            permitted = ["inspect", "events", "pause"]
+            if active_remote_provider is None:
+                permitted.append("stop")
             return (
-                "pending_remote_measurement",
-                ["inspect", "events", "pause"],
+                phase_name,
+                permitted,
                 "inspect",
                 status_events,
                 action_commands,
@@ -814,7 +948,7 @@ def _plan_actions(
     # 8. Terminal states
     exp_show = shlex.join([*prefix, "exp", "show", run_id])
     action_commands["exp_show"] = exp_show
-    distill_ok = _is_distill_eligible(run, stop_requested=stop_requested)
+    distill_ok = _is_distill_eligible(state, run, stop_requested=stop_requested)
     if distill_ok:
         action_commands["distill"] = shlex.join([*prefix, "run", "distill", run_id])
 
@@ -914,7 +1048,7 @@ def project_session_next(
 
     pending_gate = _project_pending_gate(run)
     original_op = _project_original_operation(run, selected_op, pending_gate)
-    remaining_grants = remaining_grant_balances(run)
+    remaining_grants = remaining_grant_balances(run, clock=clock)
 
     phase, permitted_actions, next_action, next_command, action_commands, input_required = _plan_actions(
         state,

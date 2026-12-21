@@ -167,6 +167,11 @@ def _extract_lineage(run: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     surviving_attempt: str | None = None
     surviving_head: Any = baseline_head
     round_attempts: dict[int, str | None] = {}
+    slots = None
+    try:
+        slots = engine.trial_slots(run)
+    except (KeyError, ValueError, TypeError):
+        slots = None
 
     steps: list[dict[str, Any]] = []
     history = _as_list(run.get("round_history"))
@@ -178,6 +183,7 @@ def _extract_lineage(run: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         rnum = _int_or_none(entry.get("round"))
         raw_settlement = entry.get("settlement")
         settlement = raw_settlement if isinstance(raw_settlement, dict) else None
+        is_review_skip = isinstance(entry.get("review_skip"), dict)
         writer_attempt, retry_prev = _writer_attempt_for_entry(
             entry,
             primary_writer=primary_writer,
@@ -185,12 +191,38 @@ def _extract_lineage(run: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             reviewers=reviewers,
         )
 
-        # Parent linkage respects explicit rollbacks and surviving incumbent (discarded rounds do NOT become parents).
-        if rnum is not None and rnum in rollback_by_new_round:
+        incumbent_from_owner: tuple[str | None, int | None] | None = None
+        if slots is not None and rnum is not None:
+            try:
+                incumbent_from_owner = engine.incumbent_at(run, rnum, slots)
+            except (KeyError, ValueError, TypeError):
+                incumbent_from_owner = None
+
+        # Parent linkage delegates to `_rounds.incumbent_at` when trial slots exist;
+        # otherwise respects explicit rollbacks and surviving incumbent (never promoting skips or discarded rounds).
+        if incumbent_from_owner is not None:
+            owner_head, owner_source_round = incumbent_from_owner
+            step_parent_round = owner_source_round
+            step_parent_attempt = (
+                retry_prev
+                if retry_prev
+                else (round_attempts.get(owner_source_round) if owner_source_round is not None else None)
+            )
+            step_comparator = (
+                settlement.get("comparator_commit")
+                if settlement and settlement.get("comparator_commit")
+                else owner_head
+            )
+        elif rnum is not None and rnum in rollback_by_new_round:
             step_parent_round, rb_head = rollback_by_new_round[rnum]
             step_parent_attempt = round_attempts.get(step_parent_round)
             if rb_head is not None:
                 surviving_head = rb_head
+            step_comparator = (
+                settlement.get("comparator_commit")
+                if settlement and settlement.get("comparator_commit")
+                else surviving_head
+            )
         else:
             step_parent_round = (
                 _int_or_none(settlement.get("parent_round"))
@@ -203,6 +235,11 @@ def _extract_lineage(run: dict[str, Any]) -> tuple[dict[str, Any], bool]:
                 step_parent_attempt = settlement["parent_attempt"]
             else:
                 step_parent_attempt = surviving_attempt
+            step_comparator = (
+                settlement.get("comparator_commit")
+                if settlement and settlement.get("comparator_commit")
+                else surviving_head
+            )
 
         candidate_id: Any = None
         if settlement is not None and settlement.get("measured_candidate"):
@@ -216,12 +253,13 @@ def _extract_lineage(run: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             "parent_attempt": step_parent_attempt,
             "writer_attempt": writer_attempt,
             "candidate": candidate_id,
-            "comparator_commit": (
-                settlement.get("comparator_commit")
-                if settlement and settlement.get("comparator_commit")
-                else surviving_head
-            ),
+            "comparator_commit": step_comparator,
         }
+        if is_review_skip:
+            step["review_skip"] = True
+            skip_reason = _as_dict(entry.get("review_skip")).get("reason")
+            if isinstance(skip_reason, str) and skip_reason:
+                step["outcome_reason"] = _clip(skip_reason)
         if settlement is not None:
             for key in (
                 "candidate_disposition",
@@ -238,14 +276,18 @@ def _extract_lineage(run: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         if rnum is not None:
             round_attempts[rnum] = writer_attempt
 
-        # Advance surviving incumbent ONLY when the round was NOT discarded.
+        # Fallback incumbent tracking (for non-trial or unverified partial docs):
+        # NEVER promote clean exploration skips, diagnostic_only, or discarded rounds as the next parent.
         if entry is not run:
             disposition = settlement.get("candidate_disposition") if settlement else None
             verdict = settlement.get("verdict") if settlement else None
-            discarded = disposition == "discard_to_incumbent" or (
-                settlement is not None and verdict == "request-changes" and disposition != "advance_incumbent"
+            non_advancing_trial = (
+                is_review_skip
+                or (bool(entry.get("partial")) and settlement is None)
+                or disposition in {"discard_to_incumbent", "diagnostic_only"}
+                or (settlement is not None and verdict == "request-changes" and disposition != "advance_incumbent")
             )
-            if not discarded:
+            if not non_advancing_trial:
                 surviving_round = rnum
                 if writer_attempt:
                     surviving_attempt = writer_attempt
@@ -396,9 +438,15 @@ def _extract_candidates_failures_and_verdicts(
         reason: Any,
         abandoned_ref: Any = None,
         falsified_constraints: Any = None,
+        candidate_commit: Any = None,
+        shot_status: Any = None,
+        op_id: Any = None,
+        ordinal: int | None = None,
         source: str,
     ) -> None:
         cand_s = _clip(candidate, 128) or "unknown"
+        commit_s = _clip(candidate_commit, 128) if isinstance(candidate_commit, str) and candidate_commit else None
+        status_s = _clip(shot_status, 64) if isinstance(shot_status, str) and shot_status else None
         key = (round_num, cand_s)
         if key in rejected_keys:
             return
@@ -413,6 +461,14 @@ def _extract_candidates_failures_and_verdicts(
             "reason": _clip(reason) or None,
             "source": source,
         }
+        if commit_s:
+            entry["candidate_commit"] = commit_s
+        if status_s:
+            entry["status"] = status_s
+        if isinstance(op_id, str) and op_id:
+            entry["op_id"] = _clip(op_id, 128)
+        if ordinal is not None:
+            entry["ordinal"] = ordinal
         if isinstance(abandoned_ref, str) and abandoned_ref:
             entry["abandoned_ref"] = _clip(abandoned_ref, 160)
         if isinstance(falsified_constraints, list) and falsified_constraints:
@@ -490,25 +546,39 @@ def _extract_candidates_failures_and_verdicts(
                     source="settlement",
                 )
 
-        # 2. Per-round `trial_measurements` shot history (per _measurement_history.shots).
+        # 2. Per-round `trial_measurements` shot history (per _measurement_history.shots and trial_custody statuses).
+        rejected_shot_statuses = {
+            "oom",
+            "numerical_rejected",
+            "infra_failed",
+            "timed_out",
+            "incomplete",
+            "failed",
+            "rejected",
+            "cancelled",
+        }
         for shot in _as_list(entry.get("trial_measurements")):
             if not isinstance(shot, dict):
                 continue
             status = shot.get("status")
             quality = shot.get("quality_passed")
             disposition = shot.get("disposition") or shot.get("candidate_disposition")
+            non_measured_status = isinstance(status, str) and bool(status) and status != "measured"
             if (
-                status in {"failed", "rejected", "timed_out", "cancelled"}
+                status in rejected_shot_statuses
+                or non_measured_status
                 or quality is False
                 or disposition == "discard_to_incumbent"
                 or shot.get("rejection_reason")
             ):
+                commit = shot.get("candidate_commit") or shot.get("measured_candidate")
                 add_rejected(
                     round_num=_int_or_none(shot.get("round")) or rnum,
-                    candidate=shot.get("candidate_commit")
-                    or shot.get("measured_candidate")
-                    or writer_attempt
-                    or shot.get("op_id"),
+                    candidate=commit or writer_attempt or shot.get("op_id"),
+                    candidate_commit=commit,
+                    shot_status=status,
+                    op_id=shot.get("op_id"),
+                    ordinal=_int_or_none(shot.get("ordinal")),
                     disposition=disposition or status or "rejected_measurement",
                     reason=shot.get("rejection_reason") or shot.get("error") or status or "quality_failed",
                     source="trial_measurement",
@@ -699,17 +769,82 @@ def _extract_outcomes(
         else None
     )
 
-    # Landing requires affirmative verified evidence: incomplete receipts or unknown review stays None (unknown);
-    # unapproved manual acceptance or non-completed status is False.
+    # Landing requires affirmative verified evidence independent of approval and manual acceptance:
+    # - Incomplete receipts stay None (unknown).
+    # - Trial/incumbent-tracked runs require an actual verified incumbent advancement (never diagnostic_only or unchanged baseline).
+    initial_context = _as_dict(run.get("initial_context"))
+    baseline_head = initial_context.get("workspace_baseline_head")
+    incumbent_head = run.get("working_incumbent_head")
+    settlement_raw = run.get("settlement")
+    final_settlement = settlement_raw if isinstance(settlement_raw, dict) else None
+    final_disposition = (final_settlement.get("candidate_disposition") if final_settlement else None) or (
+        report.get("candidate_disposition") if complete else None
+    )
+    has_trial_slots = False
+    try:
+        has_trial_slots = engine.trial_slots(run) is not None
+    except (KeyError, ValueError, TypeError):
+        has_trial_slots = False
+    is_trial_run = (
+        has_trial_slots
+        or final_settlement is not None
+        or "working_incumbent_head" in run
+        or final_disposition is not None
+        or any(isinstance(e, dict) and isinstance(e.get("settlement"), dict) for e in history)
+    )
+    advanced_settlements = [
+        e["settlement"]
+        for e in (*history, run)
+        if isinstance(e, dict)
+        and isinstance(e.get("settlement"), dict)
+        and e["settlement"].get("candidate_disposition") == "advance_incumbent"
+        and not e["settlement"].get("abandoned_ref")
+        and not e["settlement"].get("downgrade_reason")
+    ]
+    incumbent_advanced: bool | None = None
+    if is_trial_run:
+        if isinstance(incumbent_head, str) and incumbent_head and isinstance(baseline_head, str) and baseline_head:
+            incumbent_advanced = incumbent_head != baseline_head and bool(advanced_settlements)
+        elif isinstance(incumbent_head, str) and incumbent_head and advanced_settlements:
+            incumbent_advanced = True
+        else:
+            incumbent_advanced = False
+
     landed: bool | None
+    landing_evidence: str | None = None
     if not complete:
         landed = None
+        landing_evidence = "receipts_incomplete"
     elif not completed or all_approved is False:
         landed = False
+        landing_evidence = "unapproved" if all_approved is False else "not_completed"
+    elif is_trial_run:
+        if final_disposition in {"diagnostic_only", "discard_to_incumbent"}:
+            landed = False
+            landing_evidence = str(final_disposition)
+        elif (
+            incumbent_advanced is True
+            and accepted
+            and (all_approved is True or (all_approved is None and not _has_required_reviewer(run)))
+        ):
+            landed = True
+            landing_evidence = "advance_incumbent"
+        elif incumbent_advanced is False:
+            landed = False
+            landing_evidence = "incumbent_unchanged"
+        else:
+            landed = None
+            landing_evidence = "unverified_trial_landing"
     elif (all_approved is True and accepted) or (all_approved is None and accepted and not _has_required_reviewer(run)):
-        landed = True
+        if measured_eligible is False:
+            landed = False
+            landing_evidence = "measured_adoption_ineligible"
+        else:
+            landed = True
+            landing_evidence = "approved_acceptance"
     else:
         landed = None
+        landing_evidence = "review_unknown"
 
     return {
         "run_status": status,
@@ -725,8 +860,11 @@ def _extract_outcomes(
         "verification_checks": checks[-_MAX_ITEMS:],
         "landing": {
             "landed": landed,
+            "landing_evidence": landing_evidence,
+            "candidate_disposition": final_disposition,
+            "incumbent_advanced": incumbent_advanced,
             "acceptance_status": (report.get("status") if complete else None) or status,
-            "working_incumbent_head": run.get("working_incumbent_head"),
+            "working_incumbent_head": incumbent_head,
             "committed_loop_round": _int_or_none(run.get("committed_loop_round")),
             "loop_stop_reason": run.get("loop_stop_reason"),
             "stop_reason": _clip(run.get("stop_reason")) or None,
@@ -1219,11 +1357,23 @@ def render_trajectories_html(
     total_open_attempts = sum(
         len(_as_list(_as_dict(r.get("search_path")).get("open_attempts"))) for r in trajectories if isinstance(r, dict)
     )
-    total_open_waits = sum(
-        int(_as_dict(_as_dict(r.get("search_path")).get("waits")).get("open_external_operations_total") or 0)
-        for r in trajectories
-        if isinstance(r, dict)
-    )
+    total_open_waits = 0
+    unavailable_wait_runs = 0
+    for r in trajectories:
+        if not isinstance(r, dict):
+            continue
+        waits_obj = _as_dict(_as_dict(r.get("search_path")).get("waits"))
+        wait_total = waits_obj.get("open_external_operations_total")
+        if waits_obj.get("status") != "available" or wait_total is None:
+            unavailable_wait_runs += 1
+        else:
+            total_open_waits += int(wait_total)
+    if unavailable_wait_runs == 0:
+        waits_stat_str = str(total_open_waits)
+    elif unavailable_wait_runs == len(trajectories) and trajectories:
+        waits_stat_str = "unknown"
+    else:
+        waits_stat_str = f"{total_open_waits} (+{unavailable_wait_runs} unknown)"
     missing_runs = sum(
         1
         for r in trajectories
@@ -1242,7 +1392,7 @@ def render_trajectories_html(
         (f"Exploration Dispatches{suffix}", str(total_exploration)),
         (f"Error Retries{suffix}", str(total_retries)),
         (f"Rejected Candidates{suffix}", str(total_rejected)),
-        (f"Open Attempts / Waits{suffix}", f"{total_open_attempts} / {total_open_waits}"),
+        (f"Open Attempts / Waits{suffix}", f"{total_open_attempts} / {waits_stat_str}"),
         (f"Runs With Missingness{suffix}", str(missing_runs)),
     ]
     stats_html = "".join(
@@ -1260,6 +1410,8 @@ def render_trajectories_html(
             notice_parts.append(f"Partial window: displaying {returned_runs} runs (output truncated at byte limit).")
     if any_item_clipped:
         notice_parts.append("One or more per-run detail lists were capped; totals reflect displayed items only.")
+    if unavailable_wait_runs > 0:
+        notice_parts.append(f"External operation wait counts were unavailable for {unavailable_wait_runs} run(s).")
     notice_html = f'<div class="notice-warn">{_e(" ".join(notice_parts))}</div>' if notice_parts else ""
 
     if trajectories:
