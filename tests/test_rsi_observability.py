@@ -109,7 +109,13 @@ def test_windows_and_bucket_boundaries(tmp_path):
     small = rows[1]
     assert (small["completed"], small["failed"], small["cancelled"], small["completion_rate"]) == (2, 1, 1, 0.5)
     assert small["wall_s"] == {"samples": 4, "median": 5, "p95": 27}
-    assert small["tokens"] == {"input_tokens": None, "output_tokens": None}
+    assert small["tokens"] == {
+        "input_tokens": None,
+        "total_input_tokens": None,
+        "uncached_input_tokens": None,
+        "cached_input_tokens": None,
+        "output_tokens": None,
+    }
     assert small["review_blockers"] is None
     options = {"window_runs": 3, "project": "demo", "workflow": "test-loop"}
     traces = trajectory_view(state, **options)["trajectories"]
@@ -281,7 +287,13 @@ pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(jso
     assert failed["status"] == "failed"
     before = _files(state.root)
     bucket, = bucketed_telemetry(state)["buckets"]
-    assert bucket["tokens"] == {"input_tokens": 600, "output_tokens": 80}
+    assert bucket["tokens"] == {
+        "input_tokens": 600,
+        "total_input_tokens": 600,
+        "uncached_input_tokens": None,
+        "cached_input_tokens": None,
+        "output_tokens": 80,
+    }
     assert bucket["quality_escapes"] == bucket["feedback"]["false_approval"] == 1
     assert bucket["full_evaluation_cohorts"] == [{**scope, "d1": {"k": 0, "n": 0}, "d2": {"k": 1, "n": 1},
                                                   "d3": {"k": 0, "n": 0}, "d4": {"k": 1, "n": 1}}]
@@ -319,7 +331,13 @@ print(json.dumps({"type": "result", "structured_output": reply, "usage": {"input
                "allow_provider_switch": True, "backend_reason": "Exercise Claude Code result telemetry"}
     _finish(state, engine.start_run(state, raw_config={**review, "routing": routing}))
     row, = trajectory_view(state)["trajectories"]
-    assert row["tokens"] == {"input_tokens": 21, "output_tokens": 0}
+    assert row["tokens"] == {
+        "input_tokens": 21,
+        "total_input_tokens": 21,
+        "uncached_input_tokens": 21,
+        "cached_input_tokens": None,
+        "output_tokens": 0,
+    }
     assert row["incomplete_attempts"] == 0
     assert passive_affordance_audit(state)["incomplete_receipts"] == []
 
@@ -536,7 +554,13 @@ def test_damaged_round_only_marks_its_own_run_incomplete(archived_writer_run, da
     row = rows[rid]
     assert (row["rounds"], row["review_requests"], row["incomplete_attempts"]) == (4, 3, 1)
     assert row["review_blockers"] is None and row["summary"]["review_outcome"] is None
-    assert row["tokens"] == {"input_tokens": None, "output_tokens": None} and row["mcp_read_bytes"] is None
+    assert row["tokens"] == {
+        "input_tokens": None,
+        "total_input_tokens": None,
+        "uncached_input_tokens": None,
+        "cached_input_tokens": None,
+        "output_tokens": None,
+    } and row["mcp_read_bytes"] is None
     buckets = {b["workflow_id"]: b for b in bucketed_telemetry(state)["buckets"]}
     assert buckets["test-loop"]["incomplete_attempts"] == 0
     bucket = buckets[run["workflow"]["id"]]
@@ -637,7 +661,13 @@ pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(jso
         workflows.inspect_input(source)
     before = _files(state.root)
     for row in (trajectory_view(state)["trajectories"][0], bucketed_telemetry(state)["buckets"][0]):
-        assert row["tokens"] == {"input_tokens": 43, "output_tokens": 7}
+        assert row["tokens"] == {
+            "input_tokens": 43,
+            "total_input_tokens": 43,
+            "uncached_input_tokens": None,
+            "cached_input_tokens": None,
+            "output_tokens": 7,
+        }
         assert row["reconstruction_warnings"] == row["incomplete_attempts"] == 1
     warning, = passive_affordance_audit(state)["incomplete_receipts"]
     assert warning["reconstruction_warnings"] == 1
@@ -779,3 +809,101 @@ pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
     assert active["updated_at"] and active["attempts"] == 1 and active["compactions"] == 1 and active["errors"] == 0
     _finish(state, run)
     assert passive_affordance_audit(state)["active_runs"] == []
+
+
+def test_wall_time_includes_awaiting_acceptance_execution_span(tmp_path):
+    state = State(tmp_path / "state")
+    # Seeded awaiting_acceptance without events falls back cleanly to updated_at - created_at.
+    rid_fallback = _seed(
+        state, 1, "awaiting_acceptance",
+        finished_at=None,
+        created_at="2026-01-01T00:00:00+00:00",
+        updated_at="2026-01-01T00:00:45+00:00",
+    )
+    # awaiting_acceptance with leaf_completed events uses the latest leaf_completed timestamp,
+    # not a later updated_at from human wait or inspection.
+    rid_events = _seed(
+        state, 2, "awaiting_acceptance",
+        finished_at=None,
+        created_at="2026-01-01T01:00:00+00:00",
+        updated_at="2026-01-01T02:00:00+00:00",
+    )
+    with state.transaction() as db:
+        ev = {
+            "seq": 1, "run_id": rid_events, "event": "leaf_completed",
+            "timestamp": "2026-01-01T01:00:25+00:00",
+            "details": {"node": _WRITER, "round": 1, "agent_run_id": "a" * 32},
+        }
+        db.execute(
+            "INSERT INTO autopilot_events VALUES (?, ?, ?, ?, ?)",
+            (rid_events, 1, "leaf_completed", ev["timestamp"], json.dumps(ev)),
+        )
+    # Running runs with finished_at=None still remain excluded from wall_s.
+    rid_running = _seed(
+        state, 3, "running",
+        finished_at=None,
+        created_at="2026-01-01T03:00:00+00:00",
+        updated_at="2026-01-01T03:05:00+00:00",
+    )
+    rows = {row["run_id"]: row for row in trajectory_view(state)["trajectories"]}
+    assert rows[rid_fallback]["wall_s"] == 45.0
+    assert rows[rid_events]["wall_s"] == 25.0
+    assert rows[rid_running]["wall_s"] is None
+    bucket, = bucketed_telemetry(state)["buckets"]
+    assert bucket["wall_s"] == {"samples": 2, "median": 35.0, "p95": 45.0}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executable POSIX provider fixture")
+def test_mixed_provider_cache_included_in_input_tokens_are_normalized(base, review, monkeypatch):
+    state, _, folder = base
+    # Codex reports inclusive input_tokens (cache_included_in_input=True): 1000 total = 200 uncached + 800 cached.
+    support.write_stub_cli(folder, "codex", """
+import json, pathlib, sys
+sys.stdin.read()
+print(json.dumps({"type":"turn.completed","usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":50}}))
+pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
+    json.dumps({"summary":"Checked", "decision":"approve", "artifacts":{"response":"Evidence"}}))
+""")
+    # Claude Code reports uncached input_tokens separately (cache_included_in_input=False): 300 uncached + 900 cached = 1200 total.
+    support.write_stub_cli(folder, "claude", """
+import json, sys
+sys.stdin.read()
+reply = {"summary": "Checked", "decision": "approve", "artifacts": {"response": "Evidence"}}
+print(json.dumps({"type": "result", "structured_output": reply,
+                  "usage": {"input_tokens": 300, "cache_read_input_tokens": 900, "output_tokens": 70}}, indent=2))
+""")
+    monkeypatch.setenv("PATH", str(folder) + os.pathsep + os.environ["PATH"])
+    codex_run = engine.start_run(state, raw_config=review)
+    assert codex_run["status"] == "awaiting_acceptance"
+    claude_routing = {
+        "backend": "claude-code", "model": "claude-opus-4-6", "effort": "max",
+        "allow_provider_switch": True, "backend_reason": "Compare mixed provider cache accounting",
+    }
+    claude_run = engine.start_run(state, raw_config={**review, "routing": claude_routing})
+    assert claude_run["status"] == "awaiting_acceptance"
+    rows = {row["run_id"]: row for row in trajectory_view(state)["trajectories"]}
+    assert rows[codex_run["run_id"]]["tokens"] == {
+        "input_tokens": 1000,
+        "total_input_tokens": 1000,
+        "uncached_input_tokens": 200,
+        "cached_input_tokens": 800,
+        "output_tokens": 50,
+    }
+    assert rows[claude_run["run_id"]]["tokens"] == {
+        "input_tokens": 1200,
+        "total_input_tokens": 1200,
+        "uncached_input_tokens": 300,
+        "cached_input_tokens": 900,
+        "output_tokens": 70,
+    }
+    assert rows[codex_run["run_id"]]["wall_s"] is not None
+    assert rows[claude_run["run_id"]]["wall_s"] is not None
+    bucket, = bucketed_telemetry(state)["buckets"]
+    assert bucket["wall_s"]["samples"] == 2 and bucket["wall_s"]["median"] is not None
+    assert bucket["tokens"] == {
+        "input_tokens": 2200,
+        "total_input_tokens": 2200,
+        "uncached_input_tokens": 500,
+        "cached_input_tokens": 1700,
+        "output_tokens": 120,
+    }

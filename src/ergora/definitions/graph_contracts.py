@@ -52,6 +52,11 @@ def blind_permissions_forbidden(permissions: Any) -> bool:
             or any(permissions.get(key) for key in ("write", "shell", "network")))
 
 
+def fact_rich_blind_permissions_forbidden(permissions: Any) -> bool:
+    """A fact-rich narrative-blind leaf may read pinned repo views offline, never write, shell, or network."""
+    return not isinstance(permissions, dict) or any(permissions.get(key) for key in ("write", "shell", "network"))
+
+
 def has_context_resource(doc: dict[str, Any] | None) -> bool:
     if not isinstance(doc, dict):
         return False
@@ -433,8 +438,8 @@ def _verify_workspace_loop(leaves, blind_paths, ancestry) -> None:
         raise ValueError("Blind proposals must precede the workspace writer")
 
 
-def _verify_blind(leaves, paths, ancestry):
-    if paths - ancestry.keys():
+def _verify_blind(leaves, paths, ancestry, fact_rich_paths=frozenset()):
+    if (paths | fact_rich_paths) - ancestry.keys():
         raise ValueError("Unknown blind leaf")
     # A purely read-only graph may narrow existing read scopes to a blind text projection.
     writers = {item["path"] for item in leaves if is_workspace_writer_leaf(item)}
@@ -442,33 +447,45 @@ def _verify_blind(leaves, paths, ancestry):
         if leaf["path"] in paths and (not is_readonly_agent(leaf) or writers & ancestry[leaf["path"]]
                                      or (writers and blind_permissions_forbidden(leaf["permissions"]))):
             raise ValueError("blind_problem_brief cannot access a workspace or writer evidence")
+        if leaf["path"] in fact_rich_paths and (
+            not is_readonly_agent(leaf) or writers & ancestry[leaf["path"]]
+            or fact_rich_blind_permissions_forbidden(leaf["permissions"])
+        ):
+            raise ValueError("fact_rich_narrative_blind must stay read-only, offline, and free of writer evidence")
 
 
-def admit_workflow_topology(leaves, *, runtime_kind=None, bindings=None, blind_paths=frozenset(), rule=None) -> TrialRoles | None:
+def admit_workflow_topology(
+    leaves, *, runtime_kind=None, bindings=None, blind_paths=frozenset(),
+    fact_rich_blind_paths=frozenset(), rule=None,
+) -> TrialRoles | None:
     """Verify the effective graph after projection and loop selection."""
-    return _admit_graph(_Topology(leaves, ancestors_map(leaves)), runtime_kind, bindings or {}, blind_paths, rule or {})
+    return _admit_graph(
+        _Topology(leaves, ancestors_map(leaves)), runtime_kind, bindings or {},
+        blind_paths, rule or {}, fact_rich_blind_paths=fact_rich_blind_paths,
+    )
 
 
-def _admit_graph(graph, runtime_kind, bindings, blind_paths, rule):
+def _admit_graph(graph, runtime_kind, bindings, blind_paths, rule, *, fact_rich_blind_paths=frozenset()):
     leaves, ancestry = graph
     for leaf in leaves:
         if "capability" not in leaf and (leaf.get("permissions") or {}).get("network"):
             web_search_granted(leaf)
-    _verify_blind(leaves, blind_paths, ancestry)
+    _verify_blind(leaves, blind_paths, ancestry, fact_rich_blind_paths)
+    all_blind = blind_paths | fact_rich_blind_paths
     if "benchmark" in rule:
         if "benchmark_roles" in bindings and not isinstance(bindings["benchmark_roles"], dict):
             raise ValueError("Invalid benchmark_roles declaration")
-        if blind_paths or "trial_roles" in bindings:
+        if all_blind or "trial_roles" in bindings:
             raise ValueError("Blind projections and trial_roles are incompatible with benchmark loops")
-        _verify_control(graph, bindings, rule, blind_paths, None)
+        _verify_control(graph, bindings, rule, all_blind, None)
         resolve_benchmark_roles(leaves, rule, declared=bindings.get("benchmark_roles"), ancestry=ancestry)
         return None
     if "benchmark_roles" in bindings:
         raise ValueError("benchmark_roles require a benchmark loop")
     if runtime_kind in {"optimization-loop", "workspace-loop"}:
-        _verify_workspace_loop(leaves, blind_paths, ancestry)
-    slots = _admit_trial(leaves, runtime_kind, bindings, blind_paths, ancestry)
-    _verify_control(graph, bindings, rule, blind_paths, slots)
+        _verify_workspace_loop(leaves, all_blind, ancestry)
+    slots = _admit_trial(leaves, runtime_kind, bindings, all_blind, ancestry)
+    _verify_control(graph, bindings, rule, all_blind, slots)
     return slots
 
 
@@ -494,12 +511,13 @@ def compiled_semantic_summary(composition: dict, *, runtime_kind=None, protected
     leaves = graph.leaves
     protected = dict(sorted((protected_projections or {}).items()))
     blind = frozenset(p for p, mode in protected.items() if mode == "blind_problem_brief")
+    fact_rich = frozenset(p for p, mode in protected.items() if mode == "fact_rich_narrative_blind")
     if "benchmark_roles" in composition:
         slots = None
-        if blind:
+        if blind or fact_rich:
             raise ValueError("Blind projections are incompatible with benchmark loops")
     else:
-        slots = _admit_graph(graph, runtime_kind, composition, blind, {})
+        slots = _admit_graph(graph, runtime_kind, composition, blind, {}, fact_rich_blind_paths=fact_rich)
     writers = [item for item in leaves if is_workspace_writer_leaf(item)]
     reviews = [item for item in leaves if is_required_reviewer(item)]
     root = next(node for node in composition["instances"] if node["path"] == "root")

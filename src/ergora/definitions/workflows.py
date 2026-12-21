@@ -92,6 +92,7 @@ LEAF_PROJECTION_MODES = frozenset({
     "default",
     "reviewer_factual_manifest",
     "blind_problem_brief",
+    "fact_rich_narrative_blind",
     "lead_calibration",
 })
 
@@ -226,6 +227,13 @@ def _validate_preset_projection_leaf(
             )
         if has_context_resource:
             raise ValueError(f"{label} blind_problem_brief leaf {path} cannot inherit context resources")
+    elif mode == "fact_rich_narrative_blind":
+        if graph_contracts.fact_rich_blind_permissions_forbidden(perms):
+            raise ValueError(
+                f"{label} fact_rich_narrative_blind leaf {path} must be read-only and offline"
+            )
+        if has_context_resource:
+            raise ValueError(f"{label} fact_rich_narrative_blind leaf {path} cannot inherit context resources")
     elif mode == "reviewer_factual_manifest":
         if node.get("role") not in ("reviewer", "inspector"):
             raise ValueError(f"{label} reviewer_factual_manifest leaf {path} requires a reviewer or inspector")
@@ -367,7 +375,11 @@ def _active_shipped_root_projections(
             if _preset_root_identity(_reference(root_doc, "workflow")) == identity:
                 return modes
             # An older installed root must never silently widen a blind agent's inputs.
-            blind = {leaf_nodes[path][0]["ref"]["id"] for path, mode in modes.items() if mode == "blind_problem_brief"}
+            blind = {
+                leaf_nodes[path][0]["ref"]["id"]
+                for path, mode in modes.items()
+                if mode in ("blind_problem_brief", "fact_rich_narrative_blind")
+            }
             if any(leaf.get("ref", {}).get("id") in blind for leaf in leaves):
                 raise ValueError("Blind proposer requires the exact current preset root and projection policy")
     return None

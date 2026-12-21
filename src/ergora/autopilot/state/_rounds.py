@@ -98,7 +98,7 @@ def admission_coverage(run: dict) -> dict:
     return coverage or {}
 
 
-def blind_paths(run: dict) -> frozenset[str]:
+def _projection_paths_for_mode(run: dict, target_mode: str) -> frozenset[str]:
     """Honor both frozen preset locks and full or short projection keys."""
     admission = run.get("admission") or {}
     inputs = (run.get("config") or {}).get("inputs") or run.get("initial_context") or {}
@@ -111,9 +111,23 @@ def blind_paths(run: dict) -> frozenset[str]:
             if not isinstance(key, str):
                 raise ValueError("Invalid leaf_projections key")
             mode = value.get("mode") if isinstance(value, dict) else value
-            if mode == "blind_problem_brief":
+            if mode == target_mode:
                 paths.add(key if key.startswith("root/") else f"root/{key}")
     return frozenset(paths)
+
+
+def blind_paths(run: dict) -> frozenset[str]:
+    """Return paths projected under the strict offline tool-less blind_problem_brief mode."""
+    return _projection_paths_for_mode(run, "blind_problem_brief")
+
+
+def fact_rich_blind_paths(run: dict) -> frozenset[str]:
+    """Return paths projected under the opt-in read-only fact_rich_narrative_blind mode."""
+    return _projection_paths_for_mode(run, "fact_rich_narrative_blind")
+
+
+def all_blind_paths(run: dict) -> frozenset[str]:
+    return blind_paths(run) | fact_rich_blind_paths(run)
 
 
 def trial_slots(run: dict) -> graph_contracts.TrialRoles | None:
@@ -122,7 +136,7 @@ def trial_slots(run: dict) -> graph_contracts.TrialRoles | None:
     if "trial_roles" not in admission:
         return None
     return graph_contracts.resolve_trial_roles(
-        leaves, declared=admission.get("trial_roles"), blind_paths=blind_paths(run),
+        leaves, declared=admission.get("trial_roles"), blind_paths=all_blind_paths(run),
     )
 
 

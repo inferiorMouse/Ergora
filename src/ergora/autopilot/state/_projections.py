@@ -23,13 +23,23 @@ PROJECTION_POLICY_V1 = "leaf-projection-v1"
 PROJECTION_DEFAULT = "default"
 PROJECTION_REVIEWER_FACTUAL = "reviewer_factual_manifest"
 PROJECTION_BLIND_PROBLEM_BRIEF = "blind_problem_brief"
+PROJECTION_FACT_RICH_NARRATIVE_BLIND = "fact_rich_narrative_blind"
 PROJECTION_LEAD_CALIBRATION = "lead_calibration"
 
 PROJECTION_MODES = workflow_definitions.LEAF_PROJECTION_MODES
+_BLIND_PROJECTION_MODES = frozenset({PROJECTION_BLIND_PROBLEM_BRIEF, PROJECTION_FACT_RICH_NARRATIVE_BLIND})
 
 _PRESET_ALLOWED_OVERRIDES: dict[str, frozenset[str]] = {
     PROJECTION_BLIND_PROBLEM_BRIEF: frozenset({PROJECTION_BLIND_PROBLEM_BRIEF}),
-    PROJECTION_REVIEWER_FACTUAL: frozenset({PROJECTION_REVIEWER_FACTUAL, PROJECTION_BLIND_PROBLEM_BRIEF}),
+    PROJECTION_FACT_RICH_NARRATIVE_BLIND: frozenset({
+        PROJECTION_FACT_RICH_NARRATIVE_BLIND,
+        PROJECTION_BLIND_PROBLEM_BRIEF,
+    }),
+    PROJECTION_REVIEWER_FACTUAL: frozenset({
+        PROJECTION_REVIEWER_FACTUAL,
+        PROJECTION_FACT_RICH_NARRATIVE_BLIND,
+        PROJECTION_BLIND_PROBLEM_BRIEF,
+    }),
     PROJECTION_LEAD_CALIBRATION: frozenset({PROJECTION_LEAD_CALIBRATION}),
     PROJECTION_DEFAULT: PROJECTION_MODES,
 }
@@ -356,12 +366,23 @@ _BLIND_BRIEF_PROJECTION = LeafProjection(
     strip_source_excerpts=True,
     strip_benchmark_incumbent=True,
 )
+_FACT_RICH_NARRATIVE_BLIND_PROJECTION = LeafProjection(
+    mode=PROJECTION_FACT_RICH_NARRATIVE_BLIND,
+    force_text_only=False,
+    strip_upstream_narrative=True,
+    strip_context_files=True,
+    strip_operator_evidence=True,
+    strip_repo_view=False,
+    strip_source_excerpts=True,
+    strip_benchmark_incumbent=True,
+)
 _LEAD_CALIBRATION_PROJECTION = LeafProjection(mode=PROJECTION_LEAD_CALIBRATION)
 
 _PROJECTION_BY_MODE: dict[str, LeafProjection] = {
     PROJECTION_DEFAULT: _DEFAULT_PROJECTION,
     PROJECTION_REVIEWER_FACTUAL: _REVIEWER_PROJECTION,
     PROJECTION_BLIND_PROBLEM_BRIEF: _BLIND_BRIEF_PROJECTION,
+    PROJECTION_FACT_RICH_NARRATIVE_BLIND: _FACT_RICH_NARRATIVE_BLIND_PROJECTION,
     PROJECTION_LEAD_CALIBRATION: _LEAD_CALIBRATION_PROJECTION,
 }
 
@@ -545,7 +566,7 @@ def _leaf_has_live_workspace_access(
     leaf: dict[str, Any],
     projection: LeafProjection,
 ) -> bool:
-    if "capability" in leaf or projection.mode == PROJECTION_BLIND_PROBLEM_BRIEF:
+    if "capability" in leaf or projection.mode in _BLIND_PROJECTION_MODES:
         return False
     override = (config.get("routing") or {}).get("node_overrides", {}).get(leaf["path"])
     mode = override["mode"] if isinstance(override, dict) and isinstance(override.get("mode"), str) else str(config.get("mode") or "")
@@ -562,7 +583,7 @@ def _attachment_allowed_by_policy(
     ambiguous_dir, match_opts = match_spec
     canon_name = canonical_attachment_path(name)
     canon_base = PurePosixPath(canon_name).name if canon_name else ""
-    if projection.mode == PROJECTION_REVIEWER_FACTUAL:
+    if projection.mode in (PROJECTION_REVIEWER_FACTUAL, PROJECTION_FACT_RICH_NARRATIVE_BLIND):
         narrative_names = extra.get("author_narrative_attachments")
         if isinstance(narrative_names, list) and any(
             _attachment_pattern_matches(
@@ -734,6 +755,36 @@ def _validate_preset_blind_leaf(
                 raise ValueError(f"Cannot grant attachment scope {raw_key!r} to preset-locked blind leaf {path}")
 
 
+def _validate_preset_fact_rich_blind_leaf(
+    config: dict[str, Any],
+    extra: dict[str, Any],
+    leaf: dict[str, Any],
+    unique_role: bool = False,
+) -> None:
+    path = leaf["path"]
+    overrides = (config.get("routing") or {}).get("node_overrides")
+    if isinstance(overrides, dict) and isinstance(overrides.get(path), dict):
+        override_mode = overrides[path].get("mode")
+        if override_mode is not None and override_mode != "task-mcp":
+            raise ValueError(
+                f"Cannot grant mode {override_mode!r} to preset-locked fact-rich blind leaf {path}; only 'task-mcp' is permitted"
+            )
+    if graph_contracts.fact_rich_blind_permissions_forbidden(leaf.get("permissions", {})):
+        raise ValueError(
+            f"Preset-locked fact-rich blind leaf {path} cannot declare write, shell, or network permissions"
+        )
+    scopes = extra.get("attachment_scopes")
+    if isinstance(scopes, dict):
+        raw_short = leaf.get("short_path")
+        short = raw_short if isinstance(raw_short, str) and raw_short else path.removeprefix("root/")
+        identities = {path, short, PROJECTION_FACT_RICH_NARRATIVE_BLIND}
+        if unique_role and isinstance(leaf.get("role"), str):
+            identities.add(leaf["role"])
+        for raw_key, rule in scopes.items():
+            if isinstance(rule, dict) and _scope_targets_blind_leaf(rule, identities):
+                raise ValueError(f"Cannot grant attachment scope {raw_key!r} to preset-locked blind leaf {path}")
+
+
 def _validate_preset_locked_projections(
     run: dict[str, Any],
     leaves: list[dict[str, Any]],
@@ -756,6 +807,13 @@ def _validate_preset_locked_projections(
                 for other in leaves
             )
             _validate_preset_blind_leaf(config, extra, leaf, unique_role=unique_role)
+        elif locked_mode == PROJECTION_FACT_RICH_NARRATIVE_BLIND:
+            role = leaf.get("role")
+            unique_role = isinstance(role, str) and not any(
+                other.get("role") == role and preset_map.get(other["path"]) != PROJECTION_FACT_RICH_NARRATIVE_BLIND
+                for other in leaves
+            )
+            _validate_preset_fact_rich_blind_leaf(config, extra, leaf, unique_role=unique_role)
 
 
 def verify_preset_projection_binding(
@@ -817,7 +875,7 @@ def validate_run_projections(run: dict[str, Any]) -> dict[str, str]:
     loop_cfg = (run.get("config") or {}).get("loop", {})
     if isinstance(loop_cfg, dict) and "benchmark" in loop_cfg:
         for path, proj in resolved.items():
-            if proj.mode in (PROJECTION_BLIND_PROBLEM_BRIEF, PROJECTION_REVIEWER_FACTUAL):
+            if proj.mode in (PROJECTION_BLIND_PROBLEM_BRIEF, PROJECTION_FACT_RICH_NARRATIVE_BLIND, PROJECTION_REVIEWER_FACTUAL):
                 raise ValueError(f"Projection mode {proj.mode!r} is incompatible with benchmark loop leaf {path}")
     _validate_live_workspace_exclusions(run, leaves, extra, resolved)
     return {path: proj.mode for path, proj in resolved.items()}
@@ -851,7 +909,7 @@ def _check_leaf_context_resources(
     for resource in inst.get("resources") or ():
         if not isinstance(resource, dict) or resource.get("kind") != "context":
             continue
-        if projection.mode == PROJECTION_BLIND_PROBLEM_BRIEF:
+        if projection.mode in _BLIND_PROJECTION_MODES:
             res_id = resource.get("ids") or resource.get("id") or "context"
             raise ValueError(
                 f"Blind projection leaf {leaf['path']} cannot inherit workflow context resource {res_id!r}"
@@ -879,7 +937,7 @@ def validate_workflow_context_resources(
         if not isinstance(leaf, dict) or not isinstance(leaf.get("path"), str):
             continue
         projection = effective_run_projection(run, leaf)
-        if projection.mode != PROJECTION_BLIND_PROBLEM_BRIEF and not has_attachment_exclusions(run, projection):
+        if projection.mode not in _BLIND_PROJECTION_MODES and not has_attachment_exclusions(run, projection):
             continue
         inst = instances.get(leaf["path"])
         if isinstance(inst, dict):
@@ -912,7 +970,7 @@ def visible_source_excerpts(run: dict, leaf: dict, projection: LeafProjection) -
 def report_inline_sources(run: dict, leaf: dict, *, inline_evidence: bool) -> list[dict]:
     """Identify the text delivered by the host, excluding MCP resources and undisclosed file tails."""
     projection = effective_run_projection(run, leaf)
-    if projection.mode == PROJECTION_BLIND_PROBLEM_BRIEF:
+    if projection.mode in _BLIND_PROJECTION_MODES:
         return []
     context = run["initial_context"]
     entries = [context["task_file"]] if context.get("task_file") else []
@@ -971,6 +1029,32 @@ def is_blind_proposer_leaf(
     preset_mode = preset_projection_mode(source, leaf_path)
     explicit_mode = declared_projection_mode(source, leaf_path)
     return _merge_preset_and_explicit_mode(leaf_path, preset_mode, explicit_mode) == PROJECTION_BLIND_PROBLEM_BRIEF
+
+
+def is_fact_rich_narrative_blind_leaf(
+    config_or_run: dict[str, Any],
+    leaf_path: str,
+    *,
+    run: dict[str, Any] | None = None,
+) -> bool:
+    """Return True when this leaf explicitly opts into the read-only fact_rich_narrative_blind projection."""
+    source = run if run is not None else config_or_run
+    preset_mode = preset_projection_mode(source, leaf_path)
+    explicit_mode = declared_projection_mode(source, leaf_path)
+    return _merge_preset_and_explicit_mode(leaf_path, preset_mode, explicit_mode) == PROJECTION_FACT_RICH_NARRATIVE_BLIND
+
+
+def is_narrative_blind_leaf(
+    config_or_run: dict[str, Any],
+    leaf_path: str,
+    *,
+    run: dict[str, Any] | None = None,
+) -> bool:
+    """Return True for either strict blind_problem_brief or opt-in fact_rich_narrative_blind."""
+    source = run if run is not None else config_or_run
+    preset_mode = preset_projection_mode(source, leaf_path)
+    explicit_mode = declared_projection_mode(source, leaf_path)
+    return _merge_preset_and_explicit_mode(leaf_path, preset_mode, explicit_mode) in _BLIND_PROJECTION_MODES
 
 
 def _is_workspace_mode_leaf(run: dict[str, Any], path: str) -> bool:
@@ -1039,7 +1123,9 @@ def is_reviewer_only_workflow(run: dict[str, Any]) -> bool:
 
 
 def _is_locked_reviewer_leaf(run: dict[str, Any], leaf: dict[str, Any], declared: str | None) -> bool:
-    if opening_council_critic(run, leaf) or declared in (PROJECTION_REVIEWER_FACTUAL, PROJECTION_BLIND_PROBLEM_BRIEF):
+    if opening_council_critic(run, leaf) or declared in (
+        PROJECTION_REVIEWER_FACTUAL, PROJECTION_BLIND_PROBLEM_BRIEF, PROJECTION_FACT_RICH_NARRATIVE_BLIND,
+    ):
         return True
     if leaf.get("role") != "reviewer" and leaf.get("review_requirement") != "required":
         return False
@@ -1064,18 +1150,30 @@ def _check_projection_compatibility(
     coverage_kind = _rounds.admission_coverage(run).get("kind")
     if opening_council_critic(run, leaf) and projection.mode != PROJECTION_REVIEWER_FACTUAL:
         raise ValueError("Council critics require the same factual projection with repository and evidence access")
-    if (projection.mode in (PROJECTION_REVIEWER_FACTUAL, PROJECTION_BLIND_PROBLEM_BRIEF)
+    if (projection.mode in (PROJECTION_REVIEWER_FACTUAL, PROJECTION_BLIND_PROBLEM_BRIEF, PROJECTION_FACT_RICH_NARRATIVE_BLIND)
             and (leaf.get("permissions") or {}).get("network")):
         raise ValueError(f"Projection {projection.mode} at {leaf['path']} must stay offline")
+    if projection.mode == PROJECTION_FACT_RICH_NARRATIVE_BLIND:
+        perms = leaf.get("permissions") or {}
+        if perms.get("write") or perms.get("shell"):
+            raise ValueError(f"Projection {projection.mode} at {leaf['path']} must be read-only (write=[], shell=False)")
+        overrides = ((run.get("config") or {}).get("routing") or {}).get("node_overrides")
+        if isinstance(overrides, dict) and isinstance(overrides.get(leaf["path"]), dict):
+            override_mode = overrides[leaf["path"]].get("mode")
+            if override_mode is not None and override_mode != "task-mcp":
+                raise ValueError(
+                    f"Projection {projection.mode} at {leaf['path']} requires 'task-mcp' mode, got {override_mode!r}"
+                )
     loop_cfg = (run.get("config") or {}).get("loop", {})
-    if projection.mode == PROJECTION_BLIND_PROBLEM_BRIEF and (
+    if projection.mode in _BLIND_PROJECTION_MODES and (
         coverage_kind == "workspace-loop" or _has_workspace_upstream(run, leaf) or is_workspace_producer_leaf(run, leaf)
     ):
         raise ValueError(
-            f"Projection mode 'blind_problem_brief' is incompatible with workspace-loop leaf {leaf['path']}"
+            f"Projection mode {projection.mode!r} is incompatible with workspace-loop leaf {leaf['path']}"
         )
     if isinstance(loop_cfg, dict) and "benchmark" in loop_cfg and projection.mode in (
         PROJECTION_BLIND_PROBLEM_BRIEF,
+        PROJECTION_FACT_RICH_NARRATIVE_BLIND,
         PROJECTION_REVIEWER_FACTUAL,
     ):
         raise ValueError(
@@ -1092,7 +1190,9 @@ def resolve_leaf_projection(run: dict[str, Any], leaf: dict[str, Any]) -> LeafPr
     effective_declared = _merge_preset_and_explicit_mode(leaf["path"], preset_mode, explicit)
     if _is_locked_reviewer_leaf(run, leaf, effective_declared):
         if effective_declared is not None:
-            if effective_declared not in (PROJECTION_REVIEWER_FACTUAL, PROJECTION_BLIND_PROBLEM_BRIEF):
+            if effective_declared not in (
+                PROJECTION_REVIEWER_FACTUAL, PROJECTION_BLIND_PROBLEM_BRIEF, PROJECTION_FACT_RICH_NARRATIVE_BLIND,
+            ):
                 raise ValueError(
                     f"Cannot downgrade locked reviewer leaf {leaf['path']} to projection {effective_declared!r}"
                 )
@@ -1317,6 +1417,57 @@ def check_exposed_paths_for_leaf(
     for item in paths:
         if isinstance(item, str) and item and not attachment_visible_for_leaf(run, leaf, item, projection=projection):
             raise ValueError(f"{label} exposes excluded attachment {item!r} for leaf {leaf['path']}")
+
+
+_FACT_RICH_FORBIDDEN_REPO_PARTS = frozenset({".git", ".ergora"})
+
+
+def repo_view_path_visible_for_leaf(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    name: str,
+    *,
+    projection: LeafProjection | None = None,
+) -> bool:
+    """Check whether a pinned repository view path may be exposed to this leaf."""
+    active = effective_run_projection(run, leaf) if projection is None else projection
+    if active.strip_repo_view:
+        return False
+    if active.mode != PROJECTION_FACT_RICH_NARRATIVE_BLIND:
+        return attachment_visible_for_leaf(run, leaf, name, projection=active)
+    canon = canonical_attachment_path(name)
+    if any(part.lower() in _FACT_RICH_FORBIDDEN_REPO_PARTS for part in PurePosixPath(canon).parts):
+        return False
+    extra = _extract_policy_extra(run)
+    _validate_attachment_policy(extra)
+    if not extra.get("author_narrative_attachments") and not extra.get("attachment_scopes"):
+        return True
+    ctx = run.get("initial_context") or {}
+    case_insensitive = bool(ctx.get("case_insensitive_fs"))
+    unicode_norm = bool(ctx.get("unicode_normalization_insensitive")) or case_insensitive
+    raw_ci_dirs = ctx.get("case_insensitive_dirs")
+    ci_dirs = tuple(
+        d.strip("/") for d in raw_ci_dirs if isinstance(d, str) and d.strip("/")
+    ) if isinstance(raw_ci_dirs, list) else ()
+    return _attachment_allowed_by_policy(
+        extra, leaf, active, name, (False, (case_insensitive, unicode_norm, ci_dirs)),
+    )
+
+
+def check_exposed_repo_view_paths_for_leaf(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    paths: Any,
+    *,
+    projection: LeafProjection,
+    label: str,
+) -> None:
+    """Fail closed when a pinned repository view exposes forbidden control dirs or excluded attachments."""
+    if projection.mode != PROJECTION_FACT_RICH_NARRATIVE_BLIND and not has_attachment_exclusions(run, projection):
+        return
+    for item in paths:
+        if isinstance(item, str) and item and not repo_view_path_visible_for_leaf(run, leaf, item, projection=projection):
+            raise ValueError(f"{label} exposes forbidden or excluded path {item!r} for leaf {leaf['path']}")
 
 
 def _authoritative_clarifications(extra: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1919,7 +2070,7 @@ def render_reviewer_factual_manifest_lines(
 def leaf_inputs_extra(run: dict, leaf: dict) -> dict:
     """The blind brief is delivered in the task alone, with no side channel through the envelope."""
     projection = effective_run_projection(run, leaf)
-    if projection.mode == PROJECTION_BLIND_PROBLEM_BRIEF:
+    if projection.mode in _BLIND_PROJECTION_MODES:
         return {}
     extra = run["initial_context"]["extra"]
     if mode_b_actor(run, leaf, projection):
@@ -1931,7 +2082,7 @@ def sanitized_structured_extra(
     extra: dict[str, Any],
     projection: LeafProjection,
 ) -> dict[str, Any]:
-    if projection.mode == PROJECTION_BLIND_PROBLEM_BRIEF:
+    if projection.mode in _BLIND_PROJECTION_MODES:
         return {}
     if projection.mode == PROJECTION_REVIEWER_FACTUAL:
         # Factual-manifest fields, internal routing metadata, and author/check narratives are projected or stripped.

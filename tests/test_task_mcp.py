@@ -3867,7 +3867,8 @@ def test_read_line_native_paging_snapping_and_edge_cases(tmp_path: Path):
         ({"start_line": True}, "Read start_line at /: True is not of type"),
         ({"end_line": 0}, "Read end_line at /: 0 is less"),
         ({"end_line": False}, "Read end_line at /: False is not of type"),
-        ({"start_line": 2, "end_line": 1}, "Read end_line must be greater than or equal to start_line"),
+        ({"start_line": 2, "end_line": 1},
+         r"Read end_line must be greater than or equal to start_line.*inclusive 1-based ending line number, not a line count"),
         ({"start_line": 1, "offset": 0}, "Cannot combine start_line/end_line with offset"),
         ({"end_line": 1, "offset": 0}, "Cannot combine start_line/end_line with offset"),
     ):
@@ -4085,6 +4086,11 @@ def test_required_resource_line_paging_unread_ranges_and_full_coverage_over_stdi
             tools = session.tools
             read_props = list(tools["read"].input_schema["properties"])
             assert read_props[:3] == ["path", "start_line", "end_line"]
+            end_line_desc = tools["read"].input_schema["properties"]["end_line"]["description"]
+            assert "inclusive 1-based" in end_line_desc.lower() and "not a line count" in end_line_desc.lower()
+            assert "not a line count" in (tools["read"].description or "").lower()
+            err_text = await session.error("read", path="operator-evidence/0001", start_line=50, end_line=10)
+            assert "inclusive 1-based ending line number, not a line count" in err_text
 
             # Page operator-evidence/0001 purely with start_line=next_line.
             rebuilt_multi = bytearray()

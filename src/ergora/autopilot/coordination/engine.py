@@ -58,7 +58,13 @@ from ergora.autopilot.state import (
     _records,
     _store,
 )
-from ergora.autopilot.state._rounds import RoundHistoryError, blind_paths, resolve_round_history, trial_slots
+from ergora.autopilot.state._rounds import (
+    RoundHistoryError,
+    blind_paths,
+    fact_rich_blind_paths,
+    resolve_round_history,
+    trial_slots,
+)
 from ergora.autopilot.workspace.execution import recovery as ws_recovery
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
 from ergora.autopilot.workspace.git import identity as ws_identity
@@ -492,7 +498,8 @@ def _admit_topology(stub_run, previewed, bundled):
             meta[key] = dict(previewed.get(key) or bundled[key])
     slots = graph_contracts.admit_workflow_topology(
         leaves, runtime_kind=bundled.get("runtime"), bindings=meta,
-        blind_paths=blind_paths(stub_run), rule=config.get("loop"),
+        blind_paths=blind_paths(stub_run), fact_rich_blind_paths=fact_rich_blind_paths(stub_run),
+        rule=config.get("loop"),
     )
     if "revise_routes" in config.get("loop", {}):
         meta["revise_routes"] = config["loop"]["revise_routes"]
@@ -550,6 +557,17 @@ def _resolve_leaf_modes(project, previewed, options, stub_run, *, native):
         explicit = overrides.get(path, {}).get("mode")
         if _projections.is_blind_proposer_leaf(config, path, run=stub_run):
             overrides.setdefault(path, {}).update(mode="text-only", mode_defaulted=explicit is None)
+        elif _projections.is_fact_rich_narrative_blind_leaf(config, path, run=stub_run):
+            if explicit not in (None, "task-mcp"):
+                raise ValueError(f"{path}: fact_rich_narrative_blind requires 'task-mcp' mode, got {explicit!r}")
+            if explicit is None:
+                if native:
+                    mode, diagnostic = _default_readonly_mode(project, instances[path], options, required=True)
+                    defaults[path] = mode
+                    if diagnostic:
+                        diagnostics.append(diagnostic)
+                else:
+                    overrides.setdefault(path, {}).update(mode="task-mcp", mode_defaulted=True)
         elif ws_identity.workspace_authorized(config, leaf):
             if explicit not in (None, "workspace-task-mcp"):
                 raise ValueError(f"{path}: workspace-authorized leaf requires mode='workspace-task-mcp', got {explicit!r}")
@@ -742,7 +760,7 @@ def _paged_evidence_admitted(
         mode
         for leaf in leaves
         if "capability" not in leaf
-        and not _projections.is_blind_proposer_leaf(config, leaf["path"], run=stub_run)
+        and not _projections.is_narrative_blind_leaf(config, leaf["path"], run=stub_run)
         and (mode := _leaf_paged_evidence_mode(stub_run, leaf, evidence)) is not None
     }
     if (named_inline or named_spill) and not modes:
@@ -842,7 +860,7 @@ def _check_review_inputs(stub: dict, opts: StartOptions) -> None:
         return
     for leaf in stub["leaves"]:
         projection = _projections.effective_run_projection(stub, leaf)
-        if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
+        if projection.mode in _projections._BLIND_PROJECTION_MODES:
             raise ValueError(f"Blind leaf {leaf['path']} cannot receive preflight or prior review evidence")
         if opts.prior_review and _projections.has_attachment_exclusions(stub, projection):
             raise ValueError("Cannot expose prior review obligations across attachment exclusions")
@@ -916,6 +934,18 @@ def _prepare_start_admission(
         config["inputs"]["extra"] = _projections.council_facts(config["inputs"]["extra"])
         if opts.leaf_runner is None and "repo_view" not in config["inputs"]:
             config["inputs"]["repo_view"] = {"commit": ws_identity.git_head(Path(project["repo"]))}
+    if (
+        opts.leaf_runner is None
+        and "repo_view" not in config["inputs"]
+        and not config.get("workspace_dir")
+        and any(
+            "capability" not in leaf
+            and _projections.is_fact_rich_narrative_blind_leaf(config, leaf["path"], run=stub_run)
+            and "workspace" in leaf["permissions"]["read"]
+            for leaf in declared_leaves
+        )
+    ):
+        config["inputs"]["repo_view"] = {"commit": ws_identity.git_head(Path(project["repo"]))}
     needs_staging = bool(config["inputs"]["context_files"] or opts.review_packet is not None or opts.evidence_files
                          or opts.with_design_council or opts.council_research or opts.council_disputes)
     scratch = Path(staging.enter_context(TemporaryDirectory(dir=state.root))) if needs_staging else None

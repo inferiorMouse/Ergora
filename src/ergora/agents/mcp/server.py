@@ -13,7 +13,7 @@ from contextlib import aclosing, contextmanager, suppress
 from dataclasses import dataclass
 from functools import wraps
 from pathlib import Path
-from typing import Any, cast
+from typing import Annotated, Any, cast
 
 import ergora.agents.mcp.audit as mcp_audit
 import ergora.agents.mcp.resources as mcp_resources
@@ -44,8 +44,9 @@ _READ_TOOL_DESCRIPTION = (
     "Read a scoped resource by virtual URI or exact operator-evidence selector "
     "(e.g. operator-evidence/0001). Use inlined_in_prompt=false entries for Skill attachments, "
     "on-demand optional_reference=true Skill references, frozen operator evidence, and spilled upstream outputs. "
-    "Read ordinary text and Markdown attachments here by path. Prefer line-native reading with 1-based "
-    "start_line/end_line (mutually exclusive with offset); text pages snap to complete lines and return "
+    "Read ordinary text and Markdown attachments here by path. Prefer line-native reading with inclusive 1-based "
+    "start_line/end_line (end_line >= start_line is an inclusive ending line number, not a line count; "
+    "mutually exclusive with offset); text pages snap to complete lines and return "
     "start_line, end_line, total_lines, next_line, and eof. "
     "Paginate with start_line=next_line, or offset=next_offset whenever eof=false and next_line is null "
     "(default max_bytes=65536)."
@@ -56,20 +57,6 @@ def _read_tool_description(max_response_bytes: int) -> str:
     if max_response_bytes >= git_blobs._PAGE_BYTES:
         return _READ_TOOL_DESCRIPTION
     return _READ_TOOL_DESCRIPTION.replace("default max_bytes=65536", f"at most {max_response_bytes} serialized bytes")
-
-
-@dataclass(kw_only=True)
-class _ReadArguments:
-    path: str
-    start_line: int | None = None
-    end_line: int | None = None
-    offset: int | None = None
-    max_bytes: int | None = None
-
-
-@dataclass(kw_only=True)
-class _SymbolReadArguments(_ReadArguments):
-    symbol: str | None = None
 
 
 @dataclass(kw_only=True)
@@ -116,6 +103,33 @@ def _client_errors(fn):
     return call
 
 
+def _read_arguments_schema(*, include_symbol: bool):
+    from pydantic import Field
+
+    @dataclass(kw_only=True)
+    class _SchemaReadArguments:
+        path: str
+        start_line: Annotated[
+            int | None,
+            Field(description="Inclusive 1-based starting line number (mutually exclusive with offset)."),
+        ] = None
+        end_line: Annotated[
+            int | None,
+            Field(description="Inclusive 1-based ending line number (>= start_line), not a line count."),
+        ] = None
+        offset: int | None = None
+        max_bytes: int | None = None
+
+    if not include_symbol:
+        return _SchemaReadArguments
+
+    @dataclass(kw_only=True)
+    class _SchemaSymbolReadArguments(_SchemaReadArguments):
+        symbol: str | None = None
+
+    return _SchemaSymbolReadArguments
+
+
 def _build_server(view: mcp_view.ResourceView, observe=None):
     from mcp.server import MCPServer
     from mcp.types import ToolAnnotations
@@ -138,7 +152,7 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
         ("packet/", view.packet_files, code_limit),
     ) if granted)
 
-    @wraps(_SymbolReadArguments if symbol_roots else _ReadArguments)
+    @wraps(_read_arguments_schema(include_symbol=bool(symbol_roots)))
     def read_resource(**arguments):
         return view.read(**arguments)
 

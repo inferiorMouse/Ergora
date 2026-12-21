@@ -341,7 +341,11 @@ def _validate_line_bounds(start_line: int | None, end_line: int | None) -> None:
         contracts.validate(end_line, {"type": "integer", "minimum": 1}, "Read end_line")
     effective_start = 1 if start_line is None else start_line
     if end_line is not None and end_line < effective_start:
-        raise ValueError("Read end_line must be greater than or equal to start_line")
+        raise ValueError(
+            "Read end_line must be greater than or equal to start_line "
+            f"(got start_line={effective_start}, end_line={end_line}; "
+            "end_line is an inclusive 1-based ending line number, not a line count)"
+        )
 
 
 def _start_line_for_byte_offset(

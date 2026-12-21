@@ -925,9 +925,10 @@ def replay_graph(checked: dict, spec: dict, *, projections: dict | None = None):
     if not readonly:
         agents = graph_contracts.flatten_composition_leaves(composition)
         blind = frozenset(path for path, mode in projections.items() if mode == "blind_problem_brief")
-        optimization = "trial_roles" in composition or blind
+        fact_rich = frozenset(path for path, mode in projections.items() if mode == "fact_rich_narrative_blind")
+        optimization = "trial_roles" in composition or blind or fact_rich
         graph_contracts.admit_workflow_topology(agents, runtime_kind="optimization-loop" if optimization else "workspace-loop",
-                                                bindings=composition, blind_paths=blind)
+                                                bindings=composition, blind_paths=blind, fact_rich_blind_paths=fact_rich)
         for path, writer in graph_contracts.resolve_host_check_writers(agents).items():
             leaves[path] = {**leaves[path], "host_check_writer": writer["path"]}
     producer_path = None

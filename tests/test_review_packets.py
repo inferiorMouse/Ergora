@@ -1878,7 +1878,7 @@ def test_colocation_uses_exact_axis_independent_locations_and_active_ids():
         exact, = ledger.colocated_blocker_groups(rounds)
         assert exact["file"] == file and exact["finding_ids"] == ids
     rows[4].update(line=5, anchor="first", anchor_kind="symbol")
-    rows[5].update(line=5, anchor="second", anchor_kind="symbol")
+    rows[5].update(line=5, anchor="second", anchor_kind="symbol", reviewer_instance="root/code-quality", axis="code-quality")
     assert not ledger.colocated_blocker_groups(rounds)
     rows[5].update(anchor=" first ", line=80)
     rows[1].update(anchor_kind="hunk", anchor="if\n   not\tbatch:")
@@ -1894,6 +1894,85 @@ def test_colocation_uses_exact_axis_independent_locations_and_active_ids():
         row.pop("anchor_kind", None)
         row.update(line=0)
     assert not ledger.colocated_blocker_groups(rounds)
+
+
+def test_colocation_never_self_clusters_same_leaf_and_unifies_heterogeneous_anchors():
+    # 1. Two distinct findings from the SAME leaf on the SAME axis at the same line must NOT self-cluster.
+    same_leaf_round = {
+        "candidate_head": "a" * 40,
+        "changes": {},
+        "reviews": [{
+            "reviewer_instance": "root/correctness",
+            "run_id": "run-same",
+            "findings": [
+                {"finding_id": "1" * 64, "severity": "P1", "file": "rl/train.py", "line": 256,
+                 "reviewer_instance": "root/correctness", "axis": "correctness",
+                 "summary": "First defect", "trigger": "t1", "fix": "f1", "run_id": "run-same"},
+                {"finding_id": "2" * 64, "severity": "P0", "file": "rl/train.py", "line": 256,
+                 "reviewer_instance": "root/correctness", "axis": "correctness",
+                 "summary": "Second defect", "trigger": "t2", "fix": "f2", "run_id": "run-same"},
+            ],
+            "dispositions": [],
+            "evidence": ["run-same"],
+        }],
+    }
+    assert ledger.colocated_blocker_groups([same_leaf_round]) == []
+
+    # 2. Multiple leaves flagging the exact same (file, line) with heterogeneous anchor styles
+    # (no anchor, symbol anchor, hunk anchor) must unify into a single co-located blocker cluster.
+    hetero_round = {
+        "candidate_head": "b" * 40,
+        "changes": {},
+        "reviews": [
+            {
+                "reviewer_instance": "root/correctness",
+                "run_id": "run-corr",
+                "findings": [{
+                    "finding_id": "3" * 64, "severity": "P1", "file": "rl/train.py", "line": 256,
+                    "reviewer_instance": "root/correctness", "axis": "correctness",
+                    "summary": "Missing guard", "trigger": "t1", "fix": "f1", "run_id": "run-corr",
+                }],
+                "dispositions": [],
+                "evidence": ["run-corr"],
+            },
+            {
+                "reviewer_instance": "root/architecture",
+                "run_id": "run-arch",
+                "findings": [{
+                    "finding_id": "4" * 64, "severity": "P0", "file": "rl/train.py", "line": 256,
+                    "anchor_kind": "symbol", "anchor": "AsyncTrainer.step",
+                    "reviewer_instance": "root/architecture", "axis": "architecture",
+                    "summary": "Boundary violation", "trigger": "t2", "fix": "f2", "run_id": "run-arch",
+                }],
+                "dispositions": [],
+                "evidence": ["run-arch"],
+            },
+            {
+                "reviewer_instance": "root/code-quality",
+                "run_id": "run-qual",
+                "findings": [{
+                    "finding_id": "5" * 64, "severity": "P1", "file": "rl/train.py", "line": 256,
+                    "anchor_kind": "hunk", "anchor": "queue.put_nowait(batch)",
+                    "reviewer_instance": "root/code-quality", "axis": "code-quality",
+                    "summary": "Dropped item on full queue", "trigger": "t3", "fix": "f3", "run_id": "run-qual",
+                }],
+                "dispositions": [],
+                "evidence": ["run-qual"],
+            },
+        ],
+    }
+    group, = ledger.colocated_blocker_groups([hetero_round])
+    assert group["file"] == "rl/train.py"
+    assert group["line"] == 256
+    assert group["finding_ids"] == ["3" * 64, "4" * 64, "5" * 64]
+    assert {m["reviewer_instance"] for m in group["members"]} == {
+        "root/correctness", "root/architecture", "root/code-quality",
+    }
+
+    # 3. Conflicting explicit symbols on the same line still prevent false line-level merging.
+    conflicting = json.loads(json.dumps(hetero_round))
+    conflicting["reviews"][2]["findings"][0].update(anchor_kind="symbol", anchor="OtherHelper.step")
+    assert ledger.colocated_blocker_groups([conflicting]) == []
 
 
 @pytest.mark.parametrize(("updates", "error"), [

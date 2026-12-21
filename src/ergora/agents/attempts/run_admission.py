@@ -17,7 +17,12 @@ from ergora.agents.attempts import run_delivery
 from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
 from ergora.configuration.bindings import validate_binding
-from ergora.definitions.graph_contracts import blind_permissions_forbidden, fixed_check_review, web_search_granted
+from ergora.definitions.graph_contracts import (
+    blind_permissions_forbidden,
+    fact_rich_blind_permissions_forbidden,
+    fixed_check_review,
+    web_search_granted,
+)
 from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
 from ergora.storage.assets import inventory_tree, is_link
 from ergora.storage.state import State
@@ -123,6 +128,10 @@ def _admit_input(state: State, project_id: str, source: Path, *, backend: str | 
         if blind_permissions_forbidden(leaf["permissions"]) or mode not in (None, "text-only", "task-mcp"):
             raise ValueError("Blind problem brief requires offline text-only permissions without workspace access")
         mode = "text-only"
+    elif projections and projections.get(leaf["path"]) == "fact_rich_narrative_blind":
+        if fact_rich_blind_permissions_forbidden(leaf["permissions"]) or mode not in (None, "task-mcp"):
+            raise ValueError("Fact-rich narrative-blind projection requires offline read-only task-mcp permissions")
+        mode = "task-mcp"
     return prepared, _admission(state, project_id, prepared, backend=backend, model=model, effort=effort,
         reason=reason, mode=mode, codex_config=codex_config, use_project_bindings=use_project_bindings,
         allow_provider_switch=allow_provider_switch,

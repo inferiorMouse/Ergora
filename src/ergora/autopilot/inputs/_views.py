@@ -224,7 +224,7 @@ def is_pre_writer_workspace_reader(run: dict, leaf: dict) -> bool:
     return bool(slots and leaf["path"] not in (slots.planner, slots.writer)
                 and (graph_contracts.is_readonly_agent(leaf) or graph_contracts.is_search_reader(leaf))
                 and "workspace" in leaf["permissions"]["read"]
-                and leaf["path"] not in _rounds.blind_paths(run)
+                and leaf["path"] not in _rounds.all_blind_paths(run)
                 and not graph_contracts.has_workspace_writer_ancestor(run["leaves"], leaf["path"]))
 
 
@@ -332,7 +332,7 @@ def _freeze_packet_sides(staging: Path, verified: dict) -> str:
 def _packet_grants(directory: Path, run: dict, leaf: dict, projection: _projections.LeafProjection) -> dict:
     packet = run["initial_context"].get("review_packet", {})
     pin = packet.get("inventory_sha256")
-    if not pin or projection.strip_repo_view:
+    if not pin or projection.strip_repo_view or projection.strip_operator_evidence:
         return {}
     root = directory / "artifacts/packet"
     files = decode_record(read_raw(root / "inventory.json", 4_000_000))
@@ -373,6 +373,20 @@ def leaf_read_grants(
     projection = _projections.effective_run_projection(run, leaf)
     if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
         return None, None
+    if projection.mode == _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND:
+        views = WorkspaceViews(directory, {}, PlanningInputs())
+        view = _resolve_leaf_repo_view(views, run, leaf, None, verify=verify)
+        if isinstance(view, dict):
+            view_paths = _sources._repo_view_rel_paths(view)
+            check_run = _sources._run_with_probed_ci_dirs(
+                run,
+                (view.get("repository"), (run.get("config") or {}).get("workspace_dir")),
+                view_paths,
+            )
+            _projections.check_exposed_repo_view_paths_for_leaf(
+                check_run, leaf, view_paths, projection=projection, label="Repository view",
+            )
+        return None, view
     context = run["initial_context"]
     external = _filter_external_grants_for_projection(
         run, leaf, _grants.external_context(directory, context, verify=verify, leaf=leaf), projection,

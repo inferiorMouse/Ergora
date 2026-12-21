@@ -232,30 +232,69 @@ def location_fingerprint(row: dict) -> str | None:
 
 
 def colocated_blocker_groups(rounds: Sequence[dict], adjudications: Sequence[dict] = ()) -> list[dict]:
-    """Exact location hints, never a source of implicit adjudication targets."""
+    """Exact cross-leaf location hints, never a source of implicit adjudication targets."""
     states = latest(list(rounds), adjudications)
-    buckets: dict[tuple, list[str]] = defaultdict(list)
-    symbols: dict[tuple, set[str]] = defaultdict(set)
-    for fid in sorted(_required(states)):
+    active = [fid for fid in sorted(_required(states)) if states[fid].get("file")]
+    if len(active) < 2:
+        return []
+
+    def _has_cross_leaf_contributors(ids: list[str]) -> bool:
+        return len({(states[fid].get("reviewer_instance"), states[fid].get("axis")) for fid in ids}) >= 2
+
+    anchor_buckets: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+    symbols: dict[tuple[str, int], set[str]] = defaultdict(set)
+    for fid in active:
         row = states[fid]
         file, line = row["file"], row["line"]
-        if not file:
-            continue
         if row.get("anchor"):
             kind, anchor = row["anchor_kind"], _normalized_anchor(row)
-            buckets[file, kind, anchor].append(fid)
-            if kind == "symbol":
+            anchor_buckets[file, kind, anchor].append(fid)
+            if kind == "symbol" and line > 0:
                 symbols[file, line].add(anchor)
-        elif line > 0:
-            buckets[file, "line", line].append(fid)
-    groups = []
-    for (file, kind, location), ids in sorted(buckets.items()):
-        if len(ids) < 2 or (kind == "line" and len(symbols[file, location]) > 1):
+
+    claimed: set[str] = set()
+    sortable: list[tuple[tuple, dict]] = []
+
+    def _record(file: str, address: dict, sort_key: tuple, ids: list[str]) -> None:
+        ordered = sorted(ids)
+        sortable.append((sort_key, {
+            "file": file, **address, "cluster_id": _cluster_id(ordered),
+            "finding_ids": ordered, "members": [states[fid] for fid in ordered],
+        }))
+
+    # 1. Exact cross-line anchor clusters (e.g. same symbol or hunk referenced on different lines)
+    # are claimed first so they never transitively absorb unrelated findings on neighboring lines.
+    for (file, kind, anchor), ids in sorted(anchor_buckets.items()):
+        if not _has_cross_leaf_contributors(ids):
             continue
-        address = {"line": location} if kind == "line" else {"anchor_kind": kind, "anchor": location}
-        groups.append({"file": file, **address, "cluster_id": _cluster_id(ids), "finding_ids": ids,
-                       "members": [states[fid] for fid in ids]})
-    return groups
+        lines = {states[fid]["line"] for fid in ids if states[fid]["line"] > 0}
+        if len(lines) != 1 or len(symbols[file, next(iter(lines))]) > 1:
+            _record(file, {"anchor_kind": kind, "anchor": anchor}, (file, kind, anchor, sorted(ids)), ids)
+            claimed.update(ids)
+
+    # 2. Unify remaining findings on the exact same (file, line) across heterogeneous anchor styles
+    # (omitted anchor, symbol, hunk) unless two distinct explicit symbols conflict on that line.
+    line_buckets: dict[tuple[str, int], list[str]] = defaultdict(list)
+    for fid in active:
+        if fid in claimed:
+            continue
+        row = states[fid]
+        if row["line"] > 0:
+            line_buckets[row["file"], row["line"]].append(fid)
+
+    for (file, line), ids in sorted(line_buckets.items()):
+        if len(symbols[file, line]) > 1 or not _has_cross_leaf_contributors(ids):
+            continue
+        members = [states[fid] for fid in ids]
+        anchors = {(row["anchor_kind"], _normalized_anchor(row)) for row in members if row.get("anchor")}
+        if len(anchors) == 1 and all(row.get("anchor") for row in members):
+            kind, anchor = next(iter(anchors))
+            _record(file, {"anchor_kind": kind, "anchor": anchor}, (file, kind, anchor, sorted(ids)), ids)
+        else:
+            _record(file, {"line": line}, (file, "line", str(line), sorted(ids)), ids)
+
+    sortable.sort(key=lambda item: item[0])
+    return [group for _, group in sortable]
 
 
 def _can_replace(previous: dict | None, finding: dict) -> bool:

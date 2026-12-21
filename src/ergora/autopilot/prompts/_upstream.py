@@ -399,7 +399,7 @@ def _collect_direct_upstream_entry(
         ctx, run, leaf, producer_leaf, required_flow_producer,
     )
     ws_grant = None
-    if projection.mode != _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
+    if projection.mode not in _projections._BLIND_PROJECTION_MODES:
         ws_lines, ws_grant = _upstream_workspace_capture(ctx, run, leaf, producer_leaf)
         if ws_lines:
             evidence = [*evidence, *ws_lines]
@@ -458,9 +458,9 @@ def format_upstream_evidence(
             reason="unverified-producer",
             producer=None,
         )
-    if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
+    if projection.mode in _projections._BLIND_PROJECTION_MODES:
         if "benchmark" in (run.get("config", {}).get("loop") or {}):
-            raise ValueError(f"Projection mode 'blind_problem_brief' is incompatible with benchmark loop leaf {leaf['path']}")
+            raise ValueError(f"Projection mode {projection.mode!r} is incompatible with benchmark loop leaf {leaf['path']}")
         return [], references, {}, [], []
     _attach_transitive_workspace_grants(ctx, run, leaf, by_path, (references, workspace_artifacts))
     diagnostic = _task_context._benchmark_diagnostic_context(run, leaf["path"], benchmark_receipts)

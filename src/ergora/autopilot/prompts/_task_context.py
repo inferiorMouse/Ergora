@@ -515,6 +515,23 @@ def _context_lines(
         lines.extend(["", f"review_scope: {ctx['extra']['review_scope']}"])
     if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
         return [*lines, *_projections.render_blind_problem_brief_lines(run)]
+    if projection.mode == _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND:
+        out = [*lines, *_projections.render_blind_problem_brief_lines(run)]
+        view = None if has_workspace_writer_ancestor(run["leaves"], path) else ctx.get("repo_view")
+        if view and not ws_identity.workspace_authorized(run["config"], leaf) and any(
+            route.get("path") == path and (
+                route.get("requested_mode") == "repo-ro" or route.get("repo_view_mode") == "repo-ro"
+                or route.get("mode") == "task-mcp"
+            )
+            for route in (run.get("admission") or {}).get("routes", ())
+        ):
+            out.extend([
+                "",
+                f"Frozen repository: repo/ at {view['commit']} (view {view['sha256']})",
+                "Read-only repository snapshot available via Task MCP (`list`, `read`, `grep`, `outline` under `repo/`); "
+                "no write, shell, network, `.git`, `.ergora/`, or upstream narrative access.",
+            ])
+        return out
     if path == run.get("admission", {}).get("stop_on", {}).get("producer"):
         lines.extend(["", "For a diagnostic stop, cite exact inline context or evidence file names, source excerpt "
                       "labels (path Lstart-Lend), or Task MCP URIs you actually read in evidence_refs."])

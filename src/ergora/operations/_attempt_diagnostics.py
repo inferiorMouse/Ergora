@@ -37,6 +37,9 @@ _COMMAND_ERRORS = (
 
 
 def _is_compaction(event) -> bool:
+    # Compaction telemetry is provider-dependent: Pi emits compaction_end, Claude Code emits
+    # system/compact_boundary, and Codex exec --json (v0.177.3) does not emit a JSON compaction
+    # event (so 0 on Codex indicates unobserved telemetry rather than guaranteed zero compactions).
     kind = event.get("type")
     if kind in ("thread.compacted", "context.compacted"):
         return True

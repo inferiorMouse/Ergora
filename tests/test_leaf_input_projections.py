@@ -4764,3 +4764,221 @@ def test_unbound_installed_blind_proposer_cannot_receive_default_inputs(tmp_path
     with pytest.raises(ValueError, match="Blind proposer requires the exact current preset root"):
         engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
     assert not engine.list_runs(state)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Workspace routes require Linux")
+def test_preset_locked_blind_proposer_cannot_be_widened_to_fact_rich_narrative_blind(tmp_path: Path) -> None:
+    """Preset-locked blind_problem_brief (training-optimization-fork root/propose) rejects widening."""
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    init_model(repo)
+    projects.create(state, "demo", repo)
+    config = {
+        "project": "demo",
+        "workflow": "training-optimization-fork",
+        "workspace_dir": str(repo),
+        "goal": "Attempt to widen preset-locked blind_problem_brief",
+        "inputs": {
+            "problem_brief": {
+                "objective": "Reduce step time",
+                "hard_constraints": ["retain parity"],
+                "measured_target": "85 ms",
+                "relevant_physics_summary": "Memory bound",
+            },
+            "extra": {
+                "leaf_projections": {
+                    "root/propose": _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND,
+                },
+            },
+        },
+    }
+    with pytest.raises(
+        ValueError,
+        match="Cannot weaken preset-locked leaf projection for root/propose from 'blind_problem_brief' to 'fact_rich_narrative_blind'",
+    ):
+        engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False))
+    assert not engine.list_runs(state)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executable POSIX provider fixture")
+def test_opt_in_fact_rich_narrative_blind_grants_readonly_repo_view_and_strips_narrative(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Opt-in fact_rich_narrative_blind admits 8-field problem_brief + read-only .git/.ergora-free repo_view via Task MCP."""
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    init_model(repo)
+    commit_files(repo, "Add kernel and narrative notes", {
+        "src/kernel.py": "def step(x):\n    return x * 2\n",
+        "narrative_notes.md": f"SECRET_CONTEXT_FILE {SENTINEL_AUTHOR_RATIONALE}\n",
+    })
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    # Untracked .ergora/ in working tree must never leak into the pinned repo_view.
+    (repo / ".ergora").mkdir()
+    (repo / ".ergora" / "prior_trial.json").write_text(f'{{"incumbent":"{SENTINEL_OPT_KNOB}"}}', encoding="utf-8")
+    projects.create(state, "demo", repo)
+
+    # Install a custom read-only proposer + lead workflow (no preset lock on proposer).
+    bundles = tmp_path / "fact-rich-bundles"
+
+    def readonly_agent(name: str, agent_id: str, role: str, text: bytes) -> dict[str, Any]:
+        folder = bundles / agent_id
+        folder.mkdir(parents=True)
+        (folder / "instructions.md").write_bytes(text)
+        agent = {
+            "schema_version": 1, "id": agent_id, "version": "1.0.0", "description": f"Test {name}",
+            "roles": [role], "specialties": ["optimization"],
+            "backend": {"tool": "codex", "model": "gpt-5.4", "reasoning_effort": "xhigh"},
+            "resources": [{
+                "id": f"{agent_id}-instr", "kind": "instructions", "path": "instructions.md",
+                "sha256": hashlib.sha256(text).hexdigest(),
+            }],
+        }
+        (folder / "agent.json").write_text(json.dumps(agent), encoding="utf-8")
+        ref = workflow_support.ref(agent_definitions.import_bundle(state, folder), "agent")
+        leaf = {**workflow_support.leaf(name, ref), "role": role}
+        leaf["permissions"] = {"read": ["definitions", "workspace"], "write": [], "shell": False, "network": []}
+        return leaf
+
+    proposer = readonly_agent("propose", "fact-rich-proposer", "planner", b"Inspect repo/ facts and propose.\n")
+    lead = readonly_agent("lead", "fact-rich-lead", "implementer", b"Synthesize proposal.\n")
+    lead["depends_on"] = ["propose"]
+    lead["inputs"] = {"task": {"fields": {
+        "task": {"input": "task"}, "propose": {"node": "propose", "output": "result"},
+    }}}
+    workflow = workflow_support.definition("fact-rich-wf", [proposer, lead])
+    workflow["permissions"] = {"read": ["definitions", "workspace"], "write": [], "shell": False, "network": []}
+    workflow["limits"].update(depth=4, instances=16, concurrency=2)
+    wf_bundle = workflow_support.write_bundle(bundles / "fact-rich-wf", workflow, "Fact-rich blind proposer workflow.\n")
+    workflow_definitions.import_bundle(state, wf_bundle)
+
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    persistence.write_stub_cli(
+        stub_bin,
+        "codex",
+        """
+import json, pathlib, sys
+sys.stdin.read()
+print(json.dumps({"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":20}}))
+pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
+    json.dumps({"summary":"Proposed", "decision":"approve", "artifacts":{"response":"OK"}}))
+""",
+    )
+    monkeypatch.setenv("PATH", str(stub_bin) + os.pathsep + os.environ["PATH"])
+
+    brief = {
+        "objective": "Cut step latency",
+        "hard_constraints": ["keep numerical parity"],
+        "measured_target": "42 ms",
+        "relevant_physics_summary": "Kernel launch overhead dominates",
+        "profile_summary": "kernel_launch=18ms, compute=24ms",
+        "roofline_gap": "31% vs 55% ceiling",
+        "runtime_stack": "PyTorch 2.8, CUDA 12.9",
+        "falsified_leads": ["batch_size=128 OOMed"],
+    }
+    ev_file = tmp_path / "operator_narrative.log"
+    ev_file.write_text(f"OPERATOR_EVIDENCE_SECRET {SENTINEL_OPT_KNOB}\n", encoding="utf-8")
+
+    config = {
+        "project": "demo",
+        "workflow": "fact-rich-wf",
+        "goal": f"Secret goal mentioning {SENTINEL_OPT_KNOB}",
+        "mode": "task-mcp",
+        "inputs": {
+            "problem_brief": brief,
+            "context_files": ["narrative_notes.md"],
+            "source_excerpts": [{"path": "model.py", "start_line": 1, "end_line": 1}],
+            "extra": {
+                "leaf_projections": {
+                    "root/propose": _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND,
+                },
+                "author_narrative": SENTINEL_AUTHOR_RATIONALE,
+                "author_narrative_attachments": ["narrative_notes.md"],
+                "incumbent_config": {"flag": SENTINEL_OPT_KNOB},
+            },
+        },
+    }
+    # 1. Explicit text-only or workspace-task-mcp override on fact_rich_narrative_blind fails closed.
+    for bad_mode in ("text-only", "workspace-task-mcp"):
+        bad_cfg = {
+            **config,
+            "routing": {"node_overrides": {"root/propose": {"mode": bad_mode}}},
+        }
+        with pytest.raises(ValueError, match="requires 'task-mcp' mode"):
+            engine.start_run(state, raw_config=bad_cfg, options=engine.StartOptions(auto_advance=False))
+
+    # 2. If repo_view exposes narrative_notes.md excluded by author_narrative_attachments, fail closed;
+    # scoping repo_view.paths to ["src", "model.py"] excludes narrative_notes.md cleanly.
+    scoped_cfg = {**config, "inputs": {**config["inputs"], "repo_view": {"commit": head, "paths": ["src", "model.py"]}}}
+    run = engine.start_run(
+        state,
+        raw_config=scoped_cfg,
+        options=engine.StartOptions(auto_advance=False, evidence_files=(ev_file,)),
+    )
+    propose_leaf = next(item for item in run["leaves"] if item["path"] == "root/propose")
+    proj = _projections.effective_run_projection(run, propose_leaf)
+    assert proj.mode == _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND
+    assert proj.strip_upstream_narrative and proj.strip_operator_evidence and proj.strip_context_files
+    assert not proj.strip_repo_view and not proj.force_text_only
+    assert _projections.leaf_inputs_extra(run, propose_leaf) == {}
+
+    # 3. Verify compiled task delivers ONLY the 8-field blind Problem Brief + Frozen repository hint.
+    task = _tasks.build_leaf_task(run, propose_leaf)
+    text = task.content.decode("utf-8")
+    assert _extract_json_after_heading(text, _projections.BLIND_BRIEF_HEADING) == brief
+    assert f"Frozen repository: repo/ at {head}" in text
+    for leaked in (SENTINEL_OPT_KNOB, SENTINEL_AUTHOR_RATIONALE, "SECRET_CONTEXT_FILE", "OPERATOR_EVIDENCE_SECRET"):
+        assert leaked not in text
+    _tasks.verify_opening_rendering(task.content, run, propose_leaf, 1, {"shared_task_bytes": task.shared_size})
+    with pytest.raises(ValueError, match="blind frozen task differs"):
+        _tasks.verify_opening_rendering(
+            task.content + b"\nextra-narrative", run, propose_leaf, 1, {"shared_task_bytes": task.shared_size},
+        )
+
+    # 4. Verify read grants & live Task MCP ResourceView: read-only pinned repo/ ONLY; no external/context/evidence/.git/.ergora.
+    run_dir = _store.run_dir(state, run["run_id"])
+    external, repo_view = _views.leaf_read_grants(run_dir, run, propose_leaf, verify=True)
+    assert external is None
+    assert isinstance(repo_view, dict) and repo_view["commit"] == head
+    checked = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)
+    prepared_dir = tmp_path / "prepared-fact-rich"
+    workflow_definitions.stage_manifest_input(
+        checked,
+        "root/propose",
+        task.content,
+        prepared_dir,
+        262_144,
+        shared_task_bytes=task.shared_size,
+    )
+    prepared = workflow_definitions.inspect_input(prepared_dir, material=True)
+    scope_path = tmp_path / "fact-rich.scope.json"
+    scope = mcp_scope.freeze(prepared, "a" * 32, scope_path, repo_view=repo_view)
+    with mcp_view.ResourceView.load(scope_path, scope["sha256"]) as rv:
+        listed = rv.list("repo")["files"]
+        uris = {row["uri"] for row in listed}
+        assert "repo/src/kernel.py" in uris and "repo/model.py" in uris
+        assert not any(".git" in u or ".ergora" in u or "narrative_notes.md" in u for u in uris)
+        page = rv.read("repo/src/kernel.py", start_line=1, end_line=2)
+        assert "return x * 2" in page["content"]
+        assert rv.document["tools"] == ["grep", "list", "outline", "read"]
+
+    # 5. Committed .ergora/ in a repo_view is rejected fail-closed for fact_rich_narrative_blind.
+    with pytest.raises(ValueError, match="forbidden or excluded path"):
+        _projections.check_exposed_repo_view_paths_for_leaf(
+            run, propose_leaf, ["src/kernel.py", ".ergora/prior_trial.json"], projection=proj, label="Repository view",
+        )
+
+    # 6. Write/shell/network permissions are rejected on fact_rich_narrative_blind.
+    for bad_perms, pattern in (
+        ({"read": ["definitions", "workspace"], "write": ["workspace"], "shell": False, "network": []}, "read-only"),
+        ({"read": ["definitions", "workspace"], "write": [], "shell": True, "network": []}, "read-only"),
+        ({"read": ["definitions", "workspace"], "write": [], "shell": False, "network": ["web_search"]}, "must stay offline"),
+    ):
+        bad_run = {
+            "projection_policy": _projections.PROJECTION_POLICY_V1,
+            "config": {"inputs": {"extra": {"leaf_projections": {"root/propose": _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND}}}},
+            "leaves": [{"path": "root/propose", "short_path": "propose", "role": "planner", "depends_on": [], "permissions": bad_perms}],
+        }
+        with pytest.raises(ValueError, match=pattern):
+            _projections.validate_run_projections(bad_run)

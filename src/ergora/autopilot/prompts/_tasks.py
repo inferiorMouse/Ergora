@@ -271,9 +271,9 @@ def _compose_leaf_task(run, leaf, context, *, compact) -> _routing.LeafTask:
     upstream, diagnostic, round_evidence_dir = context
     projection = _projections.effective_run_projection(run, leaf)
     opening = _task_context._opening_task(run, leaf, run["round"], live_dispatch=True)
-    if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
+    if projection.mode in _projections._BLIND_PROJECTION_MODES:
         if "benchmark" in (run.get("config", {}).get("loop") or {}):
-            raise ValueError(f"Projection mode 'blind_problem_brief' is incompatible with benchmark loop leaf {leaf['path']}")
+            raise ValueError(f"Projection mode {projection.mode!r} is incompatible with benchmark loop leaf {leaf['path']}")
         return opening
     lines: list[str] = list(upstream or ())
     lines.extend(_workspace_task_lines(run, leaf, round_evidence_dir))
@@ -370,6 +370,7 @@ def verify_opening_rendering(
         leaf_projection.mode in (
             _projections.PROJECTION_REVIEWER_FACTUAL,
             _projections.PROJECTION_BLIND_PROBLEM_BRIEF,
+            _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND,
         )
         or _projections.has_attachment_exclusions(run, leaf_projection)
     )
@@ -385,7 +386,7 @@ def verify_opening_rendering(
         return
     dispatch_round, attempt_run_id = _unpack_opening_attempt(attempt)
     opening = _dispatched_opening(task, run, leaf, dispatch_round, attempt_run_id=attempt_run_id)
-    if leaf_projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
+    if leaf_projection.mode in _projections._BLIND_PROJECTION_MODES:
         if request.get("shared_task_bytes") != opening.shared_size or task != opening.content:
             raise ValueError(f"Leaf {leaf['path']} blind frozen task differs from its host-projected opening brief")
         return
@@ -441,7 +442,7 @@ def verify_leaf_task_prefix(
         raise ValueError(f"Leaf {leaf['path']} frozen task differs from its opening header or operator evidence")
     expected_opening = opening.content
     projection = _projections.effective_run_projection(run, leaf)
-    if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
+    if projection.mode in _projections._BLIND_PROJECTION_MODES:
         if upstream or task != expected_opening:
             raise ValueError(f"Leaf {leaf['path']} blind frozen task differs from its host-projected opening brief")
         return

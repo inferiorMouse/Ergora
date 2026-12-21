@@ -25,7 +25,7 @@ from ergora.storage import assets
 from ergora.storage.artifact_query import MAX_ROWS
 from ergora.storage.state import State
 
-_TOKENS = ("input_tokens", "output_tokens")
+_TOKENS = ("input_tokens", "total_input_tokens", "uncached_input_tokens", "cached_input_tokens", "output_tokens")
 
 
 def _scale(run):
@@ -44,12 +44,45 @@ def _scale(run):
     return "small" if count <= 10 else "medium" if count <= 40 else "large"
 
 
-def _wall_seconds(run):
+def _wall_seconds(run, *, last_completed_at: str | None = None):
+    start_ts = run.get("started_at") or run.get("created_at")
+    end_ts = run.get("finished_at")
+    if end_ts is None and run.get("status") == "awaiting_acceptance":
+        end_ts = last_completed_at or run.get("updated_at")
+    if not isinstance(start_ts, str) or not isinstance(end_ts, str):
+        return None
     try:
-        elapsed = (datetime.fromisoformat(run["finished_at"]) - datetime.fromisoformat(run["created_at"])).total_seconds()
-    except (KeyError, TypeError, ValueError, OverflowError):
+        elapsed = (datetime.fromisoformat(end_ts) - datetime.fromisoformat(start_ts)).total_seconds()
+    except (TypeError, ValueError, OverflowError):
         return None
     return elapsed if elapsed >= 0 else None
+
+
+def _normalized_usage(telemetry: dict) -> dict[str, int]:
+    usage = telemetry.get("usage") or {}
+    raw_input = usage.get("input_tokens")
+    cached = usage.get("cached_input_tokens")
+    output = usage.get("output_tokens")
+    cache_included = usage.get("cache_included_in_input")
+    total_input = uncached = None
+    if cache_included is True:
+        total_input = raw_input
+        if raw_input is not None and cached is not None and cached <= raw_input:
+            uncached = raw_input - cached
+    elif cache_included is False:
+        uncached = raw_input
+        if raw_input is not None:
+            total_input = raw_input + (cached or 0)
+    elif cached is None:
+        total_input = raw_input
+    values = {
+        "input_tokens": total_input,
+        "total_input_tokens": total_input,
+        "uncached_input_tokens": uncached,
+        "cached_input_tokens": cached,
+        "output_tokens": output,
+    }
+    return {key: value for key, value in values.items() if value is not None}
 
 
 @dataclass
@@ -138,9 +171,7 @@ def _attempt(state, snap, dispatch, leaf, meters, errors):
     if not prepared["available"] or not timing["available"] or not telemetry.get("available"):
         meters["incomplete"] = 1
     if telemetry.get("available"):
-        for key in _TOKENS:
-            if (value := telemetry["usage"].get(key)) is not None:
-                meters[key] = value
+        meters.update(_normalized_usage(telemetry))
         try:
             errors |= _native_tools(state, telemetry, leaf)
         except RECEIPT_ERRORS:
@@ -160,10 +191,15 @@ def _events(state, snap, leaves, signals):
     slots = Counter()
     suspended = set()
     revisions = set()
+    last_completed_at: str | None = None
     for event in experience._events(state, snap):
         name, details = event["event"], event["details"]
         path, aid = details.get("node"), details.get("agent_run_id")
         leaf = signals[path]
+        if name == "leaf_completed":
+            ts = event.get("timestamp")
+            if isinstance(ts, str) and (last_completed_at is None or ts > last_completed_at):
+                last_completed_at = ts
         if name == "leaf_dispatched" and aid:
             if aid in dispatches:
                 raise ValueError("Duplicate dispatch in run")
@@ -210,7 +246,7 @@ def _events(state, snap, leaves, signals):
         totals.update(meters)
     totals["review_requests"] = len(revisions)
     totals["retries"] = sum(max(0, n - 1) for n in slots.values())
-    return totals
+    return totals, last_completed_at
 
 
 def _run_document(state, snap):
@@ -260,7 +296,7 @@ def _window(primary, project, window_runs, workflow, *, extra_homes=(), include_
         run, complete = _run_document(state, snap)
         leaves = {leaf["path"]: leaf for leaf in run.get("leaves", ())}
         signals = defaultdict(_Leaf)
-        counts = _events(state, snap, leaves, signals)
+        counts, last_completed_at = _events(state, snap, leaves, signals)
         history = run.get("round_history", ()) if complete else ()
         for entry in (*history, run):
             nodes = entry.get("node_states", {})
@@ -287,7 +323,8 @@ def _window(primary, project, window_runs, workflow, *, extra_homes=(), include_
         experience._recheck(state, snap)
         yield {
             "run_id": rid, "project": snap["project"], "workflow_id": snap["workflow_id"], "status": snap["status"],
-            "scale_bucket": _scale(run), "rounds": run.get("round"), "wall_s": _wall_seconds(run),
+            "scale_bucket": _scale(run), "rounds": run.get("round"),
+            "wall_s": _wall_seconds(run, last_completed_at=last_completed_at),
             "tokens": {key: counts.get(key) for key in _TOKENS}, "retries": counts["retries"],
             "mcp_read_bytes": counts.get("mcp_read_bytes"), "mcp_errors": sum(s.mcp_errors for s in signals.values()),
             "reconstruction_warnings": counts["reconstruction_warnings"],
@@ -361,10 +398,13 @@ def bucketed_telemetry(state: State, *, project=None, window_runs=50, workflow=N
     """Group by packet paths or frozen input files (up to 10, 11–40, 41+).
 
     Completion uses all selected runs, including pending work. Expiry counts as
-    failure, STOP and abort as cancellation. P95 uses nearest rank. Input and
-    output totals sum available provider counters with their native cache semantics.
-    Review requests span all rounds. Unresolved blockers refer to the final report.
-    Incomplete attempts include one additional count per run with unverified run receipts.
+    failure, STOP and abort as cancellation. P95 uses nearest rank; awaiting_acceptance
+    runs measure execution span to the latest leaf completion (or updated_at). Input
+    tokens are normalized across providers via cache_included_in_input into
+    total_input_tokens (also mirrored in input_tokens), uncached_input_tokens and
+    cached_input_tokens. Review requests span all rounds. Unresolved blockers refer to
+    the final report. Incomplete attempts include one additional count per run with
+    unverified run receipts.
     """
     groups = defaultdict(list)
     per_home = defaultdict(lambda: defaultdict(list))

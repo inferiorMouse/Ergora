@@ -171,11 +171,17 @@ def select_review_plan(packet: dict | None, *, review_tier: str = "auto", triage
                                 "message": f"Security-sensitive paths detected. Consider --leaf-skill {leaf}=ergora-security-review."})
         files, lines, subsystems = scope["changed_files"], scope["changed_lines"], len(scope["prod_subsystems"])
         if files >= 30 or (subsystems >= 3 and lines >= 1500):
+            if tier == "small":
+                large_reason = "--review-tier small pairs two axes per reviewer, which can dilute coverage across subsystems"
+                large_hint = "use --review-tier full for four specialists or review plan by module or file cluster, then " + SLICE_HINT
+            else:
+                large_reason = "large cross-subsystem diffs can exceed a single review pass's effective attention budget"
+                large_hint = "review plan by module or file cluster, then " + SLICE_HINT
             diagnostics.append(diagnostic(
                 "review_large_multimodule_scope",
                 f"Review spans {files} files, {lines} changed lines and {subsystems} production subsystems",
-                "--review-tier small pairs two axes per reviewer, which can dilute coverage across subsystems",
-                "use --review-tier full for four specialists or review plan by module or file cluster, then " + SLICE_HINT,
+                large_reason,
+                large_hint,
                 changed_files=files, changed_lines=lines, production_subsystems=subsystems,
             ))
     if prior_rounds and packet is not None:

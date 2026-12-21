@@ -603,9 +603,13 @@ def _check_projections(after, old, new, policy):
                 and any(leaf.get("ref") == previous[p].get("ref") for p in protected)):
             raise ValueError("Restricted definition exposed outside its source projection")
     blind = {path for path, mode in policy.items() if mode == "blind_problem_brief"}
-    if not blind:
+    fact_rich = {path for path, mode in policy.items() if mode == "fact_rich_narrative_blind"}
+    if not blind and not fact_rich:
         return
-    graph_contracts.admit_workflow_topology(new.leaves, bindings=after, blind_paths=frozenset(blind))
+    graph_contracts.admit_workflow_topology(
+        new.leaves, bindings=after, blind_paths=frozenset(blind), fact_rich_blind_paths=frozenset(fact_rich),
+    )
+    all_blind = blind | fact_rich
     current = {n["path"]: n for n in after["instances"]}
     for leaf in new.leaves:
         path = leaf["path"]
@@ -613,7 +617,11 @@ def _check_projections(after, old, new, policy):
                               or graph_contracts.blind_permissions_forbidden(leaf["permissions"])
                               or graph_contracts.has_context_resource(current[path]) or path in after.get("leaf_skills", {})):
             raise ValueError("Workflow weakens blind isolation")
-        if path not in blind and any(leaf.get("ref") == previous[p].get("ref") for p in blind):
+        if path in fact_rich and (leaf.get("ref") != previous[path].get("ref") or new.ancestry[path] - old.ancestry[path]
+                                  or graph_contracts.fact_rich_blind_permissions_forbidden(leaf["permissions"])
+                                  or graph_contracts.has_context_resource(current[path]) or path in after.get("leaf_skills", {})):
+            raise ValueError("Workflow weakens blind isolation")
+        if path not in all_blind and any(leaf.get("ref") == previous[p].get("ref") for p in all_blind):
             raise ValueError("Blind definition exposed outside its isolated projection")
 
 

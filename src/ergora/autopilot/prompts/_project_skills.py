@@ -40,7 +40,7 @@ def _matches(scope: dict, workflow: dict, node: dict) -> bool:
 def _excluded(run: dict, leaf: dict) -> bool:
     return ("capability" in leaf or leaf.get("quarantined") is True
             or leaf["role"] in ("research", "researcher", "synthesis", "synthesizer")
-            or _projections.is_blind_proposer_leaf(run["config"], leaf["path"], run=run))
+            or _projections.is_narrative_blind_leaf(run["config"], leaf["path"], run=run))
 
 
 def _heads(state: State, run: dict) -> list[dict]:
@@ -72,7 +72,7 @@ class _Plan:
     def explicit(self) -> None:
         config = self.run["config"]
         for path, selectors in config.get("leaf_skills", {}).items():
-            if _projections.is_blind_proposer_leaf(config, path, run=self.run):
+            if _projections.is_narrative_blind_leaf(config, path, run=self.run):
                 raise ValueError(f"Cannot attach leaf_skills to a blind proposer: {path}")
             self.selection[path] = list(selectors)
             for selector in selectors:

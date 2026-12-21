@@ -85,9 +85,12 @@ def test_large_scope_advises_without_overriding_tier_or_triage(files, lines, sub
         for notice in notices:
             assert notice["severity"] == "info"
             assert (notice["changed_files"], notice["changed_lines"], notice["production_subsystems"]) == (files, lines, subsystems)
-            assert all(term in notice["message"] for term in (
-                "--review-tier full", "--review-tier small", "dilute coverage", "module or file cluster",
-            ))
+            assert "module or file cluster" in notice["message"] and tiering.SLICE_HINT in notice["message"]
+            if plan["tier"] == "small":
+                assert all(term in notice["message"] for term in ("--review-tier full", "--review-tier small", "dilute coverage"))
+            else:
+                assert "--review-tier full" not in notice["message"]
+                assert "--review-tier small" not in notice["message"]
 
 
 @pytest.mark.parametrize(("prior_count", "removed", "expected"), [
