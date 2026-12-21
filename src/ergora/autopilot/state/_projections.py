@@ -2173,10 +2173,16 @@ def checklist_required_reviewer_paths(
     """Return non-blind reviewer paths gated by acceptance_checklist, or None when no checklist is configured."""
     if not (run.get("config") or {}).get("inputs", {}).get("acceptance_checklist"):
         return None
-    view = {**run, "leaves": list(leaves)}
+    actual_leaves = [
+        item for item in leaves
+        if isinstance(item, dict)
+        and item.get("kind") in (None, "agent", "tool")
+        and ("role" in item or "capability" in item)
+    ]
+    view = {**run, "leaves": actual_leaves}
     return frozenset(
-        leaf["path"] for leaf in leaves
-        if isinstance(leaf, dict) and leaf.get("role") == "reviewer" and isinstance(leaf.get("path"), str)
+        leaf["path"] for leaf in actual_leaves
+        if leaf.get("role") == "reviewer" and isinstance(leaf.get("path"), str)
         and not is_blind_projection_mode(effective_run_projection(view, leaf).mode)
     )
 

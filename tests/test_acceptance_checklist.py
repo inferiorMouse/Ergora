@@ -1551,6 +1551,60 @@ def test_review_retry_replay_allows_subsequent_amend_contract_and_trial_writer_r
     assert attempts["root/review"][1]["agent_run_id"] == "r2"
     assert attempts["root/sibling"][1]["agent_run_id"] == "s2"
 
+    # Immediately after amend_contract (before re-dispatch), reopened leaves are pending and must replay cleanly,
+    # while stale pre-amend completions must be rejected.
+    after_amend_journal = journal[:10]  # through challenge_resolved(amend_contract)
+    after_amend_pending = {
+        **run,
+        "node_states": {
+            "root/execute": {"status": "pending", "completed_round": 0, "last_run_id": None, "last_input_digest": None, "output_sha256": None, "verdict": None},
+            "root/review": {"status": "pending", "completed_round": 0, "last_run_id": None, "last_input_digest": None, "output_sha256": None, "verdict": None},
+            "root/sibling": {"status": "completed", "completed_round": 1, "last_run_id": "s2", "last_input_digest": "d", "output_sha256": "o", "verdict": "approve"},
+        },
+    }
+    amend_attempts = _receipts._replay_review_decisions(None, after_amend_pending, leaves, after_amend_journal)
+    assert "root/execute" not in amend_attempts
+    assert "root/review" not in amend_attempts
+    assert amend_attempts["root/sibling"][1]["agent_run_id"] == "s2"
+
+    after_amend_stale = {
+        **run,
+        "node_states": {
+            "root/execute": {"status": "completed", "completed_round": 1, "last_run_id": "e1", "last_input_digest": "d", "output_sha256": "o", "verdict": None},
+            "root/review": {"status": "pending", "completed_round": 0, "last_run_id": None, "last_input_digest": None, "output_sha256": None, "verdict": None},
+            "root/sibling": {"status": "completed", "completed_round": 1, "last_run_id": "s2", "last_input_digest": "d", "output_sha256": "o", "verdict": "approve"},
+        },
+    }
+    with pytest.raises(ValueError):
+        _receipts._replay_review_decisions(None, after_amend_stale, leaves, after_amend_journal)
+
+    # Immediately after trial_writer_reopened (before re-dispatch), writer is pending and must replay cleanly,
+    # while stale pre-reopen writer completion must be rejected.
+    after_reopen_journal = journal[:13]  # through trial_writer_reopened
+    after_reopen_pending = {
+        **run,
+        "node_states": {
+            "root/execute": {"status": "pending", "completed_round": 0, "last_run_id": None, "last_input_digest": None, "output_sha256": None, "verdict": None},
+            "root/review": {"status": "pending", "completed_round": 0, "last_run_id": None, "last_input_digest": None, "output_sha256": None, "verdict": None},
+            "root/sibling": {"status": "completed", "completed_round": 1, "last_run_id": "s2", "last_input_digest": "d", "output_sha256": "o", "verdict": "approve"},
+        },
+    }
+    reopen_attempts = _receipts._replay_review_decisions(None, after_reopen_pending, leaves, after_reopen_journal)
+    assert "root/execute" not in reopen_attempts
+    assert "root/review" not in reopen_attempts
+    assert reopen_attempts["root/sibling"][1]["agent_run_id"] == "s2"
+
+    after_reopen_stale = {
+        **run,
+        "node_states": {
+            "root/execute": {"status": "completed", "completed_round": 1, "last_run_id": "e2", "last_input_digest": "d", "output_sha256": "o", "verdict": None},
+            "root/review": {"status": "pending", "completed_round": 0, "last_run_id": None, "last_input_digest": None, "output_sha256": None, "verdict": None},
+            "root/sibling": {"status": "completed", "completed_round": 1, "last_run_id": "s2", "last_input_digest": "d", "output_sha256": "o", "verdict": "approve"},
+        },
+    }
+    with pytest.raises(ValueError):
+        _receipts._replay_review_decisions(None, after_reopen_stale, leaves, after_reopen_journal)
+
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace admission requires Linux")
 def test_omitted_acceptance_checklist_has_zero_overhead_in_compiled_prompts(tmp_path, monkeypatch):
@@ -1611,9 +1665,31 @@ def test_engineering_review_schema_allows_optional_checklist_results():
         "checklist_results": [{"id": "req-1", "status": "passed", "evidence": "file.py:1"}],
     })
     assert findings.diagnose_leaf(run, "root/correctness", with_checklist, "approve", acceptance_checklist=checklist) is None
-    # Unsolicited checklist_results when no checklist is active for the leaf fails closed.
+    # Unsolicited checklist_results when no checklist is active for the leaf fails closed across both diagnose_leaf and inspect_leaf.
     unsolicited = findings.diagnose_leaf(run, "root/correctness", with_checklist, "approve", acceptance_checklist=None)
     assert unsolicited == {"kind": "schema_violation", "schema_path": "/checklist_results"}
+    _, inspect_unsolicited = findings.inspect_leaf(run, "root/correctness", with_checklist, "approve")
+    assert inspect_unsolicited == {"kind": "schema_violation", "schema_path": "/checklist_results"}
+    run_with_checklist = {**run, "initial_context": {"acceptance_checklist": checklist}}
+    assert findings.inspect_leaf(run_with_checklist, "root/correctness", with_checklist, "approve")[1] is None
+    assert findings.inspect_leaf(run_with_checklist, "root/correctness", with_checklist, "approve", allow_checklist=False)[1] == {
+        "kind": "schema_violation",
+        "schema_path": "/checklist_results",
+    }
+
+    # Non-leaf entries (e.g., join/workflow nodes) passed to checklist_required_reviewer_paths are ignored safely.
+    projected = _projections.checklist_required_reviewer_paths(
+        {
+            "projection_policy": _projections.PROJECTION_POLICY_V1,
+            "config": {"inputs": {"acceptance_checklist": checklist}},
+        },
+        [
+            {"path": "root", "kind": "workflow"},
+            {"path": "root/join", "kind": "join"},
+            {"path": "root/review", "kind": "agent", "role": "reviewer"},
+        ],
+    )
+    assert projected == frozenset({"root/review"})
 
 
 def test_cli_surfaces_acceptance_checklist_warning_for_non_engineering_reviewers():

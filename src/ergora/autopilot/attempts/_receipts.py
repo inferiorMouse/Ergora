@@ -360,11 +360,13 @@ def _replay_review_decisions(state, run, leaves, journal):
                         preserved.pop(target, None)
                         contexts.pop(target, None)
                         pending.pop(target, None)
+                        attempts.pop(target, None)
         elif name == "trial_writer_reopened":
             if (slots := _rounds.trial_slots(run)) and details.get("node") == slots.writer:
                 preserved.pop(slots.writer, None)
                 contexts.pop(slots.writer, None)
                 pending.pop(slots.writer, None)
+                attempts.pop(slots.writer, None)
         elif name == "leaf_completed":
             _record_completion(attempts, path, details)
             contexts.pop(path, None)

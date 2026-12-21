@@ -147,8 +147,14 @@ def _verdict_issue(document: dict, prior: dict | None, verdict: str | None) -> d
     return None
 
 
-def _analyze(response: str | None, allowed: frozenset[str] | None, verdict: str | None,
-             prior: dict | None) -> tuple[list[dict], dict | None]:
+def _analyze(
+    response: str | None,
+    allowed: frozenset[str] | None,
+    verdict: str | None,
+    prior: dict | None,
+    *,
+    allow_checklist: bool = False,
+) -> tuple[list[dict], dict | None]:
     if allowed is None and (not isinstance(response, str) or not response.lstrip().startswith("{")):
         return [], None
     document, issue = _parse(response)
@@ -161,7 +167,11 @@ def _analyze(response: str | None, allowed: frozenset[str] | None, verdict: str 
         if not isinstance(rows, list) or len(rows) != len(visible):
             issue = {"kind": "schema_violation", "schema_path": "/findings"}
     else:
-        issue = _schema_issue(document, allowed) or _verdict_issue(document, prior, verdict)
+        issue = _schema_issue(document, allowed)
+        if issue is None and not allow_checklist and "checklist_results" in document:
+            issue = {"kind": "schema_violation", "schema_path": "/checklist_results"}
+        if issue is None:
+            issue = _verdict_issue(document, prior, verdict)
     return visible, issue
 
 
@@ -182,14 +192,22 @@ def leaf_axes(run: dict, path: str) -> frozenset[str] | None:
     return frozenset({axis})
 
 
-def inspect_leaf(run: dict, path: str, response: str | None, verdict: str | None) -> tuple[list[dict], dict | None]:
+def inspect_leaf(
+    run: dict,
+    path: str,
+    response: str | None,
+    verdict: str | None,
+    *,
+    allow_checklist: bool | None = None,
+) -> tuple[list[dict], dict | None]:
     """Inspect the original reply once, retaining displayable siblings on a contract failure."""
     context = run.get("initial_context") or {}
     history = context.get("prior_review")
     allowed = leaf_axes(run, path)
     prior = ledger.assigned(history, path, adjudications=context.get("prior_adjudications", ()),
                             target_owners=tiering.transfer_targets(run)) if history and allowed else None
-    return _analyze(response, allowed, verdict, prior)
+    checklist_allowed = bool(context.get("acceptance_checklist")) if allow_checklist is None else allow_checklist
+    return _analyze(response, allowed, verdict, prior, allow_checklist=checklist_allowed)
 
 
 def interpret_leaf(run: dict, path: str, response: str | None, verdict: str | None) -> tuple[list[dict], bool]:
@@ -331,13 +349,15 @@ def diagnose_leaf(
 ) -> dict | None:
     """Receipt extraction marks missing reviewer decisions unknown. Other roles have no vote."""
     if engineering_leaf(run, path):
-        issue = inspect_leaf(run, path, response, verdict)[1]
+        issue = inspect_leaf(
+            run,
+            path,
+            response,
+            verdict,
+            allow_checklist=bool(acceptance_checklist),
+        )[1]
         if issue is not None:
             return issue
-        if not acceptance_checklist:
-            document, _ = _parse(response)
-            if isinstance(document, dict) and "checklist_results" in document:
-                return {"kind": "schema_violation", "schema_path": "/checklist_results"}
     if acceptance_checklist and _leaf_role(run, path) == "reviewer":
         return diagnose_acceptance_checklist(acceptance_checklist, response, verdict)
     return None
