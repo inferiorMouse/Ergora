@@ -6,7 +6,7 @@
 
 - **Queue serialization vs. dependency stall**: If async collectives on separate streams launch only *after* compute finishes, check hardware work-queue limits (`CUDA_DEVICE_MAX_CONNECTIONS=1` collapses CUDA streams; oversubscribed `GPU_MAX_HW_QUEUES` serializes ROCm).
 - **CPU-lead deficit vs. link bound**: An empty GPU stream *ahead* of an async all-gather or EP dispatch signals late host launch, not NIC saturation.
-- **True overlap vs. SM/HBM contention**: Measure interval-union wall time, never summed per-stream durations. Overlap regresses E2E steps whenever concurrent GEMM slowdown exceeds hidden comm time.
+- **True overlap vs. SM/HBM contention**: Measure interval-union wall time, never summed per-stream durations. Overlap regresses E2E steps whenever concurrent GEMM slowdown exceeds hidden comm time. Verify active collective protocols from runtime logs rather than inferring protocol solely from profiler kernel symbol names.
 
 ## Overlap & Fabric Traps
 

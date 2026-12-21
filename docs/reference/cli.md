@@ -194,7 +194,7 @@ ergora exp audit --project demo --limit 10
 ergora exp trajectories --project demo --window 5 --json
 ```
 
-`exp audit` and `exp failures` report command signatures and terminal provider rejections with line numbers in the attempt’s `stdout.txt`. When a frozen input cannot be reconstructed, `reconstruction_warnings` counts affected attempts. Independently verified telemetry remains visible for observation only. A missing measurement appears as `null`. A grant can go unobserved when a branch never ran or a receipt is incomplete. If the report shows `truncated: true`, narrow the selection.
+`exp audit` and `exp failures` report command signatures (including GPU OOMs and collective errors) and terminal provider rejections with line numbers in the attempt’s `stdout.txt`; `exp audit` also reports `compaction_events` per leaf and `active_runs` snapshots for non-terminal runs. When a frozen input cannot be reconstructed, `reconstruction_warnings` counts affected attempts. Independently verified telemetry remains visible for observation only. A missing measurement appears as `null`. A grant can go unobserved when a branch never ran or a receipt is incomplete. If the report shows `truncated: true`, narrow the selection.
 
 ## 9. Experiment feedback and verification
 

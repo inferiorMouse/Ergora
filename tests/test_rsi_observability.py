@@ -668,6 +668,10 @@ command(1, "No module named 'PRIVATE_SENTINEL'")
 command(1, "No module named 'PRIVATE_SENTINEL'")
 command(1, "Unsafe output entry 'PRIVATE_SENTINEL': expected a regular file")
 command(1, "Output directory contains unrelated or unsafe entries")
+command(1, "WARN: libnccl-net.so: cannot open shared object file: No such file or directory\\nRuntimeError: CUDA out of memory on PRIVATE_SENTINEL")
+command(1, "WARN: optional plugin: No such file or directory\\nWatchdog caught collective operation timeout on PRIVATE_SENTINEL")
+print(json.dumps({"type":"thread.compacted"}))
+print(json.dumps({"type":"item.completed","item":{"type":"compaction"}}))
 command(1, "", "/bin/bash -lc 'rg missing file'")
 command(1, "", "grep absent file")
 command(1, "0\\n", "grep -c absent file")
@@ -682,22 +686,30 @@ sys.exit(1)
     audit = passive_affordance_audit(state)
     failures = experience.cluster_failures(state)
     assert _files(state.root) == before
+    assert audit["active_runs"] == []
     assert audit["permission_denials"][0]["status"] == "failed"
-    assert audit["tool_error_bursts"][0]["errors"] == 5
+    assert audit["tool_error_bursts"][0]["errors"] == 7
+    assert audit["compaction_events"][0]["count"] == 2
     for result in (audit, failures):
         assert "PRIVATE_SENTINEL" not in json.dumps(result)
         provider, = result["provider_rejections"]
-        assert (provider["category"], provider["line"]) == ("content_policy", 11)
+        assert (provider["category"], provider["line"]) == ("content_policy", 15)
         by_sig = {row["signature"]: row for row in result["command_failures"]}
         missing, unsafe, sandbox = by_sig["missing_module"], by_sig["unsafe_output_directory"], by_sig["sandbox_denied"]
         assert (missing["count"], missing["exit_code"]) == (2, 1)
         assert [r["line"] for r in missing["stdout_refs"]] == [3, 4]
         assert (unsafe["count"], unsafe["exit_code"]) == (2, 1)
         assert [r["line"] for r in unsafe["stdout_refs"]] == [5, 6]
+        assert (by_sig["cuda_oom"]["count"], by_sig["cuda_oom"]["exit_code"]) == (1, 1)
+        assert (by_sig["nccl_error"]["count"], by_sig["nccl_error"]["exit_code"]) == (1, 1)
+        assert "missing_shared_library" not in by_sig and "file_not_found" not in by_sig
         assert sandbox["exit_code"] == 0
     assert any(g.get("provider_categories") == ["content_policy"] for g in failures["clusters"])
     (state.root / "runs" / provider["attempt_id"] / "stdout.txt").write_bytes(b"{}\n")
-    for result in (passive_affordance_audit(state), experience.cluster_failures(state)):
+    tampered_audit = passive_affordance_audit(state)
+    tampered_failures = experience.cluster_failures(state)
+    assert not tampered_audit["compaction_events"]
+    for result in (tampered_audit, tampered_failures):
         assert not result["provider_rejections"] and not result["command_failures"]
 
 
@@ -724,3 +736,44 @@ def test_only_terminal_provider_rejections_are_attributed(tmp_path, source, fail
         rsi_observability._native_tools(state, {"source": source, "attempt_id": folder.name,
             "source_artifact": "stdout.txt", "source_sha256": sha256_bytes(raw)}, signal)
         assert [(r["category"], r["line"]) for r in signal.diagnostics.rejections] == ([] if recovered else [(expected, 2)])
+
+
+@pytest.mark.parametrize("source,events,expected_count", [
+    ("codex", [{"type": "thread.compacted"}, {"type": "context.compacted"},
+               {"type": "item.completed", "item": {"type": "compaction"}}], 3),
+    ("pi", [{"type": "compaction_end", "reason": "threshold", "aborted": False, "result": {}},
+            {"type": "compaction_end", "reason": "overflow", "aborted": True}], 1),
+    ("claude-code", [{"type": "system", "subtype": "compact_boundary"},
+                     {"type": "system", "subtype": "init"}], 1),
+])
+def test_compaction_events_are_counted_across_providers(tmp_path, source, events, expected_count):
+    state = State(tmp_path / "home")
+    folder = state.root / "runs" / ("e" * 32)
+    folder.mkdir(parents=True)
+    raw = b"".join(json.dumps(event).encode() + b"\n" for event in events)
+    (folder / "stdout.txt").write_bytes(raw)
+    signal = rsi_observability._Leaf()
+    rsi_observability._native_tools(state, {"source": source, "attempt_id": folder.name,
+        "source_artifact": "stdout.txt", "source_sha256": sha256_bytes(raw)}, signal)
+    assert signal.diagnostics.compactions == expected_count
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Executable POSIX provider fixture")
+def test_audit_reports_non_terminal_active_runs_snapshot(base, review, monkeypatch):
+    state, _, folder = base
+    support.write_stub_cli(folder, "codex", """
+import json, pathlib, sys
+sys.stdin.read()
+print(json.dumps({"type":"thread.compacted"}))
+print(json.dumps({"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":20}}))
+pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(
+    json.dumps({"summary":"Checked", "decision":"approve", "artifacts":{"response":"Evidence"}}))
+""")
+    monkeypatch.setenv("PATH", str(folder) + os.pathsep + os.environ["PATH"])
+    run = engine.start_run(state, raw_config=review)
+    assert run["status"] == "awaiting_acceptance"
+    active, = passive_affordance_audit(state)["active_runs"]
+    assert (active["run_id"], active["status"], active["round"]) == (run["run_id"], "awaiting_acceptance", run["round"])
+    assert active["updated_at"] and active["attempts"] == 1 and active["compactions"] == 1 and active["errors"] == 0
+    _finish(state, run)
+    assert passive_affordance_audit(state)["active_runs"] == []

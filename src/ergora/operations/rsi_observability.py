@@ -297,7 +297,7 @@ def _window(primary, project, window_runs, workflow, *, extra_homes=(), include_
             "review_requests": counts["review_requests"],
             "summary": {"manifest_digest": snap["manifest_digest"], "latest_seq": snap["latest_seq"],
                         "review_outcome": review.get("review_outcome"), "fencing_epoch": snap["fencing_epoch"]},
-        }, leaves, signals, state
+        }, leaves, signals, state, snap["updated_at"]
 
 
 def _total(values):
@@ -368,7 +368,7 @@ def bucketed_telemetry(state: State, *, project=None, window_runs=50, workflow=N
     """
     groups = defaultdict(list)
     per_home = defaultdict(lambda: defaultdict(list))
-    for row, _, _, reader in _window(state, project, window_runs, workflow, extra_homes=extra_homes):
+    for row, _, _, reader, _ in _window(state, project, window_runs, workflow, extra_homes=extra_homes):
         key = row["workflow_id"], row["scale_bucket"]
         groups[key].append(row)
         per_home[reader][key].append(row)
@@ -388,7 +388,7 @@ def bucketed_telemetry(state: State, *, project=None, window_runs=50, workflow=N
 def trajectory_view(state: State, *, project=None, window_runs=50, include_success=True, workflow=None, extra_homes=()) -> dict:
     """Return trace pointers for open-ended investigation of additions, simplifications or deletions."""
     traces = _window(state, project, window_runs, workflow, include_success=include_success, extra_homes=extra_homes)
-    return incident_clusters.bounded_lists({"execution_authorized": False, "trajectories": (row for row, _, _, _ in traces)})
+    return incident_clusters.bounded_lists({"execution_authorized": False, "trajectories": (row for row, _, _, _, _ in traces)})
 
 
 @assets.without_publication_recovery()
@@ -398,22 +398,35 @@ def passive_affordance_audit(state: State, *, project=None, window_runs=50, work
     A burst is two or more observed failures in one run. Include each contributing leaf.
     Unobserved grants can reflect missing instrumentation or an undispatched branch.
     """
-    bursts, denials, incomplete = [], [], []
+    bursts, denials, incomplete, compactions, active_runs = [], [], [], [], []
     permissions = {}
     diagnostics = Diagnostics()
-    for row, leaves, signals, _ in _window(state, project, window_runs, workflow, audit_only=True, extra_homes=extra_homes):
+    for row, leaves, signals, _, updated_at in _window(state, project, window_runs, workflow, audit_only=True, extra_homes=extra_homes):
         identity = {k: row[k] for k in ("project", "workflow_id", "run_id", "status")}
         if row["incomplete_attempts"]:
             incomplete.append({**identity, "attempts": row["incomplete_attempts"],
                                "reconstruction_warnings": row["reconstruction_warnings"]})
         errors = sum(s.mcp_errors + s.other_errors for s in signals.values())
+        run_compactions = 0
         for path, signal in signals.items():
             count = signal.mcp_errors + signal.other_errors
             if count and errors >= 2:
                 bursts.append({**identity, "leaf": path, "errors": count, "run_errors": errors})
             diagnostics.include({**identity, "leaf": path}, signal.diagnostics)
+            if signal.diagnostics.compactions:
+                run_compactions += signal.diagnostics.compactions
+                compactions.append({**identity, "leaf": path, "count": signal.diagnostics.compactions})
             if signal.denials:
                 denials.append({**identity, "leaf": path, "count": signal.denials})
+        if row["status"] not in engine.TERMINAL_STATUSES:
+            active_runs.append({
+                **identity,
+                "round": row["rounds"],
+                "updated_at": updated_at,
+                "attempts": sum(s.attempts for s in signals.values()),
+                "compactions": run_compactions,
+                "errors": errors,
+            })
         for path, leaf in leaves.items():
             for grant in sorted(set(_grants(leaf)) | signals[path].tools):
                 key = row["project"], row["workflow_id"], path, grant
@@ -423,8 +436,10 @@ def passive_affordance_audit(state: State, *, project=None, window_runs=50, work
                 counts["observed_runs"] += int(grant in signals[path].used)
     return incident_clusters.bounded_lists({
         "execution_authorized": False,
+        "active_runs": active_runs,
         "provider_rejections": diagnostics.rejections, "permission_denials": denials, "tool_error_bursts": bursts,
         "command_failures": diagnostics.failures(),
+        "compaction_events": compactions,
         "unobserved_in_window": [
             {"project": owner, "workflow_id": wf, "leaf": path, "grant": grant, **counts}
             for (owner, wf, path, grant), counts in permissions.items() if not counts["observed_runs"]

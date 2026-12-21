@@ -22,6 +22,10 @@ _BWRAP = re.compile(r"(?m)^bwrap: [^\n]*(?:Permission denied|Operation not permi
 _COMMAND_ERRORS = (
     ("unsafe_output_directory", "output directory contains unrelated or unsafe entries"),
     ("unsafe_output_directory", "unsafe output entry"),
+    ("cuda_oom", "cuda out of memory"),
+    ("nccl_error", "ncclunhandled"),
+    ("nccl_error", "nccl internal error"),
+    ("nccl_error", "watchdog caught collective operation timeout"),
     ("missing_module", "no module named"),
     ("missing_shared_library", "cannot open shared object file"),
     ("import_error", "importerror:"),
@@ -30,6 +34,18 @@ _COMMAND_ERRORS = (
     ("file_not_found", "no such file or directory"),
     ("out_of_memory", "out of memory"),
 )
+
+
+def _is_compaction(event) -> bool:
+    kind = event.get("type")
+    if kind in ("thread.compacted", "context.compacted"):
+        return True
+    if kind == "compaction_end":
+        return event.get("aborted") is not True
+    if kind == "item.completed":
+        item = event.get("item")
+        return isinstance(item, dict) and item.get("type") == "compaction"
+    return kind == "system" and event.get("subtype") == "compact_boundary"
 
 
 def inspect_attempt(state, snap, dispatch, meters):
@@ -119,6 +135,7 @@ class Diagnostics:
     counts: Counter = field(default_factory=Counter)
     refs: dict = field(default_factory=lambda: defaultdict(list))
     rejections: list = field(default_factory=list)
+    compactions: int = 0
 
     def command(self, item, failed, diagnostic, aid, line):
         code = item.get("exit_code")
@@ -149,6 +166,7 @@ class Diagnostics:
         for key, refs in signal.refs.items():
             self.refs[key].extend({**identity, **ref} for ref in refs[:3 - len(self.refs[key])])
         self.rejections.extend({**identity, **r} for r in signal.rejections)
+        self.compactions += signal.compactions
 
     def failures(self):
         return ({"signature": key[0], "exit_code": key[1], "count": count, "stdout_refs": self.refs[key]}
@@ -168,6 +186,8 @@ class Diagnostics:
             names, finished = {}, set()
             for event in adapter.stdout_events(raw):
                 line = next(lines)
+                if _is_compaction(event):
+                    self.compactions += 1
                 for name, failed, diagnostic, item in _provider_tools(event, names, finished):
                     if name in SHELL_TOOLS:
                         failed = self.command(item if isinstance(item, dict) else {}, failed, diagnostic, aid, line)

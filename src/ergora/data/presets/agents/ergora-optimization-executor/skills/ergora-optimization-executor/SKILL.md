@@ -33,8 +33,10 @@ profile (GPU busy interval union, exposed comm/idle gaps, top kernels, and
 peak-memory attribution) before editing hot paths. When hitting memory or
 throughput ceilings, consider structural alternatives—such as micro-batch,
 accumulation, or batch-size trade-offs permitted by the task, sharding/EP
-topology changes, or replacing/fusing third-party kernels—rather than only
-tuning existing config flags.
+topology changes, runtime stack limits, or replacing/fusing third-party
+kernels—rather than only tuning existing config flags. Prefer native shell,
+profiler, and domain tools directly, keep a compact factual scoreboard outside
+prompt context, and check any attached prior-art or shared findings notes.
 
 | Observed symptom | Card | Discriminating probe |
 |---|---|---|

@@ -194,7 +194,7 @@ ergora exp audit --project demo --limit 10
 ergora exp trajectories --project demo --window 5 --json
 ```
 
-`exp audit` 和 `exp failures` 显示命令失败特征、提供方最终拒绝类别和对应尝试的 `stdout.txt` 行号。若冻结输入无法重建，`reconstruction_warnings` 会统计受影响的尝试次数。通过独立核验的遥测数据仍可用于只读观察。缺失的测量值显示为 `null`。分支未执行或回执不完整都可能导致授权缺少使用记录。如果报告显示 `truncated: true`，请缩小查询范围。
+`exp audit` 和 `exp failures` 显示命令失败特征（含 GPU OOM 与集合通信错误）、提供方最终拒绝类别和对应尝试的 `stdout.txt` 行号；`exp audit` 同时按叶子统计 `compaction_events` 上下文压缩次数，并为未终结运行输出 `active_runs` 活体快照。若冻结输入无法重建，`reconstruction_warnings` 会统计受影响的尝试次数。通过独立核验的遥测数据仍可用于只读观察。缺失的测量值显示为 `null`。分支未执行或回执不完整都可能导致授权缺少使用记录。如果报告显示 `truncated: true`，请缩小查询范围。
 
 ## 9. 实验反馈与核验
 
