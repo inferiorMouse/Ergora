@@ -1440,6 +1440,60 @@ def test_observer_reopens_original_job_without_provider_access(observer_run):
         observer_input.read(state, "demo", run["run_id"], digest)
 
 
+@pytest.mark.parametrize(("observer_run", "change"), [
+    ("job", "missing"), ("job", "foreign"), ("job", "command"),
+], indirect=["observer_run"])
+def test_benchmark_replay_rejects_malformed_job_inputs(observer_run, change, monkeypatch, tmp_path):
+    from ergora.agents.tools import job_tool
+    from ergora.agents.workflows import graph_execution, replay
+    from ergora.autopilot.coordination import observer_input
+    from ergora.improvement.observer_budget import ObserverBudget
+
+    state, run, digest, suite, _ = observer_run
+    spec = json.loads(suite.read_bytes())
+    if change == "missing":
+        del spec["cases"][-1]["tool_receipts"]
+    elif change == "foreign":
+        spec["cases"][0]["tool_receipts"]["root/benchmark"] = run["node_states"]["root/review"]["last_run_id"]
+    else:
+        spec["cases"][0]["input"]["ports"]["request"]["command"] = ["different"]
+    telemetry = observer_input.read(state, "demo", run["run_id"], digest)
+
+    def no_job(*args, **kwargs):
+        pytest.fail("Replay attempted live job dispatch")
+
+    monkeypatch.setattr(graph_execution._GraphRun, "reserve_tool", no_job)
+    monkeypatch.setattr(job_tool, "get_job_runner", no_job)
+
+    def no_send(_data):
+        pytest.fail("Malformed tool replay contacted inference")
+
+    def replay_case(manifest, case, directory, budget, limits):
+        return replay.run_case(manifest, case, directory, replay.ReplayRequest(budget, limits), send=no_send)
+
+    budget = ObserverBudget.from_task(telemetry["wall_seconds"], telemetry["agent_tokens"], 1, 0.5)
+    initial_tokens = budget.tokens
+    limits = {
+        "max_prompt_bytes": telemetry["max_prompt_bytes"],
+        "max_concurrency": telemetry["max_concurrency"],
+        "max_leaf_tokens": spec["max_leaf_tokens"],
+        "endpoint": spec.get("replay_endpoint"),
+    }
+    if change == "missing":
+        with pytest.raises(ValueError, match="tool"):
+            evaluation.workflow_replay(
+                Path(telemetry["manifest"]), spec, tmp_path / "trial", replay_case, budget, limits,
+                tool_attempts=telemetry["attempts"],
+            )
+    else:
+        result = evaluation.workflow_replay(
+            Path(telemetry["manifest"]), spec, tmp_path / "trial", replay_case, budget, limits,
+            tool_attempts=telemetry["attempts"],
+        )
+        assert not result["complete"] and "tool" in result["reason"].lower(), result
+    assert budget.tokens == initial_tokens
+
+
 def _pair_replay_cases(spec, port, response):
     cases, pairs = [], []
     for original in spec["cases"]:
@@ -1490,8 +1544,11 @@ def test_retrospective_cli_retires_observe_and_verify(tmp_path):
 
     for retired in ("observe", "verify"):
         with pytest.raises(SystemExit) as exc:
-            cli.main(["--home", str(tmp_path), "workflow", "plumbing", "retrospective", retired])
-        assert exc.value.code != 0
+            cli.main(["--home", str(tmp_path), "workflow", "plumbing", "retrospective", retired, "--help"])
+        assert exc.value.code == 2
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--home", str(tmp_path), "workflow", "plumbing", "retrospective", "ablate", "--help"])
+    assert exc.value.code == 0
 
 
 def test_readonly_paired_replay_requires_producer_port(observer_run):
