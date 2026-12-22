@@ -233,7 +233,10 @@ def _pause_final_acceptance(
     run["status"] = "awaiting_acceptance"
     choices = final_choices(run, report, rejected=rejected, evidence_trust=evidence_trust)
     expires_epoch, expires_iso = _checkpoints.checkpoint_expiry(run, ctx.clock)
-    decision_id = _checkpoints.new_decision_id(run, profiles.FINAL_ACCEPT_GATE, "after", card=choices.get("decision_card"))
+    issuance = _checkpoints.decision_issuance(run)
+    decision_id = _checkpoints.new_decision_id(
+        run, profiles.FINAL_ACCEPT_GATE, "after", card=choices.get("decision_card"), issuance=issuance,
+    )
     pending: dict[str, Any] = {
         "decision_id": decision_id,
         "kind": "final_acceptance",
@@ -242,6 +245,7 @@ def _pause_final_acceptance(
         "phase": "after",
         "round": run["round"],
         "role": "operator",
+        **({"issuance": issuance} if issuance > 0 else {}),
         **choices,
         **_acceptance.incumbent_fields(run),
         "expires_at": expires_iso,
@@ -368,7 +372,8 @@ def pause_at_leaf(
                    f"Writer isolation {handoff['effective']}. {handoff['residual_risk']}")
         extra_fields["writer_handoff"] = handoff
         options = ["approve", "abort"]
-    decision_id = _checkpoints.new_decision_id(run, leaf["path"], phase, card=handoff)
+    issuance = _checkpoints.decision_issuance(run)
+    decision_id = _checkpoints.new_decision_id(run, leaf["path"], phase, card=handoff, issuance=issuance)
     action_fields = {}
     if kind == "external_action":
         action = tool_nodes.request(ctx.state, run, leaf, decision_id)
@@ -387,6 +392,7 @@ def pause_at_leaf(
         "phase": phase,
         "round": run["round"],
         "role": leaf["role"],
+        **({"issuance": issuance} if issuance > 0 else {}),
         "summary": summary,
         "verdict": nstate.get("verdict"),
         **action_fields,
@@ -491,11 +497,13 @@ def pause_for_batch_wall_timeout(
 def pause_challenge(ctx: ExecContext, run: dict, path: str, card: dict) -> tuple[str, dict]:
     """Use the same card-bound decision ID and expiry as every other operator pause."""
     epoch, expiry = _checkpoints.checkpoint_expiry(run, ctx.clock)
-    decision_id = _checkpoints.new_decision_id(run, path, "after", card=card)
+    issuance = _checkpoints.decision_issuance(run)
+    decision_id = _checkpoints.new_decision_id(run, path, "after", card=card, issuance=issuance)
     rule = card["rule"]
     pending = {
         "kind": card["kind"], "phase": "after", "node": path, "short_node": path.removeprefix("root/"),
         "decision_id": decision_id, "round": run["round"], "role": "operator", "decision_card": card,
+        **({"issuance": issuance} if issuance > 0 else {}),
         "options": [*card["allowed_actions"], "abort"], "expires_at": expiry, "expires_at_epoch": epoch,
         "summary": (f"Hold {card['candidate_commit']} for {card['subject']}. "
                     f"Amend tolerance from {rule['tolerance']} to {rule['replacement']} or retain the original result."),

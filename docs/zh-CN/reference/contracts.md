@@ -78,20 +78,8 @@ flowchart LR
 
 读取选定候选的原始作业回执。专家基准流程先核对冻结参数、测量窗口、配对样本和质量结果，再计算得分。提案交接包记录 `execution_authorized: false`。是否采用实测改动由项目负责人决定。[基准作业](../operations/autopilot.md)
 
-## 6. 自定义快捷键（`keybindings.json`）
+## 6. 内置终端与控制台快捷键
 
-用户的快捷键覆盖配置存放在 `$ERGORA_HOME/keybindings.json`：
+每个界面均直接展示其实际生效的内置快捷键（在 `ergora ui terminal` 中按 `?` 或 `/help`，或在 `ergora ui web` 中打开快捷键抽屉）。Ergora 不再加载外部快捷键覆盖文件。
 
-```json
-{
-  "schema_version": 1,
-  "bindings": {
-    "command.palette": "Ctrl+Shift+P"
-  }
-}
-```
-
-- 未知动作标识或非法 JSON 会直接抛出显式 `ValueError`，不会静默回退。
-- Ergora 会拒绝符号链接形式的 `keybindings.json`，以保护本地状态目录边界。
-
-全部 15 个可配置动作名称请参阅 [交互式 TUI、控制台快捷键与主题](../operations/tui-and-themes.md)。
+各界面实际绑定的快捷键列表请参阅 [交互式 TUI、控制台快捷键与主题](../operations/tui-and-themes.md)。

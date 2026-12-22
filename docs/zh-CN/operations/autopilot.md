@@ -309,7 +309,7 @@ inputs:
 
 状态中的 `fencing_epoch` 每次提交运行记录时递增。读取进度时，首次请求返回末尾一页。之后传入上一页的 `last_seq` 读取后续事件。运行目录保存冻结的清单、输入、轮次归档与工作区证据。恢复时请使用[完整备份](../architecture/state-migrations.md)。
 
-每次在人工检查点暂停时，Autopilot 都会生成携带唯一 `decision_id`和可选过期时间（`checkpoint_ttl_seconds`）的待决策卡片。聊天审批绑定到所显示的标识。由所有者回执支持的决策和外部动作决策要求提供该标识。普通命令行决策可省略标识；提供时会拒绝发给其他卡片的决策。叶派发、周期耗时心跳、并行分支状态、检查点暂停与终态回执等结构化事件均会按运行内序号写入 SQLite，并通过 `events` 接口、CLI 实时流式输出与 TUI 实时面板展示：
+每次在人工检查点暂停时，Autopilot 都会生成携带唯一 `decision_id` 和可选过期时间（`checkpoint_ttl_seconds`）的待决策卡片。驾驶舱确认、HTTP 决策以及放行当前暂停检查点均绑定到所显示的 `decision_id`。由所有者回执支持的决策和外部动作决策要求提供该标识。普通命令行决策可省略标识；提供时会拒绝发给其他卡片的决策。叶派发、周期耗时心跳、并行分支状态、检查点暂停与终态回执等结构化事件均会按运行内序号写入 SQLite，并通过 `events` 接口、CLI 实时流式输出与 TUI 实时面板展示：
 
 用 `ergora run list --project PROJECT` 查找运行 ID，用 `ergora run show RUN_ID` 单独查看已核验的运行记录。`ergora run pause RUN_ID` 为首个未完成的叶节点设置人工检查点。未派发时在执行前暂停，已经批准或正在执行时在执行后暂停。所有叶节点均已完成时，在最终验收处暂停。已有的决策卡片会原样保留。调度器到达检查点时才会暂停，该设置会保留到后续轮次。对空闲运行使用 `advance` 推进，用 `status` 查看待决策卡片，再用 `decide` 继续。用 `checkpoint` 修改指定节点的策略。
 
@@ -334,7 +334,7 @@ ergora run decide RUN_ID abort --note "切换工作负载"
 
 # 在运行中按原运行身份动态插入或移除叶节点检查点
 ergora run checkpoint RUN_ID execute --mode human --when before
-ergora run checkpoint RUN_ID execute --mode auto
+ergora run checkpoint RUN_ID execute --mode auto --decision-id DECISION_ID
 
 # 推进 --no-advance 启动的运行，或随时人工 STOP 任意未结束运行
 ergora run advance RUN_ID --stream
@@ -346,34 +346,27 @@ ergora run stop RUN_ID --reason "操作者主动中止实验"
 - **`start` 与 `advance`**：当返回结果中的运行状态为 `failed` 或 `expired` 时，无论使用 `--format json`（默认）还是 `--format human`，退出码均为 **`1`**；在 JSON 模式下 `stdout` 仍完整输出运行结果 JSON。启用 `--stream --stream-format human` 时，失败与过期事件还会在 `stderr` 附带长度受限且经清洗的 `error=...` 摘要。
 - **`status`**：仅对已有运行做只读观测；只要成功读取到运行状态（无论 `--format json` 还是 `--format human`），即便该运行记录的状态为 `failed` 或 `expired`，退出码仍为 **`0`**。
 
-## 4. 与模板监管者对话
+## 4. 终端驾驶舱与类型化运行控制
 
-如果不希望手动记忆子命令，可以直接与持久化的模板监管者（存储在 `$ERGORA_HOME/autopilot/sessions/`）用中文或英文对话，由它自动推进并在需要决策时主动提示：
-
-```bash
-ergora run chat --profile opt-train
-```
-
-也可以发送单轮非交互指令（加 `--json` 输出结构化 JSON 回执）：
+请直接使用显式的类型化 CLI 子命令（`ergora run status`、`ergora session next`、`ergora run decide`、`ergora run checkpoint`、`ergora run note`、`ergora run stop`），或在终端驾驶舱中直接挂载运行（`ergora ui terminal --run RUN_ID`）：
 
 ```bash
-ergora run chat --session sup-opt --profile opt-train -m "启动 优化显存占用" --json
+ergora session next RUN_ID --json
+ergora run checkpoint RUN_ID flow/map --mode auto --decision-id DECISION_ID
+ergora run note RUN_ID --note "保持基线显存预算不变"
+ergora ui terminal --project demo-opt --run RUN_ID
 ```
 
-在 `ergora ui terminal` 中，同一套持久化监管者会话同时支撑 `/autopilot <指令>` 命令、运行期间的 TUI 实时状态面板刷新，以及 `/goal` 目标锁定契约的跨重启持久化（通过 `--resume SESSION_ID` 自动恢复）。
-
-常用监管者对话指令包括：`配置列表` / `profiles`、`使用配置 <名>` / `use profile <name>`、`读取配置 <路径>` / `load config <path>`、`保存配置 <名>` / `save profile <name>`、`启动 [目标]` / `start [goal]`、`继续` / `advance`、`需要我决策` / `status`、`在 <节点> 前暂停` / `pause [before|after] <node>`、`自动 <节点>` / `auto <node>`、`同意 <decision_id> [备注]` / `approve <decision_id> [note]`、`修改 <意见>` / `revise <note>`、`停止 [原因]` / `stop [reason]`、`取消 [原因]` / `abort [reason]`。
-
-要通过编辑检查点放行当前待决卡片，请在命令末尾加上卡片显示的决策 ID，例如 `自动 flow/map <decision_id>`。调整未来的检查点可省略该参数。
+会放行当前暂停决策卡片的检查点编辑必须提供卡片上显示的 `--decision-id`（HTTP/Web 中为 `decision_id`）；仅影响未来节点的检查点编辑可省略该参数。在 `ergora ui terminal` 中，`/autopilot` 与 `/card` 直接读取带围栏的 `engine.project_session_next` 投影，不再使用双语聊天语法解析；`$ERGORA_HOME/autopilot/sessions/` 下的历史持久化会话仍可只读检视。
 
 ## 5. Web 控制台 Autopilot 看板
 
-本地 Web 控制台（`ergora ui web`，详见[本地 Web 控制台](console.md)）通过 `/api/autopilot/*` 暴露同一套 Autopilot 运行状态与监管者会话：
+本地 Web 控制台（`ergora ui web`，详见[本地 Web 控制台](console.md)）通过 `/api/autopilot/*` 暴露同一套 Autopilot 运行状态与会话检视：
 
-- **配置档、运行列表与实时详情**：管理已保存配置档（`/api/autopilot/profiles`），按项目启动或浏览 Autopilot 运行记录（`GET` / `POST /api/autopilot/runs`），并查看节点进度、并行分支状态与叶节点回执（`GET /api/autopilot/runs/{run_id}`）。
-- **检查点审批卡片**：当运行暂停在叶节点检查点或 `final_accept` 时，界面展示带精确 `decision_id` CAS 校验的待决策卡片，支持一键提交 `approve`、`revise` 与 `abort`（`POST /api/autopilot/runs/{run_id}/decide`）。
-- **运行中无阻塞控制**：继续推进待推进运行（`POST /api/autopilot/runs/{run_id}/advance`）、按原运行身份动态切换叶节点或 `final_accept` 的 `human` / `auto` 检查点（`POST /api/autopilot/runs/{run_id}/checkpoint`），或在不阻塞运行中叶进程的情况下立即触发人工 `STOP`（`POST /api/autopilot/runs/{run_id}/stop`）。 向 advance 端点提交 `{"retry_failed":true}` 可重试符合条件的失败叶节点。
-- **监管者对话面板**：直接在浏览器中与中英双语持久化监管者交互（`GET /api/autopilot/sessions`、`POST /api/autopilot/chat`），与 CLI 及 TUI 共享同一会话与运行状态。
+- **配置档、运行列表与实时详情**：管理已保存配置档（`/api/autopilot/profiles`），按项目启动或浏览 Autopilot 运行记录（`GET` / `POST /api/autopilot/runs`），并查看节点进度、并行分支状态、带围栏的 `projection` 投影与叶节点回执（`GET /api/autopilot/runs/{run_id}`）。
+- **检查点审批卡片**：当运行暂停在叶节点检查点或 `final_accept` 时，界面依据 `projection.permitted_actions` 交集渲染可执行按钮，并绑定精确 `decision_id` 比较并交换令牌（`POST /api/autopilot/runs/{run_id}/decide`）。
+- **运行中无阻塞控制**：仅在允许推进时启用推进按钮（`POST /api/autopilot/runs/{run_id}/advance`）、切换检查点放行当前暂停时透传卡片上的 `decision_id`（`POST /api/autopilot/runs/{run_id}/checkpoint`），或在不阻塞运行中叶进程的情况下立即触发人工 `STOP`（`POST /api/autopilot/runs/{run_id}/stop`）。向 advance 端点提交 `{"retry_failed":true}` 可重试符合条件的失败叶节点。
+- **会话检视面板**：只读查看已保存会话的绑定关系与历史记录（`GET /api/autopilot/sessions`、`GET /api/autopilot/sessions/{session_id}`），并一键跳转至对应运行。
 - **探索路径轨迹面板**：在运行详情中按需加载探索路径谱系、被拒候选、失败尝试、审查结论、备选方案、外部等待、预算扣减、重试与探索计数及遥测覆盖率（由只读端点 `GET /api/autopilot/trajectories` 与 `GET /api/autopilot/runs/{run_id}/trajectory` 提供）；切换运行或运行围栏更新时会自动失效旧视图。可使用 `ergora exp trajectories --html FILE` 导出离线静态 HTML 面板（受截断时会显式标注部分窗口），或使用 `ergora exp telemetry --window 50 --json` 查看五类被动遥测汇总。
 
 所有写入类 `/api/autopilot/*` 请求均沿用控制台同源校验与 `X-Ergora-Request: 1` 安全护栏。如需执行可复现 wheel 构建并完成无硬链接的本地或 SSH 发布核验（`UV_LINK_MODE=copy`、`MULTI_NLINK=0`、隔离 `python -I` 下的 `site-packages` 来源与 wheel `RECORD` 校验、`ergora doctor` 及向可写 `--home` 动态安装预设），请参阅[升级指南](../install/upgrades.md)并运行 `python3 scripts/ci/release_deploy.py --build --install-local`（可按需附加 `--ssh TARGET` 使用 OpenSSH SFTP 私有暂存；构建需 `git` 及 `build`/`setuptools`/`wheel`，部署需 `uv` 与可写状态目录）。

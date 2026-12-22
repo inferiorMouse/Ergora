@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from ergora.autopilot.coordination import engine
@@ -26,11 +25,6 @@ def register_session_parser(commands: Any) -> None:
     )
     nxt.add_argument("run_id", help="Autopilot run ID from `ergora run list`")
     nxt.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
-
-
-def project_session_next(state: State, run_id: str, *, home: Path | None = None) -> dict[str, Any]:
-    """Delegate run-bound projection to the Autopilot coordination owner."""
-    return engine.project_session_next(state, run_id, home=home)
 
 
 def format_session_next_human(projection: dict[str, Any]) -> str:

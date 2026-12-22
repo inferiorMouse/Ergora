@@ -278,7 +278,13 @@ def test_resume_final_checkpoint_respects_review_requirement(
     run = engine.start_run(state, raw_config=_training_run_config(workflow=workflow))
     assert run["status"] == "awaiting_acceptance"
     run_id = run["run_id"]
-    updated = engine.set_checkpoint(state, run_id, "final_accept", mode="auto")
+    updated = engine.set_checkpoint(
+        state,
+        run_id,
+        "final_accept",
+        mode="auto",
+        options=engine.CheckpointOptions(expected_decision_id=run["pending_decision"]["decision_id"]),
+    )
     resumed = engine.advance_run(state, run_id)
     assert updated["checkpoint_changes"][-1]["released_paused_checkpoint"] is approved
     assert resumed["status"] == ("completed" if approved else "awaiting_acceptance")
@@ -292,6 +298,58 @@ def test_resume_final_checkpoint_respects_review_requirement(
         accepted = engine.decide_run(state, run_id, "approve")
         assert accepted["status"] == "completed"
         assert accepted["acceptance_report"]["all_reviews_approved"] is False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX receipt and filesystem checks")
+def test_same_round_rearmed_final_accept_generates_distinct_decision_id_and_rejects_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-1: Re-arming final_accept in the same round after a checkpoint release must issue a new decision_id."""
+    state, _ = _handoff_project(tmp_path)
+    _install_inprocess_backends(tmp_path, monkeypatch)
+    workflow = _install_single_reviewer_workflow(state, tmp_path, "required")
+    first_paused = engine.start_run(state, raw_config=_training_run_config(workflow=workflow))
+    assert first_paused["status"] == "awaiting_acceptance"
+    run_id = first_paused["run_id"]
+    first_id = first_paused["pending_decision"]["decision_id"]
+
+    released = engine.set_checkpoint(
+        state,
+        run_id,
+        "final_accept",
+        mode="auto",
+        options=engine.CheckpointOptions(expected_decision_id=first_id),
+    )
+    assert released["status"] == "running" and released["pending_decision"] is None
+    assert released["checkpoint_changes"][-1]["released_paused_checkpoint"] is True
+
+    rearmed = engine.set_checkpoint(state, run_id, "final_accept", mode="human")
+    assert rearmed["round"] == first_paused["round"]
+    second_paused = engine.advance_run(state, run_id)
+    assert second_paused["status"] == "awaiting_acceptance"
+    second_id = second_paused["pending_decision"]["decision_id"]
+    assert second_id != first_id
+
+    # Replaying first_id must fail closed; second_id releases cleanly
+    with pytest.raises(engine.AutopilotConflictError):
+        engine.set_checkpoint(
+            state,
+            run_id,
+            "final_accept",
+            mode="auto",
+            options=engine.CheckpointOptions(expected_decision_id=first_id),
+        )
+    final_released = engine.set_checkpoint(
+        state,
+        run_id,
+        "final_accept",
+        mode="auto",
+        options=engine.CheckpointOptions(expected_decision_id=second_id),
+    )
+    assert final_released["status"] == "running" and final_released["pending_decision"] is None
+    assert final_released["checkpoint_changes"][-1]["released_paused_checkpoint"] is True
+    completed = engine.advance_run(state, run_id)
+    assert completed["status"] == "completed"
 
 
 @pytest.mark.parametrize(("action", "requirement"), [
@@ -2584,7 +2642,13 @@ def test_checkpoint_release_uses_original_review_policy(tmp_path, monkeypatch, d
         if decision == "undecided":
             writer.setattr(agent_definitions, "result_schema", historical_schema)
         run = engine.start_run(state, raw_config=config)
-    updated = engine.set_checkpoint(State(state.root), run["run_id"], "final_accept", mode="auto")
+    updated = engine.set_checkpoint(
+        State(state.root),
+        run["run_id"],
+        "final_accept",
+        mode="auto",
+        options=engine.CheckpointOptions(expected_decision_id=run["pending_decision"]["decision_id"]),
+    )
     assert updated["checkpoint_changes"][-1]["released_paused_checkpoint"] is released
     final = engine.advance_run(state, run["run_id"])
     assert final["status"] == ("completed" if released else "awaiting_acceptance")
@@ -2927,14 +2991,27 @@ def test_after_leaf_checkpoint_requires_the_original_result(tmp_path, monkeypatc
     original = result.read_bytes()
     result.unlink()
     reopened = State(state.root)
+    paused_dec_id = paused["pending_decision"]["decision_id"]
     with pytest.raises(ValueError, match="original result receipt is missing"):
-        engine.set_checkpoint(reopened, run_id, "review", mode="auto")
+        engine.set_checkpoint(
+            reopened,
+            run_id,
+            "review",
+            mode="auto",
+            options=engine.CheckpointOptions(expected_decision_id=paused_dec_id),
+        )
     assert engine.inspect_run(reopened, run_id) == paused
     with pytest.raises(ValueError, match="original result receipt is missing"):
         engine.decide_run(reopened, run_id, "approve", engine.DecisionOptions(auto_advance=False))
     assert engine.inspect_run(reopened, run_id) == paused
     result.write_bytes(original)
-    released = engine.set_checkpoint(reopened, run_id, "review", mode="auto")
+    released = engine.set_checkpoint(
+        reopened,
+        run_id,
+        "review",
+        mode="auto",
+        options=engine.CheckpointOptions(expected_decision_id=paused_dec_id),
+    )
     assert released["status"] == "running" and released["node_states"]["root/review"]["after_approved_round"] == 1
 
 

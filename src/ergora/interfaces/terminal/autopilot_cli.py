@@ -964,46 +964,6 @@ def _handle_handoff(args: Any) -> int:
     raise ValueError(f"Unsupported autopilot handoff operation: {op!r}")
 
 
-def _handle_chat(state: State, args: Any) -> int:
-    session = supervisor.open_session(
-        state,
-        supervisor.OpenSessionOptions(
-            session_id=args.session_id,
-            profile_name=args.profile,
-            config_path=args.config,
-            run_id=args.run_id,
-        ),
-    )
-    session_id = session["session_id"]
-    as_json = getattr(args, "output_format", "human") == "json"
-    if args.message is not None:
-        turn = supervisor.handle_message(state, session_id, args.message)
-        if as_json:
-            return _emit_json(turn)
-        _write_stdout(turn["reply"])
-        return 0
-    if as_json:
-        return _emit_json(session)
-    _write_stdout(f"Supervisor session {session_id} ready. Type 'help' for commands or 'exit' to leave.")
-    while True:
-        if sys.stdin.isatty():
-            _write_stdout("supervisor> ", end="")
-            sys.stdout.flush()
-        raw = sys.stdin.readline()
-        if raw == "":
-            return 0
-        line = raw.strip()
-        if not line:
-            continue
-        if line.lower() in ("exit", "quit"):
-            return 0
-        try:
-            turn = supervisor.handle_message(state, session_id, line)
-            _write_stdout(turn["reply"])
-        except (ValueError, OSError) as error:
-            _write_stdout(f"Error: {error}")
-
-
 def _parse_leaf_skills(values: list[str]) -> dict[str, str | list[str]]:
     bindings: dict[str, list[str]] = {}
     for value in values:
@@ -1280,10 +1240,9 @@ def handle_autopilot(args: Any) -> int:
                 a.run_id,
                 a.node,
                 mode=a.mode,
-                options=engine.CheckpointOptions(when=a.when),
+                options=engine.CheckpointOptions(when=a.when, expected_decision_id=a.decision_id),
             )
         ),
-        "chat": _handle_chat,
     }
     handler = handlers.get(args.operation)
     if handler is None:

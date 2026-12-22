@@ -1336,7 +1336,6 @@ _COMMAND_HANDLERS = {
     "theme": ui_cli.handle_theme,
     "doctor": ui_cli.handle_doctor,
     "resume": ui_cli.handle_resume,
-    "keymap": ui_cli.handle_keymap,
 }
 
 
@@ -1345,10 +1344,7 @@ class _InteractivePipeClosed(Exception):
 
 
 def _interactive(args: argparse.Namespace) -> bool:
-    return args.command == "terminal" or (
-        args.command == "run" and args.operation == "chat"
-        and args.message is None and args.output_format == "human"
-    )
+    return args.command == "terminal"
 
 
 class _GuardedStdout:

@@ -137,6 +137,7 @@ class DecisionOptions:
 
     note: str | None = None
     expected_decision_id: str | None = None
+    expected_epoch: int | None = None
     auto_advance: bool = True
     leaf_runner: LeafRunner | None = None
     clock: ClockFn | None = None
@@ -156,11 +157,10 @@ class DecisionOptions:
 
 @dataclass(frozen=True)
 class CheckpointOptions:
-    """Timing and optional decision binding for runtime checkpoint edits."""
+    """Timing and decision binding for runtime checkpoint edits."""
 
     when: str | None = None
     clock: ClockFn | None = None
-    require_release_id: bool = False
     expected_decision_id: str | None = None
 
 

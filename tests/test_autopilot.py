@@ -351,8 +351,29 @@ def test_fail_closed_verdict_revise_flows_paused_auto_release_budget_and_list_re
     run = engine.decide_run(state, run["run_id"], "approve", engine.DecisionOptions(leaf_runner=ok_runner))
     assert run["pending_decision"]["short_node"] == "kernel/assess"
 
-    # Switching paused node kernel/assess to auto releases the paused checkpoint cleanly
-    released = engine.set_checkpoint(state, run["run_id"], "kernel/assess", mode="auto")
+    # Switching paused node kernel/assess to auto without decision_id is rejected inside locked owner
+    paused_decision_id = run["pending_decision"]["decision_id"]
+    with pytest.raises(engine.AutopilotConflictError, match=paused_decision_id):
+        engine.set_checkpoint(state, run["run_id"], "kernel/assess", mode="auto")
+    with pytest.raises(engine.AutopilotConflictError, match=paused_decision_id):
+        engine.set_checkpoint(
+            state,
+            run["run_id"],
+            "kernel/assess",
+            mode="auto",
+            options=engine.CheckpointOptions(expected_decision_id="stale00000000000"),
+        )
+    # Future-only checkpoint edit on another node still succeeds without decision_id
+    future_only = engine.set_checkpoint(state, run["run_id"], "final_accept", mode="human")
+    assert future_only["pending_decision"]["decision_id"] == paused_decision_id
+    # Matching displayed decision_id releases the paused checkpoint cleanly
+    released = engine.set_checkpoint(
+        state,
+        run["run_id"],
+        "kernel/assess",
+        mode="auto",
+        options=engine.CheckpointOptions(expected_decision_id=paused_decision_id),
+    )
     assert released["status"] == "running"
     assert released["pending_decision"] is None
     assert released["checkpoint_changes"][-1]["released_paused_checkpoint"] is True
@@ -965,11 +986,11 @@ def test_r5_stop_exit_window_supervisor_live_start_tamper_promotion_and_after_ch
     start_holder: dict[str, Any] = {}
 
     def run_sup_start() -> None:
-        start_holder["turn"] = supervisor.handle_message(
+        start_holder["run"] = supervisor.start_bound_run(
             state,
             sess["session_id"],
-            "start Live concurrent stop target",
-            supervisor.TurnContext(leaf_runner=slow_custom_runner),
+            goal="Live concurrent stop target",
+            turn_ctx=supervisor.TurnContext(leaf_runner=slow_custom_runner),
         )
 
     t_sup = threading.Thread(target=run_sup_start, daemon=True)
@@ -977,13 +998,14 @@ def test_r5_stop_exit_window_supervisor_live_start_tamper_promotion_and_after_ch
     # Admission installs definitions before entering the runner. The stop
     # deadline below starts only once the runner has signalled readiness.
     assert started_evt.wait(timeout=30.0)
-    stop_turn = supervisor.handle_message(state, sess["session_id"], "stop Halted from supervisor")
-    assert stop_turn["run_id"] != prev_run["run_id"]
-    assert stop_turn["run_status"] in ("stopping", "stopped")
+    bound_run_id = supervisor.load_session(state, sess["session_id"])["active_run_id"]
+    assert bound_run_id and bound_run_id != prev_run["run_id"]
+    stopped = engine.stop_run(state, bound_run_id, reason="Halted from supervisor")
+    assert stopped["status"] in ("stopping", "stopped")
     t_sup.join(timeout=5.0)
     assert not t_sup.is_alive()
     assert engine.inspect_run(state, prev_run["run_id"])["status"] == "running"
-    assert engine.inspect_run(state, stop_turn["run_id"])["status"] == "stopped"
+    assert engine.inspect_run(state, bound_run_id)["status"] == "stopped"
 
     # 3) Live set_checkpoint(when="after") on currently dispatched leaf pauses right after that leaf finishes
     after_evt = threading.Event()
@@ -1200,7 +1222,14 @@ def _check_driver_stop_cleanup(state, monkeypatch):
     def interleaving_finish(ctx, rid, window, result):
         keep_going, state_doc = finish(ctx, rid, window, result)
         if rid == norm_run["run_id"] and state_doc["status"] == "awaiting_decision":
-            engine.set_checkpoint(state, rid, "flow/map", mode="auto")
+            dec_id = state_doc["pending_decision"]["decision_id"]
+            engine.set_checkpoint(
+                state,
+                rid,
+                "flow/map",
+                mode="auto",
+                options=engine.CheckpointOptions(expected_decision_id=dec_id),
+            )
             assert engine.stop_run(state, rid, reason="Normal-exit race stop")["status"] == "stopping"
         return keep_going, state_doc
 
@@ -1233,25 +1262,26 @@ def _check_superseded_supervisor_start(state, tmp_path):
         return {"status": "cancelled", "error": "r1 stopped"}
 
     t_r1 = threading.Thread(
-        target=supervisor.handle_message,
-        args=(state, sess2["session_id"], "start Task R1", supervisor.TurnContext(leaf_runner=r1_runner)),
+        target=supervisor.start_bound_run,
+        args=(state, sess2["session_id"]),
+        kwargs={"goal": "Task R1", "turn_ctx": supervisor.TurnContext(leaf_runner=r1_runner)},
         daemon=True,
     )
     t_r1.start()
     assert r1_started.wait(timeout=30.0)
     r1_id = supervisor.load_session(state, sess2["session_id"])["active_run_id"]
     assert r1_id is not None
-    supervisor.handle_message(state, sess2["session_id"], "stop Halting R1")
-    supervisor.handle_message(state, sess2["session_id"], "use profile prof-p2")
-    r2_turn = supervisor.handle_message(
+    engine.stop_run(state, r1_id, reason="Halting R1")
+    supervisor.open_session(state, supervisor.OpenSessionOptions(session_id=sess2["session_id"], profile_name="prof-p2"))
+    r2_run = supervisor.start_bound_run(
         state,
         sess2["session_id"],
-        "start Task R2",
-        supervisor.TurnContext(
+        goal="Task R2",
+        turn_ctx=supervisor.TurnContext(
             leaf_runner=lambda _req: {"status": "succeeded", "result": {"summary": "r2 ok", "verdict": "approve"}}
         ),
     )
-    r2_id = r2_turn["run_id"]
+    r2_id = r2_run["run_id"]
     assert r2_id != r1_id
     assert t_r1.is_alive()
     r1_release.set()
@@ -1874,7 +1904,11 @@ print(json.dumps({{"type": "turn.completed"}}))
 
     # Exercise TUI incremental live poller directly without requiring prompt_toolkit TTY
     supervisor.open_session(state, supervisor.OpenSessionOptions(session_id="tui-poll-1", run_id=run["run_id"]))
-    tui_sess = tui.TuiSession(state, tui.TuiLaunchConfig(project="ap-proj", resume_session="tui-poll-1"), color=False)
+    tui_sess = tui.TuiSession(
+        state,
+        tui.TuiLaunchConfig(project="ap-proj", supervisor_session="tui-poll-1"),
+        color=False,
+    )
     appended: list[str] = []
     invalidations = [0]
 
@@ -3799,3 +3833,269 @@ def test_failed_worker_preserves_verified_isolation_loss_through_recovery(tmp_pa
     (worker / "isolation.json").write_bytes(raw + b" ")
     with pytest.raises(ValueError, match="Failed Job execution controls"):
         job_tool.observe(state, identity, request)
+
+
+def _ok_leaf_runner(req: dict[str, Any]) -> dict[str, Any]:
+    leaf = req["leaf"]
+    return {
+        "id": f"stub-{req['round']}-{leaf['short_path']}",
+        "status": "succeeded",
+        "result": {"summary": f"ok {leaf['short_path']}", "verdict": "approve"},
+    }
+
+
+def test_same_round_rearmed_checkpoint_changes_bump_issuance_and_decision_id(tmp_path: Path):
+    """P1-1: Checkpoint edits bump decision issuance so re-armed same-round pauses never reuse decision_id."""
+    state, _ = _make_project(tmp_path)
+    workflow = install_training_dag(state, tmp_path, require_flow_map=False)
+    cfg = {
+        "project": "demo-proj",
+        "workflow": workflow,
+        "goal": "Same-round issuance uniqueness",
+        "default_gate": "auto",
+        "checkpoints": {"flow/map": {"mode": "human", "when": "before"}},
+    }
+    started = engine.start_run(state, raw_config=cfg, options=engine.StartOptions(auto_advance=False))
+    run_id = started["run_id"]
+    first_paused = engine.advance_run(state, run_id, leaf_runner=_ok_leaf_runner)
+    assert first_paused["status"] == "awaiting_decision"
+    first_id = first_paused["pending_decision"]["decision_id"]
+
+    # After a future-only checkpoint edit on another node, decision_issuance increases for subsequent pauses
+    engine.set_checkpoint(state, run_id, "final_accept", mode="human")
+    released = engine.set_checkpoint(
+        state, run_id, "flow/map", mode="auto",
+        options=engine.CheckpointOptions(expected_decision_id=first_id),
+    )
+    assert released["status"] == "running" and released["pending_decision"] is None
+    assert released["checkpoint_changes"][-1]["released_paused_checkpoint"] is True
+    # Replaying first_id now fails closed
+    with pytest.raises(engine.AutopilotConflictError):
+        engine.decide_run(
+            state, run_id, "approve",
+            engine.DecisionOptions(expected_decision_id=first_id, require_pending=True, auto_advance=False),
+        )
+
+
+def test_expected_epoch_fences_advance_and_decide_and_stop_blocks_checkpoint_edit(tmp_path: Path):
+    """P1-3 & P2-15: expected_epoch fences concurrent edits; STOP blocks checkpoint release."""
+    state, _ = _make_project(tmp_path)
+    workflow = install_training_dag(state, tmp_path)
+    cfg = {
+        "project": "demo-proj",
+        "workflow": workflow,
+        "goal": "Fence and STOP checks",
+        "default_gate": "auto",
+        "checkpoints": {"flow/map": {"mode": "human", "when": "before"}},
+    }
+    started = engine.start_run(state, raw_config=cfg, options=engine.StartOptions(auto_advance=False))
+    run_id = started["run_id"]
+    stale_epoch = int(started["fencing_epoch"])
+
+    # Interleaved operator note bumps fencing_epoch
+    engine.append_note(state, run_id, "operator changed context")
+    dispatched: list[str] = []
+
+    def tracking_runner(req):
+        dispatched.append(req["leaf"]["path"])
+        return _ok_leaf_runner(req)
+
+    with pytest.raises(engine.AutopilotConflictError, match="fencing_epoch"):
+        engine.advance_run(state, run_id, leaf_runner=tracking_runner, expected_epoch=stale_epoch)
+    assert dispatched == []
+
+    # Advance cleanly to human pause, bump epoch via note, then verify decide_run rejects stale expected_epoch
+    paused = engine.advance_run(state, run_id, leaf_runner=_ok_leaf_runner)
+    assert paused["status"] == "awaiting_decision"
+    decision_id = paused["pending_decision"]["decision_id"]
+    paused_epoch = int(paused["fencing_epoch"])
+    engine.append_note(state, run_id, "concurrent guidance before approval")
+    with pytest.raises(engine.AutopilotConflictError, match="fencing_epoch"):
+        engine.decide_run(
+            state,
+            run_id,
+            "approve",
+            engine.DecisionOptions(
+                expected_decision_id=decision_id,
+                expected_epoch=paused_epoch,
+                require_pending=True,
+                auto_advance=False,
+            ),
+        )
+
+    # P2-15: durable stop flag blocks set_checkpoint from releasing paused gate
+    run_dir = _store.run_dir(state, run_id)
+    _store.write_stop_flag(run_dir, run_id, "operator stop")
+    with pytest.raises(engine.AutopilotConflictError, match="STOP"):
+        engine.set_checkpoint(
+            state,
+            run_id,
+            "flow/map",
+            mode="auto",
+            options=engine.CheckpointOptions(expected_decision_id=decision_id),
+        )
+
+
+def test_supervisor_rejects_blank_project_and_concurrent_profile_rebind_on_start_bound_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """P1-13 & P2-20: Reject blank project="" and revalidate profile/config under lock before advancing."""
+    state, _ = _make_project(tmp_path)
+    workflow = install_training_dag(state, tmp_path)
+    p1 = profiles.save_profile(
+        state,
+        "prof-a",
+        {"project": "demo-proj", "workflow": workflow, "goal": "Goal A"},
+    )
+    p2 = profiles.save_profile(
+        state,
+        "prof-b",
+        {"project": "demo-proj", "workflow": workflow, "goal": "Goal B"},
+    )
+    assert p1["name"] == "prof-a" and p2["name"] == "prof-b"
+
+    sess = supervisor.open_session(
+        state, supervisor.OpenSessionOptions(session_id="sup-rebind", profile_name="prof-a"),
+    )
+    assert sess["project"] == "demo-proj"
+
+    # P2-20: blank project="" rejected without mutating existing session binding
+    with pytest.raises(ValueError, match="non-empty"):
+        supervisor.open_session(
+            state, supervisor.OpenSessionOptions(session_id="sup-rebind", project=""),
+        )
+    assert supervisor.load_session(state, "sup-rebind")["project"] == "demo-proj"
+
+    # P1-13: concurrent profile change between start_run and advance_run raises conflict & preserves created run_id
+    real_start = engine.start_run
+    created_ids: list[str] = []
+    advance_called: list[str] = []
+
+    def racing_start(st, *, raw_config=None, options=None, **kwargs):
+        created = real_start(st, raw_config=raw_config, options=options, **kwargs)
+        created_ids.append(created["run_id"])
+        # Simulate another process rebinding the session to prof-b while start_run ran
+        supervisor.open_session(
+            st, supervisor.OpenSessionOptions(session_id="sup-rebind", profile_name="prof-b"),
+        )
+        return created
+
+    monkeypatch.setattr(engine, "start_run", racing_start)
+    monkeypatch.setattr(engine, "advance_run", lambda *a, **kw: advance_called.append(a[1]))
+
+    with pytest.raises(engine.AutopilotConflictError) as exc_info:
+        supervisor.start_bound_run(state, "sup-rebind", turn_ctx=supervisor.TurnContext(leaf_runner=_ok_leaf_runner))
+    assert len(created_ids) == 1
+    assert created_ids[0] in str(exc_info.value)
+    assert advance_called == []
+    # Disk still holds the newer prof-b binding and did not clobber active_run_id
+    reloaded = supervisor.load_session(state, "sup-rebind")
+    assert reloaded["profile_name"] == "prof-b"
+    assert reloaded["active_run_id"] is None
+
+
+def test_advance_expected_epoch_survives_readonly_open_round_and_blocks_reserve(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """P1-3: expected_epoch must stay enforced into _RoundWindow.reserve when _open_round makes no mutation."""
+    state, _ = _make_project(tmp_path)
+    workflow = install_training_dag(state, tmp_path, require_flow_map=False)
+    cfg = {
+        "project": "demo-proj",
+        "workflow": workflow,
+        "goal": "Fence through read-only open_round into reserve",
+        "default_gate": "auto",
+        "checkpoints": {"flow/map": {"mode": "human", "when": "before"}},
+    }
+    started = engine.start_run(state, raw_config=cfg, options=engine.StartOptions(auto_advance=False))
+    run_id = started["run_id"]
+    epoch_1 = int(started["fencing_epoch"])
+
+    dispatched: list[str] = []
+
+    def tracking_runner(req):
+        dispatched.append(req["leaf"]["path"])
+        return _ok_leaf_runner(req)
+
+    real_reserve = _scheduler._RoundWindow.reserve
+    interleaved = [False]
+
+    def racing_reserve(self, ready):
+        if not interleaved[0]:
+            interleaved[0] = True
+            # Mutate checkpoint AFTER read-only _open_round and BEFORE first reserve lock!
+            engine.set_checkpoint(state, run_id, "flow/map", mode="auto")
+        return real_reserve(self, ready)
+
+    monkeypatch.setattr(_scheduler._RoundWindow, "reserve", racing_reserve)
+    with pytest.raises(engine.AutopilotConflictError, match="fencing_epoch"):
+        engine.advance_run(state, run_id, leaf_runner=tracking_runner, expected_epoch=epoch_1)
+    assert interleaved[0] is True
+    assert dispatched == []
+
+
+def test_auditor_reserve_consumes_expected_epoch_on_grader_reservation_without_self_conflict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """P1-3 regression: _reserve_auditor must not conflict with its own ComparisonWindow grader writes."""
+    from dataclasses import dataclass
+
+    state, _ = _make_project(tmp_path)
+    workflow = install_training_dag(state, tmp_path, require_flow_map=False)
+    started = engine.start_run(
+        state,
+        raw_config={"project": "demo-proj", "workflow": workflow, "goal": "Auditor fence check"},
+        options=engine.StartOptions(auto_advance=False),
+    )
+    run_id = started["run_id"]
+    run_dir, opening = _store.load_run_state(state, run_id)
+    auditor = opening["leaves"][0]
+    epoch_before = int(opening["fencing_epoch"])
+    ctx = _types.ExecContext(state=state, run_dir=run_dir, leaf_runner=_ok_leaf_runner)
+
+    @dataclass(frozen=True)
+    class _FakeRunner:
+        deadline: float = 9_999_999_999.0
+        process_scope: Any = None
+
+    def fake_prepare_counterfactual(_ctx, _snapshot, _auditor, reserve_fn):
+        bound = reserve_fn({"kind": "counterfactual"}, 5.0, _FakeRunner())
+        with bound.process_scope(run_dir / "cf-out.json"):
+            pass
+        return {
+            "round": 1,
+            "check_id": "counterfactual_certification",
+            "status": "passed",
+            "subject_digest": "a" * 64,
+            "writer_leaf": "root/writer",
+            "writer_attempt": 1,
+            "archive_sha256": "b" * 64,
+            "comparison_manifest_sha256": "c" * 64,
+            "winner_arm": "candidate",
+            "comparative_verdict": "improved",
+        }
+
+    monkeypatch.setattr(_scheduler._preverify, "prepare_counterfactual", fake_prepare_counterfactual)
+    monkeypatch.setattr(_scheduler, "settle_grader_locked", lambda _ctx, run, **_kw: run.pop("pending_counterfactual", None) or True)
+
+    # Normal case: grader's own reserve + _process writes bump epoch -> must NOT self-conflict!
+    window = _scheduler._RoundWindow(ctx, opening, expected_epoch=epoch_before)
+    res = window._reserve_auditor([(auditor, None)], opening, auditor)
+    assert window._expected_epoch is None
+    assert len(res.tickets) == 1
+
+    # Competing edit BEFORE window.reserve must still raise AutopilotConflictError!
+    _, opening2 = _store.load_run_state(state, run_id)
+    stale_epoch = int(opening2["fencing_epoch"])
+
+    def racing_prepare(_ctx, _snapshot, _auditor, reserve_fn):
+        engine.append_note(state, run_id, "competing edit before grader reserve")
+        return reserve_fn({"kind": "counterfactual"}, 5.0, _FakeRunner())
+
+    monkeypatch.setattr(_scheduler._preverify, "prepare_counterfactual", racing_prepare)
+    window2 = _scheduler._RoundWindow(ctx, opening2, expected_epoch=stale_epoch)
+    with pytest.raises(engine.AutopilotConflictError, match="fencing_epoch"):
+        window2._reserve_auditor([(auditor, None)], opening2, auditor)

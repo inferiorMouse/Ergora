@@ -72,8 +72,8 @@ See [Backup and recovery](../operations/backup-recovery.md).
 | Command | Purpose | Key Flags |
 |---|---|---|
 | `ergora ui web` | Start the local Obsidian Dark web console on loopback (`127.0.0.1`) | `--port` |
-| `ergora ui terminal` | Open the full-screen terminal console | `--project`, `-p`, `-c`, `-r`, `--mode`, `--model`, `--goal`, `--yes`, `--banner`, `--allow-shell` |
-| `ergora ui keymap` | Show, override, or reset keyboard shortcuts in `keybindings.json` | `--set`, `--reset`, `--json` |
+| `ergora ui terminal` | Open the full-screen terminal cockpit | `--project`, `-p`, `-c`, `--native-session`, `--supervisor-session`, `--run`, `--agent-role`, `--enable-turns`, `--banner`, `--allow-shell` |
+| `ergora ui resume` | List project native sessions or attach to one in the terminal cockpit | `SESSION_ID`, `--project`, `--json` |
 | `ergora ui theme show` | Show Obsidian palette and brand metadata | `--json` |
 | `ergora ui theme banner` | Print the plain-text banner | `--json` |
 
@@ -106,7 +106,7 @@ Read [Register a project](../projects/registration.md) and [Project issues](../p
 
 | Command | Purpose | Key Flags |
 |---|---|---|
-| `ergora run` | Control Autopilot runs and human checkpoints | `start`, `advance`, `status`, `list`, `show`, `events`, `decide`, `pause`, `stop`, `resolve`, `profile`, `distill`, `init`, `checkpoint`, `note`, `chat`, `handoff` |
+| `ergora run` | Control Autopilot runs and human checkpoints | `start`, `advance`, `status`, `list`, `show`, `events`, `decide`, `pause`, `stop`, `resolve`, `profile`, `distill`, `init`, `checkpoint`, `note`, `handoff` |
 | `ergora run init` | Write starter YAML to stdout or a new file | `--workflow PRESET`, `--out FILE` |
 | `ergora run start CONFIG` | Start a checkpointed workflow. Freeze before advancing with `--no-advance`. | `--workspace-dir`, `--leaf-skill` |
 | `ergora run advance RUN_ID` | Continue the saved run under its remaining budget | `--retry-failed`, `--stream` |
@@ -138,7 +138,7 @@ Read [Register a project](../projects/registration.md) and [Project issues](../p
 | `ergora workflow plumbing revise` | Check or publish a revision | `--base-digest`, `--document`, `--check`, `--impact` |
 | `ergora workflow plumbing plan-revisions` | Inspect a revision plan | SELECTION |
 
-Autopilot `start`, `advance`, `status`, and `decide` default to JSON. Use `--compact` in JSON mode to omit large inline text, or `--format human` for a summary. `stop` and the `handoff` subcommands also accept `--format json` or `--format human`. `chat` defaults to human output and accepts `--format json` for a structured reply.
+Autopilot `start`, `advance`, `status`, and `decide` default to JSON. Use `--compact` in JSON mode to omit large inline text, or `--format human` for a summary. `stop` and the `handoff` subcommands also accept `--format json` or `--format human`.
 
 Read [Getting Started](../getting-started.md) and [Single-leaf calls](../definitions/workflows/leaf-calls.md).
 

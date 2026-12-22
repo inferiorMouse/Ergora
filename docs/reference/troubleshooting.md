@@ -66,17 +66,7 @@ Run `ergora ops state info` before opening the home for writing. Compare `databa
 
 For an unsupported schema or rollback, restore the matching release and offline backup together. [Migration and rollback](../architecture/state-migrations.md)
 
-## 4. TUI and Keybindings
-
-### `ergora ui keymap` or `ergora ui terminal` fails on corrupt `keybindings.json`
-
-- **Symptom**: Explicit `ValueError` referencing `$ERGORA_HOME/keybindings.json`.
-- **Cause**: Invalid JSON, unknown action ID, or symlinked config file.
-- **Fix**: Reset defaults cleanly:
-
-```bash
-ergora ui keymap --reset
-```
+## 4. Terminal Cockpit
 
 ### `!command` rejected inside `ergora ui terminal`
 

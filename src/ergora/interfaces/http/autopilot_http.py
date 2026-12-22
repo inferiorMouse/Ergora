@@ -95,18 +95,11 @@ class CheckpointPayload(AutopilotPayload):
     node: str = Field(min_length=1, max_length=256)
     mode: Literal["auto", "human"]
     when: Literal["before", "after", "both"] | None = None
+    decision_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 class StopRunPayload(AutopilotPayload):
     reason: str | None = Field(default=None, max_length=2048)
-
-
-class SupervisorChatPayload(AutopilotPayload):
-    message: str = Field(min_length=1, max_length=supervisor.MAX_MESSAGE_CHARS)
-    session_id: str | None = Field(default=None, min_length=1, max_length=64)
-    profile: str | None = Field(default=None, min_length=1, max_length=64)
-    run_id: str | None = Field(default=None, min_length=1, max_length=64)
-    project: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 def _map_value_error(error: ValueError) -> JSONResponse:
@@ -132,11 +125,20 @@ def _parse_inline_content(content: str, fmt: str) -> dict[str, Any]:
     return profiles.config_document(raw_bytes, f".{fmt}")
 
 
+def _safe_run_projection(state: State, run_id: str) -> dict[str, Any] | None:
+    try:
+        return engine.project_session_next(state, run_id)
+    except (OSError, ValueError):
+        return None
+
+
 def _run_payload(state: State, run: dict[str, Any], *, event_limit: int = 100) -> dict[str, Any]:
+    run_id = str(run["run_id"])
     return {
         **run,
         **(engine.summarize_review_outcome(run) if run.get("acceptance_report") else {}),
-        "events": engine.read_recent_run_events(state, str(run["run_id"]), limit=event_limit),
+        "events": engine.read_recent_run_events(state, run_id, limit=event_limit),
+        "projection": _safe_run_projection(state, run_id),
     }
 
 
@@ -180,28 +182,6 @@ def _start_run_action(state: State, body: StartRunPayload) -> dict[str, Any]:
         options = engine.bind_start_options(overrides, auto_advance=body.advance)
         run = engine.start_run(state, profile_name=profile_name, raw_config=raw_config, options=options)
     return _run_payload(state, run)
-
-
-def _chat_action(state: State, body: SupervisorChatPayload) -> dict[str, Any]:
-    if not body.message.strip():
-        raise ValueError("Supervisor message must be non-empty")
-    session = supervisor.open_session(
-        state,
-        supervisor.OpenSessionOptions(
-            session_id=body.session_id,
-            profile_name=body.profile,
-            run_id=body.run_id,
-            project=body.project,
-        ),
-    )
-    session_id = str(session["session_id"])
-    turn = supervisor.handle_message(state, session_id, body.message)
-    latest = supervisor.load_session(state, session_id)
-    return {
-        **turn,
-        "project": latest.get("project"),
-        "transcript": latest.get("transcript", []),
-    }
 
 
 def _register_profile_routes(router: APIRouter, state: State) -> None:
@@ -304,7 +284,10 @@ def _register_run_routes(router: APIRouter, state: State) -> None:
                     run_id,
                     body.node,
                     mode=body.mode,
-                    options=engine.CheckpointOptions(when=body.when),
+                    options=engine.CheckpointOptions(
+                        when=body.when,
+                        expected_decision_id=body.decision_id,
+                    ),
                 ),
             )
         )
@@ -330,13 +313,9 @@ def _register_supervisor_routes(router: APIRouter, state: State) -> None:
     def get_autopilot_session(session_id: str):
         return _run_route(lambda: supervisor.load_session(state, session_id))
 
-    @router.post("/api/autopilot/chat")
-    def autopilot_supervisor_chat(body: SupervisorChatPayload):
-        return _run_route(lambda: _chat_action(state, body))
-
 
 def build_autopilot_router(state: State) -> APIRouter:
-    """Build local control-plane routes for Autopilot profiles, runs, checkpoints, and Supervisor chat."""
+    """Build local control-plane routes for Autopilot profiles, runs, checkpoints, and session inspection."""
     router = APIRouter()
     _register_profile_routes(router, state)
     _register_run_routes(router, state)

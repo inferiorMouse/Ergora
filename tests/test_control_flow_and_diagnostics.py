@@ -155,9 +155,10 @@ def test_budget_before_first_attempt_and_concurrency(project):
     events = engine.read_run_events(state, run["run_id"])
     for record in (run["admission"], events["events"][0]["details"]):
         assert record["effective_max_concurrency"] == 1 and record["configured_max_concurrency"] == 3
-    snapshot = _tui_progress.snapshot_from_run_and_events(run, events)
+    projection = engine.project_session_next(state, run["run_id"])
+    snapshot = _tui_progress.snapshot_from_projection(projection, run, events)
     assert "max_concurrency=1" in _tui_progress.format_autopilot_panel_text(snapshot)
-    assert _tui_progress.snapshot_from_run_and_events({**run, "admission": {}}, events)["max_concurrency"] == 3
+    assert _tui_progress.snapshot_from_projection(projection, {**run, "admission": {}}, events)["max_concurrency"] == 3
     resumed = engine.decide_run(state, run["run_id"], "extend", options=engine.DecisionOptions(
         expected_decision_id=pending["decision_id"], wall_seconds=60, leaf_runner=runner))
     assert resumed["status"] == "awaiting_acceptance", resumed["stop_reason"]

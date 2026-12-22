@@ -1,4 +1,4 @@
-"""Ergora terminal console with a full-screen interface and a stream fallback."""
+"""Ergora terminal console with a full-screen interface and a non-TTY-safe stream fallback."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import re
 import sys
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import StringIO
 from typing import Any
 
@@ -21,8 +21,10 @@ from ergora.interfaces.tui._tui_input import (
     SHELL_TIMEOUT_SECONDS,
     SLASH_COMMAND_TARGETS,
     SLASH_COMMANDS,
+    TUI_SHORTCUTS,
     CommandResult,
     ParsedInput,
+    format_tui_shortcuts,
     parse_input_line,
 )
 from ergora.interfaces.tui._tui_progress import (
@@ -34,25 +36,36 @@ from ergora.interfaces.tui._tui_session import (
     DIFF_TIMEOUT_SECONDS,
     TuiSession,
 )
-from ergora.interfaces.tui._tui_state import MODE_ORDER, LocalGoalContract, LocalGoalState, TuiLaunchConfig
+from ergora.interfaces.tui._tui_state import TuiLaunchConfig
 from ergora.storage.state import State
 
 __all__ = [
-    "DIFF_TIMEOUT_SECONDS", "MAX_SHELL_OUTPUT_CHARS", "MODE_ORDER", "SHELL_TIMEOUT_SECONDS", "SLASH_COMMANDS",
-    "CommandResult", "LocalGoalContract", "LocalGoalState", "ParsedInput", "TuiLaunchConfig", "TuiSession",
-    "parse_input_line", "run_tui",
+    "DIFF_TIMEOUT_SECONDS",
+    "MAX_SHELL_OUTPUT_CHARS",
+    "SHELL_TIMEOUT_SECONDS",
+    "SLASH_COMMANDS",
+    "TUI_SHORTCUTS",
+    "CommandResult",
+    "ParsedInput",
+    "TuiLaunchConfig",
+    "TuiSession",
+    "format_tui_shortcuts",
+    "parse_input_line",
+    "run_tui",
 ]
 
 
 def _terminal_status_line(session: TuiSession, activity: str) -> str:
     badge = format_autopilot_hud_badge(session.cached_autopilot_progress)
-    line1 = (
-        f" {activity}  |  Project {session.project or 'none'}  |  "
-        f"Session {session.resume_session or 'local'}"
+    native = (
+        session.native_session_id[:12]
+        if session.native_session_id
+        else (f"role:{session.agent_role}" if session.agent_role else "none")
     )
+    line1 = f" {activity}  |  Project {session.project or 'none'}  |  Native {native}"
     line2 = (
-        f" Mode {session.mode}  |  Goal {session.goal_state.status}  |  "
-        f"Model {session.model or 'project default'}"
+        f" Turns {'on' if session.allow_agent_turns else 'off'}  |  "
+        f"Run {session.active_run_id[:12] if session.active_run_id else 'none'}"
     )
     return f"{line1}\n{line2}  |  {badge}" if badge else f"{line1}\n{line2}"
 
@@ -62,9 +75,15 @@ async def _poll_autopilot_events_once(
     cursor: AutopilotPollCursor,
     append: Callable[[str], None],
     app: Any,
+    *,
+    force_projection: bool = False,
 ) -> None:
     new_events, snapshot = await asyncio.to_thread(
-        fetch_live_autopilot_update, session.state, session.supervisor_session_id, cursor,
+        fetch_live_autopilot_update,
+        session.state,
+        session.active_run_id,
+        cursor,
+        force_projection=force_projection,
     )
     session.cached_autopilot_progress = snapshot
     app.invalidate()
@@ -75,15 +94,12 @@ async def _poll_autopilot_events_once(
 
 async def _run_live_autopilot_poller(
     session: TuiSession,
+    cursor: AutopilotPollCursor,
     stop_poll: asyncio.Event,
     append: Callable[[str], None],
     app: Any,
 ) -> None:
-    cursor = AutopilotPollCursor()
-    _, initial = await asyncio.to_thread(
-        fetch_live_autopilot_update, session.state, session.supervisor_session_id, cursor, events_limit=1,
-    )
-    session.cached_autopilot_progress = initial
+    await _poll_autopilot_events_once(session, cursor, append, app, force_projection=cursor.cached_projection is None)
     while not stop_poll.is_set():
         await asyncio.sleep(0.25)
         if stop_poll.is_set():
@@ -96,10 +112,12 @@ async def _execute_terminal_line(
     line: str,
     append: Callable[..., None],
     app: Any,
+    cursor: AutopilotPollCursor | None = None,
 ) -> tuple[bool, str]:
     result = None
+    poll_cursor = cursor if cursor is not None else AutopilotPollCursor()
     stop_poll = asyncio.Event()
-    poller = app.create_background_task(_run_live_autopilot_poller(session, stop_poll, append, app))
+    poller = app.create_background_task(_run_live_autopilot_poller(session, poll_cursor, stop_poll, append, app))
     try:
         result = await asyncio.to_thread(session.handle_line, line)
         if result.should_exit:
@@ -118,7 +136,15 @@ async def _execute_terminal_line(
         if result is not None and "autopilot_progress" in result.data:
             session.cached_autopilot_progress = result.data["autopilot_progress"]
         else:
-            await asyncio.to_thread(session.autopilot_progress_snapshot, events_limit=8)
+            _, refreshed = await asyncio.to_thread(
+                fetch_live_autopilot_update,
+                session.state,
+                session.active_run_id,
+                poll_cursor,
+                events_limit=8,
+                force_projection=True,
+            )
+            session.cached_autopilot_progress = refreshed
 
 
 def _command_token(document):
@@ -170,6 +196,16 @@ def _complete_command(event) -> None:
     buffer.set_document(Document(text, start + len(command)))
 
 
+def _is_stop_line(raw: str) -> bool:
+    parsed = parse_input_line(raw)
+    if parsed.kind != "command":
+        return False
+    with suppress(CommandCompletionError):
+        resolved = resolve_command_token(parsed.command, SLASH_COMMAND_TARGETS, context="Ergora terminal")
+        return SLASH_COMMAND_TARGETS[resolved][0] == "/stop"
+    return False
+
+
 @dataclass
 class _Terminal:
     session: TuiSession
@@ -177,6 +213,7 @@ class _Terminal:
     composer: Any
     activity: str = "Ready"
     busy: bool = False
+    cursor: AutopilotPollCursor = field(default_factory=AutopilotPollCursor)
 
     def append(self, text: str, *, clear: bool = False) -> None:
         from prompt_toolkit.document import Document  # pyright: ignore[reportMissingImports]
@@ -189,11 +226,26 @@ class _Terminal:
 
     async def submit(self, app, line: str) -> None:
         try:
-            should_exit, self.activity = await _execute_terminal_line(self.session, line, self.append, app)
+            should_exit, self.activity = await _execute_terminal_line(
+                self.session, line, self.append, app, self.cursor,
+            )
             if should_exit:
                 app.exit(result=0)
         finally:
+            self.session.finish_foreground_command()
             self.busy = False
+            app.invalidate()
+
+    async def submit_urgent_stop(self, app, captured: Any) -> None:
+        try:
+            result = await asyncio.to_thread(self.session.execute_captured_stop, captured)
+            if result.output:
+                self.append(result.output)
+            if "autopilot_progress" in result.data:
+                self.session.cached_autopilot_progress = result.data["autopilot_progress"]
+        except (OSError, ValueError, RuntimeError) as error:
+            self.append(str(error))
+        finally:
             app.invalidate()
 
     def send(self, event) -> None:
@@ -201,22 +253,38 @@ class _Terminal:
         if buffer.complete_state and buffer.complete_state.current_completion:
             buffer.apply_completion(buffer.complete_state.current_completion)
         line = self.composer.text
-        if line.strip():
-            self.session.shell_stop.clear()
+        if not line.strip():
+            return
+        if self.busy:
+            if not _is_stop_line(line):
+                return
+            captured = self.session.capture_stop_target(line)
             buffer.reset()
-            self.busy, self.activity = True, "Running"
+            self.activity = "Stopping"
             self.append("> " + line)
-            event.app.create_background_task(self.submit(event.app, line))
+            event.app.create_background_task(self.submit_urgent_stop(event.app, captured))
+            return
+        self.session.begin_foreground_command(line)
+        buffer.reset()
+        self.busy, self.activity = True, "Running"
+        self.append("> " + line)
+        event.app.create_background_task(self.submit(event.app, line))
 
     def clear_input(self, event) -> None:
         if self.busy:
-            self.session.shell_stop.set()
+            notice = self.session.request_foreground_interrupt()
+            self.activity = "Stopping"
+            self.append(notice)
+            event.app.invalidate()
         else:
             self.composer.buffer.reset()
 
     def close(self, event) -> None:
         if self.busy:
-            self.session.shell_stop.set()
+            notice = self.session.request_foreground_interrupt()
+            self.activity = "Stopping"
+            self.append(notice)
+            event.app.invalidate()
             return
         result = self.session.handle_line("/exit")
         if result.should_exit:
@@ -233,9 +301,9 @@ def _terminal_keys(terminal: _Terminal):
     from prompt_toolkit.key_binding import KeyBindings  # pyright: ignore[reportMissingImports]
 
     keys = KeyBindings()
-    idle = Condition(lambda: not terminal.busy)
+    can_send = Condition(lambda: (not terminal.busy) or _is_stop_line(terminal.composer.text))
     composing = has_focus(terminal.composer)
-    keys.add("enter", filter=composing & idle)(terminal.send)
+    keys.add("enter", filter=composing & can_send)(terminal.send)
     keys.add("tab", filter=composing)(_complete_command)
     keys.add("c-c")(terminal.clear_input)
     keys.add("c-d")(terminal.close)
@@ -243,16 +311,6 @@ def _terminal_keys(terminal: _Terminal):
     @keys.add("escape", "enter", filter=composing)
     def _newline(event) -> None:
         event.current_buffer.insert_text("\n")
-
-    @keys.add("s-tab", filter=idle)
-    def _cycle_mode(event) -> None:
-        terminal.session.cycle_mode()
-        event.app.invalidate()
-
-    @keys.add("c-o", filter=idle)
-    def _toggle_verbose(event) -> None:
-        terminal.session.verbose_transcript = not terminal.session.verbose_transcript
-        event.app.invalidate()
 
     @keys.add("pageup")
     def _page_up(event) -> None:
@@ -279,15 +337,24 @@ def _build_terminal(session: TuiSession, startup: str) -> Any:
     from prompt_toolkit.widgets import Frame, TextArea  # pyright: ignore[reportMissingImports]
 
     screen = TextArea(text=startup.strip(), read_only=True, focusable=False, scrollbar=True)
-    composer = TextArea(multiline=True, height=3, prompt="> ", completer=_slash_completer(),
-                        complete_while_typing=True, wrap_lines=True)
+    composer = TextArea(
+        multiline=True,
+        height=3,
+        prompt="> ",
+        completer=_slash_completer(),
+        complete_while_typing=True,
+        wrap_lines=True,
+    )
     terminal = _Terminal(session, screen, composer)
     body = HSplit([
         Window(FormattedTextControl(" Ergora"), height=1, style="reverse"),
         screen,
         Frame(composer, title="Message"),
         Window(FormattedTextControl(terminal.status_line), height=2, style="reverse"),
-        Window(FormattedTextControl(" Enter send  ·  Tab complete  ·  Ctrl+C cancel  ·  /help commands"), height=1),
+        Window(
+            FormattedTextControl(" Enter send  ·  Tab complete  ·  Ctrl+C interrupt  ·  ? shortcuts  ·  /help commands"),
+            height=1,
+        ),
     ])
     completion = Float(xcursor=True, ycursor=True, content=CompletionsMenu(max_height=6, scroll_offset=1))
     layout = Layout(FloatContainer(body, [completion]), focused_element=composer)
@@ -303,19 +370,22 @@ def _emit_startup_header(
     full_screen: bool = False,
 ) -> bool:
     if full_screen:
-        out.write("Start with /status, /backend, or /help.\n")
+        out.write("Start with /status, /autopilot, /card, /session, /backend, or /help.\n")
     elif is_tty or cfg.banner:
         out.write(GLYPH_COMPACT_ASCII + "\n")
     if not full_screen:
         out.write(session.hud_line() + "\n")
         out.write("Type /help for commands or /status for project status.\n")
-    if cfg.resume_session:
-        out.write(f"Bound to session: {cfg.resume_session}\n")
-    if cfg.goal:
-        res = session.prepare_goal_draft(cfg.goal, auto_confirm=cfg.auto_confirm)
-        if res.output:
-            out.write(res.output + "\n")
+    if session.native_session_id:
+        out.write(f"Attached native session: {session.native_session_id}\n")
+    if session.active_run_id:
+        out.write(f"Attached Autopilot run: {session.active_run_id}\n")
     if cfg.initial_prompt:
+        parsed = parse_input_line(cfg.initial_prompt)
+        if not is_tty and parsed.kind == "prompt" and not cfg.allow_agent_turns:
+            out.write("Non-TTY plain prompt ignored without --enable-turns; pass a slash command or --enable-turns.\n")
+            out.flush()
+            return False
         prompt_res = session.handle_line(cfg.initial_prompt)
         if prompt_res.output:
             out.write(prompt_res.output + "\n")
@@ -334,6 +404,11 @@ def _run_stdlib_loop(session: TuiSession, *, is_tty: bool, inp: Any, out: Any) -
         raw = inp.readline()
         if raw == "":
             return 0
+        parsed = parse_input_line(raw)
+        if not is_tty and parsed.kind == "prompt" and not session.launch_allow_agent_turns:
+            out.write("Non-TTY piped text is not sent to a backend without explicit --enable-turns.\n")
+            out.flush()
+            continue
         result = session.handle_line(raw)
         if result.output:
             out.write(result.output + "\n")
@@ -349,14 +424,23 @@ def run_tui(
     stdin: Any | None = None,
     stdout: Any | None = None,
 ) -> int:
-    """Open the terminal console or consume a stream of command input."""
+    """Open the terminal console or consume a stream of command input safely."""
     cfg = config or TuiLaunchConfig()
     out = sys.stdout if stdout is None else stdout
     inp = sys.stdin if stdin is None else stdin
     is_tty = bool(getattr(inp, "isatty", lambda: False)()) and bool(getattr(out, "isatty", lambda: False)())
-    session = TuiSession(state, cfg, color=is_tty and "NO_COLOR" not in os.environ)
-    full_screen = (is_tty and inp is sys.stdin and out is sys.stdout
-                   and importlib.util.find_spec("prompt_toolkit") is not None)
+    session = TuiSession(
+        state,
+        cfg,
+        color=is_tty and "NO_COLOR" not in os.environ,
+        interactive=is_tty,
+    )
+    full_screen = (
+        is_tty
+        and inp is sys.stdin
+        and out is sys.stdout
+        and importlib.util.find_spec("prompt_toolkit") is not None
+    )
     if full_screen:
         startup = StringIO()
         if _emit_startup_header(session, cfg, is_tty=True, out=startup, full_screen=True):

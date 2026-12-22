@@ -1,44 +1,39 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 758 732" width="758" height="732" role="img" aria-labelledby="term-title term-desc">
-  <title id="term-title">ergora ui terminal --project demo-opt --mode plan</title>
-  <desc id="term-desc">Obsidian Dark inline TUI terminal session showing Convergent Prism startup header, /status, two-step local session /goal draft and confirm, and ? shortcuts cheat sheet.</desc>
-  <rect x="0.5" y="0.5" width="757" height="731" rx="10" fill="#0D0F12" stroke="#232833" stroke-width="1"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 758 632" width="758" height="632" role="img" aria-labelledby="term-title term-desc">
+  <title id="term-title">ergora ui terminal --project demo-opt --run 9a3f10c2</title>
+  <desc id="term-desc">Obsidian Dark terminal cockpit showing Convergent Prism startup header, /status with separated native and Autopilot run identities, Phase 1 /card show advisory card, and ? built-in shortcuts.</desc>
+  <rect x="0.5" y="0.5" width="757" height="631" rx="10" fill="#0D0F12" stroke="#232833" stroke-width="1"/>
   <path d="M1 10.5A9.5 9.5 0 0 1 10.5 1h737A9.5 9.5 0 0 1 757 10.5V38H1Z" fill="#13161B"/>
   <line x1="1" y1="38.5" x2="757" y2="38.5" stroke="#232833" stroke-width="1"/>
   <circle cx="18" cy="19" r="5" fill="#E05A5A" opacity="0.82"/>
   <circle cx="34" cy="19" r="5" fill="#D99B38" opacity="0.82"/>
   <circle cx="50" cy="19" r="5" fill="#3FB978" opacity="0.82"/>
-  <text x="68" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600" fill="#949BA8">ergora ui terminal --project demo-opt --mode plan</text>
+  <text x="68" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600" fill="#949BA8">ergora ui terminal --project demo-opt --run 9a3f10c2</text>
   <rect x="535" y="9" width="205" height="20" rx="6" fill="#1A1E25" stroke="#232833" stroke-width="1"/>
-  <text x="637.5" y="22.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#949BA8">Obsidian Dark · inline TUI</text>
+  <text x="637.5" y="22.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#949BA8">Obsidian Dark · cockpit</text>
   <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" fill="#E6E9EF">
-    <text x="18" y="69" xml:space="preserve"><tspan fill="#E6E9EF">◈ Ergora v0.2.0 | project=demo-opt | mode=PLAN | local-goal=inactive</tspan></text>
-    <text x="18" y="89" xml:space="preserve"><tspan fill="#E6E9EF">Type /help for commands, ? for shortcuts, or /goal &lt;objective&gt; to draft a local Goal Lock.</tspan></text>
-    <text x="18" y="129" xml:space="preserve"><tspan fill="#5B9CF6">plan</tspan><tspan fill="#E6E9EF"> </tspan><tspan fill="#949BA8">[demo-opt]</tspan><tspan fill="#E6E9EF"> </tspan><tspan fill="#F8FAFC" font-weight="600">❯</tspan><tspan fill="#E6E9EF"> /status</tspan></text>
-    <text x="18" y="149" xml:space="preserve"><tspan fill="#E6E9EF">◈ Ergora v0.2.0 | project=demo-opt | mode=PLAN | local-goal=inactive</tspan></text>
-    <text x="18" y="169" xml:space="preserve"><tspan fill="#E6E9EF">  State root      : ~/.local/share/ergora</tspan></text>
-    <text x="18" y="189" xml:space="preserve"><tspan fill="#E6E9EF">  Projects        : 1</tspan></text>
-    <text x="18" y="209" xml:space="preserve"><tspan fill="#E6E9EF">  Model           : (project default)</tspan></text>
-    <text x="18" y="229" xml:space="preserve"><tspan fill="#E6E9EF">  Resumed session : (new)</tspan></text>
-    <text x="18" y="249" xml:space="preserve"><tspan fill="#E6E9EF">  Turns / Notes   : 0 turns, 0 #constraints</tspan></text>
-    <text x="18" y="289" xml:space="preserve"><tspan fill="#5B9CF6">plan</tspan><tspan fill="#E6E9EF"> </tspan><tspan fill="#949BA8">[demo-opt]</tspan><tspan fill="#E6E9EF"> </tspan><tspan fill="#F8FAFC" font-weight="600">❯</tspan><tspan fill="#E6E9EF"> /goal Optimize dataloader throughput without changing loss</tspan></text>
-    <text x="18" y="309" xml:space="preserve"><tspan fill="#E6E9EF">Local Goal Contract Draft (Step 1/2 — not yet locked; in-session until backend supervisor</tspan></text>
-    <text x="18" y="329" xml:space="preserve"><tspan fill="#636B78">  </tspan><tspan fill="#E6E9EF">binds):</tspan></text>
-    <text x="18" y="349" xml:space="preserve"><tspan fill="#E6E9EF">  Objective         : Optimize dataloader throughput without changing loss</tspan></text>
-    <text x="18" y="369" xml:space="preserve"><tspan fill="#E6E9EF">  Scope             : local_session (pending backend supervisor binding)</tspan></text>
-    <text x="18" y="389" xml:space="preserve"><tspan fill="#E6E9EF">  Requested Mode    : goal_mode (stop_authority=independent_verifier)</tspan></text>
-    <text x="18" y="429" xml:space="preserve"><tspan fill="#5B9CF6">plan</tspan><tspan fill="#E6E9EF"> </tspan><tspan fill="#949BA8">[demo-opt]</tspan><tspan fill="#E6E9EF"> </tspan><tspan fill="#F8FAFC" font-weight="600">❯</tspan><tspan fill="#E6E9EF"> /goal confirm</tspan></text>
-    <text x="18" y="449" xml:space="preserve"><tspan fill="#E6E9EF">LOCAL GOAL LOCKED (rev.1, sha=61c25b723048).</tspan></text>
-    <text x="18" y="469" xml:space="preserve"><tspan fill="#E6E9EF">Scope: in-session TUI guard active (blocks accidental /exit and preserves contract digest;</tspan></text>
-    <text x="18" y="489" xml:space="preserve"><tspan fill="#636B78">  </tspan><tspan fill="#E6E9EF">persistent backend Supervisor enforcement attaches once a backend supervisor binds).</tspan></text>
-    <text x="18" y="509" xml:space="preserve"><tspan fill="#E6E9EF">Objective: Optimize dataloader throughput without changing loss</tspan></text>
-    <text x="18" y="549" xml:space="preserve"><tspan fill="#5B9CF6">goal</tspan><tspan fill="#E6E9EF"> </tspan><tspan fill="#949BA8">[demo-opt]</tspan><tspan fill="#E6E9EF"> </tspan><tspan fill="#F8FAFC" font-weight="600">❯</tspan><tspan fill="#E6E9EF"> ?</tspan></text>
-    <text x="18" y="569" xml:space="preserve"><tspan fill="#E6E9EF">Keyboard shortcuts (customize via &lt;ergora_home&gt;/keybindings.json):</tspan></text>
-    <text x="18" y="589" xml:space="preserve"><tspan fill="#E6E9EF">  Shift+Tab     mode.cycle            Cycle execution mode (Plan -&gt; Guided -&gt; Goal Lock)</tspan></text>
-    <text x="18" y="609" xml:space="preserve"><tspan fill="#E6E9EF">  Tab           prompt.queue          Queue a follow-up instruction while agents are running</tspan></text>
-    <text x="18" y="629" xml:space="preserve"><tspan fill="#E6E9EF">  Ctrl+P        command.palette       Open fuzzy slash-command and action palette</tspan></text>
-    <text x="18" y="649" xml:space="preserve"><tspan fill="#E6E9EF">  Ctrl+K        command.palette_alt   Open command palette (VS Code / Cursor alias)</tspan></text>
-    <text x="18" y="669" xml:space="preserve"><tspan fill="#E6E9EF">  Esc           run.interrupt         Interrupt active turn or close current overlay</tspan></text>
-    <text x="18" y="689" xml:space="preserve"><tspan fill="#E6E9EF">  Esc Esc       session.rewind        Open rewind and checkpoint menu</tspan></text>
-    <text x="18" y="709" xml:space="preserve"><tspan fill="#E6E9EF">  Ctrl+O        transcript.expand     Toggle full transcript and tool-output details</tspan></text>
+    <text x="18" y="69" xml:space="preserve"><tspan fill="#E6E9EF">◈ Ergora v0.2.0 | project=demo-opt | native=none (turns=off) | run=9a3f10c2 [awaiting_decision]</tspan></text>
+    <text x="18" y="89" xml:space="preserve"><tspan fill="#E6E9EF">Start with /status, /autopilot, /card, /session, /backend, or /help.</tspan></text>
+    <text x="18" y="129" xml:space="preserve"><tspan fill="#5B9CF6">ergora&gt;</tspan><tspan fill="#E6E9EF"> /status</tspan></text>
+    <text x="18" y="149" xml:space="preserve"><tspan fill="#E6E9EF">  State root         : ~/.local/share/ergora</tspan></text>
+    <text x="18" y="169" xml:space="preserve"><tspan fill="#E6E9EF">  Native session     : (none)</tspan></text>
+    <text x="18" y="189" xml:space="preserve"><tspan fill="#E6E9EF">  Bound Autopilot run: 9a3f10c2 (round 1/2, phase=awaiting_checkpoint_before)</tspan></text>
+    <text x="18" y="209" xml:space="preserve"><tspan fill="#E6E9EF">  Inline !shell      : preview-only (--allow-shell)</tspan></text>
+    <text x="18" y="249" xml:space="preserve"><tspan fill="#5B9CF6">ergora&gt;</tspan><tspan fill="#E6E9EF"> /card show</tspan></text>
+    <text x="18" y="269" xml:space="preserve"><tspan fill="#E6E9EF">Advisory Preparation Card (Phase 1, read-only until /card confirm):</tspan></text>
+    <text x="18" y="289" xml:space="preserve"><tspan fill="#E6E9EF">  Project / Run   : demo-opt / 9a3f10c2 (epoch=3, seq=5)</tspan></text>
+    <text x="18" y="309" xml:space="preserve"><tspan fill="#E6E9EF">  Pending Gate    : flow/map (node_checkpoint, decision_id=dec0123456789abc)</tspan></text>
+    <text x="18" y="329" xml:space="preserve"><tspan fill="#E6E9EF">  Permitted       : approve, revise, abort, inspect, stop</tspan></text>
+    <text x="18" y="349" xml:space="preserve"><tspan fill="#E6E9EF">  Proposed Action : approve (explicit /card confirm required)</tspan></text>
+    <text x="18" y="389" xml:space="preserve"><tspan fill="#5B9CF6">ergora&gt;</tspan><tspan fill="#E6E9EF"> ?</tspan></text>
+    <text x="18" y="409" xml:space="preserve"><tspan fill="#E6E9EF">Terminal keyboard shortcuts (bound in ergora ui terminal):</tspan></text>
+    <text x="18" y="429" xml:space="preserve"><tspan fill="#E6E9EF">  Enter              Send command or prompt (/stop also accepted while busy)</tspan></text>
+    <text x="18" y="449" xml:space="preserve"><tspan fill="#E6E9EF">  Esc+Enter          Insert newline in composer</tspan></text>
+    <text x="18" y="469" xml:space="preserve"><tspan fill="#E6E9EF">  Tab                Complete slash command</tspan></text>
+    <text x="18" y="489" xml:space="preserve"><tspan fill="#E6E9EF">  Ctrl+C             Clear composer when idle; interrupt foreground op when busy</tspan></text>
+    <text x="18" y="509" xml:space="preserve"><tspan fill="#E6E9EF">  Ctrl+D             Exit when idle; interrupt foreground op when busy</tspan></text>
+    <text x="18" y="529" xml:space="preserve"><tspan fill="#E6E9EF">  PageUp / PageDown  Scroll transcript viewport up / down</tspan></text>
+    <text x="18" y="549" xml:space="preserve"><tspan fill="#E6E9EF">  ?                  Show terminal keyboard shortcuts and input prefixes</tspan></text>
+    <text x="18" y="589" xml:space="preserve"><tspan fill="#5B9CF6">ergora&gt;</tspan><tspan fill="#E6E9EF"> /stop run operator pause</tspan></text>
+    <text x="18" y="609" xml:space="preserve"><tspan fill="#E6E9EF">Autopilot STOP recorded for run 9a3f10c2 (status=stopped).</tspan></text>
   </g>
 </svg>

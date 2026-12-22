@@ -309,7 +309,7 @@ Restricted Codex leaves ignore user configuration. If it selects a custom provid
 
 Status reports a `fencing_epoch` that advances on every committed run update. The first events page returns the latest entries. Pass its `last_seq` as the next cursor to follow new events. The run directory holds the frozen manifest, inputs, round archives and workspace evidence. Use a [complete backup](../architecture/state-migrations.md) to recover the run.
 
-Every paused run emits a pending decision card with a unique `decision_id` and optional expiration timestamp (`checkpoint_ttl_seconds`). Chat binds approval to the displayed ID. Owner-backed and external-action decisions require that ID. For ordinary CLI decisions it is optional. Supplying it rejects a decision for a different card. Structured lifecycle events—including leaf dispatch, periodic elapsed heartbeats, parallel branch states, checkpoint pauses, and terminal receipts—are committed to SQLite in per-run sequence order and surfaced through the `events` feed, CLI live progress streaming, and the TUI live Autopilot panel:
+Every paused run emits a pending decision card with a unique `decision_id` and optional expiration timestamp (`checkpoint_ttl_seconds`). Cockpit confirmations, HTTP decisions, and live checkpoint releases bind to the displayed `decision_id`. Owner-backed and external-action decisions require that ID. For ordinary CLI decisions it is optional. Supplying it rejects a decision for a different card. Structured lifecycle events—including leaf dispatch, periodic elapsed heartbeats, parallel branch states, checkpoint pauses, and terminal receipts—are committed to SQLite in per-run sequence order and surfaced through the `events` feed, CLI live progress streaming, and the TUI live Autopilot panel:
 
 Use `ergora run list --project PROJECT` to find the run ID and `ergora run show RUN_ID` for the verified record alone. `ergora run pause RUN_ID` sets a human checkpoint on the first unfinished leaf, before dispatch or after an approved or running leaf. If all leaves have finished, it gates final acceptance. An existing decision stays in place. The checkpoint takes effect when the scheduler reaches it and remains configured for later rounds. Use `advance` for an idle run, `status` to inspect the pending card and `decide` to continue. Use `checkpoint` to change the policy for a specific node.
 
@@ -334,7 +334,7 @@ ergora run decide RUN_ID abort --note "Switching workload"
 
 # Dynamically add or remove a leaf checkpoint under the original run identity
 ergora run checkpoint RUN_ID execute --mode human --when before
-ergora run checkpoint RUN_ID execute --mode auto
+ergora run checkpoint RUN_ID execute --mode auto --decision-id DECISION_ID
 
 # Continue a run launched with --no-advance, or halt any active/paused run immediately
 ergora run advance RUN_ID --stream
@@ -346,34 +346,27 @@ Exit-code and failure-reporting semantics across `start`, `advance`, and `status
 - **`start` and `advance`**: exit with code **`1`** when the resulting run status is `failed` or `expired` in both `--format json` (default) and `--format human`, while still emitting the complete JSON run payload on `stdout` in JSON mode. When `--stream --stream-format human` is enabled, failure and expiration events also include bounded, sanitized `error=...` details on `stderr`.
 - **`status`**: purely observes an existing run and exits with code **`0`** whenever the run state is read successfully (in either `--format json` or `--format human`), even when that run's recorded status is `failed` or `expired`.
 
-## 4. Converse with the Template Supervisor
+## 4. Terminal Cockpit and Typed Run Controls
 
-Instead of running individual subcommands, talk directly to the persistent Template Supervisor (`$ERGORA_HOME/autopilot/sessions/`) in English or Chinese:
-
-```bash
-ergora run chat --profile opt-train
-```
-
-Or send a single structured turn (JSON-clean when `--json` is passed):
+Use explicit typed CLI subcommands (`ergora run status`, `ergora session next`, `ergora run decide`, `ergora run checkpoint`, `ergora run note`, `ergora run stop`) or attach directly inside the terminal cockpit (`ergora ui terminal --run RUN_ID`):
 
 ```bash
-ergora run chat --session sup-opt --profile opt-train -m "start Optimize memory footprint" --json
+ergora session next RUN_ID --json
+ergora run checkpoint RUN_ID flow/map --mode auto --decision-id DECISION_ID
+ergora run note RUN_ID --note "Keep baseline memory budget unchanged"
+ergora ui terminal --project demo-opt --run RUN_ID
 ```
 
-Inside `ergora ui terminal`, the same Supervisor session backs `/autopilot <message>`, refreshes the TUI live Autopilot status panel during active runs, and persists `/goal` contracts across restarts (`--resume SESSION_ID`).
-
-Supported Supervisor directives include `profiles`, `use profile <name>`, `load config <path>`, `save profile <name>`, `start [goal]`, `advance`, `status`, `pause [before|after] <node>`, `auto <node>`, `approve <decision_id> [note]`, `revise <note>`, `stop [reason]`, and `abort [reason]` (matching Chinese directives are also accepted; see the Simplified Chinese guide for the full Chinese command table).
-
-Append the displayed decision ID to an edit that releases a pending card, for example `auto flow/map <decision_id>`. Future checkpoint edits can omit it.
+Checkpoint edits that release a currently paused decision card always require the displayed `--decision-id` (`decision_id` in HTTP/Web); future-only checkpoint edits can omit it. Inside `ergora ui terminal`, `/autopilot` and `/card` project the fenced `engine.project_session_next` state without bilingual chat parsing, while persistent sessions under `$ERGORA_HOME/autopilot/sessions/` remain inspectable read-only.
 
 ## 5. Web Console Autopilot Dashboard
 
-The local Web Console (`ergora ui web`, see [Web Console](console.md)) exposes the same Autopilot state and Supervisor sessions over `/api/autopilot/*`:
+The local Web Console (`ergora ui web`, see [Web Console](console.md)) exposes the same Autopilot state and session inspection over `/api/autopilot/*`:
 
-- **Run list, profiles, and live detail**: manage saved profiles (`/api/autopilot/profiles`), launch or browse Autopilot runs by project (`GET` / `POST /api/autopilot/runs`), and inspect node progress, concurrency status, and leaf receipts (`GET /api/autopilot/runs/{run_id}`).
-- **Checkpoint approval cards**: when a run pauses at a leaf checkpoint or `final_accept`, the dashboard renders the pending decision card with `approve`, `revise`, and `abort` actions bound to the exact `decision_id` compare-and-swap token (`POST /api/autopilot/runs/{run_id}/decide`).
-- **Live control**: advance runnable runs (`POST /api/autopilot/runs/{run_id}/advance`), toggle `human`/`auto` checkpoints for a leaf or `final_accept` under the original run identity (`POST /api/autopilot/runs/{run_id}/checkpoint`), and trigger immediate `STOP` (`POST /api/autopilot/runs/{run_id}/stop`) without waiting on an in-flight leaf. Submit `{"retry_failed":true}` to the advance endpoint to retry eligible failed leaves.
-- **Supervisor chat panel**: converse with persistent bilingual Supervisor sessions directly from the browser (`GET /api/autopilot/sessions`, `POST /api/autopilot/chat`) while sharing state with CLI and TUI sessions.
+- **Run list, profiles, and live detail**: manage saved profiles (`/api/autopilot/profiles`), launch or browse Autopilot runs by project (`GET` / `POST /api/autopilot/runs`), and inspect node progress, concurrency status, fenced `projection`, and leaf receipts (`GET /api/autopilot/runs/{run_id}`).
+- **Checkpoint approval cards**: when a run pauses at a leaf checkpoint or `final_accept`, the dashboard renders the pending decision card with actions intersected against `projection.permitted_actions` and bound to the exact `decision_id` compare-and-swap token (`POST /api/autopilot/runs/{run_id}/decide`).
+- **Live control**: advance runnable runs when permitted (`POST /api/autopilot/runs/{run_id}/advance`), toggle `human`/`auto` checkpoints with the displayed `decision_id` when releasing an active pause (`POST /api/autopilot/runs/{run_id}/checkpoint`), and trigger immediate `STOP` (`POST /api/autopilot/runs/{run_id}/stop`) without waiting on an in-flight leaf. Submit `{"retry_failed":true}` to the advance endpoint to retry eligible failed leaves.
+- **Session inspection panel**: inspect saved Autopilot session bindings and historical transcripts read-only (`GET /api/autopilot/sessions`, `GET /api/autopilot/sessions/{session_id}`) and jump directly to bound runs.
 - **Search-Path trajectory view**: inspect per-run lineage, rejected candidates, failed attempts, reviewer verdicts, alternatives, waits, debits, retry-vs-exploration counts, and surface coverage on demand in the run detail panel via the read-only trajectory endpoints (`GET /api/autopilot/trajectories`, `GET /api/autopilot/runs/{run_id}/trajectory`); stale views invalidate automatically when the selected run or fence changes. Export the same bounded read-only dashboard offline with `ergora exp trajectories --html FILE` (which discloses partial/truncated windows explicitly), and inspect five-surface passive telemetry with `ergora exp telemetry --window 50 --json`.
 
 All mutating `/api/autopilot/*` requests retain the Web Console's same-origin check and `X-Ergora-Request: 1` guard. For reproducible wheel builds and verified copy-mode local or SSH rollouts (`UV_LINK_MODE=copy`, `MULTI_NLINK=0`, isolated `python -I` site-packages origin and wheel `RECORD` checks, `ergora doctor`, and dynamic preset installation into a writable `--home`), see [Upgrades](../install/upgrades.md) and run `python3 scripts/ci/release_deploy.py --build --install-local` (and optionally `--ssh TARGET` using OpenSSH SFTP staging; `--build` requires `git` and `build`/`setuptools`/`wheel`, and deployment requires `uv` and a writable state home).

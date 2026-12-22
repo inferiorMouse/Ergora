@@ -1402,7 +1402,13 @@ def _reconcile_step_locked(
     return "done", None
 
 
-def _open_round(ctx: ExecContext, run_id: str, observed=None) -> dict[str, Any]:
+def _open_round(
+    ctx: ExecContext,
+    run_id: str,
+    observed=None,
+    *,
+    expected_epoch: int | None = None,
+) -> dict[str, Any]:
     """Reconcile original attempts and handle committed boundaries before opening a frame."""
     preverified: dict[str, Any] | None = None
     verified_key = None
@@ -1410,6 +1416,11 @@ def _open_round(ctx: ExecContext, run_id: str, observed=None) -> dict[str, Any]:
     for _attempt in range(8):
         with _store.state_lock(ctx.run_dir):
             _, run = _store.load_run_state(ctx.state, run_id)
+            if expected_epoch is not None and int(run["fencing_epoch"]) != expected_epoch:
+                raise AutopilotConflictError(
+                    f"Autopilot run {run_id} state changed concurrently "
+                    f"(expected fencing_epoch={expected_epoch}, actual={run['fencing_epoch']})"
+                )
             _publish_pending_retry_event_locked(ctx, run)
             if (expired := _checkpoints.expire_if_past_deadline(ctx.run_dir, run, ctx.clock, on_event=ctx.on_event)) is not None:
                 return expired
@@ -1471,13 +1482,15 @@ def _commit_effects(ctx, run, path, outcome):
 class _ComparisonWindow:
     """The host grader is exclusive with all leaves and owns one nonrenewable wall grant."""
 
-    def __init__(self, ctx: ExecContext, snapshot: dict):
+    def __init__(self, ctx: ExecContext, snapshot: dict, *, on_reserved: Any = None):
         self.ctx = ctx
         self.run_id = snapshot["run_id"]
         self.epoch = snapshot["fencing_epoch"]
         self.started = measure_tick(ctx.clock)
         self.grant_end = self.started
         self.active = False
+        self.reserved = False
+        self._on_reserved = on_reserved
 
     def elapsed(self) -> float:
         return max(0.0, measure_tick(self.ctx.clock) - self.started)
@@ -1503,6 +1516,9 @@ class _ComparisonWindow:
             run["pending_window_seconds"] = self.grant_end - self.started
             run["pending_counterfactual"] = {"request": request, "wall_seconds": seconds}
             self._save_locked(run)
+            self.reserved = True
+            if self._on_reserved is not None:
+                self._on_reserved()
         return replace(runner, deadline=deadline, process_scope=self._process)
 
     @contextmanager
@@ -1528,6 +1544,7 @@ class _RoundWindow:
         opening: dict,
         *,
         preheld_ws: tuple[ExitStack, int | None, tuple[dict[str, Any], str | None]] | None = None,
+        expected_epoch: int | None = None,
     ):
         self.ctx = ctx
         self.run_id = opening["run_id"]
@@ -1544,6 +1561,7 @@ class _RoundWindow:
         self.rejection: _BackfillRejection | None = None
         self._workspace_locks: dict[str, ExitStack] = {}
         self._preheld_ws: tuple[ExitStack, int | None, tuple[dict[str, Any], str | None]] | None = preheld_ws
+        self._expected_epoch: int | None = expected_epoch
 
     def _release_workspace_locks(self) -> None:
         if self._preheld_ws is not None:
@@ -1717,10 +1735,18 @@ class _RoundWindow:
             self._preheld_ws = None
         return ws_stack, ws_lock_fd, ws_snapshot, True, None
 
+    def _require_expected_epoch_locked(self, run: dict[str, Any]) -> None:
+        if self._expected_epoch is not None and int(run["fencing_epoch"]) != self._expected_epoch:
+            raise AutopilotConflictError(
+                f"Autopilot run {self.run_id} state changed concurrently "
+                f"(expected fencing_epoch={self._expected_epoch}, actual={run['fencing_epoch']})"
+            )
+
     def _select_batch_locked(
         self, ready: Sequence[tuple[dict[str, Any], Any]],
     ) -> tuple[dict[str, Any], list[dict[str, Any]], kernel.Reservation | None]:
         _, run = _store.load_run_state(self.ctx.state, self.run_id)
+        self._require_expected_epoch_locked(run)
         if run["status"] != "running" or _store.read_stop_reason(self.ctx.run_dir, run) is not None:
             return run, [], kernel.Reservation(effects=kernel.NodeEffects(control=kernel.RoundControl("stopped")))
         _checkpoints.sync_cursor(run)
@@ -1732,6 +1758,8 @@ class _RoundWindow:
         batch = _gated_batch(
             self.ctx, run, ready, publish_gate=not self.tickets and not active_paths, active_paths=active_paths,
         )
+        if self._expected_epoch is not None and int(run["fencing_epoch"]) != self._expected_epoch:
+            self._expected_epoch = None
         if not batch:
             if active_paths and run["status"] == "running":
                 return run, [], kernel.Reservation()
@@ -1746,6 +1774,8 @@ class _RoundWindow:
     ) -> kernel.Reservation:
         ws_leaf, ws_stack, ws_fd, ws_snapshot = ws_claim if ws_claim is not None else (None, None, None, None)
         tickets = self._prepare_reserved_batch(run, batch, ws_stack, workspace_snapshot=ws_snapshot)
+        if self._expected_epoch is not None and (tickets or int(run["fencing_epoch"]) != self._expected_epoch):
+            self._expected_epoch = None
         if not tickets:
             signal = kernel.RoundControl("failed" if self.rejection and not self.rejection.headroom else "paused")
             return kernel.Reservation(effects=kernel.NodeEffects(control=signal))
@@ -1757,7 +1787,9 @@ class _RoundWindow:
         # The writer and any concurrent work have already settled. Keep expensive hashing
         # and the trusted grader outside the coordinator lock, then fence the result.
         ctx = self.ctx
-        window = _ComparisonWindow(ctx, snapshot)
+        def _consume_expected_epoch() -> None:
+            self._expected_epoch = None
+        window = _ComparisonWindow(ctx, snapshot, on_reserved=_consume_expected_epoch)
         check, error, failed = None, None, False
         try:
             check = _preverify.prepare_counterfactual(ctx, snapshot, auditor, window.reserve)
@@ -1766,6 +1798,10 @@ class _RoundWindow:
             failed = isinstance(exc, _counterfactual.CheckFailed)
         with _store.state_lock(ctx.run_dir):
             _, run = _store.load_run_state(ctx.state, self.run_id)
+            if window.reserved:
+                self._expected_epoch = None
+            else:
+                self._require_expected_epoch_locked(run)
             fenced = run["fencing_epoch"] != window.epoch
             if run.get("pending_counterfactual"):
                 if not settle_grader_locked(ctx, run, window=window):
@@ -1773,6 +1809,7 @@ class _RoundWindow:
             elif not fenced:
                 _charge_window(run, window.elapsed())
                 _store.save_run_state(ctx.run_dir, run)
+                self._expected_epoch = None
             if fenced:
                 # A fresh reservation can reopen the seal. Even batch selection can publish a checkpoint.
                 return kernel.Reservation(effects=kernel.NodeEffects(control=kernel.RoundControl("paused")))
@@ -1794,6 +1831,7 @@ class _RoundWindow:
                 changes.extend(_pauses.pause_at_leaf(ctx, run, auditor, kind="host_check_required", phase="before",
                                                     check_failure=error, check_failed=failed))
             _store.save_run_state(ctx.run_dir, run, changes=changes, on_event=ctx.on_event)
+            self._expected_epoch = None
             if error is not None:
                 return kernel.Reservation(effects=kernel.NodeEffects(control=kernel.RoundControl("paused")))
             return self._book_batch_reservation(run, batch)
@@ -2412,7 +2450,13 @@ def _verify_resume(ctx: ExecContext, run: dict, retry_failed: bool) -> None:
         _receipts.verify_decision_receipts(ctx.run_dir, run, custom_runner=ctx.leaf_runner is not None)
 
 
-def drive_run(ctx: ExecContext, run_id: str, *, retry_failed: bool = False) -> dict[str, Any]:
+def drive_run(
+    ctx: ExecContext,
+    run_id: str,
+    *,
+    retry_failed: bool = False,
+    expected_epoch: int | None = None,
+) -> dict[str, Any]:
     """Drive a run under .advance.lock, releasing the coordinator lock during every leaf execution."""
     try:
         advance_ctx = _store.advance_lock(ctx.run_dir)
@@ -2422,7 +2466,16 @@ def drive_run(ctx: ExecContext, run_id: str, *, retry_failed: bool = False) -> d
     preheld_ws: tuple[ExitStack, int | None, tuple[dict[str, Any], str | None]] | None = None
     try:
         try:
-            _, opening = _store.load_run_state(ctx.state, run_id)
+            if expected_epoch is not None:
+                with _store.state_lock(ctx.run_dir):
+                    _, opening = _store.load_run_state(ctx.state, run_id)
+                    if int(opening["fencing_epoch"]) != expected_epoch:
+                        raise AutopilotConflictError(
+                            f"Autopilot run {run_id} state changed concurrently "
+                            f"(expected fencing_epoch={expected_epoch}, actual={opening['fencing_epoch']})"
+                        )
+            else:
+                _, opening = _store.load_run_state(ctx.state, run_id)
             _verify_resume(ctx, opening, retry_failed)
             verified_epoch = opening["fencing_epoch"]
             preheld_ws = _prepare_retry_failed_locked(ctx, run_id) if retry_failed else None
@@ -2433,8 +2486,11 @@ def drive_run(ctx: ExecContext, run_id: str, *, retry_failed: bool = False) -> d
                 observed = refresh_tool_attempts(ctx.state, opening, cancel=_store.stop_flag_present(ctx.run_dir))
             if opening.get("pending_measurement") and _store.stop_flag_present(ctx.run_dir):
                 observed.update(refresh_workspace_attempts(ctx.state, opening, cancel=True, measurement_provider=ctx.measurement_provider))
+            first_expected_epoch = expected_epoch
             while True:
-                opening = _open_round(ctx, run_id, observed)
+                opening = _open_round(ctx, run_id, observed, expected_epoch=first_expected_epoch)
+                if first_expected_epoch is not None and int(opening["fencing_epoch"]) != first_expected_epoch:
+                    first_expected_epoch = None
                 observed = {}
                 if opening["status"] != "running":
                     return opening
@@ -2442,9 +2498,13 @@ def drive_run(ctx: ExecContext, run_id: str, *, retry_failed: bool = False) -> d
                 if opening["fencing_epoch"] != verified_epoch:
                     _verify_resume(ctx, opening, False)
                     verified_epoch = opening["fencing_epoch"]
-                window = _RoundWindow(ctx, opening, preheld_ws=preheld_ws)
+                window = _RoundWindow(ctx, opening, preheld_ws=preheld_ws, expected_epoch=first_expected_epoch)
                 preheld_ws = None
                 keep_going, latest = window.execute()
+                if first_expected_epoch is not None and (
+                    window._expected_epoch is None or int(latest["fencing_epoch"]) != first_expected_epoch
+                ):
+                    first_expected_epoch = None
                 if not keep_going:
                     if (latest["status"] == external_ops.WAITING or latest.get("pending_measurement")) and _store.stop_flag_present(ctx.run_dir):
                         cancel_observed = {

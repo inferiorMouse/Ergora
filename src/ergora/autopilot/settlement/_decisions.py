@@ -103,9 +103,9 @@ def release_pending_checkpoint_if_unblocked(
         )
 
     def verify_release():
-        if edit.require_release_id and edit.expected_decision_id != pending["decision_id"]:
+        if edit.expected_decision_id != pending["decision_id"]:
             raise AutopilotConflictError(
-                f"Review the current decision card and append its decision_id {pending['decision_id']} to the edit"
+                f"Review the current decision card and pass decision_id {pending['decision_id']} to release it"
             )
         if _receipts.requires_review_journal(run):
             _receipts.verify_decision_receipts(ctx.run_dir, run)
@@ -553,8 +553,11 @@ def _apply_transition(
     if kind == "node_checkpoint" and pending["phase"] == "before" and request.action != "abort":
         handoff = _checkpoints.pending_writer_handoff(run, pending["node"])
         if handoff or pending.get("writer_handoff"):
+            pending_issuance = pending.get("issuance", 0)
             if (not handoff or pending.get("writer_handoff") != handoff or request.action != "approve"
-                    or pending["decision_id"] != _checkpoints.new_decision_id(run, pending["node"], "before", card=handoff)):
+                    or type(pending_issuance) is not int or pending_issuance < 0
+                    or pending["decision_id"] != _checkpoints.new_decision_id(
+                        run, pending["node"], "before", card=handoff, issuance=pending_issuance)):
                 raise ValueError("Web-derived writer handoff requires inspection of the original dossier and isolation policy")
             _provenance.read_admitted_leaf_bindings(ctx.run_dir, run)
             entry["writer_handoff"] = handoff
@@ -619,6 +622,8 @@ def _build_decision_entry(pending: dict[str, Any], run: dict[str, Any], request:
             entry[field] = value
     if request.finding_adjudications:
         entry["finding_adjudications"] = list(ledger.normalize_adjudications(request.finding_adjudications))
+    if "issuance" in pending:
+        entry["issuance"] = pending["issuance"]
     if "action_sha256" in pending:
         entry["action_sha256"] = pending["action_sha256"]
     if pending["kind"] == "node_checkpoint" and pending["phase"] == "after" and request.action == "approve":

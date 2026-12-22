@@ -2408,3 +2408,30 @@ def test_run_start_preview_landlock_abi_diagnostic(tmp_path: Path, monkeypatch, 
     ]) == 0
     preview_v4 = json.loads(capsys.readouterr().out)
     assert preview_v4["diagnostics"] == []
+def test_session_projection_approval_requirements_ignore_unproduced_flags_and_keep_adjudication_optional():
+    # Unproduced advisory fields (`hard_violation`, `blocks_acceptance`) and unproduced ledger fields
+    # (`unresolved_blocking_findings`) must NOT fabricate required flags; only real slice_metrics.budget_exceeded applies.
+    run_with_unproduced = {
+        "status": "awaiting_acceptance",
+        "compaction_advisory": {"hard_violation": True, "blocks_acceptance": True},
+        "acceptance_report": {"review_ledger": {"unresolved_blocking_findings": [{"id": "f1"}]}},
+    }
+    assert _session_projection._approval_extra_input_requirements(
+        run_with_unproduced, {"unresolved_blockers": 2},
+    ) == []
+
+    run_with_exceeded_slice = {
+        "status": "awaiting_acceptance",
+        "admission": {"slice_policy": {"caps": {"round": {"max_files": 2}}}},
+        "node_states": {
+            "root/worker": {
+                "status": "completed",
+                "workspace_receipt": {
+                    "change_metrics": {"round": {"status": "ok", "files": 5, "changed_lines": 100}},
+                },
+            }
+        },
+    }
+    assert _session_projection._approval_extra_input_requirements(
+        run_with_exceeded_slice, {},
+    ) == ["--waive-slice-budget"]

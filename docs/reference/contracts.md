@@ -78,20 +78,8 @@ For measured leaves, read `resource_meter[instance_path]` on a standalone graph 
 
 Read the original Job receipt for the selected candidate. The specialist benchmark checks the frozen parameters, measurement window, paired samples and quality result before computing the score. A proposal handoff records `execution_authorized: false`. The project owner decides whether to adopt the measured change. [Benchmark Jobs](../operations/autopilot.md)
 
-## 6. Custom Keybindings (`keybindings.json`)
+## 6. Built-in Terminal and Console Shortcuts
 
-User shortcut overrides live in `$ERGORA_HOME/keybindings.json`:
+Each UI surface documents its actual built-in shortcuts directly (press `?` or `/help` in `ergora ui terminal`, or open the shortcut drawer in `ergora ui web`). Ergora does not load external shortcut override files.
 
-```json
-{
-  "schema_version": 1,
-  "bindings": {
-    "command.palette": "Ctrl+Shift+P"
-  }
-}
-```
-
-- Unknown action names and invalid JSON raise an explicit `ValueError` instead of falling back silently.
-- Ergora rejects symlinked `keybindings.json` files to protect local state boundaries.
-
-Read [Interactive TUI, Console Shortcuts, and Themes](../operations/tui-and-themes.md) for the full list of 15 action names.
+Read [Interactive TUI, Console Shortcuts, and Themes](../operations/tui-and-themes.md) for the exact bound keys on each surface.

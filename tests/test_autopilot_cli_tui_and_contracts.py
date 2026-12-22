@@ -263,25 +263,20 @@ def test_cli_freezes_operator_evidence_for_later_leaf_dispatch(tmp_path: Path, c
         assert b"replacement content" not in task
 
 
-@pytest.mark.parametrize("load_in_chat", [False, True])
 @pytest.mark.parametrize("mode", [None, "text-only"])
-def test_supervisor_save_profile_preserves_declared_mode(tmp_path, load_in_chat, mode):
+def test_supervisor_open_session_preserves_declared_mode(tmp_path, mode):
     state = State(tmp_path / "state")
     raw = {"project": "demo-proj", "workflow": "engineering-review"}
     if mode is not None:
         raw["mode"] = mode
     path = tmp_path / "profile.json"
     path.write_text(json.dumps(raw))
-    options = supervisor.OpenSessionOptions(config_path=None if load_in_chat else path)
-    session_id = supervisor.open_session(state, options)["session_id"]
-    if load_in_chat:
-        supervisor.handle_message(state, session_id, f"load config {path}")
-    supervisor.handle_message(state, session_id, "save profile reusable")
-    saved = profiles.load_profile(state, "reusable")
+    session = supervisor.open_session(state, supervisor.OpenSessionOptions(config_path=path))
+    saved = profiles.save_profile(state, "reusable", session["inline_config"])
     assert saved["config"] == profiles.normalize_config({**raw, "name": "reusable"})
 
 
-def test_conversational_supervisor_and_cli_and_tui_integration(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+def test_typed_supervisor_cli_and_tui_integration(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
     state, _ = _make_project(tmp_path)
     wf = install_training_dag(state, tmp_path, require_flow_map=False)
     cfg_file = tmp_path / "opt-profile.yaml"
@@ -309,51 +304,56 @@ def test_conversational_supervisor_and_cli_and_tui_integration(tmp_path: Path, c
     assert cli.main(["--home", str(state.root), "run", "profile", "show", "opt", "--yaml"]) == 0
     assert f"workflow: {wf}" in capsys.readouterr().out
 
-    # Conversational Supervisor end-to-end (bilingual EN + ZH)
+    # Typed persistent supervisor session lifecycle + fenced projection (no bilingual chat parser)
     def ok_runner(req: dict[str, Any]) -> dict[str, Any]:
         return {"id": f"s-{req['leaf']['short_path']}", "status": "succeeded", "result": {"summary": "done", "verdict": "approve"}}
 
-    sess = supervisor.open_session(state, supervisor.OpenSessionOptions(session_id="chat-demo"))
+    sess = supervisor.open_session(state, supervisor.OpenSessionOptions(session_id="sup-demo", profile_name="opt"))
+    assert sess["profile_name"] == "opt"
     ctx = supervisor.TurnContext(leaf_runner=ok_runner)
-    t1 = supervisor.handle_message(state, sess["session_id"], "使用配置 opt", ctx)
-    assert t1["intent"] == "use_profile"
-    assert t1["profile_name"] == "opt"
+    started = supervisor.start_bound_run(state, sess["session_id"], goal="Optimize attention memory", turn_ctx=ctx)
+    assert started["status"] == "awaiting_decision"
+    assert started["pending_decision"]["short_node"] == "kernel/assess"
 
-    t2 = supervisor.handle_message(state, sess["session_id"], "启动 Optimize attention memory", ctx)
-    assert t2["needs_human_decision"] is True
-    assert t2["pending_decision"]["short_node"] == "kernel/assess"
+    bound_proj = supervisor.project_bound_run(state, sess["session_id"])
+    assert bound_proj is not None
+    assert bound_proj["projection"]["pending_gate"]["short_node"] == "kernel/assess"
 
-    t3 = supervisor.handle_message(state, sess["session_id"], "需要我决策", ctx)
-    assert t3["needs_human_decision"] is True
-    assert "kernel/assess" in t3["reply"]
+    first_id = started["pending_decision"]["decision_id"]
+    after_first = engine.decide_run(
+        state,
+        started["run_id"],
+        "approve",
+        engine.DecisionOptions(note="proceed with kernel check", expected_decision_id=first_id, leaf_runner=ok_runner),
+    )
+    assert after_first["status"] == "awaiting_acceptance"
+    final_id = after_first["pending_decision"]["decision_id"]
+    with pytest.raises(engine.AutopilotConflictError):
+        engine.decide_run(
+            state,
+            started["run_id"],
+            "approve",
+            engine.DecisionOptions(expected_decision_id=first_id, leaf_runner=ok_runner),
+        )
+    done = engine.decide_run(
+        state,
+        started["run_id"],
+        "approve",
+        engine.DecisionOptions(note="ship it", expected_decision_id=final_id, leaf_runner=ok_runner),
+    )
+    assert done["status"] == "completed"
 
-    first_id = t3["pending_decision"]["decision_id"]
-    t4 = supervisor.handle_message(state, sess["session_id"], f"同意 {first_id} proceed with kernel check", ctx)
-    assert t4["needs_human_decision"] is True
-    assert t4["pending_decision"]["short_node"] == "final_accept"
-
-    final_id = t4["pending_decision"]["decision_id"]
-    assert f"approve {final_id}" in t4["suggested_actions"]
-    guidance = supervisor.handle_message(state, sess["session_id"], "what next?", ctx)
-    assert f"approve {final_id}" in guidance["suggested_actions"] and "approve" not in guidance["suggested_actions"]
-    for late in ("yes", "approve", f"approve {first_id} proceed with kernel check"):
-        with pytest.raises(ValueError, match=f"approve {final_id}"):
-            supervisor.handle_message(state, sess["session_id"], late, ctx)
-        assert engine.inspect_run(state, t4["run_id"])["pending_decision"]["decision_id"] == final_id
-    t5 = supervisor.handle_message(state, sess["session_id"], f"yes {final_id} ship it", ctx)
-    assert t5["needs_human_decision"] is False
-    assert t5["run_status"] == "completed"
-
-    # CLI chat single-turn + status + runs
-    assert cli.main(["--home", str(state.root), "run", "chat", "--session", "chat-demo", "-m", "status", "--json"]) == 0
-    chat_out = json.loads(capsys.readouterr().out)
-    assert chat_out["run_status"] == "completed"
+    # Retired `ergora run chat` is removed from CLI
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--home", str(state.root), "run", "chat"])
+    assert exc.value.code == 2
+    capsys.readouterr()
 
     assert cli.main(["--home", str(state.root), "run", "list", "--project", "demo-proj"]) == 0
     runs_out = json.loads(capsys.readouterr().out)
     assert len(runs_out["runs"]) == 1
 
-    # CLI start --no-advance + checkpoint + stop
+    # CLI start --no-advance + future checkpoint edit + pause + stop
     assert cli.main(["--home", str(state.root), "run", "start", "--profile", "opt", "--goal", "CLI smoke", "--no-advance"]) == 0
     started_run = json.loads(capsys.readouterr().out)
     rid = started_run["run_id"]
@@ -368,25 +368,23 @@ def test_conversational_supervisor_and_cli_and_tui_integration(tmp_path: Path, c
     assert cli.main([*prefix, "advance", rid]) == 0
     waiting = json.loads(capsys.readouterr().out)
     assert waiting["status"] == "awaiting_decision" and waiting["pending_decision"]["node"] == first
-    assert cli.main([*prefix, "pause", rid]) == 0
-    assert json.loads(capsys.readouterr().out)["pending_decision"] == waiting["pending_decision"]
+    # Releasing a paused node via CLI requires --decision-id
+    assert cli.main([*prefix, "checkpoint", rid, first, "--mode", "auto"]) == 2
+    assert waiting["pending_decision"]["decision_id"] in capsys.readouterr().err
+    assert cli.main([*prefix, "checkpoint", rid, first, "--mode", "auto", "--decision-id", waiting["pending_decision"]["decision_id"]]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "running"
     assert cli.main([*prefix, "show", rid]) == 0
     assert json.loads(capsys.readouterr().out) == engine.inspect_run(state, rid)
     assert cli.main(["--home", str(state.root), "run", "stop", rid, "--reason", "smoke done"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "stopped"
 
-    # TUI Goal Lock persists durably into the Autopilot Supervisor session & /autopilot command works
-    tui_sess = tui.TuiSession(state, tui.TuiLaunchConfig(project="demo-proj", resume_session="tui-persist-1"), color=False)
-    tui_sess.handle_line("/goal Ship autopilot TUI integration --yes")
-    persisted = supervisor.load_session(state, "tui-persist-1")
-    assert persisted["goal_contract"]["status"] == "locked"
-    assert persisted["goal_contract"]["backend_binding"] == "autopilot-supervisor"
-
-    ap_res = tui_sess.handle_line("/autopilot profiles")
-    assert "opt" in ap_res.output
+    # TUI attaches directly to the run via --run and exposes fenced /autopilot status
+    tui_sess = tui.TuiSession(state, tui.TuiLaunchConfig(project="demo-proj", run_id=started["run_id"]), color=False)
+    ap_res = tui_sess.handle_line("/autopilot status")
+    assert ap_res.status == "ok" and started["run_id"] in ap_res.output
 
 
-def test_supervisor_checkpoint_edit_requires_the_current_round_card(tmp_path: Path):
+def test_checkpoint_edit_requires_the_current_round_card(tmp_path: Path):
     state, _ = _make_project(tmp_path)
     workflow = install_training_dag(state, tmp_path, require_flow_map=False)
 
@@ -400,58 +398,81 @@ def test_supervisor_checkpoint_edit_requires_the_current_round_card(tmp_path: Pa
         "budget": {"max_rounds": 2},
     }, options=engine.StartOptions(leaf_runner=runner))
     previous = run["pending_decision"]["decision_id"]
-    session = supervisor.open_session(state, supervisor.OpenSessionOptions(run_id=run["run_id"]))["session_id"]
     current = engine.decide_run(state, run["run_id"], "revise",
                                 engine.DecisionOptions(note="Repeat the profile", leaf_runner=runner))
     pending = current["pending_decision"]
     assert pending["node"] == run["pending_decision"]["node"] and previous != pending["decision_id"]
-    for edit in ("auto analysis/profile", "pause before analysis/profile", "在 analysis/profile 前暂停"):
-        for suffix in ("", f" {previous}"):
+    # Racing an edit against a newer pause on the same node: missing or stale ID NEVER releases it
+    for mode, when in (("auto", None), ("human", "before")):
+        for expected in (None, previous):
             with pytest.raises(engine.AutopilotConflictError, match=pending["decision_id"]):
-                supervisor.handle_message(state, session, edit + suffix)
+                engine.set_checkpoint(
+                    state,
+                    run["run_id"],
+                    "analysis/profile",
+                    mode=mode,
+                    options=engine.CheckpointOptions(when=when, expected_decision_id=expected),
+                )
     unchanged = engine.inspect_run(state, run["run_id"])
     assert unchanged["pending_decision"] == pending and unchanged["checkpoint_changes"] == current["checkpoint_changes"]
+    # Future-only edit on a different node succeeds without decision_id
+    future_only = engine.set_checkpoint(state, run["run_id"], "kernel/assess", mode="human", options=engine.CheckpointOptions(when="before"))
+    assert future_only["pending_decision"] == pending
     # The matching card still needs the original after-leaf receipt, absent for this custom runner.
     with pytest.raises(ValueError, match="original result receipt is missing"):
-        supervisor.handle_message(state, session, f"pause before analysis/profile {pending['decision_id']}")
+        engine.set_checkpoint(
+            state,
+            run["run_id"],
+            "analysis/profile",
+            mode="human",
+            options=engine.CheckpointOptions(when="before", expected_decision_id=pending["decision_id"]),
+        )
 
 
-def test_tui_resume_reload_readonly_error_cli_advance_and_supervisor_edge_cases(
+def test_tui_typed_autopilot_controls_and_supervisor_project_and_conflict_guards(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
 ):
     state, _ = _make_project(tmp_path)
 
-    # TUI persists Goal Lock with project and reloads it across a new TuiSession with resume_session
-    first = tui.TuiSession(state, tui.TuiLaunchConfig(project="demo-proj", resume_session="tui-reload-1"), color=False)
-    first.handle_line("/goal Preserve goal across restarts --yes")
-    reloaded = tui.TuiSession(state, tui.TuiLaunchConfig(project="demo-proj", resume_session="tui-reload-1"), color=False)
-    assert reloaded.goal_state.status == "locked"
-    assert reloaded.goal_state.active is not None
-    assert reloaded.goal_state.active.objective == "Preserve goal across restarts"
-    assert reloaded.mode == "goal_lock"
-    assert reloaded.handle_line("/exit").status == "blocked"
-    assert supervisor.load_session(state, "tui-reload-1")["project"] == "demo-proj"
+    # Supervisor unknown session fails closed and creates zero files
+    fresh_state = State(tmp_path / "fresh-sup-home")
+    with pytest.raises(engine.AutopilotNotFoundError, match="Unknown Supervisor session"):
+        supervisor.load_session(fresh_state, "nonexistent-sess")
+    assert not (fresh_state.root / "autopilot" / "sessions").exists()
 
-    # Missing config file in /autopilot returns error cleanly instead of crashing with FileNotFoundError
-    missing_res = reloaded.handle_line("/autopilot load config does-not-exist.yaml")
-    assert missing_res.status == "error"
+    # Cross-project rebinding on persistent Supervisor session is rejected
+    wf = install_flow_workflow(state, tmp_path, reviewed=True)
+    other_repo = tmp_path / "repo2"
+    other_repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=other_repo, check=True)
+    projects.create(state, "other-proj", other_repo)
+    profiles.save_profile(state, "other-prof", {"project": "other-proj", "workflow": wf, "goal": "g"})
+    supervisor.open_session(state, supervisor.OpenSessionOptions(session_id="sup-proj-lock", project="demo-proj"))
+    with pytest.raises(ValueError, match="Cannot rebind Supervisor session"):
+        supervisor.open_session(state, supervisor.OpenSessionOptions(session_id="sup-proj-lock", profile_name="other-prof"))
+    assert supervisor.load_session(state, "sup-proj-lock")["project"] == "demo-proj"
 
-    # A denied session write leaves the pending draft intact.
-    ro_state = State(tmp_path / "ro-home")
-    ro_tui = tui.TuiSession(ro_state, tui.TuiLaunchConfig(resume_session="ro-sess"), color=False)
-    ro_tui.handle_line("/goal Attempt write under read-only home")
-    with monkeypatch.context() as denied_write:
-        denied_write.setattr(supervisor, "write_atomic_bytes", _deny_session_write)
-        res = ro_tui.handle_line("/goal confirm")
-    assert res.status == "error"
-    assert "session write denied" in res.output
-    assert ro_tui.goal_state.status == "draft"
-    assert ro_tui.goal_state.active is None
+    # Damaged session digest fails loudly on supervisor load
+    bad_path = state.root / "autopilot" / "sessions" / "tui-bad-digest.json"
+    bad_path.parent.mkdir(parents=True, exist_ok=True)
+    bad_body = {
+        "schema_version": 1,
+        "kind": "autopilot-supervisor-session",
+        "session_id": "tui-bad-digest",
+        "project": "demo-proj",
+        "profile_name": None,
+        "inline_config": None,
+        "active_run_id": None,
+        "transcript": [],
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+    }
+    bad_path.write_text(json.dumps({**bad_body, "session_sha256": "0" * 64}), encoding="utf-8")
+    with pytest.raises(ValueError, match="session digest mismatch"):
+        tui.TuiSession(state, tui.TuiLaunchConfig(supervisor_session="tui-bad-digest"), color=False)
 
-    # CLI advance command + Chinese pause on final_accept (no 前/后) + supervisor auto-unblock
-    wf = install_flow_workflow(state, tmp_path)
+    # CLI advance + TUI typed /autopilot checkpoint release requires displayed decision_id
     cfg_file = tmp_path / "adv.yaml"
     cfg_file.write_text(f"project: demo-proj\nworkflow: {wf}\ngoal: Advance smoke\n", encoding="utf-8")
     assert cli.main(["--home", str(state.root), "run", "start", str(cfg_file), "--human-gate", "flow/map", "--no-advance"]) == 0
@@ -459,103 +480,15 @@ def test_tui_resume_reload_readonly_error_cli_advance_and_supervisor_edge_cases(
     assert cli.main(["--home", str(state.root), "run", "advance", rid]) == 0
     adv_out = json.loads(capsys.readouterr().out)
     assert adv_out["status"] == "awaiting_decision"
-    assert adv_out["pending_decision"]["short_node"] == "flow/map"
-
-    sess = supervisor.open_session(state, supervisor.OpenSessionOptions(session_id="zh-edge", run_id=rid))
-    t_final = supervisor.handle_message(state, sess["session_id"], "在 final_accept 暂停")
-    assert t_final["intent"] == "checkpoint"
-
-    def ok_runner(req: dict[str, Any]) -> dict[str, Any]:
-        return {"id": f"u-{req['leaf']['short_path']}", "status": "succeeded", "result": {"summary": "ok", "verdict": "approve"}}
-
     displayed = adv_out["pending_decision"]["decision_id"]
-    t_auto = supervisor.handle_message(state, sess["session_id"], f"auto flow/map {displayed}",
-                                       supervisor.TurnContext(leaf_runner=ok_runner))
-    assert t_auto["run_status"] == "awaiting_acceptance"
+
+    tui_sess = tui.TuiSession(state, tui.TuiLaunchConfig(project="demo-proj", run_id=rid), color=False)
+    assert tui_sess.handle_line("/autopilot checkpoint final_accept human").status == "ok"
+    assert tui_sess.handle_line("/autopilot checkpoint flow/map auto").status == "error"
+    assert tui_sess.handle_line(f"/autopilot checkpoint flow/map auto {displayed}").status == "ok"
 
 
-def test_r3_tui_rollback_hydration_and_supervisor_profile_isolation(tmp_path, monkeypatch):
-    state, _ = _make_project(tmp_path)
-    wf = install_flow_workflow(state, tmp_path, reviewed=True)
-    ro_state = State(tmp_path / "ro-yes-home")
-    ro_tui = tui.TuiSession(ro_state, tui.TuiLaunchConfig(resume_session="ro-yes"), color=False)
-    with monkeypatch.context() as denied_write:
-        denied_write.setattr(supervisor, "write_atomic_bytes", _deny_session_write)
-        res = ro_tui.handle_line("/goal Auto confirm under readonly --yes")
-    assert res.status == "error"
-    assert "session write denied" in res.output
-    assert ro_tui.goal_state.draft is None
-    assert ro_tui.goal_state.status == "inactive"
-
-    # Corrupt hydration (extreme revisions / invalid types) falls back cleanly
-    corrupt_sess = state.root / "autopilot" / "sessions" / "tui-bad-hydrate.json"
-    corrupt_sess.parent.mkdir(parents=True, exist_ok=True)
-    bad_sess_body = {
-        "schema_version": 1,
-        "kind": "autopilot-supervisor-session",
-        "session_id": "tui-bad-hydrate",
-        "project": "demo-proj",
-        "profile_name": None,
-        "inline_config": None,
-        "active_run_id": None,
-        "goal_contract": {"status": "locked", "revisions": 10**9, "active": {"objective": "x", "non_negotiables": None}},
-        "transcript": [],
-        "created_at": "2026-01-01T00:00:00Z",
-        "updated_at": "2026-01-01T00:00:00Z",
-    }
-    corrupt_sess.write_text(
-        json.dumps({**bad_sess_body, "session_sha256": canonical_sha256(bad_sess_body)}),
-        encoding="utf-8",
-    )
-    safe_tui = tui.TuiSession(state, tui.TuiLaunchConfig(resume_session="tui-bad-hydrate"), color=False)
-    assert safe_tui.goal_state.status == "inactive"
-    corrupt_sess.write_text(json.dumps({**bad_sess_body, "session_sha256": "0" * 64}), encoding="utf-8")
-    damaged_panel = safe_tui.handle_line("/autopilot panel")
-    assert damaged_panel.status == "error" and "session digest mismatch" in damaged_panel.output
-    assert "session digest mismatch" in safe_tui.hud_line()
-
-    # Supervisor unknown session leaves zero lock files; save profile / advance / multiline revise work cleanly
-    fresh_state = State(tmp_path / "fresh-sup-home")
-    with pytest.raises(ValueError, match="Unknown Supervisor session"):
-        supervisor.handle_message(fresh_state, "nonexistent-sess", "status")
-    assert not (fresh_state.root / "autopilot" / "sessions").exists()
-
-    other_repo = tmp_path / "repo2"
-    other_repo.mkdir()
-    subprocess.run(["git", "init", "-q"], cwd=other_repo, check=True)
-    projects.create(state, "other-proj", other_repo)
-    profiles.save_profile(state, "other-prof", {"project": "other-proj", "workflow": wf, "goal": "g"})
-    tui_proj = tui.TuiSession(state, tui.TuiLaunchConfig(project="demo-proj", resume_session="tui-proj-keep"), color=False)
-    assert tui_proj.handle_line("/autopilot use profile other-prof").status == "ok"
-    assert tui_proj.handle_line("/autopilot status").status == "ok"
-    assert supervisor.load_session(state, "tui-proj-keep")["project"] == "other-proj"
-
-    cfg_path = tmp_path / "sup-save.yaml"
-    cfg_path.write_text(f"project: demo-proj\nworkflow: {wf}\nhuman_gates:\n  - flow/map\n", encoding="utf-8")
-    s2 = supervisor.open_session(state, supervisor.OpenSessionOptions(session_id="sup-r3"))
-    assert supervisor.handle_message(state, s2["session_id"], f"load config {cfg_path}")["intent"] == "load_config"
-    assert supervisor.handle_message(state, s2["session_id"], "save profile saved-from-chat")["intent"] == "save_profile"
-
-    def ok_runner(req: dict[str, Any]) -> dict[str, Any]:
-        return {"id": f"m-{req['leaf']['short_path']}", "status": "succeeded", "result": {"summary": "ok", "verdict": "approve"}}
-
-    turn_start = supervisor.handle_message(
-        state,
-        s2["session_id"],
-        "start Line 1 goal\nLine 2 detail",
-        supervisor.TurnContext(leaf_runner=ok_runner),
-    )
-    assert turn_start["needs_human_decision"] is True
-    turn_rev = supervisor.handle_message(
-        state,
-        s2["session_id"],
-        "revise First constraint\nSecond constraint",
-        supervisor.TurnContext(leaf_runner=ok_runner),
-    )
-    assert turn_rev["run_status"] == "awaiting_acceptance"
-
-
-def test_workspace_leaf_and_inactive_tui_keep_their_gates(tmp_path):
+def test_workspace_leaf_keeps_its_gate(tmp_path):
     state, _ = _make_project(tmp_path)
     workflow = install_flow_workflow(state, tmp_path)
     called_non_ro = [False]
@@ -577,29 +510,6 @@ def test_workspace_leaf_and_inactive_tui_keep_their_gates(tmp_path):
     assert gated["status"] == "awaiting_decision"
     assert gated["pending_decision"]["kind"] == "workspace_handoff_required"
     assert called_non_ro[0] is False
-
-    malformed_sess = state.root / "autopilot" / "sessions" / "tui-locked-no-active.json"
-    malformed_sess.parent.mkdir(parents=True, exist_ok=True)
-    malformed_body = {
-        "schema_version": 1,
-        "kind": "autopilot-supervisor-session",
-        "session_id": "tui-locked-no-active",
-        "project": "demo-proj",
-        "profile_name": None,
-        "inline_config": None,
-        "active_run_id": None,
-        "goal_contract": {"status": "locked", "enforcement": "supervisor_persisted", "active": None, "draft": None},
-        "transcript": [],
-        "created_at": "2026-01-01T00:00:00Z",
-        "updated_at": "2026-01-01T00:00:00Z",
-    }
-    malformed_sess.write_text(
-        json.dumps({**malformed_body, "session_sha256": canonical_sha256(malformed_body)}),
-        encoding="utf-8",
-    )
-    hydrated_tui = tui.TuiSession(state, tui.TuiLaunchConfig(resume_session="tui-locked-no-active"), color=False)
-    assert hydrated_tui.goal_state.status == "inactive"
-    assert hydrated_tui.handle_line("/exit").status != "blocked"
 
 
 def _run_with_heartbeat(state, wait_seconds):
@@ -759,11 +669,11 @@ def test_progress_events_heartbeats_cli_stream_and_tui_progress_panel(
 
 
 def _check_live_progress_panel(state, tmp_path, monkeypatch, wait_seconds):
-    tui_sess = tui.TuiSession(state, tui.TuiLaunchConfig(project="ap-proj", resume_session="tui-live-stop"), color=False)
-    assert "autopilot=" not in tui_sess.hud_line()
-    assert "no active run" in tui_sess.handle_line("/autopilot panel").output
+    tui_sess = tui.TuiSession(state, tui.TuiLaunchConfig(project="ap-proj"), color=False)
+    assert "run=" not in tui_sess.hud_line()
+    assert tui_sess.handle_line("/autopilot status").status == "error"
 
-    # Bind a live parallel run to this TUI's Supervisor session
+    # Bind a live parallel run directly to the TUI cockpit
     live_barrier = threading.Barrier(2, timeout=wait_seconds)
     both_live = threading.Event()
     release_live = threading.Event()
@@ -796,10 +706,7 @@ def _check_live_progress_panel(state, tmp_path, monkeypatch, wait_seconds):
         },
         options=engine.StartOptions(auto_advance=False),
     )
-    supervisor.open_session(
-        state,
-        supervisor.OpenSessionOptions(session_id="tui-live-stop", run_id=live_run["run_id"]),
-    )
+    assert tui_sess.handle_line(f"/autopilot attach {live_run['run_id']}").status == "ok"
     monkeypatch.setattr(_invocation, "DEFAULT_HEARTBEAT_INTERVAL_SECONDS", 0.08)
     t_tui = threading.Thread(
         target=engine.advance_run,
@@ -813,11 +720,11 @@ def _check_live_progress_panel(state, tmp_path, monkeypatch, wait_seconds):
         assert analysis_heartbeat.wait(timeout=wait_seconds), "Neither live analysis leaf emitted a heartbeat"
         snap_live = tui_sess.autopilot_progress_snapshot(events_limit=20)
         assert snap_live is not None
-        assert snap_live["phase"] == "running"
+        assert snap_live["status"] == "running"
         assert len(snap_live["active_leaves"]) == 2
         assert {item["short_node"] for item in snap_live["active_leaves"]} == {"analysis/design", "analysis/profile"}
         assert "active=2[" in tui_sess.hud_line()
-        panel_live = tui_sess.handle_line("/autopilot panel")
+        panel_live = tui_sess.handle_line("/autopilot status")
         assert "Active (2)" in panel_live.output
         assert "analysis/design" in panel_live.output and "analysis/profile" in panel_live.output
     finally:
@@ -825,16 +732,16 @@ def _check_live_progress_panel(state, tmp_path, monkeypatch, wait_seconds):
         t_tui.join(timeout=wait_seconds)
     assert not t_tui.is_alive(), "The driver did not finish after releasing the live leaves"
 
-    # Now paused at kernel/assess human checkpoint -> TUI shows checkpoint badge, /autopilot events, and /status panel
+    # Now paused at kernel/assess human checkpoint -> TUI shows fenced gate, /autopilot events, and /status panel
     snap_paused = tui_sess.autopilot_progress_snapshot(events_limit=20)
     assert snap_paused is not None
-    assert snap_paused["phase"] == "awaiting_decision"
-    assert snap_paused["pending_checkpoint"] is not None
-    assert snap_paused["pending_checkpoint"]["short_node"] == "kernel/assess"
-    assert "[CHECKPOINT:kernel/assess:before]" in tui_sess.hud_line()
+    assert snap_paused["status"] == "awaiting_decision"
+    assert snap_paused["pending_gate"] is not None
+    assert snap_paused["pending_gate"]["short_node"] == "kernel/assess"
+    assert "[GATE:kernel/assess:before]" in tui_sess.hud_line()
 
-    panel_paused = tui_sess.handle_line("/autopilot panel")
-    assert "[CHECKPOINT WAITING]" in panel_paused.output
+    panel_paused = tui_sess.handle_line("/autopilot status")
+    assert "Gate       :" in panel_paused.output
     assert "kernel/assess" in panel_paused.output
 
     ev_res = tui_sess.handle_line("/autopilot events 10")
@@ -842,8 +749,8 @@ def _check_live_progress_panel(state, tmp_path, monkeypatch, wait_seconds):
     assert "checkpoint_waiting" in ev_res.output
 
     status_res = tui_sess.handle_line("/status")
-    assert "Autopilot Progress Panel" in status_res.output
-    assert "[CHECKPOINT WAITING]" in status_res.output
+    assert "Autopilot Run —" in status_res.output
+    assert "Advisory Preparation Card" in status_res.output
 
 
 def test_archived_status_counts_retained_attempts_without_measured_prompt_sizes(tmp_path):
@@ -1285,7 +1192,28 @@ def test_admission_display_tui(admission_display, monkeypatch):
     sample_admission = run_with_admission["admission"]
     run_id = run_with_admission["run_id"]
     events_doc = {"events": [], "latest_seq": 1}
-    snap_with = _tui_progress.snapshot_from_run_and_events(run_with_admission, events_doc)
+
+    def fake_projection(_st, rid, **_kw):
+        cur = current_run_ref["run"]
+        return {
+            "run_id": rid,
+            "project": cur["project"],
+            "status": cur["status"],
+            "phase": cur["status"],
+            "mode": cur["config"].get("mode", "text-only"),
+            "workflow": {"id": cur["workflow"]["id"], "label": engine.workflow_label(cur["workflow"])},
+            "fence": {"fencing_epoch": 1, "latest_seq": 1, "manifest_digest": cur.get("manifest_digest"), "checkpoint_overdue": False, "stop_requested": False},
+            "round": {"current": cur["round"], "max": cur["config"]["budget"]["max_rounds"], "completed_leaves": 0, "total_leaves": len(cur["leaves"])},
+            "permitted_actions": ["advance", "inspect"],
+            "input_required_actions": {},
+            "remaining_grants": {},
+            "pending_gate": None,
+            "original_operation": None,
+        }
+
+    monkeypatch.setattr(engine, "project_session_next", fake_projection)
+    current_run_ref["run"] = run_with_admission
+    snap_with = _tui_progress.snapshot_from_projection(fake_projection(state, run_id), run_with_admission, events_doc)
     assert snap_with["admission"] == sample_admission
     panel_with = _tui_progress.format_autopilot_panel_text(snap_with)
     assert "Admission:" in panel_with
@@ -1297,40 +1225,22 @@ def test_admission_display_tui(admission_display, monkeypatch):
     assert "remediation: Pass routing.codex_config to opt in explicitly." in panel_with
     assert "\x1b" not in panel_with
 
-    snap_legacy = _tui_progress.snapshot_from_run_and_events(legacy_run, events_doc)
+    current_run_ref["run"] = legacy_run
+    snap_legacy = _tui_progress.snapshot_from_projection(fake_projection(state, run_id), legacy_run, events_doc)
     assert snap_legacy["admission"] is None
     panel_legacy = _tui_progress.format_autopilot_panel_text(snap_legacy)
     assert "Admission:" not in panel_legacy
 
-    # Live TuiSession commands (`/autopilot panel`, `/autopilot status`, `/autopilot start`, `/status`)
-    supervisor.open_session(
-        state,
-        supervisor.OpenSessionOptions(session_id="tui-admission", run_id=run_id),
-    )
-    tui_sess = tui.TuiSession(state, tui.TuiLaunchConfig(project="admission-project", resume_session="tui-admission"), color=False)
+    # Live TuiSession commands (`/autopilot status`, `/status`)
     current_run_ref["run"] = run_with_admission
+    tui_sess = tui.TuiSession(state, tui.TuiLaunchConfig(project="admission-project", run_id=run_id), color=False)
 
-    assert "codex/gpt-6.2-sol" in tui_sess.handle_line("/autopilot panel").output
+    assert "codex/gpt-6.2-sol" in tui_sess.handle_line("/autopilot status").output
     assert "workspace_context_unavailable" in tui_sess.handle_line("/autopilot status").output
     assert "Admission:" in tui_sess.handle_line("/status").output
 
-    monkeypatch.setattr(
-        supervisor,
-        "handle_message",
-        lambda _st, _sid, _msg: {
-            "session_id": "tui-admission",
-            "intent": "start",
-            "reply": f"Started run {run_id}",
-            "run_id": run_id,
-        },
-    )
-    tui_start_out = tui_sess.handle_line("/autopilot start verify admission").output
-    assert "Admission:" in tui_start_out
-    assert "remediation: Pass routing.codex_config to opt in explicitly." in tui_start_out
-
     current_run_ref["run"] = legacy_run
-    assert "Admission:" not in tui_sess.handle_line("/autopilot panel").output
-    assert "Admission:" not in tui_sess.handle_line("/autopilot start legacy").output
+    assert "Admission:" not in tui_sess.handle_line("/autopilot status").output
 
 
 def test_cli_failure_exit_codes_stream_error_and_codex_guidance(
@@ -2081,8 +1991,12 @@ def test_advisory_blocker_cli_tui_rendering(advisory_run):
 
 def _check_advisory_panel(state, run):
     supervisor.open_session(state, supervisor.OpenSessionOptions(session_id="tui-admission", run_id=run["run_id"]))
-    tui_sess = tui.TuiSession(state, tui.TuiLaunchConfig(project="demo-proj", resume_session="tui-admission"), color=False)
-    panel = tui_sess.handle_line("/autopilot panel")
+    tui_sess = tui.TuiSession(
+        state,
+        tui.TuiLaunchConfig(project="demo-proj", supervisor_session="tui-admission"),
+        color=False,
+    )
+    panel = tui_sess.handle_line("/autopilot status")
     assert panel.status == "ok"
     assert "Coverage" in panel.output
 

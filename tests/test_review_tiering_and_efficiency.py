@@ -22,7 +22,7 @@ from fixtures.review_support import install_review_fork, make_packet_source, pac
 
 from ergora.agents.backend_adapters.antigravity import AntigravityBackend
 from ergora.agents.backend_adapters.codex import CodexBackend
-from ergora.autopilot import handoff, supervisor
+from ergora.autopilot import handoff
 from ergora.autopilot.attempts import _agent_receipts, _completion, _receipts
 from ergora.autopilot.coordination import _scheduler, engine, observer_input
 from ergora.autopilot.inputs import _admission
@@ -35,7 +35,7 @@ from ergora.improvement import lessons
 from ergora.interfaces import cli
 from ergora.interfaces.terminal import autopilot_cli
 from ergora.interfaces.tui import _tui_progress
-from ergora.interfaces.tui._tui_progress import TUI_ADMISSION_LIMITS, snapshot_from_run_and_events
+from ergora.interfaces.tui._tui_progress import TUI_ADMISSION_LIMITS, snapshot_from_projection
 from ergora.review import findings, ledger, packets, preflight, tiering
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State
@@ -913,14 +913,20 @@ def test_manual_acceptance_keeps_dissent_visible_on_every_status_surface(review,
     pending = start(review_tier="full", replies={"root/correctness": [_finding("correctness")]})
     run_id = pending["run_id"]
     original = deepcopy(pending["acceptance_report"])
-    session = supervisor.open_session(state, supervisor.OpenSessionOptions(run_id=run_id))
-    status = supervisor.handle_message(state, session["session_id"], "status")
-    assert status["review_outcome"] == "changes_requested" and status["acceptance_source"] is None
-    assert "changes requested" in status["reply"] and "manual acceptance" not in status["reply"]
-    response = supervisor.handle_message(state, session["session_id"], f"approve {pending['pending_decision']['decision_id']}")
+    pending_summary = engine.summarize_review_outcome(pending)
+    assert pending_summary["review_outcome"] == "changes_requested" and pending_summary["acceptance_source"] is None
+    pending_proj = engine.project_session_next(state, run_id)
+    assert pending_proj["pending_gate"]["review_outcome"] == "changes_requested"
+    assert pending_proj["pending_gate"]["review_warnings"]
+    assert "approve" in pending_proj["action_commands"]
+    response = engine.decide_run(
+        state,
+        run_id,
+        "approve",
+        engine.DecisionOptions(expected_decision_id=pending["pending_decision"]["decision_id"]),
+    )
     expected = "NOT APPROVED (all_reviews_approved=false; manual acceptance"
-    assert response["run_status"] == "completed" and response["review_outcome"] == "completed_unapproved"
-    assert expected in response["reply"] and expected in supervisor.handle_message(state, session["session_id"], "status")["reply"]
+    assert response["status"] == "completed"
     accepted = engine.inspect_run(state, run_id)
     assert accepted["status"] == "completed" and accepted["acceptance_report"] == original
     assert "review_outcome" not in accepted and "acceptance_source" not in original
@@ -932,8 +938,8 @@ def test_manual_acceptance_keeps_dissent_visible_on_every_status_surface(review,
     summary, = engine.list_runs(state)
     assert summary["status"] == "completed" and summary["review_outcome"] == "completed_unapproved"
     assert summary["all_reviews_approved"] is False
-    snapshot = snapshot_from_run_and_events(accepted, engine.read_run_events(state, run_id))
-    assert "autopilot=completed[UNAPPROVED]" in _tui_progress.format_autopilot_hud_badge(snapshot)
+    snapshot = snapshot_from_projection(engine.project_session_next(state, run_id), accepted, engine.read_run_events(state, run_id))
+    assert "[UNAPPROVED]" in _tui_progress.format_autopilot_hud_badge(snapshot)
     assert "  Review     : " + expected in _tui_progress.format_autopilot_panel_text(snapshot)
     capsys.readouterr()
 
@@ -981,12 +987,9 @@ def _assert_unverified_status(state, run_id, capsys):
     capsys.readouterr()
     assert cli.main(["--home", str(state.root), "run", "list", "--format", "human"]) == 0
     assert "reviews=approved" not in capsys.readouterr().out
-    snapshot = snapshot_from_run_and_events(run, engine.read_run_events(state, run_id))
+    snapshot = snapshot_from_projection(engine.project_session_next(state, run_id), run, engine.read_run_events(state, run_id))
     assert snapshot["review_outcome"] is snapshot["all_reviews_approved"] is None
     assert "Review     : approved" not in _tui_progress.format_autopilot_panel_text(snapshot)
-    session = supervisor.open_session(state, supervisor.OpenSessionOptions(run_id=run_id))
-    turn = supervisor.handle_message(state, session["session_id"], "status")
-    assert turn["review_outcome"] is turn["all_reviews_approved"] is None
     return run
 
 
@@ -1046,7 +1049,7 @@ def test_native_status_rejects_hidden_gap_and_contradictory_final_card(review, c
         clean = engine.decide_run(state, run_id, "retry")
         assert clean["pending_decision"]["all_reviews_approved"] is True
         listed, = http.get("/api/autopilot/runs").json()["runs"]
-        snapshot = snapshot_from_run_and_events(clean, engine.read_run_events(state, run_id))
+        snapshot = snapshot_from_projection(engine.project_session_next(state, run_id), clean, engine.read_run_events(state, run_id))
         for view in (listed, http.get(f"/api/autopilot/runs/{run_id}").json(), snapshot):
             assert view["review_outcome"] == "all_approved" and view["all_reviews_approved"] is True
         assert "Review   : approved" in autopilot_cli.format_run_human(clean, state=state)
@@ -1105,19 +1108,24 @@ def test_mixed_role_contract_gap_blocks_acceptance_without_adding_votes(review, 
         _assert_handoff_rejected(state, listed, "receipt differs")
 
 
-def test_approved_reviews_and_contract_retry_from_supervisor(review, capsys):
+def test_approved_reviews_and_contract_retry_via_typed_decision(review, capsys):
     state, start, _ = review
     run = start(review_tier="full", replies={"root/correctness": "malformed"})
-    sid = supervisor.open_session(state, supervisor.OpenSessionOptions(run_id=run["run_id"]))["session_id"]
-    turn = supervisor.handle_message(state, sid, "status")
-    assert turn["review_outcome"] == "contract_gap" and turn["contract_gap"] == 1
-    command = f"retry {run['pending_decision']['decision_id']}"
-    assert command in turn["suggested_actions"] and "contract gap" in turn["reply"]
-    with pytest.raises(engine.AutopilotConflictError, match="current decision card"):
-        supervisor.handle_message(state, sid, "retry stale")
-    reply = supervisor.handle_message(state, sid, command)
-    assert reply["review_outcome"] == "all_approved" and reply["all_reviews_approved"] is True
-    assert reply["acceptance_source"] == "auto_accept" and "NOT APPROVED" not in reply["reply"]
+    summary = engine.summarize_review_outcome(run)
+    assert summary["review_outcome"] == "contract_gap" and summary["contract_gap"] == 1
+    proj = engine.project_session_next(state, run["run_id"])
+    assert "retry" in proj["permitted_actions"] and proj["pending_gate"]["review_warnings"]
+    with pytest.raises(engine.AutopilotConflictError):
+        engine.decide_run(state, run["run_id"], "retry", engine.DecisionOptions(expected_decision_id="stale"))
+    reply = engine.decide_run(
+        state,
+        run["run_id"],
+        "retry",
+        engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"]),
+    )
+    after = engine.summarize_review_outcome(reply)
+    assert after["review_outcome"] == "all_approved" and after["all_reviews_approved"] is True
+    assert after["acceptance_source"] == "auto_accept"
     capsys.readouterr()
     assert cli.main(["--home", str(state.root), "run", "list", "--format", "human"]) == 0
     assert "reviews=approved" in capsys.readouterr().out
@@ -1613,7 +1621,13 @@ def test_plain_approval_rejects_retry_erased_from_decision_history(review):
     with pytest.raises(ValueError, match="contradicts the event log"):
         engine.decide_run(State(state.root), run_id, "approve")
     with pytest.raises(ValueError, match="contradicts the event log"):
-        engine.set_checkpoint(State(state.root), run_id, "final_accept", mode="auto")
+        engine.set_checkpoint(
+            State(state.root),
+            run_id,
+            "final_accept",
+            mode="auto",
+            options=engine.CheckpointOptions(expected_decision_id=pending["pending_decision"]["decision_id"]),
+        )
     current = engine.inspect_run(state, run_id)
     assert current["pending_decision"] == pending["pending_decision"] and not current["decision_history"]
     assert engine.read_run_events(state, run_id)["events"] == journal
@@ -2722,8 +2736,9 @@ def test_exact_workflow_ids_install_and_show_the_selected_variant(tmp_path, caps
     run = json.loads(capsys.readouterr().out)
     assert run["workflow"]["id"] == expected and run["workflow"]["preset"] == "engineering-review"
     events = engine.read_run_events(state, run["run_id"])
+    proj = engine.project_session_next(state, run["run_id"])
     for text in (engine.list_runs(state)[0]["workflow"], autopilot_cli.format_run_human(run),
-                 snapshot_from_run_and_events(run, events)["workflow"], engine.format_event_line(events["events"][0])):
+                 snapshot_from_projection(proj, run, events)["workflow"], engine.format_event_line(events["events"][0])):
         assert "engineering-review" in text and expected in text
 
 

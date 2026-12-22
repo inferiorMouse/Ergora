@@ -72,8 +72,8 @@ ergora --help
 | 命令 | 用途 | 关键参数 |
 |---|---|---|
 | `ergora ui web` | 在回环地址（`127.0.0.1`）启动本地 Obsidian 暗色 Web 控制台 | `--port` |
-| `ergora ui terminal` | 启动内联流式终端交互界面 | `--project`、`-p`、`-c`、`-r`、`--mode`、`--model`、`--goal`、`--yes`、`--banner`、`--allow-shell` |
-| `ergora ui keymap` | 查看、覆盖或重置 `keybindings.json` 中的快捷键 | `--set`、`--reset`、`--json` |
+| `ergora ui terminal` | 启动全屏终端驾驶舱 | `--project`、`-p`、`-c`、`--native-session`、`--supervisor-session`、`--run`、`--agent-role`、`--enable-turns`、`--banner`、`--allow-shell` |
+| `ergora ui resume` | 列出项目原生会话或在终端驾驶舱中挂载指定会话 | `SESSION_ID`、`--project`、`--json` |
 | `ergora ui theme show` | 查看 Obsidian 色板与品牌元数据 | `--json` |
 | `ergora ui theme banner` | 显示纯文本标识 | `--json` |
 
@@ -106,7 +106,7 @@ ergora --help
 
 | 命令 | 用途 | 关键参数 |
 |---|---|---|
-| `ergora run` | 管理自动驾驶运行与人工检查点 | `start`、`advance`、`status`、`list`、`show`、`events`、`decide`、`pause`、`stop`、`resolve`、`profile`、`distill`、`init`、`checkpoint`、`note`、`chat`、`handoff` |
+| `ergora run` | 管理自动驾驶运行与人工检查点 | `start`、`advance`、`status`、`list`、`show`、`events`、`decide`、`pause`、`stop`、`resolve`、`profile`、`distill`、`init`、`checkpoint`、`note`、`handoff` |
 | `ergora run init` | 将起始 YAML 写到标准输出或新文件 | `--workflow PRESET`、`--out FILE` |
 | `ergora run start CONFIG` | 启动带检查点的工作流。加 `--no-advance` 可先冻结，暂不推进。 | `--workspace-dir`、`--leaf-skill` |
 | `ergora run advance RUN_ID` | 在剩余预算内继续原运行 | `--retry-failed`、`--stream` |
@@ -138,7 +138,7 @@ ergora --help
 | `ergora workflow plumbing revise` | 检查或发布修订 | `--base-digest`, `--document`, `--check`, `--impact` |
 | `ergora workflow plumbing plan-revisions` | 查看修订计划 | SELECTION |
 
-Autopilot 的 `start`、`advance`、`status` 与 `decide` 默认输出 JSON。在 JSON 模式下可用 `--compact` 省略大段内联文本，也可用 `--format human` 查看摘要。`stop` 与各个 `handoff` 子命令也接受 `--format json` 和 `--format human`。`chat` 默认输出便于阅读的文本，使用 `--format json` 可取得结构化回复。
+Autopilot 的 `start`、`advance`、`status` 与 `decide` 默认输出 JSON。在 JSON 模式下可用 `--compact` 省略大段内联文本，也可用 `--format human` 查看摘要。`stop` 与各个 `handoff` 子命令也接受 `--format json` 和 `--format human`。
 
 详见 [新手入门指南](../getting-started.md) 与 [单叶调用与回查](../definitions/workflows/leaf-calls.md)。
 

@@ -15,7 +15,7 @@ from fixtures import autopilot_support as persistence
 from fixtures.autopilot_support import install_training_dag
 from fixtures.console import CONSOLE_DIR, run_console
 
-from ergora.autopilot import handoff
+from ergora.autopilot import handoff, supervisor
 from ergora.autopilot.exports import _handoff_receipts
 from ergora.autopilot.state import _store
 
@@ -448,6 +448,9 @@ def test_status_reads_overdue_checkpoint_without_settling(autopilot_console, mon
         assert detail.status_code == 200, detail.text
         observed = detail.json()
         assert observed.pop("events")
+        projection = observed.pop("projection")
+        assert projection["pending_gate"]["overdue"] is True
+        assert projection["fence"]["checkpoint_overdue"] is True
         assert observed == {**saved, "checkpoint_overdue": True}
     assert snapshot() == before
 
@@ -484,8 +487,8 @@ def test_autopilot_decision_records_selected_carryover_blockers(autopilot_consol
     assert response.json()["decision_history"][-1]["carryover_blockers"] == [blocker_id]
 
 
-def test_autopilot_supervisor_chat_and_sessions_round_trip(autopilot_console):
-    client, _state, _repo = autopilot_console
+def test_autopilot_sessions_inspection_checkpoint_release_id_and_retired_chat(autopilot_console):
+    client, state, _repo = autopilot_console
 
     client.post(
         "/api/autopilot/profiles",
@@ -496,47 +499,51 @@ def test_autopilot_supervisor_chat_and_sessions_round_trip(autopilot_console):
     )
     started = client.post(
         "/api/autopilot/runs",
-        json={"profile": "sup-prof", "goal": "Chat bound run", "advance": True},
+        json={"profile": "sup-prof", "goal": "Session bound run", "advance": True},
     )
     assert started.status_code == 200, started.text
     paused_run = started.json()
     run_id = paused_run["run_id"]
+    decision_id = paused_run["pending_decision"]["decision_id"]
     assert paused_run["status"] == "awaiting_decision"
+    assert isinstance(paused_run.get("projection"), dict)
+    assert "approve" in paused_run["projection"]["permitted_actions"]
 
-    # First bilingual chat turn creates a persistent session
-    t1 = client.post("/api/autopilot/chat", json={"message": "配置列表", "project": "demo"})
-    assert t1.status_code == 200, t1.text
-    d1 = t1.json()
-    session_id = d1["session_id"]
-    assert d1["intent"] == "list_profiles"
-    assert "sup-prof" in d1["reply"]
-    assert isinstance(d1["suggested_actions"], list) and d1["suggested_actions"]
+    # Retired /api/autopilot/chat endpoint returns 404
+    assert client.post("/api/autopilot/chat", json={"message": "status", "project": "demo"}).status_code == 404
 
-    # Bind profile + inspect pending decision in Chinese
-    t2 = client.post("/api/autopilot/chat", json={"session_id": session_id, "message": "使用配置 sup-prof"})
-    assert t2.status_code == 200
-    assert t2.json()["profile_name"] == "sup-prof"
-
-    t3 = client.post(
-        "/api/autopilot/chat",
-        json={"session_id": session_id, "run_id": run_id, "message": "需要我决策"},
+    # HTTP checkpoint edit releasing a paused node requires matching decision_id; future-only edit does not
+    future_cp = client.post(
+        f"/api/autopilot/runs/{run_id}/checkpoint",
+        json={"node": "kernel/assess", "mode": "human", "when": "before"},
     )
-    assert t3.status_code == 200, t3.text
-    d3 = t3.json()
-    assert d3["run_id"] == run_id
-    assert d3["needs_human_decision"] is True
-    assert d3["pending_decision"]["short_node"] == "flow/map"
-    assert "flow/map" in d3["reply"]
+    assert future_cp.status_code == 200, future_cp.text
 
-    late = client.post("/api/autopilot/chat", json={"session_id": session_id, "message": "yes"})
-    assert late.status_code == 409 and d3["pending_decision"]["decision_id"] in late.json()["error"]
+    missing_id_cp = client.post(
+        f"/api/autopilot/runs/{run_id}/checkpoint",
+        json={"node": "flow/map", "mode": "auto"},
+    )
+    assert missing_id_cp.status_code == 409 and decision_id in missing_id_cp.json()["error"]
 
-    # Mid-flight checkpoint command via Chinese Supervisor chat
-    t4 = client.post("/api/autopilot/chat", json={"session_id": session_id, "message": "暂停 kernel/assess"})
-    assert t4.status_code == 200, t4.text
-    assert t4.json()["intent"] == "checkpoint"
+    stale_id_cp = client.post(
+        f"/api/autopilot/runs/{run_id}/checkpoint",
+        json={"node": "flow/map", "mode": "auto", "decision_id": "stale00000000000"},
+    )
+    assert stale_id_cp.status_code == 409 and decision_id in stale_id_cp.json()["error"]
 
-    # List and inspect sessions
+    released_cp = client.post(
+        f"/api/autopilot/runs/{run_id}/checkpoint",
+        json={"node": "flow/map", "mode": "auto", "decision_id": decision_id},
+    )
+    assert released_cp.status_code == 200, released_cp.text
+    assert released_cp.json()["status"] == "running"
+
+    # Persistent sessions remain inspectable read-only over HTTP
+    sess = supervisor.open_session(
+        state,
+        supervisor.OpenSessionOptions(session_id="sup-http-1", profile_name="sup-prof", run_id=run_id),
+    )
+    session_id = sess["session_id"]
     sessions_list = client.get("/api/autopilot/sessions", params={"project": "demo"}).json()["sessions"]
     assert [item["session_id"] for item in sessions_list] == [session_id]
 
@@ -544,7 +551,6 @@ def test_autopilot_supervisor_chat_and_sessions_round_trip(autopilot_console):
     assert detail.status_code == 200
     sess_doc = detail.json()
     assert sess_doc["active_run_id"] == run_id
-    assert len(sess_doc["transcript"]) == 8  # 4 user + 4 supervisor turns
 
     # Unknown session -> 404; invalid/traversal session -> 400
     assert client.get("/api/autopilot/sessions/no-such-session").status_code == 404
@@ -582,27 +588,13 @@ def test_autopilot_cli_and_supervisor_status_summarize_recorded_handoffs(autopil
     assert cli.main([*prefix, "status", run_id, "--format", "human"]) == 0
     assert "1 exported, 0 evidence packets" in capsys.readouterr().out
 
-    for output_args in (["--json"], ["--format", "json"]):
-        assert cli.main([*prefix, "chat", "--run", run_id, "--message", "status", *output_args]) == 0
-        turn = json.loads(capsys.readouterr().out)
-        assert turn["handoff_summary"] == status["handoff_summary"]
-        assert "1 exported, 0 evidence packets" in turn["reply"]
-    assert cli.main([*prefix, "chat", "--run", run_id, "--message", "aproove", "--json"]) == 0
-    guidance = json.loads(capsys.readouterr().out)
-    assert guidance["intent"] == "guidance"
-    commands = ["help", "status", "profiles", "start", "advance", "revise", "abort", "stop", "checkpoint"]
-    assert guidance["suggested_actions"] == commands
-    assert ", ".join(commands) in guidance["reply"]
+    sess = supervisor.open_session(state, supervisor.OpenSessionOptions(session_id="sup-ho", run_id=run_id))
+    projected = supervisor.project_bound_run(state, sess["session_id"])
+    assert projected is not None and projected["handoff_summary"] == status["handoff_summary"]
 
 
-def test_autopilot_events_hardening_conflicts_and_whitespace_chat_no_orphan(autopilot_console, tmp_path: Path):
+def test_autopilot_events_hardening_and_expired_decision_conflicts(autopilot_console, tmp_path: Path):
     client, state, _repo = autopilot_console
-
-    # 1. Whitespace-only /api/autopilot/chat must fail 400 BEFORE creating any session or lock file
-    sessions_dir = state.root / "autopilot" / "sessions"
-    blank_resp = client.post("/api/autopilot/chat", json={"message": "   \t\n  ", "project": "demo"})
-    assert blank_resp.status_code == 400
-    assert not sessions_dir.exists() or list(sessions_dir.iterdir()) == []
 
     # Keep the detail response bounded even for a large event history.
     created = client.post(
@@ -667,7 +659,6 @@ def test_autopilot_http_security_csrf_origin_and_auth_token(autopilot_console, t
         ("POST", f"/api/autopilot/runs/{run_id}/decide", {"action": "abort", "decision_id": "abc"}),
         ("POST", f"/api/autopilot/runs/{run_id}/checkpoint", {"node": "flow/map", "mode": "auto"}),
         ("POST", f"/api/autopilot/runs/{run_id}/stop", {"reason": "x"}),
-        ("POST", "/api/autopilot/chat", {"message": "help"}),
     ]
 
     for method, url, payload in mutating_requests:
@@ -855,9 +846,23 @@ current.pending_decision = {
 };
 current.execution_elapsed_seconds = 4.5;
 current.events = [{ timestamp: '2026-01-01T00:00:00Z', event: 'checkpoint_paused', details: { node: 'root/flow/map' } }];
+current.projection = {
+  run_id: 'abcdef0123456789',
+  phase: 'awaiting_checkpoint_before',
+  permitted_actions: ['approve', 'revise', 'abort', 'inspect', 'stop'],
+  input_required_actions: {},
+  fence: { stop_requested: false },
+};
 const second = {
   ...structuredClone(current), run_id: 'fedcba9876543210', status: 'running', pending_decision: null,
   initial_context: { goal: 'Second concurrent run' },
+  projection: {
+    run_id: 'fedcba9876543210',
+    phase: 'running',
+    permitted_actions: ['advance', 'inspect', 'stop'],
+    input_required_actions: {},
+    fence: { stop_requested: false },
+  },
 };
 const session = {
   session_id: 'sup-demo1', project: 'demo', profile_name: 'opt', active_run_id: 'abcdef0123456789',
@@ -992,31 +997,10 @@ def test_autopilot_bodyless_delete_clears_last_launch_profile():
     """)
 
 
-_CHAT_ACTIONS = """
-async function submitChat(message) {
-  const release = delay('chat');
-  await edit(get('chat-input'), message, 'input');
-  await get('chat-form').dispatch('submit');
-  return release;
-}
-
-async function sendWithFollowUp() {
-  await deleteLastProfile();
-  const release = await submitChat('需要我决策');
-  await edit(get('chat-input'), 'follow-up draft', 'input');
-  release();
-  await settle();
-}
-
-async function syncAfterChat() {
-  await sendWithFollowUp();
-  await click('sync');
-}
-
+_SESSION_ACTIONS = """
 const selectSecondRun = () => click('run-id="fedcba9876543210"');
 const selectSecondSession = () => edit(get('session-select'), 'sup-demo2');
 async function raceSelections() {
-  await syncAfterChat();
   const releaseRun = delay('runs/fedcba9876543210');
   const releaseSession = delay('sessions/sup-demo2');
   const selections = [selectSecondRun(), selectSecondSession()];
@@ -1026,40 +1010,131 @@ async function raceSelections() {
   await Promise.all(selections);
   await settle();
 }
-
-async function remountDuringChat() {
-  await raceSelections();
-  const release = await submitChat('status');
-  const original = get('root');
-  await click('sync');
-  assert.equal(original.isConnected, false);
-  return release;
-}
 """
 
 
-def _run_chat_console(script: str):
-    _run_checkpoint_console(_DECISION_ACTIONS, _CHAT_ACTIONS, script)
+def _run_session_console(script: str):
+    _run_checkpoint_console(_DECISION_ACTIONS, _SESSION_ACTIONS, script)
 
 
-def test_existing_session_chat_keeps_follow_up_draft_during_submission():
-    _run_chat_console("""
-    await sendWithFollowUp();
-    const request = requestLog('chat')[0];
-    assert.equal(request.headers['X-Ergora-Request'], '1');
-    assert.equal(request.body.message, '需要我决策');
-    assert.equal(request.body.session_id, 'sup-demo1');
-    assert.ok(!('project' in request.body));
-    assert.equal(get('chat-input').value, 'follow-up draft');
-    assert.equal(get('root').querySelectorAll('img,script').length, 0);
-    assert.ok(get('transcript').textContent.includes('OK <img src=x onerror=alert(3)>'));
+def test_autopilot_web_retires_chat_and_threads_checkpoint_decision_id():
+    _run_session_console("""
+    // Chat form is retired; read-only session inspection remains
+    assert.equal(get('chat-form'), null);
+    assert.equal(get('chat-input'), null);
+    assert.ok(get('session-select'));
+
+    // Toggling the paused node threads displayed decision_id without refetching
+    await click('leaf-toggle="flow/map"');
+    const cpReq = requestLog(checkpoint)[0];
+    assert.equal(cpReq.body.node, 'flow/map');
+    assert.equal(cpReq.body.mode, 'auto');
+    assert.equal(cpReq.body.decision_id, 'dec123456789abcd');
+    """)
+
+
+def test_autopilot_web_disables_decision_buttons_when_options_missing_and_respects_advance_projection():
+    run_console(_AUTOPILOT, _DASHBOARD, """
+    const secondLeaf = {
+      path: 'root/kernel/assess', short_path: 'kernel/assess', role: 'reviewer', readonly_safe: true,
+    };
+    const noOpts = makeRun('aaaa1111bbbb2222', 'Missing options', secondLeaf);
+    noOpts.status = 'awaiting_decision';
+    noOpts.pending_decision = {
+      decision_id: 'dec0000111122223', kind: 'node_checkpoint',
+      node: 'root/flow/map', short_node: 'flow/map', phase: 'before', round: 1,
+      summary: 'No options provided',
+    };
+    noOpts.projection = {
+      run_id: 'aaaa1111bbbb2222',
+      phase: 'awaiting_checkpoint_before',
+      permitted_actions: ['approve', 'revise', 'abort', 'inspect', 'stop'],
+      input_required_actions: {},
+      fence: { stop_requested: false },
+    };
+    const waitingExternal = makeRun('cccc3333dddd4444', 'Agent wait', secondLeaf);
+    waitingExternal.status = 'waiting_external';
+    waitingExternal.projection = {
+      run_id: 'cccc3333dddd4444',
+      phase: 'waiting_external',
+      permitted_actions: ['inspect', 'stop'],
+      input_required_actions: {},
+      fence: { stop_requested: false },
+    };
+    const missingProj = makeRun('eeee5555ffff6666', 'Null projection', secondLeaf);
+    missingProj.status = 'awaiting_decision';
+    missingProj.pending_decision = {
+      decision_id: 'dec9999888877776', kind: 'node_checkpoint',
+      node: 'root/flow/map', short_node: 'flow/map', phase: 'before', round: 1,
+      options: ['approve', 'revise', 'abort'],
+      summary: 'Projection missing',
+    };
+    missingProj.projection = null;
+    const missingProjId = makeRun('6666555544443333', 'Missing projection run_id', secondLeaf);
+    missingProjId.status = 'running';
+    missingProjId.projection = {
+      phase: 'running',
+      permitted_actions: ['advance', 'inspect', 'stop'],
+      input_required_actions: {},
+      fence: { stop_requested: false },
+    };
+    const stopActive = makeRun('7777888899990000', 'Stop active', secondLeaf);
+    stopActive.status = 'awaiting_decision';
+    stopActive.stop_request = { reason: 'operator stop' };
+    stopActive.projection = {
+      run_id: '7777888899990000',
+      phase: 'stopping',
+      permitted_actions: ['inspect', 'stop'],
+      input_required_actions: {},
+      fence: { stop_requested: true },
+    };
+    const sessionForA = {
+      session_id: 'sup-a', project: 'demo', profile_name: 'opt',
+      active_run_id: 'aaaa1111bbbb2222', transcript: [],
+    };
+    const sessionForMissingId = {
+      session_id: 'sup-missing-id', project: 'demo', profile_name: 'opt',
+      active_run_id: '6666555544443333', transcript: [],
+    };
+    await mount({
+      runs: [noOpts, waitingExternal, missingProj, missingProjId, stopActive],
+      sessions: [sessionForA, sessionForMissingId],
+      profiles: [],
+    });
+    // Missing options disables all decision buttons even with valid projection
+    assert.equal(get('decide="approve"').disabled, true);
+    assert.equal(get('decide="revise"').disabled, true);
+    assert.equal(get('decide="abort"').disabled, true);
+    // Switch to waitingExternal: advance disabled, AND session panel for sup-a must NOT show waitingExternal's phase/permissions
+    await click('run-id="cccc3333dddd4444"');
+    assert.equal(get('advance-run').disabled, true);
+    const sessionPanelText = main.textContent;
+    assert.ok(!sessionPanelText.includes('Phase: waiting_external'));
+    // Null projection fails closed on decisions and advance while preserving independent STOP
+    await click('run-id="eeee5555ffff6666"');
+    assert.equal(get('decide="approve"').disabled, true);
+    assert.equal(get('decide="revise"').disabled, true);
+    assert.equal(get('decide="abort"').disabled, true);
+    assert.equal(get('advance-run').disabled, true);
+    assert.equal(get('stop-run').disabled, false);
+    assert.ok(get('projection-warning'));
+    // Unidentified projection (missing projection.run_id) must fail closed on Advance and hide session badges
+    await click('run-id="6666555544443333"');
+    await edit(get('session-select'), 'sup-missing-id');
+    assert.equal(get('advance-run').disabled, true);
+    assert.equal(get('stop-run').disabled, false);
+    assert.ok(get('projection-warning'));
+    assert.ok(!main.textContent.includes('Phase: running'));
+    // STOP requested hides checkpoint edit controls
+    await click('run-id="7777888899990000"');
+    assert.equal(get('cp-apply'), null);
     """)
 
 
 def test_autopilot_sync_remount_completes_loading():
-    _run_chat_console("""
+    _run_session_console("""
     const original = get('root');
-    await syncAfterChat();
+    await click('sync');
     assert.equal(original.isConnected, false);
     assert.equal(get('loading'), null);
     assert.ok(get('run-detail'));
@@ -1067,30 +1142,16 @@ def test_autopilot_sync_remount_completes_loading():
 
 
 def test_concurrent_run_and_session_selection_keeps_both_responses():
-    _run_chat_console("""
+    _run_session_console("""
     await raceSelections();
     assert.equal(get('run-detail').getAttribute('data-autopilot-run-detail'), 'fedcba9876543210');
     assert.ok(get('transcript').textContent.includes('Second session transcript'));
     """)
 
 
-def test_chat_send_reenables_on_new_container_when_pending_submission_settles():
-    _run_chat_console("""
-    const release = await remountDuringChat();
-    const remounted = get('root');
-    assert.equal(get('chat-send').disabled, true);
-    release();
-    await settle();
-    assert.ok(get('root') === remounted);
-    assert.equal(get('chat-send').disabled, false);
-    """)
-
-
-def test_failed_selections_clear_previously_loaded_run_and_session_after_remount():
-    _run_chat_console("""
-    const release = await remountDuringChat();
-    release();
-    await settle();
+def test_failed_selections_clear_previously_loaded_run_and_session():
+    _run_session_console("""
+    await raceSelections();
     assert.equal(get('run-detail').getAttribute('data-autopilot-run-detail'), 'fedcba9876543210');
     assert.ok(get('transcript').textContent.includes('Second session transcript'));
 
@@ -1458,6 +1519,13 @@ def test_console_offers_review_retry_only_for_the_displayed_decision():
     run.pending_decision = {
       kind: 'final_acceptance', short_node: 'final_accept', phase: 'after',
       decision_id: '12345678abcdef00', options: ['retry', 'abort'],
+    };
+    run.projection = {
+      run_id: 'aaaabbbbccccdddd',
+      phase: 'awaiting_acceptance',
+      permitted_actions: ['retry', 'abort', 'inspect', 'stop'],
+      input_required_actions: {},
+      fence: { stop_requested: false },
     };
     run.acceptance_report = {round: 1, all_reviews_approved: false, review_verdicts: []};
     let posted;

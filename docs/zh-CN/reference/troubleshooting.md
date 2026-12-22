@@ -66,17 +66,7 @@ ergora workflow plumbing prepare-from-manifest "$MANIFEST_PATH" root/author \
 
 遇到不支持的版本或需要回滚时，一并恢复匹配的发行版和离线备份。[迁移与回滚](../architecture/state-migrations.md)
 
-## 4. TUI 与快捷键问题
-
-### `keybindings.json` 损坏导致 `ergora ui keymap` 或 `ergora ui terminal` 报错
-
-- **现象**：抛出指向 `$ERGORA_HOME/keybindings.json` 的显式 `ValueError`。
-- **原因**：配置文件存在 JSON 语法错误、未知动作名或为符号链接。
-- **修复**：重置为干净的默认快捷键：
-
-```bash
-ergora ui keymap --reset
-```
+## 4. 终端驾驶舱问题
 
 ### 在 `ergora ui terminal` 中输入 `!command` 被拒绝
 

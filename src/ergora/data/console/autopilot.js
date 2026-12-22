@@ -1,4 +1,4 @@
-// Autopilot Dashboard, Pending Checkpoint Decision Cards, and Bilingual Template Supervisor Chat.
+// Autopilot Dashboard, Pending Checkpoint Decision Cards, and Session Inspection.
 // All dynamic server data enters the DOM strictly as plain text nodes via ui.js helpers.
 import { api } from "./api.js";
 import { app } from "./state.js";
@@ -32,7 +32,6 @@ const RUN_STATUS_FILTERS = [
   ["failed", "failed · 失败"],
   ["needs_reconciliation", "needs_reconciliation · 待对账"],
 ];
-const QUICK_SUPERVISOR_CHIPS = ["profiles", "status", "需要我决策", "help"];
 
 const viewState = {
   scopeDir: null,
@@ -46,7 +45,6 @@ const viewState = {
   selectedTrajectory: null,
   selectedSessionId: null,
   selectedSession: null,
-  suggestedActions: [],
   filterProject: "",
   filterStatus: "",
   launchMode: "inline",
@@ -62,8 +60,6 @@ const viewState = {
   cpNode: "",
   cpMode: "human",
   cpWhen: "before",
-  chatInput: "",
-  bindSelectedRun: true,
   errorBanner: "",
   loading: false,
   busy: false,
@@ -647,7 +643,6 @@ function resetScopeIfNeeded() {
     viewState.launchAutoAdvance = false;
     viewState.decisionNote = "";
     viewState.stopReason = "";
-    viewState.chatInput = "";
     viewState.errorBanner = "";
     viewState.loading = false;
     viewState.busy = false;
@@ -842,7 +837,6 @@ async function selectSession(container, expectedScope, sessionId) {
   viewState.errorBanner = "";
   if (!sessionId) {
     viewState.selectedSession = null;
-    viewState.suggestedActions = [];
     renderContainer(container, expectedScope);
     return;
   }
@@ -865,7 +859,6 @@ async function selectSession(container, expectedScope, sessionId) {
     )
       return;
     viewState.selectedSession = null;
-    viewState.suggestedActions = [];
     viewState.errorBanner = error.message || "无法读取监管者会话";
     renderContainer(container, expectedScope);
   }
@@ -1228,6 +1221,23 @@ function renderReviewVerdicts(report) {
   return node("div", { className: "autopilot-meta" }, `审查结论: ${rows.join(" · ")}`);
 }
 
+function validProjectionFor(run) {
+  if (!run || !run.projection || typeof run.projection !== "object") {
+    return null;
+  }
+  if (
+    typeof run.projection.run_id !== "string" ||
+    !run.projection.run_id.trim() ||
+    run.projection.run_id !== run.run_id
+  ) {
+    return null;
+  }
+  if (!Array.isArray(run.projection.permitted_actions)) {
+    return null;
+  }
+  return run.projection;
+}
+
 function renderDecisionCard(container, expectedScope, run) {
   const pending = run?.pending_decision;
   if (
@@ -1238,7 +1248,19 @@ function renderDecisionCard(container, expectedScope, run) {
   ) {
     return null;
   }
-  const allowed = new Set(Array.isArray(pending.options) ? pending.options : ["approve", "revise", "abort"]);
+  const rawOptions = Array.isArray(pending.options) ? pending.options : [];
+  const projection = validProjectionFor(run);
+  const projectedPermitted = projection ? new Set(projection.permitted_actions) : null;
+  const hasDecisionId = typeof pending.decision_id === "string" && pending.decision_id.length > 0;
+  const allowed = new Set(
+    hasDecisionId && projectedPermitted
+      ? rawOptions.filter((opt) => typeof opt === "string" && projectedPermitted.has(opt))
+      : [],
+  );
+  const inputRequired =
+    projection?.input_required_actions && typeof projection.input_required_actions === "object"
+      ? projection.input_required_actions
+      : {};
   const isAcceptance = run.status === "awaiting_acceptance";
 
   const submitDecision = (action) =>
@@ -1340,6 +1362,13 @@ function renderDecisionCard(container, expectedScope, run) {
       `decision_id=${pending.decision_id} · kind=${pending.kind || "node_checkpoint"} · role=${pending.role || "operator"}${pending.expires_at ? ` · expires=${pending.expires_at}` : ""}`,
     ),
     node("p", { className: "autopilot-decision-summary" }, pending.summary || "等待操作者决策。"),
+    !projection
+      ? node(
+          "div",
+          { className: "info-bar", "data-autopilot-decision-projection-warning": "1" },
+          "未获取到围栏投影（projection unavailable），已禁用决策按钮；请刷新或使用独立停止控制。",
+        )
+      : null,
     acceptanceBox,
     node(
       "label",
@@ -1362,7 +1391,7 @@ function renderDecisionCard(container, expectedScope, run) {
           () => submitDecision(action), "secondary", { disabled: viewState.busy, "data-autopilot-decide": action }),
       ),
       button("✓ 同意通过 / Approve", () => submitDecision("approve"), "primary", {
-        disabled: viewState.busy || !allowed.has("approve"),
+        disabled: viewState.busy || !allowed.has("approve") || Boolean(inputRequired.approve),
         "data-autopilot-decide": "approve",
       }),
       button("↺ 退回修改 / Revise", () => submitDecision("revise"), "secondary", {
@@ -1371,7 +1400,7 @@ function renderDecisionCard(container, expectedScope, run) {
       }),
       allowed.has("retry")
         ? button("重试 / Retry", () => submitDecision("retry"), "secondary", {
-            disabled: viewState.busy,
+            disabled: viewState.busy || Boolean(inputRequired.retry),
             "data-autopilot-decide": "retry",
           })
         : null,
@@ -1391,9 +1420,12 @@ function renderRunDetail(container, expectedScope, run) {
   const nodeStates = run.node_states || {};
   const completedCount = leaves.filter((leaf) => nodeStates[leaf.path]?.status === "completed").length;
   const maxRounds = run.config?.budget?.max_rounds ?? 1;
-  const editable = !NON_EDITABLE_STATUSES.has(run.status);
-  const stoppable = !TERMINAL_STATUSES.has(run.status);
-  const canAdvance = run.status === "running" || run.status === "waiting_external";
+  const projection = validProjectionFor(run);
+  const projectedPermitted = projection ? new Set(projection.permitted_actions) : null;
+  const stopRequested = Boolean(run.stop_request) || Boolean(projection?.fence?.stop_requested);
+  const editable = !NON_EDITABLE_STATUSES.has(run.status) && !stopRequested;
+  const stoppable = !TERMINAL_STATUSES.has(run.status) && (!projectedPermitted || projectedPermitted.has("stop"));
+  const canAdvance = Boolean(projectedPermitted && projectedPermitted.has("advance"));
 
   const metrics = node(
     "div",
@@ -1493,21 +1525,21 @@ function renderRunDetail(container, expectedScope, run) {
         "secondary danger small",
         { disabled: viewState.busy || !stoppable, "data-autopilot-stop-run": "1" },
       ),
-      button(
-        "绑定监管者 / Bind Chat",
-        async () => {
-          viewState.bindSelectedRun = true;
-          await sendSupervisorMessage(container, expectedScope, "status", { forceBindRunId: run.run_id });
-        },
-        "secondary small",
-        { disabled: viewState.busy, "data-autopilot-bind-run": "1" },
-      ),
     ),
   );
 
   const toggleCheckpoint = (targetNode, mode, when) =>
     runMutation(container, expectedScope, async () => {
       const originRunId = run.run_id;
+      const pending = run.pending_decision;
+      const displayedDecisionId =
+        pending &&
+        typeof pending === "object" &&
+        typeof pending.decision_id === "string" &&
+        pending.decision_id &&
+        (pending.node === targetNode || pending.short_node === targetNode)
+          ? pending.decision_id
+          : null;
       viewState.errorBanner = "";
       const effectiveWhen = targetNode === "final_accept" ? "after" : when;
       try {
@@ -1515,6 +1547,7 @@ function renderRunDetail(container, expectedScope, run) {
           node: targetNode,
           mode,
           when: effectiveWhen,
+          ...(displayedDecisionId ? { decision_id: displayedDecisionId } : {}),
         });
         if (!isMountActive(container, expectedScope)) return;
         if (viewState.selectedRunId === originRunId) {
@@ -1526,7 +1559,12 @@ function renderRunDetail(container, expectedScope, run) {
       } catch (error) {
         if (!isMountActive(container, expectedScope)) return;
         if (viewState.selectedRunId === originRunId) {
-          viewState.errorBanner = error.message;
+          if (error.status === 409) {
+            await selectRun(container, expectedScope, originRunId, { preserveDraft: true });
+          }
+          if (isMountActive(container, expectedScope) && viewState.selectedRunId === originRunId) {
+            viewState.errorBanner = error.message;
+          }
         }
       }
     });
@@ -1683,6 +1721,13 @@ function renderRunDetail(container, expectedScope, run) {
       node("div", { className: "autopilot-inline-badges" }, statusBadge(run.status), reviewBadge(run)),
     ),
     run.stop_reason ? node("div", { className: "info-bar" }, `原因 / Reason: ${run.stop_reason}`) : null,
+    !projection && !TERMINAL_STATUSES.has(run.status)
+      ? node(
+          "div",
+          { className: "info-bar", "data-autopilot-projection-warning": "1" },
+          "未获取到围栏投影（projection unavailable），已禁用推进与决策按钮；独立停止控制仍可用。",
+        )
+      : null,
     metrics,
     actionControls,
     renderDecisionCard(container, expectedScope, run),
@@ -1826,58 +1871,9 @@ function renderRunsDashboardSection(container, expectedScope) {
   );
 }
 
-async function sendSupervisorMessage(container, expectedScope, rawMessage, { forceBindRunId = null } = {}) {
-  const message = String(rawMessage || "").trim();
-  if (!message) return;
-  await runMutation(container, expectedScope, async () => {
-    const originSessionId = viewState.selectedSessionId;
-    const originRunId = viewState.selectedRunId;
-    viewState.errorBanner = "";
-    const payload = { message };
-    if (originSessionId) payload.session_id = originSessionId;
-    const runToBind = forceBindRunId || (viewState.bindSelectedRun ? originRunId : null);
-    if (runToBind) payload.run_id = runToBind;
-    if (!originSessionId && app.project) payload.project = app.project;
-
-    try {
-      const turn = await api("/api/autopilot/chat", payload);
-      if (!isMountActive(container, expectedScope)) return;
-      if (viewState.chatInput.trim() === message) {
-        viewState.chatInput = "";
-      }
-      const sameSessionContext = viewState.selectedSessionId === originSessionId;
-      if (sameSessionContext) {
-        viewState.selectedSessionId = turn.session_id;
-        viewState.suggestedActions = Array.isArray(turn.suggested_actions) ? turn.suggested_actions : [];
-        viewState.selectedSession = {
-          ...(viewState.selectedSession || {}),
-          session_id: turn.session_id,
-          project: turn.project ?? viewState.selectedSession?.project ?? null,
-          profile_name: turn.profile_name ?? null,
-          active_run_id: turn.run_id ?? null,
-          transcript: Array.isArray(turn.transcript) ? turn.transcript : [],
-        };
-      }
-      if (turn.run_id && sameSessionContext && viewState.selectedRunId === originRunId) {
-        viewState.selectedRunId = turn.run_id;
-      }
-      await reloadAll(container, expectedScope, { preserveRun: true, preserveSession: true });
-    } catch (error) {
-      if (!isMountActive(container, expectedScope)) return;
-      if (viewState.selectedSessionId === originSessionId) {
-        viewState.errorBanner = error.message;
-      }
-    }
-  });
-}
-
 function buildTranscriptElements(transcript) {
   if (!Array.isArray(transcript) || !transcript.length) {
-    return [
-      empty(
-        "发送中/英文指令与模板监管者交互，例如：profiles / 配置列表、use profile <name> / 使用配置 <名>、status / 需要我决策、pause <node> / 暂停 <节点>、approve <decision_id> / 同意 <decision_id>。",
-      ),
-    ];
+    return [empty("该会话暂无历史记录。请使用上方运行控制卡片或 CLI 显式命令操作 Autopilot 运行。")];
   }
   return transcript.map((entry) => {
     const isUser = entry.role === "user";
@@ -1887,7 +1883,7 @@ function buildTranscriptElements(transcript) {
       node(
         "div",
         { className: "autopilot-chat-meta" },
-        node("strong", {}, isUser ? "操作者 / You" : "模板监管者 / Supervisor"),
+        node("strong", {}, isUser ? "操作者 / You" : "会话记录 / Session"),
         entry.intent ? badge(entry.intent, "gray") : null,
         entry.timestamp ? node("small", { className: "muted mono" }, entry.timestamp) : null,
       ),
@@ -1896,13 +1892,14 @@ function buildTranscriptElements(transcript) {
   });
 }
 
-function renderSupervisorChatSection(container, expectedScope) {
+function renderSessionInspectionSection(container, expectedScope) {
   const session = viewState.selectedSession;
   const transcript = Array.isArray(session?.transcript) ? session.transcript : [];
-  const allChips = [];
-  for (const chip of [...viewState.suggestedActions, ...QUICK_SUPERVISOR_CHIPS]) {
-    if (chip && !allChips.includes(chip)) allChips.push(chip);
-  }
+  const boundMatchesSelected =
+    Boolean(session?.active_run_id) &&
+    viewState.selectedRun?.run_id === session.active_run_id &&
+    Boolean(validProjectionFor(viewState.selectedRun));
+  const projection = boundMatchesSelected ? viewState.selectedRun.projection : null;
 
   const sessionBar = node(
     "div",
@@ -1911,11 +1908,11 @@ function renderSupervisorChatSection(container, expectedScope) {
       "select",
       {
         value: viewState.selectedSessionId || "",
-        "aria-label": "选择监管者会话",
+        "aria-label": "选择持久化会话",
         "data-autopilot-session-select": "1",
         onchange: (event) => selectSession(container, expectedScope, event.target.value),
       },
-      node("option", { value: "", selected: !viewState.selectedSessionId }, "＋ 新建会话 / New Session"),
+      node("option", { value: "", selected: !viewState.selectedSessionId }, "未选择会话 / No Session"),
       ...viewState.sessions.map((item) =>
         node(
           "option",
@@ -1924,20 +1921,22 @@ function renderSupervisorChatSection(container, expectedScope) {
         ),
       ),
     ),
-    button(
-      "＋ 新建会话 / New",
-      () => selectSession(container, expectedScope, ""),
-      "secondary small",
-      { disabled: viewState.busy, "data-autopilot-new-session": "1" },
-    ),
+    session?.active_run_id
+      ? button(
+          "打开绑定运行 / Open Bound Run",
+          () => selectRun(container, expectedScope, session.active_run_id),
+          "secondary small",
+          { disabled: viewState.busy, "data-autopilot-open-bound-run": "1" },
+        )
+      : null,
     button(
       "抽屉查看 / Drawer",
       () => {
         openDrawer({
-          title: "Template Supervisor 对话记录",
-          subtitle: session?.session_id || "未创建会话",
+          title: "持久化会话历史记录",
+          subtitle: session?.session_id || "未选择会话",
           content: node("div", { className: "autopilot-chat-transcript" }, ...buildTranscriptElements(transcript)),
-          kind: "autopilot-chat",
+          kind: "autopilot-session",
         });
       },
       "secondary small",
@@ -1948,80 +1947,19 @@ function renderSupervisorChatSection(container, expectedScope) {
   const bindingInfo = node(
     "div",
     { className: "autopilot-inline-badges" },
-    badge(`Session: ${session?.session_id || "新建 / new"}`, "gray"),
+    badge(`Session: ${session?.session_id || "未选择 / none"}`, "gray"),
+    session?.project ? badge(`Project: ${session.project}`, "gray") : null,
     session?.profile_name ? badge(`Profile: ${session.profile_name}`, "gray") : null,
     session?.active_run_id ? badge(`Bound Run: ${session.active_run_id}`, "amber") : null,
-  );
-
-  const chipsBar = node(
-    "div",
-    { className: "autopilot-chip-row", "data-autopilot-chips": "1" },
-    ...allChips.map((chip) =>
-      button(
-        chip,
-        () => {
-          if (chip.includes("<")) {
-            viewState.chatInput = chip;
-            renderContainer(container, expectedScope);
-            return;
-          }
-          sendSupervisorMessage(container, expectedScope, chip);
-        },
-        "autopilot-chip",
-        { disabled: viewState.busy, "data-autopilot-chip": chip },
-      ),
-    ),
-  );
-
-  const chatForm = node(
-    "form",
-    {
-      className: "autopilot-chat-form",
-      "data-autopilot-chat-form": "1",
-      onsubmit: async (event) => {
-        event.preventDefault();
-        await sendSupervisorMessage(container, expectedScope, viewState.chatInput);
-      },
-    },
-    node(
-      "label",
-      { className: "field-check" },
-      node("input", {
-        type: "checkbox",
-        checked: viewState.bindSelectedRun,
-        "data-autopilot-bind-checkbox": "1",
-        onchange: (event) => {
-          viewState.bindSelectedRun = Boolean(event.target.checked);
-        },
-      }),
-      viewState.selectedRunId
-        ? `发送时绑定当前选中运行 (${viewState.selectedRunId}) / Bind selected run`
-        : "发送时自动绑定当前选中运行 / Bind selected run",
-    ),
-    node(
-      "div",
-      { className: "search-row" },
-      node("input", {
-        type: "text",
-        value: viewState.chatInput,
-        placeholder: "输入监管者指令（中文或英文）… 例如：status / 需要我决策 / 暂停 kernel/assess / approve <decision_id>",
-        "aria-label": "监管者指令输入",
-        "data-autopilot-chat-input": "1",
-        oninput: (event) => {
-          viewState.chatInput = event.target.value;
-        },
-      }),
-      node(
-        "button",
-        { type: "submit", className: "primary", disabled: viewState.busy, "data-autopilot-chat-send": "1" },
-        "发送 / Send",
-      ),
-    ),
+    projection?.phase ? badge(`Phase: ${projection.phase}`, "gray") : null,
+    Array.isArray(projection?.permitted_actions) && projection.permitted_actions.length
+      ? badge(`Permitted: ${projection.permitted_actions.join(", ")}`, "gray")
+      : null,
   );
 
   return panel(
-    "双语模板监管者对话 / Bilingual Template Supervisor Chat",
-    "支持中英文自然指令管理配置、查询待审批检查点、动态插入人工门禁或直接审批。",
+    "持久化会话与绑定运行检查 / Session Inspection & Bound Controls",
+    "只读检视已保存会话的项目/配置/运行绑定与历史记录；运行控制请直接使用上方类型化按钮或 CLI 命令。",
     sessionBar,
     bindingInfo,
     node(
@@ -2029,8 +1967,6 @@ function renderSupervisorChatSection(container, expectedScope) {
       { className: "autopilot-chat-transcript", "data-autopilot-transcript": "1", "aria-live": "polite" },
       ...buildTranscriptElements(transcript),
     ),
-    chipsBar,
-    chatForm,
   );
 }
 
@@ -2046,7 +1982,7 @@ function renderContainer(container, expectedScope) {
     loadingHint,
     renderProfilesAndLaunchSection(container, expectedScope),
     renderRunsDashboardSection(container, expectedScope),
-    renderSupervisorChatSection(container, expectedScope),
+    renderSessionInspectionSection(container, expectedScope),
   ].filter(Boolean);
   container.replaceChildren(...sections);
 }
@@ -2060,7 +1996,7 @@ export function autopilotView({ refresh } = {}) {
   return [
     heading(
       "Autopilot 自动驾驶控制室",
-      "声明式工作流配置、可插拔人工检查点审批卡片与双语 Template Supervisor 会话面板。",
+      "声明式工作流配置、可插拔人工检查点审批卡片与绑定运行/会话检查面板。",
       button(
         "↻ 同步工作空间 / Sync",
         async () => {

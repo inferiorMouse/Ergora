@@ -43,8 +43,8 @@ def test_terminal_dispatch_completes_unique_commands_and_aliases(tmp_path):
     ambiguous = session.handle_line("/st")
     assert ambiguous.status == "error" and "/status" in ambiguous.output and "/stop" in ambiguous.output
     alias_overlap = session.handle_line("/s")
-    assert "/keymap" in alias_overlap.output and "/shortcuts" not in alias_overlap.output
-    assert session.handle_line("/sho").output == session.handle_line("/keymap").output
+    assert "/session" in alias_overlap.output and "/status" in alias_overlap.output and "/stop" in alias_overlap.output
+    assert session.handle_line("/se").output == session.handle_line("/session").output
     assert session.handle_line("/cl").data == {"clear_screen": True}
     assert session.handle_line("/qu").should_exit
 
@@ -82,9 +82,9 @@ def test_terminal_tab_cycles_and_preserves_arguments(tmp_path):
                 await until(lambda: composer.text == "/stop")
 
                 composer.complete_state = None
-                composer.set_document(Document("  /th minimal", len("  /th")))
+                composer.set_document(Document("  /do minimal", len("  /do")))
                 pipe.send_text("\t")
-                await until(lambda: composer.text == "  /theme minimal")
+                await until(lambda: composer.text == "  /doctor minimal")
 
                 composer.complete_state = None
                 composer.set_document(Document("/CL"))

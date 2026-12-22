@@ -115,10 +115,13 @@ def require_action_approval(run: dict, leaf: dict, record: dict) -> None:
 def handoff_approval(run: dict, handoff: dict) -> dict | None:
     """Reuse an explicit inspection only for the same frozen dossier and writer policy."""
     for sequence, entry in enumerate(run["decision_history"], 1):
+        issuance = entry.get("issuance", 0)
         if (entry.get("action") == "approve" and entry.get("writer_handoff") == handoff
                 and entry.get("phase") == "before" and entry.get("node") == handoff["writer"]
+                and type(issuance) is int and issuance >= 0
                 and entry.get("decision_id") == _decision_id(
-                    run["run_id"], sequence, entry["round"], handoff["writer"], "before", handoff)):
+                    run["run_id"], sequence, entry["round"], handoff["writer"], "before", handoff,
+                    issuance=issuance)):
             return entry
     return None
 
@@ -244,24 +247,60 @@ def checkpoint_expiry(run: dict[str, Any], clock: ClockFn | None) -> tuple[float
     return deadline, format_epoch(deadline)
 
 
-def _decision_id(run_id: str, seq: int, number: int, node: str, phase: str, card: dict | None) -> str:
-    seed = {"run_id": run_id, "seq": seq, "round": number, "node": node, "phase": phase}
+def decision_issuance(run: dict[str, Any]) -> int:
+    """Return monotonic issuance counter so same-round re-armed pauses never reuse a decision_id."""
+    changes = run.get("checkpoint_changes")
+    return len(changes) if isinstance(changes, list) else 0
+
+
+def _decision_id(
+    run_id: str,
+    seq: int,
+    number: int,
+    node: str,
+    phase: str,
+    card: dict | None,
+    *,
+    issuance: int = 0,
+) -> str:
+    seed: dict[str, Any] = {"run_id": run_id, "seq": seq, "round": number, "node": node, "phase": phase}
     if card is not None:
         seed["decision_card"] = card
+    if issuance > 0:
+        seed["issuance"] = issuance
     return canonical_sha256(seed)[:16]
 
 
-def new_decision_id(run: dict[str, Any], node: str, phase: str, *, card: dict | None = None) -> str:
-    return _decision_id(run["run_id"], len(run["decision_history"]) + 1, run["round"], node, phase, card)
+def new_decision_id(
+    run: dict[str, Any],
+    node: str,
+    phase: str,
+    *,
+    card: dict | None = None,
+    issuance: int | None = None,
+) -> str:
+    effective_issuance = decision_issuance(run) if issuance is None else issuance
+    return _decision_id(
+        run["run_id"],
+        len(run["decision_history"]) + 1,
+        run["round"],
+        node,
+        phase,
+        card,
+        issuance=effective_issuance,
+    )
 
 
 def verified_card(run_id: str, seq: int, action: str, decision: dict) -> dict:
     """Use the same authorization and original decision identity at commit and replay."""
     card = decision.get("decision_card")
+    issuance = decision.get("issuance", 0)
     if (not isinstance(card, dict) or card.get("kind") != CARD_ACTIONS[action]
             or not isinstance(card.get("allowed_actions"), list) or action not in card["allowed_actions"]
             or not {"round", "node", "phase"} <= decision.keys()
-            or decision.get("decision_id") != _decision_id(run_id, seq, decision["round"], decision["node"], decision["phase"], card)):
+            or type(issuance) is not int or issuance < 0
+            or decision.get("decision_id") != _decision_id(
+                run_id, seq, decision["round"], decision["node"], decision["phase"], card, issuance=issuance)):
         raise ValueError(f"Action {action!r} requires the original decision card")
     return card
 

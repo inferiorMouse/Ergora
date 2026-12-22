@@ -292,14 +292,7 @@ def register_autopilot_parser(commands: Any) -> None:
     cp_cmd.add_argument("node", help="DAG node path, unique suffix (e.g. kernel/assess), or final_accept")
     cp_cmd.add_argument("--mode", choices=("human", "auto"), required=True)
     cp_cmd.add_argument("--when", choices=("before", "after", "both"), help="Pause timing relative to node execution")
-
-    chat_cmd = ops.add_parser("chat", help="Converse with the persistent Template Supervisor")
-    chat_cmd.add_argument("--session", dest="session_id", help="Resume or name a Supervisor session ID")
-    chat_cmd.add_argument("--profile", help="Bind a saved Autopilot profile")
-    chat_cmd.add_argument("--config", type=Path, help="Bind a YAML/TOML/JSON config file")
-    chat_cmd.add_argument("--run", dest="run_id", help="Attach to an existing Autopilot run ID")
-    chat_cmd.add_argument("-m", "--message", help="Send a single non-interactive Supervisor message")
-    _add_output_format_argument(chat_cmd, default="human")
-    chat_cmd.add_argument(
-        "--json", action="store_const", const="json", dest="output_format", help="Alias for --format json",
+    cp_cmd.add_argument(
+        "--decision-id",
+        help="Displayed pending decision_id required when this edit releases an active pause",
     )

@@ -20,6 +20,7 @@ from ergora.autopilot.policy._types import (
     current_epoch,
     measure_tick,
 )
+from ergora.autopilot.settlement import _acceptance
 from ergora.autopilot.state import _measurement_history, _measurements, _store, external_ops
 from ergora.storage.state import State
 
@@ -463,6 +464,24 @@ def _project_pending_gate(run: dict[str, Any]) -> dict[str, Any] | None:
         gate["decision_card_kind"] = card["kind"]
     if isinstance(pending.get("action_sha256"), str):
         gate["action_sha256"] = pending["action_sha256"]
+    if status == "awaiting_acceptance" or run.get("acceptance_report"):
+        review_summary = _acceptance.summarize_review_outcome(run)
+        warnings: list[str] = []
+        if review_summary.get("contract_gap"):
+            warnings.append(f"review contract gap ({review_summary['contract_gap']})")
+        if review_summary.get("required_request_changes"):
+            warnings.append(f"required reviewer requested changes ({review_summary['required_request_changes']})")
+        if review_summary.get("advisory_request_changes"):
+            warnings.append(f"advisory reviewer requested changes ({review_summary['advisory_request_changes']})")
+        if _int_or_none(review_summary.get("unresolved_blockers")):
+            warnings.append(
+                f"{review_summary['unresolved_blockers']} unresolved blocking finding(s) "
+                "(optional --adjudicate available)"
+            )
+        if review_summary.get("review_outcome") is not None:
+            gate["review_outcome"] = review_summary["review_outcome"]
+        if warnings:
+            gate["review_warnings"] = warnings
     # Never copy raw `pending["summary"]` (may include quota excerpts or response text).
     gate["summary"] = _structured_gate_description(gate)
     return gate
@@ -627,23 +646,13 @@ def _is_distill_eligible(state: State, run: dict[str, Any], *, stop_requested: b
     return True
 
 
-def _approval_extra_input_requirements(run: dict[str, Any], pending_gate: dict[str, Any]) -> list[str]:
-    """Identify when final approval requires explicit waiver/adjudication flags."""
+def _approval_extra_input_requirements(run: dict[str, Any], _pending_gate: dict[str, Any]) -> list[str]:
+    """Identify binding extra flags required before final approval can succeed."""
     if str(run.get("status") or "") != "awaiting_acceptance":
         return []
     required: list[str] = []
-    advisory = _as_dict(run.get("compaction_advisory"))
-    if (
-        slice_metrics.budget_exceeded(run)
-        or advisory.get("hard_violation") is True
-        or advisory.get("blocks_acceptance") is True
-    ):
+    if slice_metrics.budget_exceeded(run):
         required.append("--waive-slice-budget")
-    report = _as_dict(run.get("acceptance_report"))
-    review_ledger = _as_dict(report.get("review_ledger"))
-    unresolved = review_ledger.get("unresolved_blocking_findings")
-    if (isinstance(unresolved, list) and unresolved) or _int_or_none(pending_gate.get("unresolved_blockers")):
-        required.append("--adjudicate")
     return required
 
 
@@ -775,7 +784,7 @@ def _plan_actions(
                         "reason": (
                             f"Advancing past checkpoint requires host collector for provider '{remote_provider}'"
                             if status != "awaiting_acceptance" and remote_provider is not None
-                            else "Final approval requires explicit adjudication or slice-budget waiver flags"
+                            else "Final approval requires --waive-slice-budget for an exceeded binding slice budget"
                         ),
                     }
                 else:

@@ -40,7 +40,6 @@ from ergora.interfaces.http.improvement_http import (
 from ergora.interfaces.http.routing_http import build_routing_router, enriched_model_catalog
 from ergora.interfaces.http.sessions_http import build_sessions_router
 from ergora.interfaces.presentation.brand import brand_payload
-from ergora.interfaces.presentation.keybindings import keybindings_payload
 from ergora.runtime.budget_clock import MAX_AGENT_WALL_SECONDS
 from ergora.storage.assets import write_atomic_text
 from ergora.storage.state import State
@@ -216,10 +215,6 @@ def create_app(home: Path | None = None, *, auth_token: str | None = None,
     @application.get("/api/ui/brand")
     def ui_brand():
         return brand_payload()
-
-    @application.get("/api/ui/keybindings")
-    def ui_keybindings():
-        return keybindings_payload(state.root)
 
     @application.get("/api/bootstrap")
     def bootstrap():

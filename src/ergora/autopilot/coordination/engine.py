@@ -1451,12 +1451,13 @@ def advance_run(
     counterfactual_provider: CounterfactualProvider | None = None,
     clock: ClockFn | None = None,
     on_event: EventCallback | None = None,
+    expected_epoch: int | None = None,
 ) -> dict[str, Any]:
     """Continue a runnable Autopilot run until completion, checkpoint, or reconciliation."""
     ctx = _prepare_advance_context(state, run_id, leaf_runner=leaf_runner, clock=clock, on_event=on_event,
                                    measurement_provider=measurement_provider,
                                    counterfactual_provider=counterfactual_provider)
-    return _after_transition(state, _scheduler.drive_run(ctx, run_id))
+    return _after_transition(state, _scheduler.drive_run(ctx, run_id, expected_epoch=expected_epoch))
 
 
 def retry_failed_run(
@@ -1543,6 +1544,8 @@ def _edit_checkpoint(
                     raise AutopilotConflictError(f"Autopilot run {run_id} expired: {run['stop_reason']}")
                 if run["status"] in NON_EDITABLE_STATUSES:
                     raise AutopilotConflictError(f"Cannot modify checkpoints on run {run_id} (status={run['status']})")
+                if _store.stop_flag_present(run_dir) or run.get("stop_request"):
+                    raise AutopilotConflictError(f"Cannot modify checkpoints on run {run_id}: STOP requested")
                 if edit is None:
                     if run.get("pending_decision"):
                         return run
@@ -1767,6 +1770,11 @@ def _decide_run_locked_once(
     action = request.action
     with _store.state_lock(ctx.run_dir):
         _, run = _store.load_run_state(ctx.state, run_id)
+        if opts.expected_epoch is not None and int(run["fencing_epoch"]) != opts.expected_epoch:
+            raise AutopilotConflictError(
+                f"Autopilot run {run_id} state changed concurrently "
+                f"(expected fencing_epoch={opts.expected_epoch}, actual={run['fencing_epoch']})"
+            )
         _verify_decision_inputs(ctx, run, action)
         expected_id = opts.expected_decision_id
         if opts.require_pending or action in CARD_ACTIONS:

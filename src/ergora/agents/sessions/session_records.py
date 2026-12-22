@@ -199,6 +199,23 @@ def inspect_session(state: State, project_id: str, session_id: str, *, after: in
             'next_after': after + limit if len(turns) > after + limit else None}
 
 
+def latest_active_session_id(state: State, project_id: str) -> str:
+    """Return and verify the single most recently active native session in the project."""
+    state.project(project_id)
+    with state.connect() as db:
+        row = db.execute(
+            "SELECT json_extract(document,'$.session.id') AS sid "
+            "FROM agent_runs WHERE project=? AND json_extract(document,'$.session.id') IS NOT NULL "
+            "GROUP BY sid ORDER BY MAX(rowid) DESC LIMIT 1",
+            (project_id,),
+        ).fetchone()
+    if row is None or not isinstance(row[0], str) or not row[0]:
+        raise ValueError(f"No recorded native sessions found for project {project_id!r}")
+    sid = row[0]
+    inspect_session(state, project_id, sid, after=0, limit=1, verify_executable=False)
+    return sid
+
+
 def _session_prompt(prompt, timeout):
     contracts.validate(prompt, {'type': 'string', 'pattern': r'\S', 'maxLength': 1_000_000}, 'Session prompt')
     if '\0' in prompt or len(prompt.encode('utf-8')) > 1_000_000:

@@ -1,4 +1,4 @@
-"""Terminal input syntax, command catalog and results."""
+"""Terminal input syntax, real slash command catalog, static shortcuts, and opt-in shell."""
 
 from __future__ import annotations
 
@@ -12,48 +12,56 @@ from typing import Any
 from ergora.runtime.process import processes
 
 SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
-    ("/autopilot", "Converse with the persistent Autopilot Template Supervisor"),
-    ("/goal", "Manage this session's goal"),
-    ("/plan", "Switch to read-only Plan mode before editing"),
-    ("/status", "Show workspace, project, and local Goal Lock summary"),
-    ("/approve", "Confirm pending local Goal Lock draft or inspect approval status"),
-    ("/stop", "Stop active turn or stop local Goal Lock"),
-    ("/dag", "List registered projects and mark the active project"),
-    ("/agents", "Show agent runs, sessions, and local Goal Lock state"),
-    ("/review", "Show the review CLI and local Goal Lock status"),
-    ("/evidence", "Show verification evidence summary"),
-    ("/diff", "Show git working-tree summary for active project"),
-    ("/rewind", "Inspect checkpoints and rewind session notes/transcript"),
-    ("/clear", "Clear session transcript while preserving active local Goal Lock"),
-    ("/model", "Show or switch session model preference and inspect project role bindings"),
-    ("/backend", "Inspect or switch per-role backends and models for the active project"),
-    ("/permissions", "Show current execution mode and approval boundary"),
-    ("/context", "Show pinned @references, #constraints, and session context"),
-    ("/compact", "Compact transcript while preserving #constraints and Goal Lock"),
-    ("/resume", "List recent sessions for active project"),
-    ("/init", "Show quick Ergora project setup and onboarding commands"),
-    ("/config", "Show active TUI theme and keybindings settings"),
-    ("/console", "Show local Obsidian Web Console URL and launch command"),
+    ("/status", "Show project, native session, bound Autopilot projection, and advisory card"),
+    ("/autopilot", "Inspect and control the bound Autopilot run with explicit typed actions"),
+    ("/card", "Inspect, confirm, decline, or compare the Phase 1 advisory preparation card"),
+    ("/session", "List, inspect, attach, start, detach, or check receipts for native sessions"),
+    ("/stop", "Stop an explicit target: /stop turn | /stop run [reason] | /stop detach"),
+    ("/backend", "Inspect or preview/apply per-role backends and models for the active project"),
+    ("/agents", "Show recent recorded native agent runs and sessions for the active project"),
+    ("/diff", "Show git working-tree summary for the active project"),
+    ("/clear", "Clear visible terminal transcript"),
     ("/doctor", "Inspect local Ergora TUI, state, and optional extras readiness"),
-    ("/keymap", "Show customizable keyboard shortcuts (alias: /shortcuts)"),
-    ("/theme", "Inspect the Obsidian palette"),
-    ("/help", "Show all slash commands and input prefixes"),
+    ("/help", "Show slash commands, input prefixes, and terminal keyboard shortcuts"),
     ("/exit", "Exit the terminal (alias: /quit)"),
 )
 SLASH_COMMAND_TARGETS = {entry[0]: entry for entry in SLASH_COMMANDS}
-SLASH_COMMAND_TARGETS["/shortcuts"] = SLASH_COMMAND_TARGETS["/keymap"]
 SLASH_COMMAND_TARGETS["/quit"] = SLASH_COMMAND_TARGETS["/exit"]
+
+TUI_SHORTCUTS: tuple[tuple[str, str], ...] = (
+    ("Enter", "Send command or prompt (when idle; /stop also accepted while busy)"),
+    ("Esc+Enter", "Insert newline in composer"),
+    ("Tab", "Complete slash command"),
+    ("Ctrl+C", "Clear composer when idle; interrupt active foreground turn, advance, or !shell when busy"),
+    ("Ctrl+D", "Exit when idle; interrupt active foreground turn, advance, or !shell when busy"),
+    ("PageUp / PageDown", "Scroll transcript viewport up / down"),
+    ("?", "Show terminal keyboard shortcuts and input prefixes"),
+)
+
+
+def format_tui_shortcuts() -> str:
+    """Render static keyboard shortcut help matching actual terminal bindings."""
+    lines = [
+        "Terminal keyboard shortcuts (bound in ergora ui terminal):",
+        *[f"  {keys:<18} {desc}" for keys, desc in TUI_SHORTCUTS],
+        "",
+        "Input prefixes:",
+        "  /command           Run an explicit slash command (unique prefixes accepted)",
+        "  !<command>         Run a local command without shell expansion (requires --allow-shell)",
+        "  ?                  Show this shortcut summary",
+        "  <plain text>       Send one native agent turn only when explicitly attached with turns enabled",
+    ]
+    return "\n".join(lines)
 
 
 @dataclass(frozen=True)
 class ParsedInput:
-    """Normalized representation of one composer line across the five prefixes."""
+    """Normalized representation of one composer line."""
 
-    kind: str  # command | context_ref | shell | note | help | prompt | empty
+    kind: str  # command | shell | help | prompt | empty
     raw: str
     command: str = ""
     args: str = ""
-    refs: tuple[str, ...] = ()
     body: str = ""
 
 
@@ -67,37 +75,24 @@ class CommandResult:
     data: dict[str, Any] = field(default_factory=dict)
 
 
-def parse_goal_objective(objective: str) -> tuple[str, bool]:
-    if objective.endswith(" --yes"):
-        return objective.removesuffix(" --yes"), True
-    if objective.startswith("--yes "):
-        return objective.removeprefix("--yes "), True
-    return objective, False
-
-
 def parse_input_line(raw: str) -> ParsedInput:
-    """Parse one input line into command, @ref, !shell, #note, ?help, or prompt."""
+    """Parse one input line into command, !shell, ?help, prompt, or empty."""
     stripped = raw.strip()
     if not stripped:
-        result = ParsedInput(kind="empty", raw=raw)
-    elif stripped == "?":
-        result = ParsedInput(kind="help", raw=raw)
-    elif stripped.startswith("/"):
+        return ParsedInput(kind="empty", raw=raw)
+    if stripped == "?":
+        return ParsedInput(kind="help", raw=raw)
+    if stripped.startswith("/"):
         parts = stripped.split(None, 1)
-        result = ParsedInput(kind="command", raw=raw, command=parts[0].lower(), args=parts[1].strip() if len(parts) > 1 else "")
-    elif stripped.startswith("!"):
-        result = ParsedInput(kind="shell", raw=raw, body=stripped[1:].strip())
-    elif stripped.startswith("#"):
-        result = ParsedInput(kind="note", raw=raw, body=stripped[1:].strip())
-    else:
-        tokens = stripped.split()
-        refs = tuple(token[1:] for token in tokens if token.startswith("@") and len(token) > 1)
-        if refs:
-            remainder = " ".join(token for token in tokens if not (token.startswith("@") and len(token) > 1))
-            result = ParsedInput(kind="context_ref", raw=raw, refs=refs, body=remainder)
-        else:
-            result = ParsedInput(kind="prompt", raw=raw, body=stripped)
-    return result
+        return ParsedInput(
+            kind="command",
+            raw=raw,
+            command=parts[0].lower(),
+            args=parts[1].strip() if len(parts) > 1 else "",
+        )
+    if stripped.startswith("!"):
+        return ParsedInput(kind="shell", raw=raw, body=stripped[1:].strip())
+    return ParsedInput(kind="prompt", raw=raw, body=stripped)
 
 
 MAX_SHELL_OUTPUT_CHARS = 8192
@@ -114,12 +109,14 @@ def _exec_shell_argv(argv: list[str], cwd: Path, stop: Event) -> CommandResult:
     try:
         with TemporaryDirectory(prefix="ergora-tui-") as directory:
             output = Path(directory) / "output"
-            result = processes.run(argv, cwd, output, SHELL_TIMEOUT_SECONDS,
-                                   stop_requested=stop.is_set)
-            combined = truncate_output("".join(
-                file.read_text(encoding="utf-8", errors="replace")
-                for file in (output / "stdout.txt", output / "stderr.txt") if file.exists()
-            ).strip())
+            result = processes.run(argv, cwd, output, SHELL_TIMEOUT_SECONDS, stop_requested=stop.is_set)
+            combined = truncate_output(
+                "".join(
+                    file.read_text(encoding="utf-8", errors="replace")
+                    for file in (output / "stdout.txt", output / "stderr.txt")
+                    if file.exists()
+                ).strip()
+            )
     except OSError as error:
         return CommandResult(output=f"Command failed (cwd={cwd}): {error}", status="error")
     if result["status"] == "cancelled":
@@ -127,8 +124,11 @@ def _exec_shell_argv(argv: list[str], cwd: Path, stop: Event) -> CommandResult:
     if result["status"] == "timed_out":
         return CommandResult(output=f"Command timed out after {SHELL_TIMEOUT_SECONDS}s.", status="error")
     code = result["returncode"]
-    return CommandResult(output=combined or f"(exit {code})", status="ok" if code == 0 else "error",
-                         data={"returncode": code, "cwd": str(cwd)})
+    return CommandResult(
+        output=combined or f"(exit {code})",
+        status="ok" if code == 0 else "error",
+        data={"returncode": code, "cwd": str(cwd)},
+    )
 
 
 def handle_shell(command_text: str, *, allowed: bool, stop: Event) -> CommandResult:

@@ -2,7 +2,7 @@
 
 English · [简体中文](../zh-CN/operations/tui-and-themes.md) · [Documentation](../README.md)
 
-Ergora provides a full-screen terminal console (`ergora ui terminal`), customizable keyboard shortcuts (`ergora ui keymap`), monochrome themes (`ergora ui theme`), and an Obsidian Dark web console (`ergora ui web`). All UI assets stay local and offline.
+Ergora provides a full-screen terminal cockpit (`ergora ui terminal`), monochrome themes (`ergora ui theme`), and an Obsidian Dark web console (`ergora ui web`). All UI assets stay local and offline.
 
 ## 1. Install Optional TUI Extras
 
@@ -20,50 +20,51 @@ ergora doctor --json
 
 If `prompt_toolkit` is absent, `ergora ui terminal` falls back to standard line input without errors.
 
-## 2. Start and Use the Terminal Console
+## 2. Start and Use the Terminal Cockpit
 
 ![Ergora inline TUI session](../assets/demos/tui-inline-session.svg)
 
-Start the console. Enter sends input, Esc+Enter adds a line, and Page Up or Page Down scrolls the transcript. Start with `/status`, `/backend`, or `/help`.
+Start the console. Enter sends input, Esc+Enter adds a line, and Page Up or Page Down scrolls the transcript. Start with `/status`, `/autopilot`, `/card`, `/session`, `/backend`, or `/help`.
 
 ```bash
 ergora ui terminal
 ```
 
-You can also bind a project, pick a mode, pass a startup prompt, or resume a previous session:
+You can also bind a project, attach an Autopilot run, inspect or continue a recorded native agent session, or opt in to foreground native turns:
 
 ```bash
-ergora ui terminal --project demo-opt --mode guided
-ergora ui terminal -p "/status"
-ergora ui terminal -c
-ergora ui terminal -r SESSION_ID
+ergora ui terminal --project demo-opt --run RUN_ID
+ergora ui terminal --project demo-opt -p "/status"
+ergora ui terminal --project demo-opt -c
+ergora ui terminal --project demo-opt --native-session SESSION_ID --enable-turns
 ```
 
 Common startup flags:
 
 | Flag | Purpose |
 |---|---|
-| `--project PROJECT` | Bind the session to one registered project |
-| `-p, --prompt PROMPT` | Run one initial prompt or slash command on startup |
-| `-c, --continue` | Continue the latest recorded session for the project |
-| `-r, --resume SESSION` | Attach to one recorded session ID |
-| `--mode {plan,guided,goal_lock}` | Set the initial execution mode |
-| `--model MODEL` | Set the preferred model label for this session |
-| `--goal GOAL` | Draft a local Goal Lock contract on startup (`--yes` approves immediately) |
+| `--project PROJECT` | Bind the terminal to one registered project |
+| `-p, --prompt PROMPT` | Run one initial slash command (or opt-in turn) on startup |
+| `-c, --continue` | Attach to the most recently active native session for the project |
+| `-r, --resume, --native-session SESSION` | Attach to an explicit recorded native session ID under the project |
+| `--supervisor-session ID` | Optional persistent Autopilot session ID to inspect/bind |
+| `--run RUN_ID` | Optional Autopilot run ID to attach directly |
+| `--agent-role ROLE` | Optional native agent role for starting a new native session |
+| `--enable-turns` | Opt in to sending foreground native agent turns for plain prompts |
 | `--banner` | Print one ANSI-free banner for non-interactive CI output |
 | `--allow-shell` | Allow `!command` local execution without shell expansion |
 
 ### Input Prefixes
 
-The TUI composer supports five fast prefixes:
+The TUI composer supports three explicit prefixes plus opt-in plain prompts:
 
 | Prefix | Action | Example |
 |---|---|---|
-| `/` | Run a slash command | `/status`, `/plan`, `/keymap` |
-| `@` | Pin a workspace file or path reference into session context | `@train.py` |
-| `#` | Pin a persistent session constraint preserved across `/compact` | `#keep baseline unchanged` |
+| `/` | Run an explicit slash command | `/status`, `/autopilot`, `/card` |
 | `!` | Run a local command directly when you pass `--allow-shell` (`stdin` closed, output bounded) | `!git status -sb` |
-| `?` | Show the keyboard shortcut cheat sheet | `?` |
+| `?` | Show the static terminal keyboard shortcuts | `?` |
+
+Plain piped text in non-TTY mode never triggers an unintended backend send unless `--enable-turns` is explicitly enabled.
 
 ### Core Slash Commands
 
@@ -71,51 +72,31 @@ Type a unique slash-command prefix, such as `/stat` for `/status`. Press Enter t
 
 | Command | Purpose |
 |---|---|
-| `/status`, `/doctor`, `/config` | Show project state, optional extras, theme, and active settings |
-| `/autopilot` | Converse with the persistent Autopilot Template Supervisor (`profiles`, `use profile`, `start`, `status`, `pause`, `auto`, `approve`, `revise`, `stop`) |
-| `/plan`, `/permissions`, `/backend`, `/model` | Switch to readonly Plan mode, check boundaries, preview or apply role backends and models (`preview_sha256`), or inspect bindings and set session model |
-| `/goal`, `/approve`, `/stop` | Draft, confirm, pause, resume, or stop a Goal Lock persisted to the Autopilot Supervisor session |
-| `/dag`, `/agents`, `/review`, `/evidence`, `/diff` | Inspect registered projects, agent runs, review commands and Goal Lock status, evidence, and working-tree diff |
-| `/context`, `/compact`, `/rewind`, `/clear` | Inspect pinned context, compact history, rewind checkpoints, or clear transcript |
-| `/theme`, `/keymap`, `/console`, `/help`, `/exit` | Manage themes, shortcuts, web console URL, help, and exit |
+| `/status`, `/doctor` | Show project state, native session, bound Autopilot projection, advisory card, and optional extras |
+| `/autopilot` | Inspect and control the bound Autopilot run (`status`, `attach`, `detach`, `advance`, `pause`, `checkpoint`, `decide`, `note`, `stop`, `events`) |
+| `/card` | Inspect, confirm once, decline locally, or review session-only comparisons for the Phase 1 advisory preparation card |
+| `/session` | List, inspect, attach, start, detach, or check `continuation_receipt` for project-bound native sessions |
+| `/stop` | Stop an explicit target independently: `/stop turn`, `/stop run [reason]`, or `/stop detach` |
+| `/backend`, `/agents`, `/diff` | Preview or apply per-role backends/models (`preview_sha256`), list recorded native runs, or check working-tree git status |
+| `/clear`, `/help`, `/exit` | Clear visible transcript, show commands and bound shortcuts, or exit (`/quit`) |
 
-### Persisted Goal Lock Boundary
+### Separated Identities and Phase 1 Advisory Cards
 
-`/goal` and `--goal` persist the active Goal Lock contract and revision digest into the TUI's Autopilot Supervisor session under `$ERGORA_HOME/autopilot/sessions/`, so restarting with `ergora ui terminal --resume SESSION_ID` reloads the locked contract and `/exit` guard automatically. Use `/autopilot` (or `ergora run`) to drive config-based workflows under read-only leaf admission; `/goal` does not silently widen readonly grants or authorize real GPU training. See [Autopilot and Supervisor](autopilot.md).
+Native agent sessions (`--native-session` / `/session`) are resolved strictly under the selected project and never flow into supervisor lookup or silent creation. Autopilot runs (`--run` / `/autopilot attach`) are attached independently with cross-project rejection. `/card` projects `engine.project_session_next` into a read-only preparation card that suppresses dispatch on STOP, stale state, missing inputs, or review warnings, and only submits via typed engine APIs on explicit human `/card confirm`.
 
-## 3. Customize Keyboard Shortcuts
+## 3. Built-in Terminal Keyboard Shortcuts
 
-Ergora ships 15 default keyboard bindings aligned with modern terminal and editor workflows. Ergora stores shortcuts in `$ERGORA_HOME/keybindings.json`.
+The terminal cockpit binds these keys directly (inspect anytime with `?` or `/help`):
 
-Inspect active bindings:
-
-```bash
-ergora ui keymap
-ergora ui keymap --json
-```
-
-Override one binding or reset defaults:
-
-```bash
-ergora ui keymap --set command.palette=Ctrl+Shift+P
-ergora ui keymap --reset
-```
-
-Key default shortcuts across TUI and Web Console:
-
-| Action | Default Keys | Scope |
-|---|---|---|
-| Cycle execution mode (`Plan -> Guided -> Goal Lock`) | `Shift+Tab` | Global |
-| Queue a follow-up prompt while running | `Tab` | Composer |
-| Open fuzzy command palette | `Ctrl+P` / `Ctrl+K` | Global |
-| Interrupt active turn or close overlay | `Esc` | Global |
-| Open checkpoint rewind menu | `Esc Esc` | Global |
-| Expand full transcript or clear viewport | `Ctrl+O` / `Ctrl+L` | Global |
-| Reverse-search history or open `$EDITOR` | `Ctrl+R` / `Ctrl+G` | Composer |
-| Switch workspace views (Tasks, Agents, Review, Evidence) | `Ctrl+1` .. `Ctrl+4` | Workspace |
-| Open shortcut cheat sheet | `?` | Composer |
-
-If `$ERGORA_HOME/keybindings.json` becomes corrupt, Ergora reports an explicit parse error instead of silently hiding it. Run `ergora ui keymap --reset` to restore clean defaults.
+| Keys | Action |
+|---|---|
+| `Enter` | Send command or prompt (when idle; `/stop` also accepted while busy) |
+| `Esc+Enter` | Insert newline in composer |
+| `Tab` | Complete slash command |
+| `Ctrl+C` | Clear composer when idle; interrupt active foreground turn, advance, or `!shell` when busy |
+| `Ctrl+D` | Exit when idle; interrupt active foreground turn, advance, or `!shell` when busy |
+| `PageUp` / `PageDown` | Scroll transcript viewport up / down |
+| `?` | Show shortcut summary |
 
 ## 4. Obsidian Dark Theme
 

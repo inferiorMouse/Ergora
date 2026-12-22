@@ -24,7 +24,7 @@ const TAB_LABELS = {
   definitions: ["⋈", "Agent 与组合库", "definitions"],
 };
 
-const FALLBACK_KEYBINDINGS = [
+const WEB_SHORTCUTS = [
   { action: "command_palette", keys: "Ctrl+K / Cmd+K", description: "打开命令与快捷跳转面板" },
   { action: "close_overlay", keys: "Esc", description: "关闭抽屉或命令面板" },
   { action: "refresh_workspace", keys: "Alt+R", description: "刷新当前工作空间状态" },
@@ -37,7 +37,6 @@ const SAFE_SVG_ASSET_RE = /^\/assets\/[A-Za-z0-9._-]+\.svg$/;
 let callbacks = { refresh: null, render: null, helpDialog: null, projectDialog: null };
 let paletteItems = [];
 let paletteIndex = 0;
-let cachedKeybindings = null;
 let activeDrawer = null;
 let lastDrawerTrigger = null;
 let goalSnapshot = null;
@@ -142,12 +141,6 @@ async function hydrateOptionalUiAssets() {
     } catch {
       // /api/ui/brand is optional; keep static /assets/favicon.svg.
     }
-  }
-  try {
-    const kb = await api("/api/ui/keybindings");
-    if (kb && typeof kb === "object") cachedKeybindings = kb;
-  } catch {
-    cachedKeybindings = null;
   }
 }
 
@@ -339,82 +332,23 @@ function buildPaletteEntries() {
   return entries;
 }
 
-function formatKeyChord(keys) {
-  if (Array.isArray(keys)) return keys.map((item) => String(item)).join(" / ");
-  if (keys && typeof keys === "object") {
-    if (keys.keys !== undefined) return formatKeyChord(keys.keys);
-    return JSON.stringify(keys);
-  }
-  return String(keys ?? "");
-}
-
 function openShortcutsDrawer() {
-  const rows = [];
-  const rawBindings = cachedKeybindings?.bindings;
-  if (Array.isArray(rawBindings)) {
-    for (const item of rawBindings) {
-      if (!item || typeof item !== "object") continue;
-      const action = String(item.action || "action");
-      const description = String(item.description || action);
-      const meta = [action];
-      if (item.scope) meta.push(String(item.scope));
-      if (item.source && item.source !== "default") meta.push(String(item.source));
-      rows.push(
-        node(
-          "div",
-          { className: "list-item row-between" },
-          node(
-            "div",
-            {},
-            node("strong", {}, description),
-            node("small", { className: "muted" }, ` · ${meta.join(" · ")}`),
-          ),
-          node("kbd", {}, formatKeyChord(item.keys)),
-        ),
-      );
-    }
-  } else if (rawBindings && typeof rawBindings === "object") {
-    for (const [action, raw] of Object.entries(rawBindings)) {
-      const description =
-        raw && typeof raw === "object" && raw.description ? String(raw.description) : "";
-      rows.push(
-        node(
-          "div",
-          { className: "list-item row-between" },
-          description
-            ? node(
-                "div",
-                {},
-                node("strong", {}, description),
-                node("small", { className: "muted" }, ` · ${action}`),
-              )
-            : node("span", { className: "mono" }, action),
-          node("kbd", {}, formatKeyChord(raw)),
-        ),
-      );
-    }
-  }
-  const usingServerBindings = rows.length > 0;
-  if (!usingServerBindings) {
-    for (const item of FALLBACK_KEYBINDINGS) {
-      rows.push(
-        node(
-          "div",
-          { className: "list-item row-between" },
-          node(
-            "div",
-            {},
-            node("strong", {}, item.description),
-            node("small", { className: "muted" }, ` · ${item.action}`),
-          ),
-          node("kbd", {}, item.keys),
-        ),
-      );
-    }
-  }
+  const rows = WEB_SHORTCUTS.map((item) =>
+    node(
+      "div",
+      { className: "list-item row-between" },
+      node(
+        "div",
+        {},
+        node("strong", {}, item.description),
+        node("small", { className: "muted" }, ` · ${item.action}`),
+      ),
+      node("kbd", {}, item.keys),
+    ),
+  );
   openDrawer({
     title: "快捷键与控制台说明",
-    subtitle: usingServerBindings ? "来源：/api/ui/keybindings" : "本地内置默认键位",
+    subtitle: "Web 控制台内置键位",
     content: [
       node("div", { className: "goal-card" }, ...rows),
       row(
