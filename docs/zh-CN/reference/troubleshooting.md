@@ -62,9 +62,9 @@ ergora workflow plumbing prepare-from-manifest "$MANIFEST_PATH" root/author \
 
 ### 切换 Ergora 版本后出现数据库结构版本不兼容
 
-可写打开前先运行 `ergora ops state info`，比较实际的 `database_schema_version` 与软件支持的 `current_schema_version`（3）。通过校验的版本 2 数据库支持只读检查和离线备份。先停止写入并[备份全栈](../operations/backup-recovery.md)。首次正常可写打开时，迁移会先备份，并要求 `kernel_runs` 和 `memory_mirrors` 均为空。
+可写打开前先运行 `ergora ops state info`，比较实际的 `database_schema_version` 与软件支持的 `current_schema_version`（3）。当前版本仅支持 schema 3（`ERG3`），会在备份或迁移前快速拒绝旧版 schema 2（`ERG2`）数据库。如需检查或归档 schema 2 主目录，请先停止写入，并使用匹配的旧版本[备份全栈](../operations/backup-recovery.md)。
 
-任一表有数据时，用匹配的旧版检查并归档原记录。遇到不支持的版本或需要回滚时，一并恢复匹配的发行版和离线备份。[迁移与回滚](../architecture/state-migrations.md)
+遇到不支持的版本或需要回滚时，一并恢复匹配的发行版和离线备份。[迁移与回滚](../architecture/state-migrations.md)
 
 ## 4. TUI 与快捷键问题
 

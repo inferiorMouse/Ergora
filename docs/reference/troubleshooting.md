@@ -62,9 +62,9 @@ If the attempt has a run ID, inspect `ergora workflow plumbing graph leaf demo-o
 
 ### Database schema mismatch after switching Ergora builds
 
-Run `ergora ops state info` before opening the home for writing. Compare `database_schema_version` with `current_schema_version` (3). A validated version 2 database can be inspected and backed up offline. Stop writers and [back up the full stack](../operations/backup-recovery.md) first. The first normal writable open takes a migration backup and requires both `kernel_runs` and `memory_mirrors` to be empty.
+Run `ergora ops state info` before opening the home for writing. Compare `database_schema_version` with `current_schema_version` (3). This build supports schema 3 (`ERG3`) and refuses older schema 2 (`ERG2`) databases fail-fast before backup or migration. Stop writers and [back up the full stack](../operations/backup-recovery.md) using the matching older release if you need to inspect or archive a schema 2 home.
 
-If either contains data, use the matching release to inspect and archive those records. For an unsupported schema or rollback, restore the matching release and offline backup together. [Migration and rollback](../architecture/state-migrations.md)
+For an unsupported schema or rollback, restore the matching release and offline backup together. [Migration and rollback](../architecture/state-migrations.md)
 
 ## 4. TUI and Keybindings
 

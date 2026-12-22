@@ -18,7 +18,7 @@ ergora ops state verify-backup "$HOME/ergora-backups/snapshot-001"
 
 恢复前先将现有数据目录移往他处保留，再运行 `ergora ops state restore BACKUP_DIRECTORY --offline`；使用自定义数据目录时加上全局选项 `ergora --home ORIGINAL_HOME ops state restore BACKUP_DIRECTORY --offline`。首版恢复要求同平台、原绝对路径且目标尚不存在；仅在校验、复制并二次校验通过后才发布目录，绝不覆盖已有目标，同时保留 JSON 中的绝对路径与证据摘要。业务仓库与外部服务须单独恢复和对账。
 
-应用和数据库独立管理版本。完整离线备份应配套保存准确的发行版本、解释器和安装配置。首次可写打开会校验 schema 2，仅在两张待移除表均为空时升级到 schema 3（`ERG3`）。打开主目录前请阅读[迁移与回滚](../architecture/state-migrations.md)。回退时先单独保存新数据，再将原版本及其配套备份恢复到原路径。
+应用和数据库独立管理版本。完整离线备份应配套保存准确的发行版本、解释器和安装配置。当前版本仅支持 schema 3（`ERG3`），会在备份或迁移前快速拒绝旧版 schema 2（`ERG2`）主目录；如需检查或归档 `ERG2` 主目录，请先使用匹配的 schema 2 版本，再初始化新的 schema 3 主目录。打开主目录前请阅读[迁移与回滚](../architecture/state-migrations.md)。回退时先单独保存新数据，再将原版本及其配套备份恢复到原路径。
 
 ## 换机与新项目重建
 

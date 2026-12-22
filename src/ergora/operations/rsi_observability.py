@@ -55,7 +55,7 @@ def _scale(run):
     return "small" if count <= 10 else "medium" if count <= 40 else "large"
 
 
-def _wall_seconds(run, *, last_completed_at: str | None = None):
+def _wall_window_us(run: dict[str, Any], *, last_completed_at: str | None = None) -> tuple[int, int] | None:
     start_ts = run.get("started_at") or run.get("created_at")
     end_ts = run.get("finished_at")
     if end_ts is None and run.get("status") == "awaiting_acceptance":
@@ -64,8 +64,130 @@ def _wall_seconds(run, *, last_completed_at: str | None = None):
     end_dt = _timestamp_order_key(end_ts)
     if start_dt is None or end_dt is None:
         return None
-    elapsed = (end_dt - start_dt).total_seconds()
-    return elapsed if elapsed >= 0 else None
+    start_us = surface_telemetry.datetime_to_us(start_dt)
+    end_us = surface_telemetry.datetime_to_us(end_dt)
+    return (start_us, end_us) if end_us >= start_us else None
+
+
+def _wall_seconds(run, *, last_completed_at: str | None = None):
+    window = _wall_window_us(run, last_completed_at=last_completed_at)
+    if window is None:
+        return None
+    return (window[1] - window[0]) / 1_000_000
+
+
+def _timing_decomposition(
+    classification: surface_telemetry.DispatchClassification,
+    wall_window_us: tuple[int, int] | None,
+    *,
+    complete: bool,
+) -> dict[str, float | None]:
+    """Decompose wall_s in exact integer microseconds under disjoint precedence wait > agent > tool.
+
+    Every placed interval must lie strictly inside [run_start_us, run_end_us]. When placement is
+    incomplete, inconsistent, or outside the run window, withhold exact totals (None) rather than
+    clamping or double-counting.
+    """
+    empty: dict[str, float | None] = {
+        "active_agent_s": None,
+        "active_tool_s": None,
+        "active_overlap_s": None,
+        "external_wait_s": None,
+        "harness_overhead_s": None,
+    }
+    has_timing_events = (
+        classification.observed_agent_attempts > 0
+        or classification.observed_tool_attempts > 0
+        or classification.observed_wait_events > 0
+        or classification.open_agent_attempts > 0
+        or classification.open_tool_attempts > 0
+    )
+    if not complete or not has_timing_events or wall_window_us is None:
+        return empty
+
+    run_start_us, run_end_us = wall_window_us
+    wall_us = run_end_us - run_start_us
+
+    agent_us = [
+        (surface_telemetry.datetime_to_us(s), surface_telemetry.datetime_to_us(e))
+        for s, e in classification.agent_active_intervals
+    ]
+    tool_us = [
+        (surface_telemetry.datetime_to_us(s), surface_telemetry.datetime_to_us(e))
+        for s, e in classification.tool_active_intervals
+    ]
+    wait_us = [
+        (surface_telemetry.datetime_to_us(s), surface_telemetry.datetime_to_us(e))
+        for s, e in classification.wait_intervals
+    ]
+
+    def _within_window(intervals: list[tuple[int, int]]) -> bool:
+        return all(run_start_us <= s <= e <= run_end_us for s, e in intervals)
+
+    if not (_within_window(agent_us) and _within_window(tool_us) and _within_window(wait_us)):
+        return empty
+
+    waits_valid = classification.unresolved_waits == 0 and classification.unplaced_waits == 0
+    agents_valid = (
+        waits_valid
+        and classification.unplaced_agent_attempts == 0
+        and classification.open_agent_attempts == 0
+    )
+    tools_valid = (
+        agents_valid
+        and classification.unplaced_tool_attempts == 0
+        and classification.open_tool_attempts == 0
+    )
+
+    u_wait = surface_telemetry.merge_us_intervals(wait_us)
+    u_agent = surface_telemetry.merge_us_intervals(agent_us)
+    u_tool = surface_telemetry.merge_us_intervals(tool_us)
+
+    wait_only_us = surface_telemetry.us_intervals_duration(u_wait) if waits_valid else None
+    agent_ex_wait = surface_telemetry.subtract_us_intervals(u_agent, u_wait) if agents_valid else []
+    agent_only_us = surface_telemetry.us_intervals_duration(agent_ex_wait) if agents_valid else None
+
+    tool_ex_wait = surface_telemetry.subtract_us_intervals(u_tool, u_wait) if tools_valid else []
+    tool_only_us = (
+        surface_telemetry.us_intervals_duration(surface_telemetry.subtract_us_intervals(tool_ex_wait, u_agent))
+        if tools_valid
+        else None
+    )
+    overlap_us = (
+        surface_telemetry.us_intervals_duration(surface_telemetry.intersect_us_intervals(agent_ex_wait, tool_ex_wait))
+        if tools_valid
+        else None
+    )
+
+    overhead_us: int | None = None
+    if waits_valid and agents_valid and tools_valid:
+        combined_busy_us = surface_telemetry.us_intervals_duration([*u_wait, *u_agent, *u_tool])
+        if combined_busy_us <= wall_us:
+            overhead_us = wall_us - combined_busy_us
+
+    return {
+        "active_agent_s": (agent_only_us / 1_000_000) if agent_only_us is not None else None,
+        "active_tool_s": (tool_only_us / 1_000_000) if tool_only_us is not None else None,
+        "active_overlap_s": (overlap_us / 1_000_000) if overlap_us is not None else None,
+        "external_wait_s": (wait_only_us / 1_000_000) if wait_only_us is not None else None,
+        "harness_overhead_s": (overhead_us / 1_000_000) if overhead_us is not None else None,
+    }
+
+
+def _timing_distribution(values: list[float | None]) -> dict[str, Any]:
+    measured = sorted(v for v in values if v is not None)
+    return {
+        "samples": len(measured),
+        "total": round(sum(measured), 6) if measured else None,
+        "median": median(measured) if measured else None,
+        "p95": measured[math.ceil(0.95 * len(measured)) - 1] if measured else None,
+    }
+
+
+def _complete_ratio(values: list[float | int | None], denominator: int) -> float | None:
+    if denominator <= 0 or not values or any(v is None for v in values):
+        return None
+    return round(sum(float(v) for v in values if v is not None) / denominator, 6)
 
 
 def _timestamp_order_key(value: object) -> datetime | None:
@@ -234,18 +356,26 @@ def _events(state, snap, leaves, signals, *, run=None, capture=None):
     observed_attempts = {}
     attempt_tokens = {}
     attempt_incomplete = {}
+    applicable_agent_attempts = 0
+    metric_observed_attempts = Counter()
     for aid, dispatch in classification.dispatches.items():
         path = dispatch["node"]
         leaf = signals[path]
         meters = Counter()
         errors = Counter()
-        if not dispatch.get("used_custom_runner") and "capability" not in leaves.get(path, {}):
+        is_capability = "capability" in leaves.get(path, {})
+        if not is_capability:
+            applicable_agent_attempts += 1
+        if not dispatch.get("used_custom_runner") and not is_capability:
             try:
                 observed_attempts[aid] = _attempt(state, snap, dispatch, leaf, meters, errors)
             except RECEIPT_ERRORS:
                 meters["incomplete"] = 1
         attempt_tokens[aid] = {k: meters[k] for k in _TOKENS if k in meters}
         attempt_incomplete[aid] = bool(meters.get("incomplete"))
+        if not is_capability:
+            for k in attempt_tokens[aid]:
+                metric_observed_attempts[k] += 1
         # Heartbeat counters are cumulative. The provider and MCP audit can witness the same failure.
         # Some providers include search and outline in the aggregate failed-read count.
         leaf.mcp_errors += max(errors.total(), classification.reads[aid], meters["failed_reads"])
@@ -255,6 +385,14 @@ def _events(state, snap, leaves, signals, *, run=None, capture=None):
     totals["raw_excess_dispatches"] = classification.raw_excess_dispatches
     for cause in surface_telemetry.DISPATCH_CAUSES:
         totals[f"cause:{cause}"] = classification.dispatch_causes[cause]
+    token_coverage = {
+        k: {
+            "observed_attempts": metric_observed_attempts[k],
+            "applicable_attempts": applicable_agent_attempts,
+            "complete": applicable_agent_attempts > 0 and metric_observed_attempts[k] == applicable_agent_attempts,
+        }
+        for k in _TOKENS
+    }
     if capture is not None:
         capture.update(
             classification=classification,
@@ -262,7 +400,7 @@ def _events(state, snap, leaves, signals, *, run=None, capture=None):
             attempt_tokens=attempt_tokens,
             attempt_incomplete=attempt_incomplete,
         )
-    return totals, classification.last_completed_at
+    return totals, classification, token_coverage
 
 
 def _run_document(state, snap):
@@ -373,7 +511,8 @@ def _observe_run(
     signals = defaultdict(_Leaf)
     need_capture = surface_fold is not None or include_search_path
     capture: dict[str, Any] | None = {} if need_capture else None
-    counts, last_completed_at = _events(state, snap, leaves, signals, run=run, capture=capture)
+    counts, classification, token_coverage = _events(state, snap, leaves, signals, run=run, capture=capture)
+    last_completed_at = classification.last_completed_at
     history = run.get("round_history", ()) if complete else ()
     for entry in (*history, run):
         nodes = entry.get("node_states", {})
@@ -403,6 +542,7 @@ def _observe_run(
     if not complete or feedback is None:
         counts["incomplete"] += 1
     experience._recheck(state, snap)
+    quality_escapes = feedback.total() if feedback is not None else None
     if surface_fold is not None and capture is not None:
         surface_fold.observe_autopilot_run(
             state,
@@ -414,18 +554,30 @@ def _observe_run(
             observed_attempts=capture["observed_attempts"],
             attempt_tokens=capture["attempt_tokens"],
             attempt_incomplete=capture["attempt_incomplete"],
+            quality_escapes=quality_escapes,
         )
+    wall_window_us = _wall_window_us(run, last_completed_at=last_completed_at)
+    wall_s = ((wall_window_us[1] - wall_window_us[0]) / 1_000_000) if wall_window_us is not None else None
+    timing = _timing_decomposition(classification, wall_window_us, complete=complete)
+    if not complete:
+        token_coverage = {k: {**v, "complete": False} for k, v in token_coverage.items()}
     row: dict[str, Any] = {
         "run_id": rid, "project": snap["project"], "workflow_id": snap["workflow_id"], "status": snap["status"],
         "scale_bucket": _scale(run), "rounds": run.get("round"),
-        "wall_s": _wall_seconds(run, last_completed_at=last_completed_at),
+        "wall_s": wall_s,
+        "active_agent_s": timing["active_agent_s"],
+        "active_tool_s": timing["active_tool_s"],
+        "active_overlap_s": timing["active_overlap_s"],
+        "external_wait_s": timing["external_wait_s"],
+        "harness_overhead_s": timing["harness_overhead_s"],
         "tokens": {key: counts.get(key) for key in _TOKENS},
+        "token_coverage": token_coverage,
         "retries": counts["retries"],
         "raw_excess_dispatches": counts["raw_excess_dispatches"],
         "dispatch_causes": {cause: counts[f"cause:{cause}"] for cause in surface_telemetry.DISPATCH_CAUSES},
         "mcp_read_bytes": counts.get("mcp_read_bytes"), "mcp_errors": sum(s.mcp_errors for s in signals.values()),
         "reconstruction_warnings": counts["reconstruction_warnings"],
-        "incomplete_attempts": counts["incomplete"], "quality_escapes": feedback.total() if feedback is not None else None,
+        "incomplete_attempts": counts["incomplete"], "quality_escapes": quality_escapes,
         "feedback": dict(feedback) if feedback is not None else None,
         "review_blockers": review["unresolved_blockers"] if review.get("review_outcome") else None,
         "review_requests": counts["review_requests"],
@@ -444,6 +596,7 @@ def _observe_run(
             observed_attempts=capture["observed_attempts"],
             attempt_tokens=capture["attempt_tokens"],
             attempt_incomplete=capture["attempt_incomplete"],
+            quality_escapes=quality_escapes,
         )
         row["search_path"] = _search_path.build_run_search_path(
             run=run,
@@ -513,21 +666,40 @@ def _bucket(key, rows, cohorts):
     workflow, scale = key
     wall = sorted(row["wall_s"] for row in rows if row["wall_s"] is not None)
     status = Counter(row["status"] for row in rows)
+    completed = status["completed"]
+    dispatch_causes = {
+        cause: sum(row["dispatch_causes"][cause] for row in rows)
+        for cause in surface_telemetry.DISPATCH_CAUSES
+    }
+    failure_retries = dispatch_causes["failure_retry"]
     return {
         "workflow_id": workflow, "scale_bucket": scale, "total": len(rows),
-        "completed": status["completed"], "failed": status["failed"] + status["expired"],
+        "completed": completed, "failed": status["failed"] + status["expired"],
         "cancelled": status["cancelled"] + status["stopped"] + status["aborted"],
-        "status_counts": dict(status), "completion_rate": status["completed"] / len(rows),
+        "status_counts": dict(status), "completion_rate": completed / len(rows),
         "wall_s": {"samples": len(wall), "median": median(wall) if wall else None,
                    "p95": wall[math.ceil(0.95 * len(wall)) - 1] if wall else None},
+        "active_agent_s": _timing_distribution([row["active_agent_s"] for row in rows]),
+        "active_tool_s": _timing_distribution([row["active_tool_s"] for row in rows]),
+        "active_overlap_s": _timing_distribution([row["active_overlap_s"] for row in rows]),
+        "external_wait_s": _timing_distribution([row["external_wait_s"] for row in rows]),
+        "harness_overhead_s": _timing_distribution([row["harness_overhead_s"] for row in rows]),
+        "outcome_normalized": {
+            "denominator": "completed_runs",
+            "completed_runs": completed,
+            "active_agent_s_per_completed_run": _complete_ratio([row["active_agent_s"] for row in rows], completed),
+            "uncached_tokens_per_completed_run": (
+                _complete_ratio([row["tokens"]["uncached_input_tokens"] for row in rows], completed)
+                if all(row["token_coverage"]["uncached_input_tokens"]["complete"] for row in rows)
+                else None
+            ),
+            "failure_retries_per_completed_run": round(failure_retries / completed, 6) if completed > 0 else None,
+        },
         "tokens": {k: _total(row["tokens"][k] for row in rows) for k in _TOKENS},
         **{k: _total(row[k] for row in rows) for k in (
             "retries", "raw_excess_dispatches", "mcp_read_bytes", "mcp_errors", "quality_escapes", "review_requests",
             "review_blockers", "incomplete_attempts", "reconstruction_warnings")},
-        "dispatch_causes": {
-            cause: sum(row["dispatch_causes"][cause] for row in rows)
-            for cause in surface_telemetry.DISPATCH_CAUSES
-        },
+        "dispatch_causes": dispatch_causes,
         "feedback": {kind: _total(row["feedback"].get(kind, 0) for row in rows if row["feedback"] is not None)
                      for kind in rsi_feedback.KINDS},
         "full_evaluation_cohorts": cohorts,

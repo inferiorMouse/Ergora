@@ -438,14 +438,17 @@ def handles_for_backend(bundle: dict, backend: str | None = None) -> list[dict]:
         span = handle.get("text_span")
         span_bytes = (int(span[1]) - int(span[0])) if isinstance(span, list) and len(span) == 2 else 0
         uri = str(handle.get("uri") or "")
-        result.append({
+        entry = {
             "kind": "shared_case" if uri.startswith("shared-case://") else "lesson",
             "id": uri.split("/")[-2] if "/" in uri else uri,
             "revision": int(handle["revision"]),
             "sha256": handle["sha256"],
             "uri": uri,
             "bytes": max(0, span_bytes),
-        })
+        }
+        if isinstance(handle.get("category"), str) and handle["category"].strip():
+            entry["category"] = handle["category"].strip()
+        result.append(entry)
     return result
 
 

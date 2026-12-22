@@ -9,17 +9,17 @@ English · [简体中文](../zh-CN/architecture/state-migrations.md) · [Documen
 | Schema | Identity | Application tables | Writer triggers | Opening behavior |
 |---|---|---:|---:|---|
 | 3 | ERG3 (`0x45524733`) | 23 | 69 | Current. Reopening creates no migration backup. |
-| 2 | ERG2 (`0x45524732`) | 25 | 75 | Read-only inspection and offline backup are supported. A normal writable open attempts the upgrade below. |
+| 2 | ERG2 (`0x45524732`) | 25 | 75 | Unsupported. Refused fail-fast before inspection, backup, or migration; use a matching schema 2 release to inspect or archive it. |
 
-A new home starts at version 3. A compatible unversioned database with both header IDs zero initializes after backing up any existing schema. Incompatible layouts and unsupported versions fail closed. Use a matching release to inspect them. A read-only open never migrates. An existing-only writer requires the current schema.
+A new home starts at version 3. A compatible unversioned database with both header IDs zero initializes after backing up any existing schema. Incompatible layouts and unsupported versions (including schema 2 / `ERG2`) fail closed without modifying bytes, WAL files, or locks. Use a matching release to inspect or archive them, then initialize a fresh schema 3 home. A read-only open never migrates. An existing-only writer requires the current schema.
 
-## Backup before upgrading
+## Backup before initialization
 
-Stop writers, the console and executors. Reconcile in-flight work and take a [complete offline backup](#complete-offline-backup-and-restore) before a writable open.
+Stop writers, the console and executors. Reconcile in-flight work and take a [complete offline backup](#complete-offline-backup-and-restore) before opening an unversioned home for writing.
 
-1. Under the initialization lock, validate the version 2 tables, index and writer triggers. Record SQLite's `data_version`. The SQLite backup API captures committed WAL frames in `backups/schema-v2-<id>.sqlite3` (`schema-v0-<id>.sqlite3` for initialization). The file is published only after `integrity_check`. Discard incomplete `.part` files.
-2. Reserve the writer with `BEGIN IMMEDIATE`. Recheck the schema and refuse concurrent changes. Check **both** `kernel_runs` and `memory_mirrors` for rows before dropping either. If either contains data, retain the backup and inspect and archive those records with the version 2 release. Retry only after both tables are empty. Never delete unknown records to force an upgrade.
-3. Drop the two empty tables and their six triggers. Replace the 69 remaining writer triggers with ERG3 fences. Validate the resulting structure and foreign keys. Commit the DDL, `application_id` and `user_version = 3` together. Surviving rows, revisions, JSON bytes and file assets stay in place.
+1. Under the initialization lock, validate compatible unversioned tables and record SQLite's `data_version`. If existing objects are present, the SQLite backup API captures committed WAL frames in `backups/schema-v0-<id>.sqlite3`. The file is published only after `integrity_check`. Discard incomplete `.part` files.
+2. Reserve the writer with `BEGIN IMMEDIATE`. Recheck the schema and refuse concurrent changes. Create any missing schema 3 tables, indexes, and the 69 `ERG3` writer triggers, validate the resulting structure, and commit the DDL, `application_id`, and `user_version = 3` together. Surviving rows, revisions, JSON bytes and file assets stay in place.
+3. Databases with unsupported header versions (such as schema 2 / `ERG2`) are rejected before acquiring locks or creating backups; inspect and archive them with a matching older release instead of opening them with this build.
 
 Backup failure prevents migration. A failed transaction rolls back, and SQLite recovers interruptions. Check the reported backup path or absence of a complete backup before retrying. The automatic snapshot covers only SQLite and excludes later changes.
 
@@ -33,7 +33,7 @@ ergora ops state verify-backup DIRECTORY
 ergora ops state restore DIRECTORY --offline
 ```
 
-These commands preserve the original version, including 0 and 2. Global `--home` selects the home explicitly. Otherwise Ergora uses `ERGORA_HOME` or the platform user-data directory. Verification works without the original home. The next normal writable open evaluates the restored database for migration.
+These commands preserve supported versions (0 and 3) and refuse unsupported schemas such as version 2 (`ERG2`) before backup or migration. Global `--home` selects the home explicitly. Otherwise Ergora uses `ERGORA_HOME` or the platform user-data directory. Verification works without the original home. The next normal writable open evaluates a restored unversioned database for initialization.
 
 `ergora.operations.backups` requires a new destination outside the home. It stages a standalone database and ordinary files, including run outputs and previous snapshots. Database sidecars and the root `.schema.lock` are excluded. Symlinks, Windows junctions or reparse points and special files are rejected. Source inventories are compared before and after copying. Keep writers stopped throughout because SQLite and file copies share no transaction.
 

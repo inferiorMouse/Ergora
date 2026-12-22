@@ -21,6 +21,8 @@ Treat `compaction-index` matches as leads. Trace switches through resolved setti
 
 Merge lookalikes only when they share a reason to change. Keep separate paths when failure, locking, precision or ownership differs, especially if sharing would need mode flags.
 
+Preserve agent-friendly code structure: maintain one searchable owner per decision, prefer explicit direct calls over runtime discovery or catch-all hooks, and split pure decisions from stateful side effects by independent change boundaries rather than arbitrary line-count rules. Keep cross-package boundaries enforced via `_`-prefixed internals and self-remediating boundary tests, and retire displaced code in the same change.
+
 ## Verify the result
 
 Check each candidate against its predecessor and cumulatively against `H0` under matched commands, inputs and environments. Before deleting or merging tests, show that a surviving independent oracle catches each original fault and passes a valid control. Turn uncovered counterexamples into regression or property tests.

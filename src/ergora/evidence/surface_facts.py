@@ -468,14 +468,19 @@ def _sanitize_knowledge(raw: object, *, expected_project: str | None = None) -> 
             if item_id is None or revision is None or revision < 1:
                 raise ValueError("Invalid delivered lesson identity")
             uri = _validate_knowledge_uri(kind, item_id, revision, item.get("uri"), expected_project=expected_project)
-            delivered.append({
+            cleaned_item: dict[str, Any] = {
                 "kind": kind,
                 "id": item_id,
                 "revision": revision,
                 "sha256": _opt_sha256(item.get("sha256"), "delivered lesson sha256"),
                 "uri": uri,
                 "bytes": _nonneg_int(item.get("bytes", 0), "delivered lesson bytes"),
-            })
+            }
+            if isinstance(item.get("category"), str) and _MATCH_REASON_RE.fullmatch(item["category"]):
+                cleaned_item["category"] = item["category"]
+            if item.get("component_role") in ("safety_guard", "always_on_guidance", "ondemand_knowledge", "unclassified"):
+                cleaned_item["component_role"] = item["component_role"]
+            delivered.append(cleaned_item)
     result: dict[str, Any] = {
         "lessons_eligible_before_limit": _nonneg_int(
             raw.get("lessons_eligible_before_limit"), "lessons_eligible_before_limit", allow_none=True,

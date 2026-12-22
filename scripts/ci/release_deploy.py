@@ -104,6 +104,103 @@ _ORIGIN_AND_RECORD_PROBE = (
     "print(f'VERIFIED_ORIGIN={origin}')\n"
 )
 
+_NO_DEPS_REQUIREMENTS_PROBE = (
+    "import re, sys\n"
+    "from importlib.metadata import PackageNotFoundError, distribution\n"
+    "raw_extras = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+    "active_extras = {part.strip().lower() for part in raw_extras.split(',') if part.strip()}\n"
+    "dist = distribution('ergora')\n"
+    "reqs = list(dist.requires or ())\n"
+    "missing = []\n"
+    "try:\n"
+    "    from packaging.requirements import Requirement\n"
+    "except ImportError:\n"
+    "    Requirement = None\n"
+    "for raw in reqs:\n"
+    "    if Requirement is not None:\n"
+    "        req = Requirement(raw)\n"
+    "        if req.marker is not None:\n"
+    "            has_extra_marker = 'extra' in str(req.marker)\n"
+    "            if has_extra_marker:\n"
+    "                applies = any(req.marker.evaluate({'extra': ex}) for ex in active_extras)\n"
+    "            else:\n"
+    "                applies = req.marker.evaluate({'extra': ''})\n"
+    "            if not applies:\n"
+    "                continue\n"
+    "        try:\n"
+    "            dep = distribution(req.name)\n"
+    "        except PackageNotFoundError:\n"
+    "            missing.append(f'{req.name} (not installed)')\n"
+    "            continue\n"
+    "        if req.specifier and not req.specifier.contains(dep.version, prereleases=True):\n"
+    "            missing.append(f'{req.name}=={dep.version} does not satisfy {req.specifier}')\n"
+    "    else:\n"
+    "        def _ver_tuple(v):\n"
+    "            if not re.fullmatch(r'\\d+(?:\\.\\d+)*', v.strip()):\n"
+    "                return None\n"
+    "            return tuple(int(p) for p in v.strip().split('.'))\n"
+    "        def _cmp_ver(a, b):\n"
+    "            n = max(len(a), len(b))\n"
+    "            aa, bb = a + (0,) * (n - len(a)), b + (0,) * (n - len(b))\n"
+    "            return (aa > bb) - (aa < bb)\n"
+    "        head, _, marker = raw.partition(';')\n"
+    "        if marker.strip():\n"
+    "            clauses = [c.strip() for c in re.split(r'\\band\\b', marker)]\n"
+    "            skip = False\n"
+    "            unsupported_marker = False\n"
+    "            for clause in clauses:\n"
+    "                m = re.fullmatch(r\"\\(?\\s*(extra|sys_platform)\\s*(==|!=)\\s*['\\\"]([^'\\\"]+)['\\\"]\\s*\\)?\", clause)\n"
+    "                if not m:\n"
+    "                    unsupported_marker = True\n"
+    "                    break\n"
+    "                lhs, op, rhs = m.group(1), m.group(2), m.group(3).strip()\n"
+    "                if lhs == 'extra':\n"
+    "                    matched = (rhs.lower() in active_extras) if op == '==' else (rhs.lower() not in active_extras)\n"
+    "                else:\n"
+    "                    matched = (sys.platform == rhs) if op == '==' else (sys.platform != rhs)\n"
+    "                if not matched:\n"
+    "                    skip = True\n"
+    "                    break\n"
+    "            if skip:\n"
+    "                continue\n"
+    "            if unsupported_marker:\n"
+    "                missing.append(f'{raw} (cannot evaluate marker without packaging)')\n"
+    "                continue\n"
+    "        head_s = head.strip()\n"
+    "        m_head = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9._-]*)(?:\\[[^\\]]*\\])?\\s*(.*)', head_s)\n"
+    "        if not m_head:\n"
+    "            missing.append(f'{raw} (cannot parse requirement without packaging)')\n"
+    "            continue\n"
+    "        dep_name, spec_raw = m_head.group(1), m_head.group(2).strip()\n"
+    "        if spec_raw.startswith('(') and spec_raw.endswith(')'):\n"
+    "            spec_raw = spec_raw[1:-1].strip()\n"
+    "        try:\n"
+    "            dep = distribution(dep_name)\n"
+    "        except PackageNotFoundError:\n"
+    "            missing.append(f'{dep_name} (not installed)')\n"
+    "            continue\n"
+    "        if spec_raw:\n"
+    "            inst_t = _ver_tuple(dep.version)\n"
+    "            if inst_t is None:\n"
+    "                missing.append(f'{dep_name}=={dep.version} (requires packaging to verify {spec_raw})')\n"
+    "                continue\n"
+    "            for part in spec_raw.split(','):\n"
+    "                pm = re.fullmatch(r'(==|!=|>=|<=|>|<)\\s*([0-9]+(?:\\.[0-9]+)*)', part.strip())\n"
+    "                if not pm:\n"
+    "                    missing.append(f'{dep_name} ({spec_raw}: requires packaging to verify)')\n"
+    "                    break\n"
+    "                op, target_s = pm.group(1), pm.group(2)\n"
+    "                tgt_t = _ver_tuple(target_s)\n"
+    "                c = _cmp_ver(inst_t, tgt_t)\n"
+    "                ok = {'==': c == 0, '!=': c != 0, '>=': c >= 0, '<=': c <= 0, '>': c > 0, '<': c < 0}[op]\n"
+    "                if not ok:\n"
+    "                    missing.append(f'{dep_name}=={dep.version} does not satisfy {spec_raw}')\n"
+    "                    break\n"
+    "if missing:\n"
+    "    raise SystemExit('Missing or incompatible dependencies for --remote-no-deps: ' + ', '.join(missing))\n"
+    "print('VERIFIED_NO_DEPS=ok')\n"
+)
+
 
 def sha256_file(path: Path) -> str:
     """Compute SHA-256 hex digest of a regular file."""
@@ -150,8 +247,10 @@ def _validate_ssh_port(port: int | None) -> int | None:
 
 
 def _validate_remote_path(value: str, label: str = "remote directory") -> str:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"Invalid {label}: {value!r}")
     cleaned = value.strip()
-    if not cleaned or cleaned.startswith("-") or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+    if not cleaned or cleaned.startswith("-"):
         raise ValueError(f"Invalid {label}: {value!r}")
     return cleaned
 
@@ -435,6 +534,9 @@ def build_remote_install_script(
     remote_uv: str = "uv",
     extras: str = "task-mcp",
     remote_home: str | None = None,
+    remote_offline: bool = False,
+    remote_no_deps: bool = False,
+    remote_uv_cache_dir: str | None = None,
     require_mcp: bool = True,
 ) -> str:
     """Build a fail-fast POSIX shell script passed over stdin to `bash -s` with digest & origin checks."""
@@ -443,6 +545,11 @@ def build_remote_install_script(
     safe_py = _validate_remote_path(remote_python, "remote python")
     safe_uv = _validate_remote_path(remote_uv, "remote uv")
     safe_home = _validate_remote_path(remote_home, "remote home") if remote_home else None
+    safe_uv_cache = (
+        _validate_remote_path(remote_uv_cache_dir, "remote uv cache directory")
+        if remote_uv_cache_dir is not None
+        else None
+    )
     clean_extras = extras.strip()
     if clean_extras and not _EXTRAS_RE.fullmatch(clean_extras):
         raise ValueError(f"Invalid extras specification: {extras!r}")
@@ -487,14 +594,33 @@ def build_remote_install_script(
         )
     else:
         lines.append("HOME_ARGS=()")
+    uv_env_parts = ["UV_LINK_MODE=copy"]
+    if remote_offline:
+        uv_env_parts.append("UV_OFFLINE=1")
+    if safe_uv_cache is not None:
+        lines.append(f"REMOTE_UV_CACHE_DIR=$(_anchor {shlex.quote(safe_uv_cache)})")
+        uv_env_parts.append('UV_CACHE_DIR="$REMOTE_UV_CACHE_DIR"')
+    uv_install_args = ['--python "$REMOTE_PY"', "--reinstall-package ergora"]
+    if remote_no_deps:
+        uv_install_args.append("--no-deps")
+    uv_install_args.append('"$REMOTE_SPEC"')
+    uv_install_cmd = f'{" ".join(uv_env_parts)} "$REMOTE_UV" pip install {" ".join(uv_install_args)}'
     lines.extend(
         [
             "unset PYTHONPATH || true",
             "cd /tmp",
             f'"$REMOTE_PY" -I -c {shlex.quote(digest_check)} "$WHEEL_PATH" {sha_q}',
-            'UV_LINK_MODE=copy "$REMOTE_UV" pip install --python "$REMOTE_PY" --reinstall-package ergora "$REMOTE_SPEC"',
+            uv_install_cmd,
             f'"$REMOTE_PY" -I -c {shlex.quote(_MULTI_NLINK_PROBE)}',
             f'"$REMOTE_PY" -I -c {shlex.quote(_ORIGIN_AND_RECORD_PROBE)} "$WHEEL_PATH" {sha_q}',
+            *(
+                [
+                    'UV_OFFLINE=1 "$REMOTE_UV" pip check --python "$REMOTE_PY"',
+                    f'"$REMOTE_PY" -I -c {shlex.quote(_NO_DEPS_REQUIREMENTS_PROBE)} {shlex.quote(clean_extras)}',
+                ]
+                if remote_no_deps
+                else []
+            ),
             f'"$REMOTE_PY" -I -c {shlex.quote(import_stmt)}',
             '"$REMOTE_PY" -I -m ergora "${HOME_ARGS[@]}" doctor --json >/dev/null',
             f'PRESETS=$("$REMOTE_PY" -I -m ergora "${{HOME_ARGS[@]}}" workflow presets | "$REMOTE_PY" -I -c {shlex.quote(preset_extract)})',
@@ -517,6 +643,9 @@ def deploy_ssh_wheel(
     remote_uv: str = "uv",
     extras: str = "task-mcp",
     remote_home: str | None = None,
+    remote_offline: bool = False,
+    remote_no_deps: bool = False,
+    remote_uv_cache_dir: str | None = None,
     require_mcp: bool = True,
     expected_sha256: str | None = None,
     runner: Runner = subprocess.run,
@@ -532,7 +661,18 @@ def deploy_ssh_wheel(
 
     safe_target = _validate_ssh_target(target)
     safe_port = _validate_ssh_port(port)
-    stage_cmd = build_remote_stage_command(target=safe_target, remote_dir=remote_dir, port=safe_port)
+    safe_dir = _validate_remote_path(remote_dir, "remote directory")
+    safe_py = _validate_remote_path(remote_python, "remote python")
+    safe_uv = _validate_remote_path(remote_uv, "remote uv")
+    safe_home = _validate_remote_path(remote_home, "remote home") if remote_home is not None else None
+    safe_uv_cache = (
+        _validate_remote_path(remote_uv_cache_dir, "remote uv cache directory")
+        if remote_uv_cache_dir is not None
+        else None
+    )
+    clean_extras = _validate_extras(extras)
+
+    stage_cmd = build_remote_stage_command(target=safe_target, remote_dir=safe_dir, port=safe_port)
     stage_proc = _run_checked(stage_cmd, runner=runner)
     stage_dir = _validate_remote_path((stage_proc.stdout or "").strip(), "remote staging directory")
 
@@ -551,10 +691,13 @@ def deploy_ssh_wheel(
             remote_final,
             stage_dir=stage_dir,
             expected_sha256=digest,
-            remote_python=remote_python,
-            remote_uv=remote_uv,
-            extras=extras,
-            remote_home=remote_home,
+            remote_python=safe_py,
+            remote_uv=safe_uv,
+            extras=clean_extras,
+            remote_home=safe_home,
+            remote_offline=remote_offline,
+            remote_no_deps=remote_no_deps,
+            remote_uv_cache_dir=safe_uv_cache,
             require_mcp=require_mcp,
         )
         install_cmd = [*_ssh_base(safe_target, safe_port), "bash -s"]
@@ -576,17 +719,22 @@ def deploy_ssh_wheel(
             installed_presets = [item for item in line.partition("=")[2].split(",") if item]
         elif line.startswith("VERIFIED_ORIGIN="):
             verified_origin = line.partition("=")[2].strip()
-    return {
+    summary: dict[str, Any] = {
         "target": safe_target,
         "stage_dir": stage_dir,
         "remote_wheel": remote_final,
         "wheel_sha256": digest,
         "verified_origin": verified_origin,
         "uv_link_mode": "copy",
+        "remote_offline": bool(remote_offline),
+        "remote_no_deps": bool(remote_no_deps),
         "multi_nlink": 0,
         "verified_imports": ["ergora", "mcp"] if require_mcp else ["ergora"],
         "installed_presets": installed_presets,
     }
+    if safe_uv_cache is not None:
+        summary["remote_uv_cache_dir"] = safe_uv_cache
+    return summary
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -631,6 +779,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--remote-uv", default="uv", help="Remote uv executable (default: uv)")
     parser.add_argument(
         "--remote-home", help="Optional remote writable --home for `ergora doctor` and preset installation"
+    )
+    parser.add_argument(
+        "--remote-offline",
+        action="store_true",
+        help="Pass UV_OFFLINE=1 to remote `uv pip install` for air-gapped or intranet hosts",
+    )
+    parser.add_argument(
+        "--remote-no-deps",
+        action="store_true",
+        help="Pass --no-deps to remote `uv pip install` when dependencies are pre-installed on the target",
+    )
+    parser.add_argument(
+        "--remote-uv-cache-dir",
+        metavar="PATH",
+        help="Optional remote UV_CACHE_DIR path for pre-populated offline wheel caches",
     )
     parser.add_argument("--json", action="store_true", help="Print structured JSON summary")
     return parser
@@ -695,6 +858,9 @@ def main(argv: list[str] | None = None) -> int:
                     remote_uv=args.remote_uv,
                     extras=args.extras,
                     remote_home=args.remote_home,
+                    remote_offline=args.remote_offline,
+                    remote_no_deps=args.remote_no_deps,
+                    remote_uv_cache_dir=args.remote_uv_cache_dir,
                     require_mcp=require_mcp,
                     expected_sha256=expected_sha256,
                 )

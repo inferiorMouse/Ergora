@@ -1932,5 +1932,249 @@ def test_prompt_render_evidence_proofs_and_bundle_recompilation(base, tmp_path):
         )
         assert accounting["render_path"] == "workflow_port"
         assert accounting["total_utf8_bytes"] == prepared["request"]["prompt_bytes"]
+def test_component_role_classification_and_four_quadrant_triage_advisories(tmp_path, monkeypatch):
+    import pytest
 
+    state = State(tmp_path / "state")
+    fold = surface_telemetry.SurfaceFold()
+    leaves = {_WRITER: {"path": _WRITER, "role": "implementer"}}
 
+    # 1. Pure component role classifier (P2-6): real memory categories (failure_signature, workaround, invariant)
+    # MUST NOT promote an opaque 64-char SHA-256 hex lesson ID into ondemand_knowledge!
+    opaque_hex = "a" * 64
+    opaque_guard_hex = "b" * 64
+    assert surface_telemetry.classify_component_role("ergora-security-review", kind="skill", inline_runs=1) == "safety_guard"
+    assert surface_telemetry.classify_component_role("review-isolation-guard", kind="skill", indexed_runs=5) == "safety_guard"
+    assert surface_telemetry.classify_component_role("trial-custody-cleanup", kind="shared_case") == "safety_guard"
+    assert surface_telemetry.classify_component_role(opaque_hex, kind="lesson") == "unclassified"
+    for generic_cat in ("failure_signature", "workaround", "invariant", "verified_win"):
+        assert (
+            surface_telemetry.classify_component_role(opaque_hex, kind="lesson", metadata={"category": generic_cat})
+            == "unclassified"
+        )
+    assert (
+        surface_telemetry.classify_component_role(opaque_guard_hex, kind="lesson", metadata={"component_role": "safety_guard"})
+        == "safety_guard"
+    )
+    assert surface_telemetry.classify_component_role(opaque_guard_hex, kind="lesson", metadata={"guard": True}) == "safety_guard"
+    assert surface_telemetry.classify_component_role("verbose-style-guide", kind="skill", inline_runs=1) == "inline_observed"
+    assert surface_telemetry.classify_component_role("verbose-style-guide", kind="skill", inline_runs=2) == "always_on_guidance"
+    assert surface_telemetry.classify_component_role("indexed-reference", kind="skill", indexed_runs=3) == "ondemand_knowledge"
+    assert surface_telemetry.classify_component_role("perf-tip", kind="lesson") == "ondemand_knowledge"
+
+    # P2-5: Undispatched pending runs declaring a project skill MUST NOT count as offers or zero-citation advisories!
+    for pidx in range(1, 4):
+        prid = f"pending-run-{pidx}"
+        empty_class = surface_telemetry.classify_run_events([], leaves)
+        fold.observe_autopilot_run(
+            state,
+            {"project": "demo", "run_id": prid, "workflow_id": "opt-loop", "status": "pending"},
+            {
+                "run_id": prid,
+                "project": "demo",
+                "status": "pending",
+                "round": 1,
+                "workflow": {"id": "opt-loop", "version": "1.0.0"},
+                "admission": {
+                    "project_skill_index": {
+                        _WRITER: [{"name": "pending-only-skill", "digest": "d" * 64, "uri_prefix": "definitions/shared-skills/pending-only-skill/" + "d" * 64}],
+                    },
+                },
+                "initial_context": {},
+                "node_states": {_WRITER: {"status": "pending"}},
+            },
+            complete=True,
+            leaves=leaves,
+            classification=empty_class,
+            observed_attempts={},
+            attempt_tokens={},
+            attempt_incomplete={},
+            quality_escapes=None,
+        )
+
+    # P2-5: 3 dispatched custom-runner runs WITH NO MCP read audit MUST NOT emit a zero-hit advisory for indexed skills!
+    for cidx in range(1, 4):
+        crid = f"custom-no-mcp-{cidx}"
+        caid = f"custom-att-{cidx}"
+        cevents = [
+            {"event": "leaf_dispatched", "details": {"node": _WRITER, "agent_run_id": caid, "round": 1, "used_custom_runner": True}, "timestamp": _NOW.isoformat()},
+            {"event": "leaf_completed", "details": {"node": _WRITER, "agent_run_id": caid, "round": 1, "elapsed_seconds": 1.0}, "timestamp": _NOW.isoformat()},
+        ]
+        cclass = surface_telemetry.classify_run_events(cevents, leaves)
+        fold.observe_autopilot_run(
+            state,
+            {"project": "demo", "run_id": crid, "workflow_id": "opt-loop", "status": "completed"},
+            {
+                "run_id": crid,
+                "project": "demo",
+                "status": "completed",
+                "round": 1,
+                "workflow": {"id": "opt-loop", "version": "1.0.0"},
+                "admission": {
+                    "project_skill_index": {
+                        _WRITER: [{"name": "unaudited-indexed-skill", "digest": "e" * 64, "uri_prefix": "definitions/shared-skills/unaudited-indexed-skill/" + "e" * 64}],
+                    },
+                },
+                "initial_context": {},
+                "node_states": {_WRITER: {"status": "completed", "last_run_id": caid}},
+            },
+            complete=True,
+            leaves=leaves,
+            classification=cclass,
+            observed_attempts={},
+            attempt_tokens={},
+            attempt_incomplete={},
+            quality_escapes=0,
+        )
+
+    # Stub affirmative MCP read audit coverage for the 3 audited task-mcp triage runs below.
+    monkeypatch.setattr(fold, "_observe_mcp_coverage_for_attempt", lambda *a, **kw: ({}, False))
+
+    # Seed 3 dispatched task-mcp Autopilot runs with affirmative read coverage, opaque hex IDs, and distinct digests!
+    for idx in range(1, 4):
+        rid = f"triage-run-{idx}"
+        aid = f"triage-att-{idx}"
+        events = [
+            {"event": "leaf_dispatched", "details": {"node": _WRITER, "agent_run_id": aid, "round": 1, "mode": "task-mcp"}, "timestamp": _NOW.isoformat()},
+            {"event": "leaf_completed", "details": {"node": _WRITER, "agent_run_id": aid, "round": 1, "elapsed_seconds": 2.0}, "timestamp": _NOW.isoformat()},
+        ]
+        if idx in (1, 2):
+            events.insert(
+                1,
+                {"event": "leaf_failed", "details": {"node": _WRITER, "agent_run_id": aid, "round": 1}, "timestamp": _NOW.isoformat()},
+            )
+            events.insert(
+                2,
+                {"event": "leaf_dispatched", "details": {"node": _WRITER, "agent_run_id": f"{aid}-r2", "round": 1, "mode": "task-mcp"}, "timestamp": _NOW.isoformat()},
+            )
+        classification = surface_telemetry.classify_run_events(events, leaves)
+        assert surface_facts.write_attempt_fact(
+            state.root,
+            project="demo",
+            run_id=rid,
+            attempt_id=aid,
+            payload={
+                "origin": "autopilot",
+                "node": _WRITER,
+                "round": 1,
+                "prompt_sections": {
+                    "render_path": "ordinary",
+                    "total_utf8_bytes": 10_000,
+                    "unattributed_bytes": 0,
+                    "spilled_bytes": 0,
+                    "sections": [
+                        {"section": "inline_skills", "order": 1, "utf8_bytes": 6000, "share": 0.6, "repeats": 1, "source_bytes": 6000},
+                        {"section": "shared_task", "order": 2, "utf8_bytes": 4000, "share": 0.4, "repeats": 1, "source_bytes": 4000},
+                    ],
+                },
+                "skills": [
+                    {"name": "ergora-security-review", "digest": "a" * 64, "delivery": "inline", "files": 1, "headings": 2, "source_bytes": 5500, "rendered_bytes": 5500, "duplicated_bytes": 0},
+                    {"name": "verbose-style-guide", "digest": "b" * 64, "delivery": "inline", "files": 1, "headings": 3, "source_bytes": 5000, "rendered_bytes": 5000, "duplicated_bytes": 0},
+                    {"name": "unused-indexed-skill", "digest": "c" * 64, "delivery": "indexed", "files": 2, "headings": 4, "source_bytes": None, "rendered_bytes": 0, "duplicated_bytes": 0},
+                ],
+                "knowledge": {
+                    "delivered_lessons": [
+                        {"kind": "lesson", "id": "ignored-tip", "revision": 1, "sha256": "1" * 64, "uri": "memory://demo/ignored-tip/1", "bytes": 120},
+                        # Same id & revision with a DIFFERENT digest (P2-7)!
+                        {"kind": "lesson", "id": "ignored-tip", "revision": 1, "sha256": "9" * 64, "uri": "memory://demo/ignored-tip/1", "bytes": 120},
+                        {"kind": "lesson", "id": "cited-tip", "revision": 1, "sha256": "2" * 64, "uri": "memory://demo/cited-tip/1", "bytes": 120},
+                        # Real opaque SHA-256 hex lesson IDs: one with explicit safety_guard role, one with real generic category="failure_signature"!
+                        {"kind": "lesson", "id": opaque_guard_hex, "revision": 1, "sha256": "3" * 64, "uri": f"memory://demo/{opaque_guard_hex}/1", "bytes": 120, "component_role": "safety_guard"},
+                        {"kind": "lesson", "id": opaque_hex, "revision": 1, "sha256": "4" * 64, "uri": f"memory://demo/{opaque_hex}/1", "bytes": 120, "category": "failure_signature"},
+                    ],
+                },
+            },
+        ) is True
+        run = {
+            "run_id": rid,
+            "project": "demo",
+            "status": "completed",
+            "round": 1,
+            "workflow": {"id": "opt-loop", "version": "1.0.0"},
+            "initial_context": {},
+            "node_states": {_WRITER: {"status": "completed", "last_run_id": aid}},
+        }
+        snap = {"project": "demo", "run_id": rid, "workflow_id": "opt-loop", "status": "completed"}
+        observed = {
+            aid: {
+                "input": {"available": True},
+                "result": {"document": {"artifacts": {"response": "Applied memory://demo/cited-tip/1"}}},
+            },
+        }
+        fold.observe_autopilot_run(
+            state,
+            snap,
+            run,
+            complete=True,
+            leaves=leaves,
+            classification=classification,
+            observed_attempts=observed,
+            attempt_tokens={},
+            attempt_incomplete={},
+            quality_escapes=1 if idx == 3 else None,
+        )
+
+    summary = fold.summarize()
+    triage = summary["triage_advisories"]
+    assert triage["execution_authorized"] is False
+    assert triage["advisory_only"] is True
+    assert triage["auto_prune_forbidden"] is True
+    assert triage["rare_guard_immunity"] is True
+
+    # P2-5: Pending-only skill declared 3x, offered 0x; unaudited custom-runner skill offered 3x with NO MCP audit -> NEITHER flagged!
+    skills_by_id = {row["skill_id"]: row for row in summary["skills"]}
+    assert skills_by_id["pending-only-skill"]["declared_runs"] == 3
+    assert skills_by_id["pending-only-skill"]["offered_runs"] == 0
+    assert skills_by_id["unaudited-indexed-skill"]["offered_runs"] == 3
+    assert skills_by_id["ergora-security-review"]["component_role"] == "safety_guard"
+    assert skills_by_id["verbose-style-guide"]["component_role"] == "always_on_guidance"
+    assert skills_by_id["unused-indexed-skill"]["component_role"] == "ondemand_knowledge"
+
+    # Quadrant 1: rare_guard_exempt protects both safety guard skill AND opaque-hex safety lesson via trusted role metadata.
+    exempt_ids = {(row["surface"], row["id"], row.get("digest")) for row in triage["rare_guard_exempt"]}
+    assert ("skill", "ergora-security-review", None) in exempt_ids
+    assert ("knowledge", opaque_guard_hex, "3" * 64) in exempt_ids
+    assert all(row["reason"] == "rare_guard_immunity" and row["advisory_only"] is True for row in triage["rare_guard_exempt"])
+
+    # Quadrant 2: high_byte_always_on_candidates flags verbose-style-guide, NEVER ergora-security-review!
+    high_byte_ids = [row["id"] for row in triage["high_byte_always_on_candidates"]]
+    assert high_byte_ids == ["verbose-style-guide"]
+    assert triage["high_byte_always_on_candidates"][0]["recommendation"] == "paired_ab_ablation"
+    assert triage["high_byte_always_on_candidates"][0]["auto_prune_forbidden"] is True
+
+    # Quadrant 3 (P2-5, P2-6, P2-7): flags audited unused-indexed-skill and BOTH distinct digests of ignored-tip;
+    # NEVER flags unaudited-indexed-skill, pending-only-skill, cited-tip, safety guard, or opaque hex lesson with category="failure_signature"!
+    zero_cit_entries = [(row["surface"], row["id"], row.get("digest")) for row in triage["offered_zero_citation_candidates"]]
+    assert ("skill", "unused-indexed-skill", None) in zero_cit_entries
+    assert ("skill", "unaudited-indexed-skill", None) not in zero_cit_entries
+    assert ("skill", "pending-only-skill", None) not in zero_cit_entries
+    assert ("knowledge", "ignored-tip", "1" * 64) in zero_cit_entries
+    assert ("knowledge", "ignored-tip", "9" * 64) in zero_cit_entries
+    assert zero_cit_entries.index(("knowledge", "ignored-tip", "1" * 64)) < zero_cit_entries.index(("knowledge", "ignored-tip", "9" * 64))
+    assert ("knowledge", "cited-tip", "2" * 64) not in zero_cit_entries
+    assert ("knowledge", opaque_guard_hex, "3" * 64) not in zero_cit_entries
+    assert ("knowledge", opaque_hex, "4" * 64) not in zero_cit_entries
+
+    # Quadrant 4 (P2-5, P2-7): preserves unknown_feedback_runs separately from 0 and includes digest on knowledge rows!
+    corr = triage["high_failure_or_escape_correlated"]
+    assert corr
+    assert all(row["label"] == "correlation_only_requires_paired_eval" and row["advisory_only"] is True for row in corr)
+    assert not any(row["id"] == "pending-only-skill" for row in corr)
+    vsg = next(row for row in corr if row["id"] == "verbose-style-guide")
+    assert vsg["failure_retries_total"] == 2
+    assert vsg["quality_escapes_total"] == 1
+    assert vsg["unknown_feedback_runs"] == 2
+    assert any(row["surface"] == "knowledge" and row["id"] == "ignored-tip" and row["digest"] == "1" * 64 for row in corr)
+
+    # P2-8: Reject unsupported budgets (< MIN_BOUNDED_SURFACE_BYTES) explicitly and enforce bound unconditionally!
+    for too_small in (128, 256, surface_telemetry.MIN_BOUNDED_SURFACE_BYTES - 1):
+        with pytest.raises(ValueError, match="max_bytes"):
+            surface_telemetry.bound_surfaces(summary, too_small)
+    for limit in (surface_telemetry.MIN_BOUNDED_SURFACE_BYTES, 512, 900):
+        tight = surface_telemetry.bound_surfaces(summary, limit)
+        assert tight["truncated"] is True
+        assert set(surface_telemetry.TRIAGE_QUADRANT_KEYS) <= set(tight["triage_advisories"])
+        assert tight["triage_advisories"]["execution_authorized"] is False
+        assert tight["triage_advisories"]["auto_prune_forbidden"] is True
+        assert tight["triage_advisories"]["rare_guard_immunity"] is True
+        assert len(canonical_json_bytes(tight)) <= limit

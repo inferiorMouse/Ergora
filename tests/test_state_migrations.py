@@ -235,104 +235,22 @@ def v2_home(tmp_path):
     return home
 
 
-def _database_contents(path):
-    with closing(sqlite3.connect(path)) as db:
-        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-        return {name: db.execute(f'SELECT rowid, * FROM "{name}" ORDER BY rowid').fetchall()
-                for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-
-
-def test_v2_read_backup_restore_and_upgrade_preserve_rows_and_fence_open_writers(v2_home, tmp_path):
-    database = v2_home / "ergora.sqlite3"
+def test_v2_database_is_refused_fail_fast_without_mutating_bytes_or_wal(v2_home, tmp_path):
     before = _snapshot_dir(v2_home)
-    assert State(v2_home, read_only=True).project("demo") == {"revision": 2}
-    with pytest.raises(ValueError, match="upgrade"), State(v2_home, existing_only=True).connect():
-        pytest.fail("An existing-only writer must not upgrade implicitly")
+    with pytest.raises(ValueError, match="Unsupported database schema 2"):
+        State(v2_home)
+    for read_only in (False, True):
+        existing = State(v2_home, read_only=read_only, existing_only=True)
+        with pytest.raises(ValueError, match="Unsupported database schema 2"), existing.connect():
+            pytest.fail("Legacy v2 database must never open")
+    info = state_backups.info(v2_home)
+    assert info["database_schema_version"] == 2
+    assert info["supported"] is False and info["upgrade_required"] is False
+    with pytest.raises(ValueError, match="Unsupported state database schema 2"):
+        state_backups.create(v2_home, tmp_path / "archive-v2", offline=True)
     assert _snapshot_dir(v2_home) == before
-    with (
-        State(v2_home, read_only=True).connect(),
-        pytest.raises(ValueError, match="upgrade"),
-        State(v2_home, existing_only=True).connect(),
-    ):
-        pytest.fail("An active reader must not bypass the upgrade requirement")
-    assert state_backups.info(v2_home)["upgrade_required"]
-    archive = tmp_path / "archive"
-    assert state_backups.create(v2_home, archive, offline=True)["database_schema_version"] == 2
-    v2_home.rename(tmp_path / "preserved")
-    assert state_backups.restore(v2_home, archive, offline=True)["database_schema_version"] == 2
-    with closing(sqlite3.connect(database)) as old:
-        old.create_function("ergora_writer_schema_version", 0, lambda: 0x45524732)
-        with old:
-            old.execute("INSERT INTO memories VALUES ('demo','m',1,'{}')")
-        original = _database_contents(database)
-        state = State(v2_home)
-        snapshot, = (v2_home / "backups").glob("schema-v2-*.sqlite3")
-        assert storage.peek_header_ids(snapshot) == (2, 0x45524732, True)
-        assert _database_contents(snapshot) == original
-        assert original.pop("kernel_runs") == original.pop("memory_mirrors") == []
-        assert _database_contents(database) == original
-        with pytest.raises(sqlite3.IntegrityError, match="Incompatible Ergora writer"), old:
-            old.execute("DELETE FROM projects")
-    with state.transaction() as db:
-        assert db.execute("SELECT count(*) FROM sqlite_schema WHERE type='trigger'").fetchone()[0] == 69
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 3
-        db.execute("UPDATE projects SET document=document")
-    assert State(v2_home).project("demo") == {"revision": 2}
-    assert list((v2_home / "backups").glob("*.sqlite3")) == [snapshot]
-
-
-@pytest.mark.parametrize("table", ["kernel_runs", "memory_mirrors"])
-def test_v2_refuses_to_drop_nonempty_table(v2_home, table):
-    database = v2_home / "ergora.sqlite3"
-    with closing(sqlite3.connect(database)) as db, db:
-        db.create_function("ergora_writer_schema_version", 0, lambda: 0x45524732)
-        column = "document" if table == "kernel_runs" else "binding"
-        db.execute(f'INSERT INTO "{table}" ({column}) VALUES (\'{{}}\')')
-    original = _database_contents(database)
-    with pytest.raises(ValueError, match=f"schema-v2-.*nonempty {table}"):
-        State(v2_home)
-    assert state_backups.info(v2_home)["upgrade_required"]
-    assert original == _database_contents(database)
-    backup, = (v2_home / "backups").glob("schema-v2-*.sqlite3")
-    assert original == _database_contents(backup)
-
-
-@pytest.mark.parametrize("fault", ["backup", "interrupted", "concurrent-write", "wrong-fence"])
-def test_v2_upgrade_refuses_bad_fences_and_rolls_back_failures(v2_home, monkeypatch, fault):
-    database = v2_home / "ergora.sqlite3"
-    original = _database_contents(database)
-    migrate, backup = storage._migrate_v2, storage._backup_before_init
-
-    def interrupt(db):
-        migrate(db)
-        raise sqlite3.OperationalError("interrupted after DDL")
-
-    def race(*args):
-        path = backup(*args)
-        with closing(sqlite3.connect(database)) as writer, writer:
-            writer.execute("INSERT INTO extra VALUES (8)")
-        return path
-
-    if fault == "backup":
-        (v2_home / "backups").write_bytes(b"blocked")
-        reason = "No complete pre-migration"
-    elif fault == "interrupted":
-        monkeypatch.setattr(storage, "_migrate_v2", interrupt)
-        reason = "interrupted after DDL"
-    elif fault == "concurrent-write":
-        monkeypatch.setattr(storage, "_backup_before_init", race)
-        reason = "changed during initialization backup"
-        original["extra"].append((8, 8))
-    else:
-        with closing(sqlite3.connect(database)) as db, db:
-            db.execute("DROP TRIGGER ergora_writer_kernel_runs_insert")
-            db.execute("CREATE TRIGGER ergora_writer_kernel_runs_insert BEFORE INSERT ON kernel_runs BEGIN SELECT 1; END")
-        reason = "Unsupported database schema 2"
-    with pytest.raises(ValueError, match=reason):
-        State(v2_home)
-    assert _database_contents(database) == original
-    assert storage.peek_header_ids(database) == (2, 0x45524732, True)
-    assert state_backups.info(v2_home)["supported"] == (fault != "wrong-fence")
+    assert not (v2_home / ".schema.lock").exists()
+    assert not (v2_home / "backups").exists()
 
 
 @pytest.mark.parametrize("journal_mode", ["delete", "wal"])

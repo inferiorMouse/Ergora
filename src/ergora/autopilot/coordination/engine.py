@@ -1242,6 +1242,21 @@ def _write_admitted_acceptance_record(
     return acc_record_sha
 
 
+def _preview_workflow_trial_roles(state: State, config: dict[str, Any], preset_map: dict[str, dict[str, Any]]) -> bool:
+    """Determine read-only whether the selected workflow declares trial_roles without installing presets."""
+    wf_name = config["workflow"]
+    for preset in preset_map.values():
+        if wf_name in (preset["id"], preset["root"]["id"]):
+            return bool(preset.get("trial_roles"))
+    installed = workflow_definitions.definitions(state)
+    wf_ver = config.get("workflow_version")
+    matches = [item for item in installed if item["id"] == wf_name and (wf_ver is None or item["version"] == wf_ver)]
+    if len(matches) != 1:
+        return False
+    definition = workflow_definitions.get(state, matches[0]["id"], matches[0]["version"])["definition"]
+    return bool(definition.get("trial_roles"))
+
+
 def preview_start(state: State, *, profile_name: str | None = None, config_path: Path | None = None,
                   raw_config: dict | None = None, options: StartOptions | None = None) -> dict:
     """Preview composition and advice without installing a preset, contacting sources or starting agents."""
@@ -1256,12 +1271,22 @@ def preview_start(state: State, *, profile_name: str | None = None, config_path:
     if source := config["inputs"]["task_file"]:
         _, text, _ = _sources.read_repo_text(source, Path(project["repo"]), "inputs.task_file")
         task = {"text": text}
+    preset_map = workflow_definitions.presets_by_id()
     offered = any(p.get("design_council") and config["workflow"] in (p["id"], p["root"]["id"])
-                  for p in workflow_definitions.presets_by_id().values())
+                  for p in preset_map.values())
+    has_trial_roles = _preview_workflow_trial_roles(state, config, preset_map)
+    diagnostics = [
+        *(_council.recommendation(config, dossier=bool(dossier) or opts.with_design_council, task_file=task) if offered else []),
+        *_admission.preview_acceptance_diagnostics(
+            state.root,
+            config,
+            has_trial_roles=has_trial_roles,
+            workspace_authorized=bool(config.get("workspace_dir")),
+        ),
+    ]
     return {"workflow": config["workflow"], "with_design_council": opts.with_design_council,
             "public_research": opts.council_research is not None, "design_dossier": dossier,
-            "diagnostics": _council.recommendation(config, dossier=bool(dossier) or opts.with_design_council,
-                                                   task_file=task) if offered else []}
+            "diagnostics": diagnostics}
 
 
 def _host_provider(admission, client, loader) -> MeasurementProvider | None:

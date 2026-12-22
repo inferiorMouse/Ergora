@@ -1973,3 +1973,438 @@ def test_r3_remote_contract_without_active_measurement_keeps_stop_and_retry_temp
     assert "stop" not in cmds_mixed
     assert "stop_with_provider" in req_mixed
 
+
+def test_release_deploy_offline_no_deps_and_uv_cache_dir_quoting(tmp_path: Path):
+    mod = _load_release_deploy()
+
+    # Defaults leave air-gapped knobs disabled and emit no extra UV env/flags.
+    defaults = mod.build_parser().parse_args(["--build"])
+    assert defaults.remote_offline is False
+    assert defaults.remote_no_deps is False
+    assert defaults.remote_uv_cache_dir is None
+    default_script = mod.build_remote_install_script(
+        "/tmp/stage/ergora-0.2.0-py3-none-any.whl",
+        stage_dir="/tmp/stage",
+        expected_sha256="a" * 64,
+    )
+    assert "UV_OFFLINE=1" not in default_script
+    assert "UV_CACHE_DIR=" not in default_script
+    assert "--no-deps" not in default_script
+
+    # CLI parsing & invalid cache path rejection.
+    parsed = mod.build_parser().parse_args([
+        "--wheel",
+        str(tmp_path / "pkg.whl"),
+        "--ssh",
+        "operator@example-host",
+        "--remote-offline",
+        "--remote-no-deps",
+        "--remote-uv-cache-dir",
+        "/var/cache/uv mirror",
+    ])
+    assert parsed.remote_offline is True
+    assert parsed.remote_no_deps is True
+    assert parsed.remote_uv_cache_dir == "/var/cache/uv mirror"
+    for bad_cache in ("/tmp/bad\nrm -rf /", "/tmp/cache\n", "\t/tmp/cache", "--evil-flag"):
+        with pytest.raises(ValueError, match="Invalid remote uv cache directory"):
+            mod.build_remote_install_script(
+                "/tmp/stage/ergora.whl",
+                stage_dir="/tmp/stage",
+                expected_sha256="a" * 64,
+                remote_uv_cache_dir=bad_cache,
+            )
+
+    # P2-9: Invalid cache path fails BEFORE any remote staging/SCP/upload command is invoked!
+    bad_wheel = tmp_path / "precheck.whl"
+    bad_wheel.write_bytes(b"wheel-precheck")
+    runner_calls: list[list[str]] = []
+    for bad_cache in ("/tmp/cache\n", "\t/tmp/cache", "/tmp/bad\nrm -rf /"):
+        with pytest.raises(ValueError, match="Invalid remote uv cache directory"):
+            mod.deploy_ssh_wheel(
+                bad_wheel,
+                target="operator@example-host",
+                remote_uv_cache_dir=bad_cache,
+                runner=lambda argv, **kwargs: runner_calls.append(list(argv)),  # type: ignore[arg-type]
+            )
+    assert runner_calls == []
+
+    # Validated (stripped) cache path matches identically in remote script and returned summary.
+    seen_scripts: list[str] = []
+
+    def ok_ssh_runner(argv, **kwargs):
+        if argv[0] == "ssh" and "mktemp -d" in argv[-1]:
+            return subprocess.CompletedProcess(argv, 0, stdout="/tmp/stage-ok\n", stderr="")
+        if argv[-1] == "bash -s":
+            seen_scripts.append(str(kwargs.get("input") or ""))
+        return subprocess.CompletedProcess(
+            argv, 0, stdout="MULTI_NLINK=0\nVERIFIED_ORIGIN=/site/ergora/__init__.py\nINSTALLED_PRESETS=a\n", stderr="",
+        )
+
+    dep_summary = mod.deploy_ssh_wheel(
+        bad_wheel,
+        target="operator@example-host",
+        remote_uv_cache_dir="  /var/cache/uv mirror  ",
+        remote_offline=True,
+        remote_no_deps=True,
+        runner=ok_ssh_runner,
+    )
+    assert dep_summary["remote_uv_cache_dir"] == "/var/cache/uv mirror"
+    assert seen_scripts and "REMOTE_UV_CACHE_DIR=$(_anchor '/var/cache/uv mirror')" in seen_scripts[0]
+    assert 'UV_OFFLINE=1 "$REMOTE_UV" pip check --python "$REMOTE_PY"' in seen_scripts[0]
+    assert "VERIFIED_NO_DEPS=ok" in seen_scripts[0]
+
+    # P2-10: Offline --remote-no-deps probe fails loudly when a required distribution is missing
+    # AND when `uv pip check` reports an incompatible installed specifier (e.g. nh3==0.3.7 vs nh3>=0.3.8)!
+    missing_probe = (
+        "import importlib.metadata as m\n"
+        "orig = m.distribution\n"
+        "class FakeDist:\n"
+        "    requires = ['definitely-missing-required-pkg-xyz>=1.0']\n"
+        "m.distribution = lambda name: FakeDist() if name == 'ergora' else orig(name)\n"
+        + mod._NO_DEPS_REQUIREMENTS_PROBE
+    )
+    fail_probe = subprocess.run(
+        [sys.executable, "-c", missing_probe, ""],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert fail_probe.returncode != 0
+    assert "definitely-missing-required-pkg-xyz" in fail_probe.stderr
+    ok_probe = subprocess.run(
+        [sys.executable, "-c", mod._NO_DEPS_REQUIREMENTS_PROBE, ""],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert ok_probe.returncode == 0, ok_probe.stderr
+    assert "VERIFIED_NO_DEPS=ok" in ok_probe.stdout
+
+    # P2-10 without `packaging`: active extra pin `mcp==2.3.0` MUST reject installed `mcp==2.4.0`,
+    # accept `mcp==2.3.0`, and fail closed on unsupported specifiers like `~=1.0`!
+    def _run_no_packaging_probe(fake_reqs: list[str], fake_versions: dict[str, str], extras_arg: str):
+        code = (
+            "import importlib.metadata as m, sys\n"
+            "sys.modules['packaging'] = None\n"
+            "sys.modules['packaging.requirements'] = None\n"
+            f"REQS = {fake_reqs!r}\n"
+            f"VERS = {fake_versions!r}\n"
+            "class FakeDist:\n"
+            "    def __init__(self, ver, reqs=None):\n"
+            "        self.version = ver\n"
+            "        self.requires = reqs\n"
+            "def _dist(name):\n"
+            "    if name == 'ergora':\n"
+            "        return FakeDist('0.2.0', REQS)\n"
+            "    if name in VERS:\n"
+            "        return FakeDist(VERS[name])\n"
+            "    raise m.PackageNotFoundError(name)\n"
+            "m.distribution = _dist\n"
+            + mod._NO_DEPS_REQUIREMENTS_PROBE
+        )
+        return subprocess.run([sys.executable, "-c", code, extras_arg], text=True, capture_output=True, check=False)
+
+    bad_extra = _run_no_packaging_probe(["mcp==2.3.0; extra == 'task-mcp'"], {"mcp": "2.4.0"}, "task-mcp")
+    assert bad_extra.returncode != 0
+    assert "mcp==2.4.0 does not satisfy ==2.3.0" in bad_extra.stderr
+    good_extra = _run_no_packaging_probe(["mcp==2.3.0; extra == 'task-mcp'"], {"mcp": "2.3.0"}, "task-mcp")
+    assert good_extra.returncode == 0, good_extra.stderr
+    assert "VERIFIED_NO_DEPS=ok" in good_extra.stdout
+    unsupported_spec = _run_no_packaging_probe(["foo~=1.0; extra == 'task-mcp'"], {"foo": "1.2"}, "task-mcp")
+    assert unsupported_spec.returncode != 0
+    assert "requires packaging to verify" in unsupported_spec.stderr
+
+    # Generated script quotes spaced & relative cache dirs, anchors before `cd /tmp`, and passes UV_OFFLINE + --no-deps.
+    wheel_name = "ergora-0.2.0-py3-none-any.whl"
+    wheel_bytes = b"airgapped-wheel-payload"
+    wheel_sha = hashlib.sha256(wheel_bytes).hexdigest()
+    remote_cwd = tmp_path / "airgap_remote"
+    rel_stage = remote_cwd / "stage_dir"
+    rel_stage.mkdir(parents=True)
+    (rel_stage / wheel_name).write_bytes(wheel_bytes)
+    bin_dir = remote_cwd / "bin"
+    bin_dir.mkdir()
+    log_file = remote_cwd / "uv_env.log"
+
+    fake_py = bin_dir / "python3"
+    fake_py.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$*" == *"workflow presets"* ]]; then\n'
+        '  printf \'{"presets":[{"id":"alpha"}]}\\n\'\n'
+        'elif [[ "$*" == *"json.load(sys.stdin)"* ]]; then\n'
+        '  cat >/dev/null\n'
+        '  printf "alpha\\n"\n'
+        'elif [[ "$*" == *"MULTI_NLINK="* ]]; then\n'
+        '  printf "MULTI_NLINK=0\\n"\n'
+        'elif [[ "$*" == *"VERIFIED_ORIGIN="* ]]; then\n'
+        '  printf "VERIFIED_ORIGIN=/remote/site/ergora/__init__.py\\n"\n'
+        'elif [[ "$*" == *"VERIFIED_NO_DEPS=ok"* ]]; then\n'
+        '  printf "VERIFIED_NO_DEPS=ok\\n"\n'
+        "fi\n",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+    fake_uv = bin_dir / "uv"
+    fake_uv.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1 $2" == "pip check" && "${FAIL_PIP_CHECK:-0}" == "1" ]]; then\n'
+        '  echo "ergora requires nh3>=0.3.8, but nh3 0.3.7 is installed" >&2\n'
+        "  exit 1\n"
+        "fi\n"
+        f'printf "LINK=%s OFFLINE=%s CACHE=%s ARGS=%s\\n" "${{UV_LINK_MODE:-}}" "${{UV_OFFLINE:-}}" "${{UV_CACHE_DIR:-}}" "$*" >> {shlex.quote(str(log_file))}\n',
+        encoding="utf-8",
+    )
+    fake_uv.chmod(0o755)
+
+    script = mod.build_remote_install_script(
+        f"stage_dir/{wheel_name}",
+        stage_dir="stage_dir",
+        expected_sha256=wheel_sha,
+        remote_python="bin/python3",
+        remote_uv="bin/uv",
+        remote_offline=True,
+        remote_no_deps=True,
+        remote_uv_cache_dir="uv cache/offline mirror",
+    )
+    assert "REMOTE_UV_CACHE_DIR=$(_anchor 'uv cache/offline mirror')" in script
+    assert (
+        'UV_LINK_MODE=copy UV_OFFLINE=1 UV_CACHE_DIR="$REMOTE_UV_CACHE_DIR" '
+        '"$REMOTE_UV" pip install --python "$REMOTE_PY" --reinstall-package ergora --no-deps "$REMOTE_SPEC"'
+    ) in script
+    assert 'UV_OFFLINE=1 "$REMOTE_UV" pip check --python "$REMOTE_PY"' in script
+
+    # Non-zero `uv pip check` MUST abort the remote deploy BEFORE doctor or preset installation!
+    bad_stage = remote_cwd / "stage_bad"
+    bad_stage.mkdir()
+    (bad_stage / wheel_name).write_bytes(wheel_bytes)
+    bad_script = mod.build_remote_install_script(
+        f"stage_bad/{wheel_name}",
+        stage_dir="stage_bad",
+        expected_sha256=wheel_sha,
+        remote_python="bin/python3",
+        remote_uv="bin/uv",
+        remote_offline=True,
+        remote_no_deps=True,
+    )
+    clean_env = {k: v for k, v in os.environ.items() if k != "UV_CACHE_DIR"}
+    failed_check = subprocess.run(
+        ["bash", "-s"],
+        input=bad_script,
+        cwd=str(remote_cwd),
+        env={**clean_env, "FAIL_PIP_CHECK": "1"},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert failed_check.returncode != 0
+    assert "nh3>=0.3.8" in failed_check.stderr
+    assert "INSTALLED_PRESETS=" not in failed_check.stdout
+
+    proc = subprocess.run(
+        ["bash", "-s"],
+        input=script,
+        cwd=str(remote_cwd),
+        env=clean_env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert "INSTALLED_PRESETS=alpha" in proc.stdout
+    expected_cache = str(remote_cwd / "uv cache/offline mirror")
+    log_text = log_file.read_text(encoding="utf-8")
+    assert f"LINK=copy OFFLINE=1 CACHE={expected_cache}" in log_text
+    assert "--reinstall-package ergora --no-deps" in log_text
+    assert "OFFLINE=1 CACHE= ARGS=pip check --python" in log_text
+
+
+def test_run_start_preview_landlock_abi_diagnostic(tmp_path: Path, monkeypatch, capsys):
+    import shutil
+    import sqlite3
+
+    from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
+    from ergora.runtime import landlock
+
+    # P1-1A: Absent home MUST NOT create any directory, database, or .schema.lock on `--preview`!
+    absent_home = tmp_path / "absent-home"
+    missing_cfg = tmp_path / "missing.json"
+    assert cli.main(["--home", str(absent_home), "run", "start", str(missing_cfg), "--preview"]) == 2
+    assert "No existing Ergora state" in capsys.readouterr().err
+    assert not absent_home.exists()
+
+    state, repo, wf_id = _make_demo_state(tmp_path)
+    cfg_path = tmp_path / "run.json"
+    cfg_path.write_text(
+        json.dumps({
+            "project": "demo",
+            "workflow": wf_id,
+            "workspace_dir": str(repo),
+            "goal": "Preview Landlock ABI compatibility",
+        }),
+        encoding="utf-8",
+    )
+
+    # P1-1B: Existing home in DELETE journal mode with no .schema.lock MUST stay byte-identical on `--preview`!
+    delete_home = tmp_path / "delete-home"
+    shutil.copytree(state.root, delete_home)
+    for sidecar in (".schema.lock", "ergora.sqlite3-wal", "ergora.sqlite3-shm"):
+        (delete_home / sidecar).unlink(missing_ok=True)
+    with sqlite3.connect(delete_home / "ergora.sqlite3") as conn:
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    for sidecar in (".schema.lock", "ergora.sqlite3-wal", "ergora.sqlite3-shm"):
+        (delete_home / sidecar).unlink(missing_ok=True)
+
+    def _home_inventory(root: Path) -> dict[str, tuple[int, str]]:
+        return {
+            str(p.relative_to(root)): (p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest())
+            for p in sorted(root.rglob("*"))
+            if p.is_file()
+        }
+
+    before_inventory = _home_inventory(delete_home)
+    assert cli.main(["--home", str(delete_home), "run", "start", str(cfg_path), "--preview"]) == 0
+    assert json.loads(capsys.readouterr().out)["diagnostics"] == []
+    assert _home_inventory(delete_home) == before_inventory
+    assert not (delete_home / ".schema.lock").exists()
+    with sqlite3.connect(f"{(delete_home / 'ergora.sqlite3').as_uri()}?mode=ro", uri=True) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+
+    abi1 = landlock.LandlockProbe(
+        supported=True, abi_version=1, platform="linux", machine="x86_64", handled_access_fs=0x1FFF, reason="",
+    )
+    abi4 = landlock.LandlockProbe(
+        supported=True, abi_version=4, platform="linux", machine="x86_64", handled_access_fs=0xFFFF, reason="",
+    )
+
+    # 1. ABI v1 + strict_acceptance (--acceptance-arg) -> surfaces actionable error diagnostic in JSON & human preview!
+    monkeypatch.setattr(landlock, "probe_landlock", lambda: abi1)
+    monkeypatch.setattr(
+        ws_sandbox,
+        "probe_acceptance_host_sandbox",
+        lambda workspace, *, profile="strict_acceptance", min_abi=None: (
+            (True, None)
+            if profile != "strict_acceptance"
+            else (False, "sandbox_unavailable: Landlock ABI v1 < required v4")
+        ),
+    )
+    assert cli.main([
+        "--home", str(state.root), "run", "start", str(cfg_path),
+        "--preview", "--acceptance-arg", "pytest", "--acceptance-arg=-q",
+    ]) == 0
+    preview_v1 = json.loads(capsys.readouterr().out)
+    assert len(preview_v1["diagnostics"]) == 1
+    diag = preview_v1["diagnostics"][0]
+    assert diag["code"] == "acceptance_sandbox_incompatible"
+    assert diag["severity"] == "error"
+    assert diag["profile"] == "strict_acceptance"
+    assert diag["observed_abi"] == 1
+    assert diag["required_abi"] == 4
+    assert "ABI v1" in diag["message"] and ">= 4" in diag["message"]
+    assert "read_only_detached" in diag["remediation"]
+
+    # Human preview output also renders both the diagnostic message and remediation.
+    assert cli.main([
+        "--home", str(state.root), "run", "start", str(cfg_path),
+        "--preview", "--format", "human", "--acceptance-arg", "pytest",
+    ]) == 0
+    human_out = capsys.readouterr().out
+    assert "Detected Landlock ABI v1" in human_out
+    assert "remediation:" in human_out and "read_only_detached" in human_out
+
+    # P1-2: Preview matches live admission for verifier `-I` (strict ABI 4) vs `-I -B` (pinned offline verifier ABI 1),
+    # invalid detached packager, and missing workspace_dir!
+    ext_verifier = (tmp_path / "external_verifier.py").resolve()
+    ext_verifier.write_text("print('ok')\n", encoding="utf-8")
+    mc = {
+        "shot_limit": 2,
+        "configurations": {"final_cold": {"role": "final"}},
+        "workload_digest": "1" * 64,
+        "hardware_class": "1x-gpu",
+        "scoring_window_digest": "2" * 64,
+        "comparison_policy_digest": "3" * 64,
+        "metric": "goodput_rps",
+        "unit": "req/s",
+        "direction": "at_least",
+    }
+    # 2a. `python -I /abs/verify.py` (missing `-B`) -> strict_acceptance -> ABI 1 incompatible!
+    cfg_no_b = tmp_path / "verifier_no_b.json"
+    cfg_no_b.write_text(
+        json.dumps({
+            "project": "demo",
+            "workflow": "training-optimization-loop",
+            "workspace_dir": str(repo),
+            "goal": "Test -I without -B",
+            "measurement_contract": mc,
+            "acceptance_command": {"argv": [sys.executable, "-I", str(ext_verifier)]},
+        }),
+        encoding="utf-8",
+    )
+    assert cli.main(["--home", str(state.root), "run", "start", str(cfg_no_b), "--preview"]) == 0
+    prev_no_b = json.loads(capsys.readouterr().out)
+    assert len(prev_no_b["diagnostics"]) == 1
+    assert prev_no_b["diagnostics"][0]["profile"] == "strict_acceptance"
+    assert prev_no_b["diagnostics"][0]["required_abi"] == 4
+
+    # 2b. `python -I -B /abs/verify.py` -> pinned_offline_verifier -> ABI 1 compatible!
+    cfg_with_b = tmp_path / "verifier_with_b.json"
+    cfg_with_b.write_text(
+        json.dumps({
+            "project": "demo",
+            "workflow": "training-optimization-loop",
+            "workspace_dir": str(repo),
+            "goal": "Test -I -B",
+            "measurement_contract": mc,
+            "acceptance_command": {"argv": [sys.executable, "-I", "-B", str(ext_verifier)]},
+        }),
+        encoding="utf-8",
+    )
+    assert cli.main(["--home", str(state.root), "run", "start", str(cfg_with_b), "--preview"]) == 0
+    prev_with_b = json.loads(capsys.readouterr().out)
+    assert prev_with_b["diagnostics"] == []
+
+    # 2c. Invalid read_only_detached packager (missing `-I -B`) fails closed just like live admission!
+    cfg_bad_pack = tmp_path / "bad_packager.json"
+    cfg_bad_pack.write_text(
+        json.dumps({
+            "project": "demo",
+            "workflow": wf_id,
+            "workspace_dir": str(repo),
+            "goal": "Invalid detached packager",
+            "acceptance_command": {"argv": [sys.executable, "-I", str(ext_verifier)], "read_only_detached": True},
+        }),
+        encoding="utf-8",
+    )
+    assert cli.main(["--home", str(state.root), "run", "start", str(cfg_bad_pack), "--preview"]) == 2
+    assert "read_only_detached requires the host interpreter, -I -B" in capsys.readouterr().err
+
+    # 2d. Missing workspace_dir with acceptance_command fails closed just like live admission!
+    cfg_no_ws = tmp_path / "no_workspace.json"
+    cfg_no_ws.write_text(
+        json.dumps({
+            "project": "demo",
+            "workflow": wf_id,
+            "goal": "Missing workspace",
+            "acceptance_command": {"argv": ["pytest"]},
+        }),
+        encoding="utf-8",
+    )
+    assert cli.main(["--home", str(state.root), "run", "start", str(cfg_no_ws), "--preview"]) == 2
+    assert "acceptance_command requires workspace_dir" in capsys.readouterr().err
+
+    # 3. ABI v1 WITHOUT --acceptance-arg -> stays completely silent!
+    assert cli.main(["--home", str(state.root), "run", "start", str(cfg_path), "--preview"]) == 0
+    preview_no_acc = json.loads(capsys.readouterr().out)
+    assert preview_no_acc["diagnostics"] == []
+
+    # 4. ABI v4 + passing sandbox probe -> stays completely silent even WITH --acceptance-arg!
+    monkeypatch.setattr(landlock, "probe_landlock", lambda: abi4)
+    monkeypatch.setattr(
+        ws_sandbox,
+        "probe_acceptance_host_sandbox",
+        lambda workspace, *, profile="strict_acceptance", min_abi=None: (True, None),
+    )
+    assert cli.main([
+        "--home", str(state.root), "run", "start", str(cfg_path),
+        "--preview", "--acceptance-arg", "pytest", "--acceptance-arg=-q",
+    ]) == 0
+    preview_v4 = json.loads(capsys.readouterr().out)
+    assert preview_v4["diagnostics"] == []

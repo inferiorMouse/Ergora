@@ -57,7 +57,7 @@ ergora --help
 | `ergora ops state restore` | 先移走原主目录，再按原路径恢复。目标路径不能已存在，空目录也不行。 | `--offline` |
 | `ergora ops state recovery-scope` | 查看某项开发任务的完整恢复范围 | `--task`、`--expected` |
 
-`ergora ops state info` 分别报告数据库实际版本 `database_schema_version` 与安装版本支持的 `current_schema_version`（3）。通过校验的 schema 2 支持检查和离线备份。正常可写打开前先停止写入，按[迁移与回滚](../architecture/state-migrations.md)操作。升级要求两张退役表均为空。
+`ergora ops state info` 分别报告数据库实际版本 `database_schema_version` 与安装版本支持的 `current_schema_version`（3）。当前仅支持 schema 3（`ERG3`）与兼容的无版本库（`0`），旧版 schema 2（`ERG2`）会在备份或迁移前快速拒绝。详见[迁移与回滚](../architecture/state-migrations.md)。
 
 参阅[备份与恢复](../operations/backup-recovery.md)。
 

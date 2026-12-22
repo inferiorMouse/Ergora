@@ -20,6 +20,7 @@ from ergora.definitions import evidence_report, graph_contracts, skill_material
 from ergora.definitions import workflows as workflow_definitions
 from ergora.graph import kernel
 from ergora.review import findings, preflight, tiering
+from ergora.runtime import landlock
 from ergora.storage import blobs
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 from ergora.storage.state import State
@@ -657,6 +658,97 @@ def admit_workspace_dir(state: State, config: dict[str, Any], *, check_git_root:
     return resolved
 
 
+def check_acceptance_sandbox(
+    resolved: Path,
+    *,
+    profile: str,
+) -> tuple[bool, int, str | None, dict[str, Any] | None]:
+    """Single-owner Landlock/seccomp acceptance sandbox check shared by admission and --preview."""
+    probe = landlock.probe_landlock()
+    observed_abi = (probe.abi_version or 0) if probe.supported else 0
+    floor = ws_sandbox.selected_abi(profile)
+    sandbox_ok, sandbox_err = ws_sandbox.probe_acceptance_host_sandbox(resolved, profile=profile, min_abi=floor)
+    if sandbox_ok:
+        return True, floor, None, None
+    reason = sandbox_err or "sandbox_unavailable"
+    name = "Strict acceptance" if profile == "strict_acceptance" else profile
+    requirement = f"{name} requires Linux with Landlock ABI >= {floor} and acceptance seccomp."
+    error_message = f"Host cannot enforce acceptance_command sandbox ({reason}). {requirement}"
+    remediation = (
+        "Use a read_only_detached or pinned_offline_verifier command on Landlock ABI 1-3 hosts, "
+        "run on a Linux host with Landlock ABI >= 4 (kernel >= 6.7), or omit --acceptance-arg."
+        if profile == "strict_acceptance"
+        else f"Run on a Linux host supporting Landlock ABI >= {floor} and acceptance seccomp, or omit --acceptance-arg."
+    )
+    diagnostic: dict[str, Any] = {
+        "code": "acceptance_sandbox_incompatible",
+        "severity": "error",
+        "profile": profile,
+        "observed_abi": observed_abi,
+        "required_abi": floor,
+        "reason": reason,
+        "message": f"{error_message} Detected Landlock ABI v{observed_abi}, required ABI >= {floor}.",
+        "remediation": remediation,
+    }
+    return False, floor, error_message, diagnostic
+
+
+def prepare_acceptance_command_plan(
+    state_root: Path,
+    config: dict[str, Any],
+    *,
+    has_trial_roles: bool,
+    workspace_authorized: bool = True,
+    has_measurement_contract: bool = False,
+) -> tuple[Path, dict[str, Any], str]:
+    """Shared read-only workspace, command pin, and acceptance_profile selector (zero DB/blob writes)."""
+    has_cfg_mc = "measurement_contract" in config
+    has_mc = has_cfg_mc or has_measurement_contract
+    if has_cfg_mc and not (has_trial_roles and workspace_authorized):
+        raise ValueError("measurement_contract requires a trial writer and pinned acceptance_command")
+    if not config.get("workspace_dir"):
+        raise ValueError("acceptance_command requires workspace_dir")
+    resolved = ws_identity.validate_workspace_dir(
+        config["workspace_dir"], state_root=state_root, check_git_root=False,
+    )
+    command = profiles._normalize_acceptance_command(config["acceptance_command"])
+    if command["read_only_detached"]:
+        if has_trial_roles or has_mc:
+            raise ValueError("read_only_detached cannot be combined with trial_roles or a measurement contract")
+        packager = ws_sandbox.host_script_digest(command["argv"], resolved, packager=True)
+        if not packager:
+            raise ValueError("read_only_detached requires the host interpreter, -I -B and an absolute external script")
+        command["packager_sha256"] = packager
+    elif has_trial_roles and (verifier := ws_sandbox.host_script_digest(command["argv"], resolved)):
+        command["verifier_sha256"] = verifier
+    if has_mc and not command.get("verifier_sha256"):
+        raise ValueError("measurement_contract requires a pinned host verifier")
+    profile = ws_sandbox.acceptance_profile(command, measurement_inputs=has_mc)
+    return resolved, command, profile
+
+
+def preview_acceptance_diagnostics(
+    state_root: Path,
+    config: dict[str, Any],
+    *,
+    has_trial_roles: bool,
+    workspace_authorized: bool = True,
+) -> list[dict[str, Any]]:
+    """Return actionable acceptance sandbox compatibility diagnostics during run start --preview."""
+    if config.get("acceptance_command") is None:
+        if "measurement_contract" in config:
+            raise ValueError("measurement_contract requires a trial writer and pinned acceptance_command")
+        return []
+    resolved, _, profile = prepare_acceptance_command_plan(
+        state_root,
+        config,
+        has_trial_roles=has_trial_roles,
+        workspace_authorized=workspace_authorized,
+    )
+    sandbox_ok, _, _, diagnostic = check_acceptance_sandbox(resolved, profile=profile)
+    return [] if sandbox_ok or diagnostic is None else [diagnostic]
+
+
 def attach_workspace_admission(
     state: State,
     config: dict[str, Any],
@@ -666,38 +758,27 @@ def attach_workspace_admission(
     workspace_authorized: bool = True,
 ) -> None:
     has_acc = config.get("acceptance_command") is not None
-    if "measurement_contract" in config and not (has_acc and admission.get("trial_roles") and workspace_authorized):
+    has_trial_roles = bool(admission.get("trial_roles"))
+    if "measurement_contract" in config and not (has_acc and has_trial_roles and workspace_authorized):
         raise ValueError("measurement_contract requires a trial writer and pinned acceptance_command")
     if has_acc:
-        resolved = admit_workspace_dir(state, config, check_git_root=False)
-        if resolved is None:
-            raise ValueError("acceptance_command requires workspace_dir")
-        command = profiles._normalize_acceptance_command(config["acceptance_command"])
-        if command["read_only_detached"]:
-            if "trial_roles" in admission or "measurement_contract" in config or "measurement_contract" in admission:
-                raise ValueError("read_only_detached cannot be combined with trial_roles or a measurement contract")
-            packager = ws_sandbox.host_script_digest(command["argv"], resolved, packager=True)
-            if not packager:
-                raise ValueError("read_only_detached requires the host interpreter, -I -B and an absolute external script")
-            command["packager_sha256"] = packager
-        elif admission.get("trial_roles") and (verifier := ws_sandbox.host_script_digest(command["argv"], resolved)):
-            command["verifier_sha256"] = verifier
+        resolved, command, profile = prepare_acceptance_command_plan(
+            state.root,
+            config,
+            has_trial_roles=has_trial_roles,
+            workspace_authorized=workspace_authorized,
+            has_measurement_contract="measurement_contract" in admission,
+        )
+        config["workspace_dir"] = str(resolved)
         if "measurement_contract" in config:
-            if not command.get("verifier_sha256"):
-                raise ValueError("measurement_contract requires a pinned host verifier")
             grant = config["measurement_contract"]
             admission["measurement_contract"] = trial_custody.frozen_contract(grant, command["verifier_sha256"])
             for content in (*grant["configurations"].values(), admission["measurement_contract"]):
                 blobs.put_blob(state, canonical_json_bytes(content), "application/json")
-        profile = ws_sandbox.acceptance_profile(command, measurement_inputs="measurement_contract" in admission)
-        floor = ws_sandbox.selected_abi(profile)
+        sandbox_ok, floor, error_message, _ = check_acceptance_sandbox(resolved, profile=profile)
         command.update(acceptance_profile=profile, min_abi=floor)
-        sandbox_ok, sandbox_err = ws_sandbox.probe_acceptance_host_sandbox(resolved, profile=profile, min_abi=floor)
         if not sandbox_ok:
-            reason = sandbox_err or "sandbox_unavailable"
-            name = "Strict acceptance" if profile == "strict_acceptance" else profile
-            requirement = f"{name} requires Linux with Landlock ABI >= {floor} and acceptance seccomp."
-            raise ValueError(f"Host cannot enforce acceptance_command sandbox ({reason}). {requirement}")
+            raise ValueError(error_message or "Host cannot enforce acceptance_command sandbox")
         ws_identity.verify_workspace_identity(resolved, check_git_root=True)
         admission["acceptance_command"] = command
         admission["acceptance_command_sha256"] = canonical_sha256(command)

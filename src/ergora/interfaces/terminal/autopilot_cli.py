@@ -1090,7 +1090,12 @@ def _handle_start(state: State, args: Any) -> int:
     if getattr(args, "preview", False):
         preview = engine.preview_start(state, profile_name=args.profile, config_path=args.config, options=options)
         if human:
-            _write_stdout("\n".join([f"Workflow  {preview['workflow']}", *(d["message"] for d in preview["diagnostics"])]))
+            lines = [f"Workflow  {preview['workflow']}"]
+            for diag in preview["diagnostics"]:
+                lines.append(diag["message"])
+                if remediation := diag.get("remediation"):
+                    lines.append(f"  remediation: {remediation}")
+            _write_stdout("\n".join(lines))
             return 0
         return _emit_json(preview)
     run = engine.start_run(state, profile_name=args.profile, config_path=args.config, options=options)
@@ -1234,7 +1239,11 @@ def handle_autopilot(args: Any) -> int:
         return _handle_init(args)
     if getattr(args, "compact", False) and getattr(args, "output_format", "json") != "json":
         raise ValueError("--compact requires --format json")
-    state = State(resolve_home(getattr(args, "home", None)), read_only=args.operation in ("status", "show", "events", "list"))
+    read_only = (
+        args.operation in ("status", "show", "events", "list")
+        or (args.operation == "start" and bool(getattr(args, "preview", False)))
+    )
+    state = State(resolve_home(getattr(args, "home", None)), read_only=read_only)
     handlers = {
         "profile": _handle_profile,
         "start": _handle_start,

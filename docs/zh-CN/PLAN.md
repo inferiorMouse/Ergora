@@ -8,7 +8,7 @@
 
 [模板工坊和可选设计评议](operations/autopilot.md#模板工坊与宿主检查)现已冻结设计交接，并在独立审计前核验获胜归档。[证据报告](review/evidence-reports.md)在调用和回放时按原始授权核对引用。真实模型质量和采纳仍需独立证据。
 
-首次可写打开版本 2 数据库前，先按[迁移与回滚指南](architecture/state-migrations.md)离线备份。版本 3 仅在两张待移除的表均为空时升级。
+当前版本仅支持统一 schema 3（`ERG3`），会在备份或迁移前快速拒绝旧版 schema 2（`ERG2`）数据库。备份、恢复与匹配版本检查说明见[数据库迁移与回滚指南](architecture/state-migrations.md)。
 
 每个叶节点独立设置推理强度，推进试验版本须有独立测量。[自动驾驶指南](operations/autopilot.md#优化试验)说明核验程序和对账方式。执行节点默认仍使用 `high`。
 

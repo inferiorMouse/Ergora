@@ -427,7 +427,7 @@ def info(root: Path) -> dict:
     with _database(database) as db:
         status, version, _ = inspect_schema(db)
     return {"home": str(root), "database_schema_version": version, "current_schema_version": SCHEMA_VERSION,
-            "supported": status in ("current", "upgradeable", "uninitialized"), "upgrade_required": status in ("upgradeable", "uninitialized")}
+            "supported": status in ("current", "uninitialized"), "upgrade_required": status == "uninitialized"}
 
 
 @contextmanager
@@ -635,11 +635,11 @@ def _verify_staged_bundle(bundle: Path, encoded: bytes, manifest: dict, original
         raise ValueError("State backup directory inventory changed")
     with _database(data / "ergora.sqlite3", sealed=True) as db:
         status, version, _ = inspect_schema(db)
-        if version != manifest["database_schema_version"] or status not in ("current", "upgradeable", "uninitialized"):
+        if version != manifest["database_schema_version"] or status not in ("current", "uninitialized"):
             raise ValueError("State backup database version is mismatched or unsupported")
         if [row[0] for row in db.execute("PRAGMA integrity_check")] != ["ok"]:
             raise ValueError("State backup database integrity check failed")
-        if status in ("current", "upgradeable"):
+        if status == "current":
             if db.execute("PRAGMA foreign_key_check").fetchone():
                 raise ValueError("State backup foreign key check failed")
             verify_blobs(db, data)
@@ -730,7 +730,7 @@ def create(root: Path, destination: Path, *, offline: bool = False) -> dict:
         with file_lock(root / ".schema.lock"), _database(database) as db:
             version_before = db.execute("PRAGMA data_version").fetchone()[0]
             status, version, _ = inspect_schema(db)
-            if status not in ("current", "upgradeable", "uninitialized"):
+            if status not in ("current", "uninitialized"):
                 raise ValueError(f"Unsupported state database schema {version}")
             files, directories = _inventory(root, _SOURCE_EXCLUSIONS)
             with closing(open_database(data / "ergora.sqlite3", writable=True)) as snapshot:

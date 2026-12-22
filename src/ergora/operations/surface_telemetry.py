@@ -18,6 +18,7 @@ import json
 import math
 import re
 from collections import Counter, defaultdict
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -52,6 +53,28 @@ ANTI_GOODHART_METADATA: dict[str, bool] = {
     "rare_guard_immunity": True,
     "missingness_explicit": True,
 }
+
+HIGH_BYTE_ALWAYS_ON_BYTES = 4_096
+HIGH_BYTE_ALWAYS_ON_SHARE = 0.15
+ALWAYS_ON_MIN_INLINE_RUNS = 2
+OFFERED_ZERO_CITATION_MIN_RUNS = 3
+ELEVATED_FAILURE_RETRY_MIN_TOTAL = 2
+ELEVATED_FAILURE_RETRY_RUN_RATE = 0.5
+MIN_BOUNDED_SURFACE_BYTES = 384
+TRIAGE_QUADRANT_KEYS: tuple[str, ...] = (
+    "rare_guard_exempt",
+    "high_byte_always_on_candidates",
+    "offered_zero_citation_candidates",
+    "high_failure_or_escape_correlated",
+)
+_SAFETY_GUARD_RE = re.compile(
+    r"(?:^|[-_/:.])(safety|security|guard|guards|isolation|custody|cleanup|rollback|sandbox|fence|fencing|quarantine|containment|recovery|blind)(?:$|[-_/:.])",
+    re.IGNORECASE,
+)
+_OPAQUE_HEX_ID_RE = re.compile(r"^[0-9a-f]{16,64}$", re.IGNORECASE)
+_WAIT_ID_FIELDS: tuple[str, ...] = ("op_id", "operation_key", "measurement_id", "request_sha256")
+_EXPLICIT_COMPONENT_ROLES = frozenset({"safety_guard", "always_on_guidance", "ondemand_knowledge", "unclassified"})
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
 
 _AUTO_FAILURE_REOPENS = frozenset({
     "transport_retry",
@@ -152,6 +175,195 @@ def _p95(values: list[float]) -> float | None:
     return ordered[math.ceil(0.95 * len(ordered)) - 1]
 
 
+def datetime_to_us(dt: datetime) -> int:
+    """Convert an aware UTC datetime into exact integer microseconds since the Unix epoch."""
+    delta = dt.astimezone(UTC) - _EPOCH_UTC
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def merge_us_intervals(intervals: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Merge valid (start < end) integer-microsecond intervals into sorted disjoint intervals."""
+    valid = sorted((start, end) for start, end in intervals if end > start)
+    if not valid:
+        return []
+    merged: list[tuple[int, int]] = []
+    cur_start, cur_end = valid[0]
+    for start, end in valid[1:]:
+        if start <= cur_end:
+            if end > cur_end:
+                cur_end = end
+        else:
+            merged.append((cur_start, cur_end))
+            cur_start, cur_end = start, end
+    merged.append((cur_start, cur_end))
+    return merged
+
+
+def us_intervals_duration(intervals: Iterable[tuple[int, int]]) -> int:
+    """Return total non-overlapping integer microseconds covered by valid intervals."""
+    return sum(end - start for start, end in merge_us_intervals(intervals))
+
+
+def subtract_us_intervals(
+    base: Iterable[tuple[int, int]],
+    subtract: Iterable[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Return disjoint integer-microsecond intervals representing union(base) \\ union(subtract)."""
+    base_merged = merge_us_intervals(base)
+    if not base_merged:
+        return []
+    sub_merged = merge_us_intervals(subtract)
+    if not sub_merged:
+        return base_merged
+    result: list[tuple[int, int]] = []
+    for bs, be in base_merged:
+        cursor = bs
+        for ss, se in sub_merged:
+            if se <= cursor:
+                continue
+            if ss >= be:
+                break
+            if ss > cursor:
+                result.append((cursor, ss))
+            cursor = max(cursor, se)
+            if cursor >= be:
+                break
+        if cursor < be:
+            result.append((cursor, be))
+    return result
+
+
+def intersect_us_intervals(
+    first: Iterable[tuple[int, int]],
+    second: Iterable[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Return disjoint integer-microsecond intervals representing union(first) & union(second)."""
+    a = merge_us_intervals(first)
+    b = merge_us_intervals(second)
+    if not a or not b:
+        return []
+    result: list[tuple[int, int]] = []
+    i = j = 0
+    while i < len(a) and j < len(b):
+        start = max(a[i][0], b[j][0])
+        end = min(a[i][1], b[j][1])
+        if end > start:
+            result.append((start, end))
+        if a[i][1] <= b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return result
+
+
+def merge_intervals(intervals: Iterable[tuple[datetime, datetime]]) -> list[tuple[datetime, datetime]]:
+    """Merge valid (start < end) datetime intervals into sorted disjoint intervals."""
+    valid = sorted((start, end) for start, end in intervals if end > start)
+    if not valid:
+        return []
+    merged: list[tuple[datetime, datetime]] = []
+    cur_start, cur_end = valid[0]
+    for start, end in valid[1:]:
+        if start <= cur_end:
+            if end > cur_end:
+                cur_end = end
+        else:
+            merged.append((cur_start, cur_end))
+            cur_start, cur_end = start, end
+    merged.append((cur_start, cur_end))
+    return merged
+
+
+def intervals_duration(intervals: Iterable[tuple[datetime, datetime]]) -> float:
+    """Return total non-overlapping seconds covered by valid (start, end) intervals."""
+    return us_intervals_duration((datetime_to_us(s), datetime_to_us(e)) for s, e in intervals) / 1_000_000
+
+
+def subtract_intervals(
+    base: Iterable[tuple[datetime, datetime]],
+    subtract: Iterable[tuple[datetime, datetime]],
+) -> list[tuple[datetime, datetime]]:
+    """Return disjoint intervals representing union(base) \\ union(subtract)."""
+    base_merged = merge_intervals(base)
+    if not base_merged:
+        return []
+    sub_merged = merge_intervals(subtract)
+    if not sub_merged:
+        return base_merged
+    result: list[tuple[datetime, datetime]] = []
+    for bs, be in base_merged:
+        cursor = bs
+        for ss, se in sub_merged:
+            if se <= cursor:
+                continue
+            if ss >= be:
+                break
+            if ss > cursor:
+                result.append((cursor, ss))
+            cursor = max(cursor, se)
+            if cursor >= be:
+                break
+        if cursor < be:
+            result.append((cursor, be))
+    return result
+
+
+def union_interval_seconds(intervals: list[tuple[datetime, datetime]]) -> float:
+    """Return total non-overlapping seconds covered by valid (start, end) intervals."""
+    return intervals_duration(intervals)
+
+
+def _metadata_role_texts(metadata: Mapping[str, Any] | None) -> tuple[str | None, bool, list[str]]:
+    if not isinstance(metadata, Mapping):
+        return None, False, []
+    explicit = metadata.get("component_role")
+    if explicit not in _EXPLICIT_COMPONENT_ROLES:
+        role_val = metadata.get("role")
+        explicit = role_val if role_val in _EXPLICIT_COMPONENT_ROLES else None
+    valid_explicit = str(explicit) if explicit is not None else None
+    is_guard_flag = metadata.get("guard") is True
+    texts: list[str] = []
+    for key in ("role", "category", "kind", "title", "match_reason", "keyword"):
+        val = metadata.get(key)
+        if isinstance(val, str) and val.strip():
+            texts.append(val.strip())
+    raw_tags = metadata.get("tags")
+    if isinstance(raw_tags, list | tuple | set):
+        texts.extend(tag.strip() for tag in raw_tags if isinstance(tag, str) and tag.strip())
+    return valid_explicit, is_guard_flag, texts
+
+
+def classify_component_role(
+    identifier: str,
+    *,
+    kind: str = "skill",
+    inline_runs: int = 0,
+    indexed_runs: int = 0,
+    metadata: Mapping[str, Any] | None = None,
+) -> str:
+    """Classify a skill or knowledge component using trusted role metadata and identifier signals."""
+    explicit, is_guard_flag, meta_texts = _metadata_role_texts(metadata)
+    if explicit == "safety_guard" or is_guard_flag:
+        return "safety_guard"
+    if _SAFETY_GUARD_RE.search(identifier) or any(_SAFETY_GUARD_RE.search(text) for text in meta_texts):
+        return "safety_guard"
+    if explicit is not None:
+        return explicit
+    if kind != "skill":
+        # Generic memory categories (e.g. failure_signature, workaround, invariant) do not assign a
+        # component role; keep opaque generated hex lesson IDs unclassified absent explicit role metadata.
+        if _OPAQUE_HEX_ID_RE.fullmatch(identifier):
+            return "unclassified"
+        return "ondemand_knowledge"
+    if inline_runs >= ALWAYS_ON_MIN_INLINE_RUNS:
+        return "always_on_guidance"
+    if inline_runs > 0 and indexed_runs == 0:
+        return "inline_observed"
+    if indexed_runs > 0:
+        return "ondemand_knowledge"
+    return "unclassified"
+
+
 def _amendment_targets(details: dict[str, Any], leaves: dict[str, dict[str, Any]], run: dict[str, Any] | None, current_round: int) -> tuple[int, list[str]]:
     revision = None
     if isinstance(run, dict):
@@ -204,6 +416,18 @@ class DispatchClassification:
     failed_attempts: Counter[str] = field(default_factory=Counter)
     attempt_active_durations: dict[str, list[float]] = field(default_factory=lambda: defaultdict(list))
     attempt_wall_durations: dict[str, list[float]] = field(default_factory=lambda: defaultdict(list))
+    agent_active_intervals: list[tuple[datetime, datetime]] = field(default_factory=list)
+    tool_active_intervals: list[tuple[datetime, datetime]] = field(default_factory=list)
+    observed_agent_attempts: int = 0
+    observed_tool_attempts: int = 0
+    unplaced_agent_attempts: int = 0
+    unplaced_tool_attempts: int = 0
+    open_agent_attempts: int = 0
+    open_tool_attempts: int = 0
+    wait_intervals: list[tuple[datetime, datetime]] = field(default_factory=list)
+    unplaced_waits: int = 0
+    observed_wait_events: int = 0
+    unresolved_waits: int = 0
     reviewer_rejections: Counter[str] = field(default_factory=Counter)
     revisions: set[str] = field(default_factory=set)
     denials: Counter[str] = field(default_factory=Counter)
@@ -226,6 +450,23 @@ class DispatchClassification:
         )
 
 
+def _finite_nonneg_seconds(value: object) -> float | None:
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        val = float(value)
+        if math.isfinite(val) and val >= 0:
+            return val
+    return None
+
+
+def _wait_identities(details: dict[str, Any]) -> tuple[tuple[str, str], ...]:
+    idents: list[tuple[str, str]] = []
+    for field_name in _WAIT_ID_FIELDS:
+        val = details.get(field_name)
+        if isinstance(val, str) and val.strip():
+            idents.append((field_name, val.strip()))
+    return tuple(idents)
+
+
 def _record_attempt_timing(
     out: DispatchClassification,
     path: str,
@@ -233,16 +474,37 @@ def _record_attempt_timing(
     details: dict[str, Any],
     event_ts: datetime | None,
     dispatch_ts: dict[str, datetime | None],
+    *,
+    is_tool: bool,
 ) -> None:
-    elapsed = details.get("elapsed_seconds")
-    if isinstance(elapsed, int | float) and not isinstance(elapsed, bool):
-        elapsed_f = float(elapsed)
-        if math.isfinite(elapsed_f) and elapsed_f >= 0:
-            out.attempt_active_durations[path].append(elapsed_f)
-    if aid and event_ts is not None and (start_ts := dispatch_ts.get(aid)) is not None:
-        wall_delta = (event_ts - start_ts).total_seconds()
-        if wall_delta > 0:
-            out.attempt_wall_durations[path].append(wall_delta)
+    if is_tool:
+        out.observed_tool_attempts += 1
+    else:
+        out.observed_agent_attempts += 1
+    elapsed_f = _finite_nonneg_seconds(details.get("elapsed_seconds"))
+    start_ts = dispatch_ts.get(aid) if aid else None
+    wall_delta = (event_ts - start_ts).total_seconds() if (event_ts is not None and start_ts is not None) else None
+    if elapsed_f is not None:
+        out.attempt_active_durations[path].append(elapsed_f)
+    if wall_delta is not None and wall_delta > 0:
+        out.attempt_wall_durations[path].append(wall_delta)
+
+    placed = (
+        elapsed_f is not None
+        and start_ts is not None
+        and event_ts is not None
+        and wall_delta is not None
+        and wall_delta >= 0
+        and not (wall_delta == 0 and elapsed_f > 0)
+        and elapsed_f <= wall_delta + 1e-3
+    )
+    if placed and start_ts is not None and event_ts is not None:
+        target = out.tool_active_intervals if is_tool else out.agent_active_intervals
+        target.append((start_ts, event_ts))
+    elif is_tool:
+        out.unplaced_tool_attempts += 1
+    else:
+        out.unplaced_agent_attempts += 1
 
 
 def classify_run_events(
@@ -256,14 +518,49 @@ def classify_run_events(
     slot_dispatches: Counter[tuple[int, str]] = Counter()
     pending: dict[tuple[int, str], str] = {}
     dispatch_ts: dict[str, datetime | None] = {}
+    closed_attempts: set[str] = set()
+    open_ext_waits: dict[tuple[str, str], dict[str, Any]] = {}
+    open_anon_ext_waits: dict[str, list[datetime | None]] = defaultdict(list)
+    open_meas_waits: dict[tuple[str, str], dict[str, Any]] = {}
+    open_anon_meas_waits: list[datetime | None] = []
     current_round = 1
     last_completed_dt: datetime | None = None
+
+    def _pop_keyed_wait(
+        store: dict[tuple[str, str], dict[str, Any]],
+        idents: tuple[tuple[str, str], ...],
+    ) -> tuple[dict[str, Any] | None, bool]:
+        matches = {id(store[ident]): store[ident] for ident in idents if ident in store}
+        if not matches:
+            return None, False
+        if len(matches) > 1:
+            return None, True
+        entry = next(iter(matches.values()))
+        incoming_map = dict(idents)
+        existing_map = entry["ident_map"]
+        # Every shared identity field between reservation and completion must agree.
+        for field_name, existing_val in existing_map.items():
+            if field_name in incoming_map and incoming_map[field_name] != existing_val:
+                return None, True
+        for key in entry["idents"]:
+            store.pop(key, None)
+        return entry, False
+
+    def _close_wait_interval(wait_start: datetime | None, event_ts: datetime | None) -> None:
+        if wait_start is not None and event_ts is not None and event_ts >= wait_start:
+            out.wait_intervals.append((wait_start, event_ts))
+        else:
+            out.unresolved_waits += 1
+
+    def _has_keyed_ext_for_node(node_path: str) -> bool:
+        return any(entry.get("node") == node_path for entry in open_ext_waits.values())
 
     for event in events:
         name, details = event["event"], event["details"]
         path = details.get("node")
         aid = details.get("agent_run_id")
         event_ts = _timestamp_key(event.get("timestamp"))
+        is_tool = bool(isinstance(path, str) and leaves.get(path, {}).get("capability"))
 
         if name == "round_started":
             if type(details.get("round")) is int:
@@ -296,12 +593,76 @@ def classify_run_events(
             for target in targets:
                 if isinstance(target, str):
                     pending[(rnum, target)] = "failure_retry"
-        elif name == "external_wait_recorded" and aid in out.dispatches:
-            rnum = int(details["round"]) if type(details.get("round")) is int else current_round
-            if isinstance(path, str):
-                pending[(rnum, path)] = "wait_resume"
-                out.waits[path] += 1
-                _record_attempt_timing(out, path, aid, details, event_ts, dispatch_ts)
+        elif name == "external_wait_recorded":
+            out.observed_wait_events += 1
+            idents = _wait_identities(details)
+            if event_ts is None and _finite_nonneg_seconds(details.get("wait_seconds")) is not None:
+                out.unplaced_waits += 1
+            elif idents:
+                if any(ident in open_ext_waits for ident in idents):
+                    out.unresolved_waits += 1
+                entry = {
+                    "start": event_ts,
+                    "idents": idents,
+                    "ident_map": dict(idents),
+                    "node": path if isinstance(path, str) else None,
+                }
+                for ident in idents:
+                    open_ext_waits[ident] = entry
+            else:
+                open_anon_ext_waits[str(path or "")].append(event_ts)
+            if aid in out.dispatches:
+                closed_attempts.add(str(aid))
+                rnum = int(details["round"]) if type(details.get("round")) is int else current_round
+                if isinstance(path, str):
+                    pending[(rnum, path)] = "wait_resume"
+                    out.waits[path] += 1
+                    _record_attempt_timing(out, path, aid, details, event_ts, dispatch_ts, is_tool=is_tool)
+        elif name == "external_operation_resolved":
+            out.observed_wait_events += 1
+            idents = _wait_identities(details)
+            if idents:
+                entry, conflict = _pop_keyed_wait(open_ext_waits, idents)
+                if entry is None and not conflict:
+                    entry, conflict = _pop_keyed_wait(open_meas_waits, idents)
+                if conflict or entry is None:
+                    out.unresolved_waits += 1
+                else:
+                    _close_wait_interval(entry["start"], event_ts)
+            elif (
+                isinstance(path, str)
+                and len(open_anon_ext_waits.get(path, ())) == 1
+                and not _has_keyed_ext_for_node(path)
+            ):
+                _close_wait_interval(open_anon_ext_waits.pop(path)[0], event_ts)
+            else:
+                out.unresolved_waits += 1
+        elif name == "measurement_reserved":
+            out.observed_wait_events += 1
+            idents = _wait_identities(details)
+            if event_ts is None and _finite_nonneg_seconds(details.get("wait_seconds")) is not None:
+                out.unplaced_waits += 1
+            elif idents:
+                if any(ident in open_meas_waits for ident in idents):
+                    out.unresolved_waits += 1
+                entry = {"start": event_ts, "idents": idents, "ident_map": dict(idents)}
+                for ident in idents:
+                    open_meas_waits[ident] = entry
+            else:
+                open_anon_meas_waits.append(event_ts)
+        elif name in ("measurement_settled", "measurement_cancelled"):
+            out.observed_wait_events += 1
+            idents = _wait_identities(details)
+            if idents:
+                entry, conflict = _pop_keyed_wait(open_meas_waits, idents)
+                if conflict or entry is None:
+                    out.unresolved_waits += 1
+                else:
+                    _close_wait_interval(entry["start"], event_ts)
+            elif len(open_anon_meas_waits) == 1 and not open_meas_waits:
+                _close_wait_interval(open_anon_meas_waits.pop(0), event_ts)
+            else:
+                out.unresolved_waits += 1
         elif name == "leaf_dispatched" and aid:
             if aid in out.dispatches:
                 raise ValueError("Duplicate dispatch in run")
@@ -322,6 +683,12 @@ def classify_run_events(
             out.dispatch_causes[cause] += 1
             if isinstance(path, str):
                 out.leaf_causes[path][cause] += 1
+                if (
+                    cause == "wait_resume"
+                    and len(open_anon_ext_waits.get(path, ())) == 1
+                    and not _has_keyed_ext_for_node(path)
+                ):
+                    _close_wait_interval(open_anon_ext_waits.pop(path)[0], event_ts)
         elif name == "leaf_heartbeat" and aid in out.dispatches:
             out.reads[aid] = max(out.reads[aid], int(details.get("failed_reads", 0) or 0))
         elif name == "leaf_completed":
@@ -329,9 +696,13 @@ def classify_run_events(
             if event_ts is not None and (last_completed_dt is None or event_ts > last_completed_dt):
                 last_completed_dt = event_ts
                 out.last_completed_at = ts
+            if isinstance(aid, str) and aid in out.dispatches:
+                closed_attempts.add(aid)
             if isinstance(path, str):
                 out.completed_attempts[path] += 1
-                _record_attempt_timing(out, path, aid if isinstance(aid, str) else None, details, event_ts, dispatch_ts)
+                _record_attempt_timing(
+                    out, path, aid if isinstance(aid, str) else None, details, event_ts, dispatch_ts, is_tool=is_tool,
+                )
                 if capability := leaves.get(path, {}).get("capability"):
                     out.capability_used[path].add(f"capability:{capability}")
                     if leaves[path].get("permissions", {}).get("shell") and workflow_tools.resolve(capability).requires_shell:
@@ -342,8 +713,12 @@ def classify_run_events(
                     out.revisions.add(aid)
                     out.reviewer_rejections[path] += 1
         elif name == "leaf_failed" and isinstance(path, str):
+            if isinstance(aid, str) and aid in out.dispatches:
+                closed_attempts.add(aid)
             out.failed_attempts[path] += 1
-            _record_attempt_timing(out, path, aid if isinstance(aid, str) else None, details, event_ts, dispatch_ts)
+            _record_attempt_timing(
+                out, path, aid if isinstance(aid, str) else None, details, event_ts, dispatch_ts, is_tool=is_tool,
+            )
             if aid in out.dispatches:
                 rnum = int(details["round"]) if type(details.get("round")) is int else current_round
                 pending.setdefault((rnum, path), "failure_retry")
@@ -357,6 +732,17 @@ def classify_run_events(
         ):
             out.denials[path] += 1
 
+    for aid, dispatch in out.dispatches.items():
+        if aid not in closed_attempts:
+            dpath = str(dispatch.get("node") or "")
+            if leaves.get(dpath, {}).get("capability"):
+                out.open_tool_attempts += 1
+            else:
+                out.open_agent_attempts += 1
+
+    unmatched_ext = len({id(entry) for entry in open_ext_waits.values()}) + sum(len(v) for v in open_anon_ext_waits.values())
+    unmatched_meas = len({id(entry) for entry in open_meas_waits.values()}) + len(open_anon_meas_waits)
+    out.unresolved_waits += unmatched_ext + unmatched_meas
     out.pending_transitions = [
         {"round": rnum, "node": node_path, "cause": cause}
         for (rnum, node_path), cause in sorted(pending.items())
@@ -404,6 +790,9 @@ class _SkillBucket:
     headings: int | None = None
     size_bytes: int | None = None
     duplicated_rendered_bytes: int = 0
+    inline_rendered_bytes_samples: list[int] = field(default_factory=list)
+    inline_prompt_share_samples: list[float] = field(default_factory=list)
+    read_coverage_observed_runs: set[tuple[str, str]] = field(default_factory=set)
     complete_attempts: int = 0
     incomplete_attempts: int = 0
     native_delivery_known_attempts: int = 0
@@ -447,6 +836,8 @@ class _KnowledgeBucket:
     delivered_bytes: int = 0
     voluntary_resolved_citations: int = 0
     exposed_runs: dict[tuple[str, str], str] = field(default_factory=dict)
+    citation_checked_runs: set[tuple[str, str]] = field(default_factory=set)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -492,6 +883,7 @@ class SurfaceFold:
         self._sections: dict[str, _SectionBucket] = {}
 
         self._seen_autopilot_runs: set[tuple[str, str]] = set()
+        self._run_outcomes: dict[tuple[str, str], dict[str, Any]] = {}
         self._seen_agent_attempts: set[tuple[str, str]] = set()
         self._seen_standalone_graphs: set[tuple[str, str]] = set()
         self._seen_standalone_agents: set[tuple[str, str]] = set()
@@ -585,6 +977,7 @@ class SurfaceFold:
         skills_list: list[dict[str, Any]] | None,
         *,
         source_map: dict[str, str] | None = None,
+        total_prompt_bytes: int | None = None,
     ) -> None:
         if not skills_list:
             return
@@ -598,6 +991,11 @@ class SurfaceFold:
             delivery = row.get("delivery")
             if delivery in ("inline", "inline_and_indexed"):
                 bucket.inline_runs.add(run_key)
+                raw_bytes = row.get("rendered_bytes") if row.get("rendered_bytes") is not None else row.get("source_bytes")
+                if type(raw_bytes) is int and raw_bytes >= 0:
+                    bucket.inline_rendered_bytes_samples.append(raw_bytes)
+                    if type(total_prompt_bytes) is int and total_prompt_bytes > 0:
+                        bucket.inline_prompt_share_samples.append(round(raw_bytes / total_prompt_bytes, 6))
             if delivery in ("indexed", "inline_and_indexed"):
                 bucket.indexed_runs.add(run_key)
             if row.get("files") is not None:
@@ -827,6 +1225,7 @@ class SurfaceFold:
         observed_attempts: dict[str, dict[str, Any]],
         attempt_tokens: dict[str, dict[str, int]],
         attempt_incomplete: dict[str, bool],
+        quality_escapes: int | None = None,
     ) -> None:
         """Fold one deduplicated Autopilot run across all 5 surfaces."""
         project = str(snap["project"])
@@ -841,6 +1240,11 @@ class SurfaceFold:
         wf_id = str(snap.get("workflow_id") or (wf or {}).get("id") or "unknown")
         wf_ver = (wf or {}).get("version")
         run_status = str(snap.get("status") or "unknown")
+        self._run_outcomes[run_key] = {
+            "status": run_status,
+            "failure_retries": int(classification.dispatch_causes.get("failure_retry", 0)),
+            "quality_escapes": quality_escapes,
+        }
 
         proj_skill_digests: dict[str, dict[str, str]] = {}
         proj_skill_sources: dict[str, dict[str, str]] = {}
@@ -854,24 +1258,47 @@ class SurfaceFold:
             pass
 
         project_skill_index = (run.get("admission") or {}).get("project_skill_index") or {}
-        for _leaf_path, entries in project_skill_index.items():
+        dispatched_leaves = {str(d.get("node") or "") for d in classification.dispatches.values()}
+        for leaf_path, entries in project_skill_index.items():
             for entry in entries or ():
                 sb = self._skill(str(entry["name"]), entry.get("digest"), "project")
                 sb.declared_runs.add(run_key)
-                sb.offered_runs.add(run_key)
-                sb.indexed_runs.add(run_key)
+                if leaf_path in dispatched_leaves:
+                    sb.offered_runs.add(run_key)
+                    sb.indexed_runs.add(run_key)
         for leaf_path, smap in proj_skill_digests.items():
             srcs = proj_skill_sources.get(leaf_path) or {}
             for sname, sdig in smap.items():
                 sb = self._skill(sname, sdig, srcs.get(sname, "unknown"))
                 sb.declared_runs.add(run_key)
-                sb.offered_runs.add(run_key)
-        for _leaf_path, umap in proj_indexed_unread.items():
+                if leaf_path in dispatched_leaves:
+                    sb.offered_runs.add(run_key)
+        for leaf_path, umap in proj_indexed_unread.items():
             for sname, sdig in umap.items():
                 sb = self._skill(sname, sdig, "project")
                 sb.declared_runs.add(run_key)
-                sb.offered_runs.add(run_key)
-                sb.indexed_runs.add(run_key)
+                if leaf_path in dispatched_leaves:
+                    sb.offered_runs.add(run_key)
+                    sb.indexed_runs.add(run_key)
+
+        recalled_meta_by_key: dict[tuple[str, int, str | None], dict[str, Any]] = {}
+        recalled_handles = ((run.get("initial_context") or {}).get("recalled_lessons") or {}).get("handles") or ()
+        for handle in recalled_handles:
+            if not isinstance(handle, dict):
+                continue
+            uri = str(handle.get("uri") or "")
+            hid = uri.split("/")[-2] if "/" in uri else str(handle.get("id") or "")
+            hrev = handle.get("revision")
+            hdig = handle.get("sha256")
+            if hid and type(hrev) is int:
+                meta_fields = {
+                    k: handle[k]
+                    for k in ("component_role", "role", "category", "title", "tags", "guard")
+                    if k in handle and handle[k] is not None
+                }
+                if meta_fields:
+                    recalled_meta_by_key[(hid, hrev, hdig if isinstance(hdig, str) else None)] = meta_fields
+                    recalled_meta_by_key[(hid, hrev, None)] = meta_fields
 
         # Run-level pre-truncation knowledge sidecar (optional)
         self._ensure_facts_flushed()
@@ -997,7 +1424,13 @@ class SurfaceFold:
                 )
                 self._observe_prompt_fact(fact, digest_matched=bool(fact and expected_prompt_sha))
                 if fact:
-                    self._observe_skill_structures(run_key, fact.get("skills"), source_map=proj_skill_sources.get(path))
+                    total_prompt_bytes = (fact.get("prompt_sections") or {}).get("total_utf8_bytes")
+                    self._observe_skill_structures(
+                        run_key,
+                        fact.get("skills"),
+                        source_map=proj_skill_sources.get(path),
+                        total_prompt_bytes=total_prompt_bytes,
+                    )
 
                 raw_node = node_states.get(path)
                 nstate = raw_node if isinstance(raw_node, dict) else {}
@@ -1017,8 +1450,9 @@ class SurfaceFold:
 
                 # Verified MCP read coverage -> tools, skills, and verified shared-case delivery
                 delivered_cases: dict[tuple[str, int], tuple[str, int]] = {}
+                mcp_incomplete = False
                 if has_mcp_audit and isinstance(observed, dict):
-                    delivered_cases, _ = self._observe_mcp_coverage_for_attempt(
+                    delivered_cases, mcp_incomplete = self._observe_mcp_coverage_for_attempt(
                         state,
                         run_key,
                         project,
@@ -1028,6 +1462,13 @@ class SurfaceFold:
                         project_skill_index=project_skill_index,
                         sibling_pointers=attempt_siblings,
                     )
+                if has_mcp_audit and not is_incomplete and not mcp_incomplete:
+                    for entry in project_skill_index.get(path) or ():
+                        self._skill(str(entry["name"]), entry.get("digest"), "project").read_coverage_observed_runs.add(run_key)
+                    if fact:
+                        for srow in fact.get("skills") or ():
+                            if srow.get("delivery") in ("indexed", "inline_and_indexed"):
+                                self._skill(str(srow["name"]), srow.get("digest")).read_coverage_observed_runs.add(run_key)
 
                 result_doc = ((observed or {}).get("result") or {}).get("document") if isinstance(observed, dict) else None
                 cited_cases, cited_lessons = _extract_result_citations(result_doc)
@@ -1040,8 +1481,13 @@ class SurfaceFold:
                     if not isinstance(cid, str) or type(rev) is not int:
                         continue
                     kb = self._knowledge_item("shared_case", cid, rev, dig)
+                    for mkey in ("component_role", "role", "category", "title", "tags", "guard", "keyword"):
+                        if mkey in ptr and ptr[mkey] is not None:
+                            kb.metadata.setdefault(mkey, ptr[mkey])
                     kb.offered_l0 += 1
                     kb.exposed_runs[run_key] = run_status
+                    if result_doc is not None and not is_incomplete:
+                        kb.citation_checked_runs.add(run_key)
                     if type(sib_elig) is int:
                         kb.eligible_before_limit_sum += sib_elig
                         kb.eligible_samples += 1
@@ -1070,10 +1516,22 @@ class SurfaceFold:
                     if not item_id:
                         continue
                     kb = self._knowledge_item(kind, item_id, rev, dig)
+                    recalled_meta = (
+                        recalled_meta_by_key.get((item_id, rev, dig if isinstance(dig, str) else None))
+                        or recalled_meta_by_key.get((item_id, rev, None))
+                        or {}
+                    )
+                    for mkey, mval in recalled_meta.items():
+                        kb.metadata.setdefault(mkey, mval)
+                    for mkey in ("component_role", "role", "category", "title", "tags", "guard"):
+                        if mkey in item and item[mkey] is not None:
+                            kb.metadata.setdefault(mkey, item[mkey])
                     kb.offered_l0 += 1
                     kb.delivered_l1_or_body += 1
                     kb.delivered_bytes += span_bytes
                     kb.exposed_runs[run_key] = run_status
+                    if result_doc is not None and not is_incomplete:
+                        kb.citation_checked_runs.add(run_key)
                     ckey = (kind, item_id, rev, dig)
                     if run_lessons_eligible is not None and ckey not in lesson_eligible_credited:
                         kb.eligible_before_limit_sum += run_lessons_eligible
@@ -1179,7 +1637,8 @@ class SurfaceFold:
         )
         self._observe_prompt_fact(fact, digest_matched=bool(fact and expected_prompt_sha))
         if fact:
-            self._observe_skill_structures(run_key, fact.get("skills"))
+            total_prompt_bytes = (fact.get("prompt_sections") or {}).get("total_utf8_bytes")
+            self._observe_skill_structures(run_key, fact.get("skills"), total_prompt_bytes=total_prompt_bytes)
 
         if has_mcp:
             self._observe_mcp_coverage_for_attempt(
@@ -1322,12 +1781,210 @@ class SurfaceFold:
             owner = str(doc.get("project") or "")
             self._fold_standalone_agent_record(reader, owner, aid, doc, in_graph=False)
 
+    def _correlation_stats(self, run_keys: set[tuple[str, str]]) -> tuple[int, int, int, int | None, int]:
+        """Return (exposed_with_outcome, failure_retries_total, failure_retry_runs, quality_escapes_total_or_none, unknown_feedback_runs)."""
+        exposed = 0
+        retry_total = 0
+        retry_runs = 0
+        escapes_total = 0
+        feedback_observed_runs = 0
+        unknown_feedback_runs = 0
+        for rkey in run_keys:
+            outcome = self._run_outcomes.get(rkey)
+            if outcome is None:
+                continue
+            exposed += 1
+            retries = int(outcome.get("failure_retries") or 0)
+            retry_total += retries
+            if retries > 0:
+                retry_runs += 1
+            escapes = outcome.get("quality_escapes")
+            if type(escapes) is int:
+                feedback_observed_runs += 1
+                if escapes > 0:
+                    escapes_total += escapes
+            else:
+                unknown_feedback_runs += 1
+        escapes_out: int | None = escapes_total if feedback_observed_runs > 0 else None
+        return exposed, retry_total, retry_runs, escapes_out, unknown_feedback_runs
+
+    def _build_triage_advisories(self) -> dict[str, Any]:
+        """Build strictly read-only, anti-Goodhart 4-quadrant triage advisories."""
+        rare_guard_exempt: list[dict[str, Any]] = []
+        high_byte_always_on: list[dict[str, Any]] = []
+        offered_zero_citation: list[dict[str, Any]] = []
+        high_failure_or_escape: list[dict[str, Any]] = []
+
+        for b in sorted(self._skills.values(), key=lambda x: (x.skill_id, x.revision or "")):
+            role = classify_component_role(
+                b.skill_id, kind="skill", inline_runs=len(b.inline_runs), indexed_runs=len(b.indexed_runs),
+            )
+            offered = len(b.offered_runs)
+            body_reads = len(b.body_read_runs)
+            if role == "safety_guard" and (body_reads == 0 or offered < OFFERED_ZERO_CITATION_MIN_RUNS):
+                rare_guard_exempt.append({
+                    "surface": "skill",
+                    "id": b.skill_id,
+                    "revision": b.revision,
+                    "component_role": role,
+                    "offered_runs": offered,
+                    "verified_hits": body_reads,
+                    "reason": "rare_guard_immunity",
+                    "advisory_only": True,
+                })
+            elif role == "always_on_guidance":
+                med_bytes: float | None = (
+                    float(median(b.inline_rendered_bytes_samples))
+                    if b.inline_rendered_bytes_samples
+                    else (float(b.size_bytes) if b.size_bytes is not None else None)
+                )
+                med_share: float | None = (
+                    round(float(median(b.inline_prompt_share_samples)), 6)
+                    if b.inline_prompt_share_samples
+                    else None
+                )
+                if (med_bytes is not None and med_bytes >= HIGH_BYTE_ALWAYS_ON_BYTES) or (
+                    med_share is not None and med_share >= HIGH_BYTE_ALWAYS_ON_SHARE
+                ):
+                    high_byte_always_on.append({
+                        "surface": "skill",
+                        "id": b.skill_id,
+                        "revision": b.revision,
+                        "component_role": role,
+                        "inline_runs": len(b.inline_runs),
+                        "median_bytes": med_bytes,
+                        "median_prompt_share": med_share,
+                        "recommendation": "paired_ab_ablation",
+                        "auto_prune_forbidden": True,
+                        "advisory_only": True,
+                    })
+            elif (
+                role == "ondemand_knowledge"
+                and len(b.indexed_runs) >= OFFERED_ZERO_CITATION_MIN_RUNS
+                and len(b.read_coverage_observed_runs & b.indexed_runs) >= OFFERED_ZERO_CITATION_MIN_RUNS
+                and body_reads == 0
+                and b.unverified_bytes == 0
+            ):
+                offered_zero_citation.append({
+                    "surface": "skill",
+                    "kind": "indexed_skill",
+                    "id": b.skill_id,
+                    "revision": b.revision,
+                    "component_role": role,
+                    "offered_runs": len(b.indexed_runs),
+                    "verified_hits": 0,
+                    "recommendation": "inspect_indexing_or_relevance",
+                    "auto_prune_forbidden": True,
+                    "advisory_only": True,
+                })
+
+            exposed, retry_total, retry_runs, escapes_total, unknown_fb = self._correlation_stats(b.offered_runs)
+            has_escape = escapes_total is not None and escapes_total > 0
+            if exposed > 0 and (
+                has_escape
+                or (retry_total >= ELEVATED_FAILURE_RETRY_MIN_TOTAL and retry_runs / exposed >= ELEVATED_FAILURE_RETRY_RUN_RATE)
+            ):
+                high_failure_or_escape.append({
+                    "surface": "skill",
+                    "id": b.skill_id,
+                    "revision": b.revision,
+                    "component_role": role,
+                    "exposed_runs": exposed,
+                    "failure_retries_total": retry_total,
+                    "quality_escapes_total": escapes_total,
+                    "unknown_feedback_runs": unknown_fb,
+                    "label": "correlation_only_requires_paired_eval",
+                    "advisory_only": True,
+                })
+
+        for kb in sorted(self._knowledge.values(), key=lambda x: (x.kind, x.item_id, x.revision, x.digest or "")):
+            role = classify_component_role(kb.item_id, kind=kb.kind, metadata=kb.metadata)
+            exposed_runs = len(kb.exposed_runs)
+            checked_runs = len(kb.citation_checked_runs)
+            if role == "safety_guard" and (
+                kb.voluntary_resolved_citations == 0 or exposed_runs < OFFERED_ZERO_CITATION_MIN_RUNS
+            ):
+                rare_guard_exempt.append({
+                    "surface": "knowledge",
+                    "kind": kb.kind,
+                    "id": kb.item_id,
+                    "revision": kb.revision,
+                    "digest": kb.digest,
+                    "component_role": role,
+                    "offered_runs": exposed_runs,
+                    "verified_hits": kb.voluntary_resolved_citations,
+                    "reason": "rare_guard_immunity",
+                    "advisory_only": True,
+                })
+            elif (
+                role == "ondemand_knowledge"
+                and exposed_runs >= OFFERED_ZERO_CITATION_MIN_RUNS
+                and checked_runs >= OFFERED_ZERO_CITATION_MIN_RUNS
+                and kb.voluntary_resolved_citations == 0
+            ):
+                offered_zero_citation.append({
+                    "surface": "knowledge",
+                    "kind": kb.kind,
+                    "id": kb.item_id,
+                    "revision": kb.revision,
+                    "digest": kb.digest,
+                    "component_role": role,
+                    "offered_runs": exposed_runs,
+                    "verified_hits": 0,
+                    "recommendation": "inspect_indexing_or_relevance",
+                    "auto_prune_forbidden": True,
+                    "advisory_only": True,
+                })
+
+            exposed, retry_total, retry_runs, escapes_total, unknown_fb = self._correlation_stats(set(kb.exposed_runs))
+            has_escape = escapes_total is not None and escapes_total > 0
+            if exposed > 0 and (
+                has_escape
+                or (retry_total >= ELEVATED_FAILURE_RETRY_MIN_TOTAL and retry_runs / exposed >= ELEVATED_FAILURE_RETRY_RUN_RATE)
+            ):
+                high_failure_or_escape.append({
+                    "surface": "knowledge",
+                    "kind": kb.kind,
+                    "id": kb.item_id,
+                    "revision": kb.revision,
+                    "digest": kb.digest,
+                    "component_role": role,
+                    "exposed_runs": exposed,
+                    "failure_retries_total": retry_total,
+                    "quality_escapes_total": escapes_total,
+                    "unknown_feedback_runs": unknown_fb,
+                    "label": "correlation_only_requires_paired_eval",
+                    "advisory_only": True,
+                })
+
+        return {
+            "execution_authorized": False,
+            "advisory_only": True,
+            "auto_prune_forbidden": True,
+            "rare_guard_immunity": True,
+            "thresholds": {
+                "high_byte_always_on_bytes": HIGH_BYTE_ALWAYS_ON_BYTES,
+                "high_byte_always_on_share": HIGH_BYTE_ALWAYS_ON_SHARE,
+                "always_on_min_inline_runs": ALWAYS_ON_MIN_INLINE_RUNS,
+                "offered_zero_citation_min_runs": OFFERED_ZERO_CITATION_MIN_RUNS,
+                "elevated_failure_retry_min_total": ELEVATED_FAILURE_RETRY_MIN_TOTAL,
+                "elevated_failure_retry_run_rate": ELEVATED_FAILURE_RETRY_RUN_RATE,
+            },
+            "rare_guard_exempt": rare_guard_exempt,
+            "high_byte_always_on_candidates": high_byte_always_on,
+            "offered_zero_citation_candidates": offered_zero_citation,
+            "high_failure_or_escape_correlated": high_failure_or_escape,
+        }
+
     def summarize(self) -> dict[str, Any]:
         skills_rows = [
             {
                 "skill_id": b.skill_id,
                 "revision": b.revision,
                 "source_kind": b.source_kind,
+                "component_role": classify_component_role(
+                    b.skill_id, kind="skill", inline_runs=len(b.inline_runs), indexed_runs=len(b.indexed_runs),
+                ),
                 "declared_runs": len(b.declared_runs),
                 "offered_runs": len(b.offered_runs),
                 "inline_runs": len(b.inline_runs),
@@ -1393,7 +2050,7 @@ class SurfaceFold:
             })
 
         knowledge_rows = []
-        for b in sorted(self._knowledge.values(), key=lambda x: (x.kind, x.item_id, x.revision)):
+        for b in sorted(self._knowledge.values(), key=lambda x: (x.kind, x.item_id, x.revision, x.digest or "")):
             exposed = len(b.exposed_runs)
             completed = sum(1 for st in b.exposed_runs.values() if st == "completed")
             failed = sum(1 for st in b.exposed_runs.values() if st in ("failed", "expired"))
@@ -1402,6 +2059,7 @@ class SurfaceFold:
                 "id": b.item_id,
                 "revision": b.revision,
                 "digest": b.digest,
+                "component_role": classify_component_role(b.item_id, kind=b.kind, metadata=b.metadata),
                 "eligible_before_limit": b.eligible_before_limit_sum if b.eligible_samples > 0 else None,
                 "offered_l0": b.offered_l0,
                 "delivered_l1_or_body": b.delivered_l1_or_body,
@@ -1484,32 +2142,77 @@ class SurfaceFold:
                 "incomplete_attempts": self._incomplete_attempts,
                 "deduplicated_homes": len(self._homes_seen),
             },
+            "triage_advisories": self._build_triage_advisories(),
         }
+
+
+def _empty_triage_skeleton(raw: object, *, compact: bool = False) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    if compact:
+        return {
+            "execution_authorized": False,
+            "advisory_only": True,
+            "auto_prune_forbidden": True,
+            "rare_guard_immunity": True,
+            **{k: [] for k in TRIAGE_QUADRANT_KEYS},
+        }
+    return {**raw, **{k: [] for k in TRIAGE_QUADRANT_KEYS}}
 
 
 def surfaces_skeleton(surfaces: dict[str, Any]) -> dict[str, Any]:
     """Return the fixed empty-lists skeleton used to reserve byte budget before sizing buckets."""
     list_keys = ("skills", "nodes", "knowledge", "tools", "prompt_sections")
-    return {**surfaces, **{k: [] for k in list_keys}, "truncated": True}
+    skeleton = {**surfaces, **{k: [] for k in list_keys}, "truncated": True}
+    if (triage := _empty_triage_skeleton(surfaces.get("triage_advisories"))) is not None:
+        skeleton["triage_advisories"] = triage
+    return skeleton
 
 
 def bound_surfaces(surfaces: dict[str, Any], max_bytes: int) -> dict[str, Any]:
-    """Keep all five surface keys present while fitting strictly inside max_bytes."""
+    """Keep all five surface keys and triage safety flags present while fitting strictly inside max_bytes."""
+    if type(max_bytes) is not int or max_bytes < MIN_BOUNDED_SURFACE_BYTES:
+        raise ValueError(f"max_bytes must be an integer >= {MIN_BOUNDED_SURFACE_BYTES}, got {max_bytes!r}")
     list_keys = ("skills", "nodes", "knowledge", "tools", "prompt_sections")
     skeleton = {**surfaces, **{k: [] for k in list_keys}}
-    base_size = len(canonical_json_bytes(skeleton))
-    if base_size >= max_bytes:
-        return {**skeleton, "truncated": True}
-    remaining = max_bytes - base_size - 32
+    triage_src = surfaces.get("triage_advisories")
+    if (triage_skel := _empty_triage_skeleton(triage_src)) is not None:
+        skeleton["triage_advisories"] = triage_skel
+
+    # Trim optional metadata progressively on tight budgets while preserving safety flags and surface keys.
     truncated = False
+    if len(canonical_json_bytes({**skeleton, "truncated": True})) > max_bytes:
+        truncated = True
+        if (compact_triage := _empty_triage_skeleton(triage_src, compact=True)) is not None:
+            skeleton["triage_advisories"] = compact_triage
+        for optional_key in ("prompt_sections_summary", "knowledge_summary", "coverage"):
+            if len(canonical_json_bytes({**skeleton, "truncated": True})) <= max_bytes:
+                break
+            skeleton.pop(optional_key, None)
+
+    min_size = len(canonical_json_bytes({**skeleton, "truncated": True}))
+    if min_size > max_bytes:
+        raise ValueError(f"Compact surface skeleton ({min_size} bytes) exceeds max_bytes ({max_bytes})")
+
+    def _fits(candidate: dict[str, Any], *, mark_truncated: bool) -> bool:
+        probe = {**candidate, "truncated": True} if mark_truncated else candidate
+        return len(canonical_json_bytes(probe)) <= max_bytes
+
     for key in list_keys:
         for row in surfaces.get(key, ()):
-            cost = len(canonical_json_bytes(row)) + 1
-            if cost > remaining:
+            skeleton[key].append(row)
+            if not _fits(skeleton, mark_truncated=True):
+                skeleton[key].pop()
                 truncated = True
                 break
-            skeleton[key].append(row)
-            remaining -= cost
+    if isinstance(triage_src, dict) and isinstance(skeleton.get("triage_advisories"), dict):
+        for qkey in TRIAGE_QUADRANT_KEYS:
+            for row in triage_src.get(qkey, ()):
+                skeleton["triage_advisories"][qkey].append(row)
+                if not _fits(skeleton, mark_truncated=True):
+                    skeleton["triage_advisories"][qkey].pop()
+                    truncated = True
+                    break
     if truncated:
         skeleton["truncated"] = True
     return skeleton

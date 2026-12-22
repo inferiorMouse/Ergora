@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-orthogonal-review-triaged",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "description": "Screen large drafts before four parallel engineering reviews.",
   "resources": [
     {
@@ -69,8 +69,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-architecture-reviewer",
-        "version": "1.0.14",
-        "digest": "db29e7bf9d37db7dc897908165874b33442599792e4fe5d545d8c50e90898e91"
+        "version": "1.0.15",
+        "digest": "049e724ec29740895abcb99c9eb5d3b40fe48ab57104a60444c110fa1303eed2"
       },
       "role": "reviewer",
       "depends_on": [

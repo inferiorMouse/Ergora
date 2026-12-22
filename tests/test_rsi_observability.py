@@ -957,3 +957,349 @@ print(json.dumps({"type": "result", "structured_output": reply,
         "cache_write_tokens": 6,
         "output_tokens": 52,
     }
+
+
+def _seed_timed_run(state, number, *, status="completed", workflow="timed-wf", wall_seconds=100, timed_events=(), **fields):
+    rid = f"{number:016x}"
+    start = datetime(2026, 2, 1, tzinfo=UTC) + timedelta(days=number)
+    end = (start + timedelta(seconds=wall_seconds)).isoformat() if wall_seconds is not None else None
+    updated = end or (start + timedelta(seconds=10)).isoformat()
+    doc = {
+        "project": "demo",
+        "run_id": rid,
+        "status": status,
+        "workflow": {"id": workflow},
+        "round": 1,
+        "created_at": start.isoformat(),
+        "started_at": start.isoformat(),
+        "finished_at": end,
+        "initial_context": {},
+        **fields,
+    }
+    with state.transaction() as db:
+        db.execute(
+            "INSERT INTO autopilot_runs(run_id,project,status,document,updated_at) VALUES(?,?,?,?,?)",
+            (rid, "demo", status, json.dumps(doc), updated),
+        )
+        for seq, (offset_s, name, details) in enumerate(timed_events, 1):
+            ts = (start + timedelta(seconds=offset_s)).isoformat()
+            item = {"event": name, "details": details, "timestamp": ts, "seq": seq, "run_id": rid}
+            db.execute("INSERT INTO autopilot_events VALUES(?,?,?,?,?)", (rid, seq, name, ts, json.dumps(item)))
+    return rid
+
+
+def test_wall_time_decomposition_and_outcome_normalized_ratios(tmp_path, monkeypatch):
+    state = State(tmp_path / "state")
+    leaves = [
+        {"path": _WRITER, "role": "implementer"},
+        {"path": _REVIEW, "role": "reviewer"},
+        {"path": "root/job", "capability": "job.local"},
+    ]
+
+    # Run 1 (P1-3): Nested measurement wait [2, 6] inside agent dispatch [0, 8] in a 10s wall run ->
+    # external_wait_s=4.0, active_agent_s=4.0 (subtracting nested wait!), active_tool_s=0.0, harness_overhead_s=2.0 (exact sum=10s!).
+    n1 = {"node": _WRITER, "agent_run_id": "n1", "round": 1, "used_custom_runner": True}
+    rid_nested = _seed_timed_run(
+        state, 1, workflow="decomp-wf", wall_seconds=10, leaves=leaves,
+        timed_events=[
+            (0, "leaf_dispatched", n1),
+            (2, "measurement_reserved", {"op_id": "meas-nested"}),
+            (6, "measurement_settled", {"op_id": "meas-nested"}),
+            (8, "leaf_completed", {**n1, "elapsed_seconds": 8.0}),
+        ],
+    )
+
+    # Run 2: Overlapping parallel agent leaves [0, 12] and [4, 16] -> union active_agent_s = 16.0 (not 24.0!),
+    # zero external waits -> external_wait_s = 0.0, active_tool_s = 0.0, wall=20s -> harness_overhead_s = 4.0.
+    p1 = {"node": _WRITER, "agent_run_id": "p1", "round": 1, "used_custom_runner": True}
+    p2 = {"node": _REVIEW, "agent_run_id": "p2", "round": 1, "used_custom_runner": True}
+    rid_parallel = _seed_timed_run(
+        state, 2, workflow="decomp-wf", wall_seconds=20, leaves=leaves,
+        timed_events=[
+            (0, "leaf_dispatched", p1),
+            (4, "leaf_dispatched", p2),
+            (12, "leaf_completed", {**p1, "elapsed_seconds": 12.0}),
+            (16, "leaf_completed", {**p2, "elapsed_seconds": 12.0}),
+        ],
+    )
+
+    # Run 3 (P2-2): Capability tool leaf `job.local` [0, 8] with no agent leaves ->
+    # active_agent_s=0.0, active_tool_s=8.0, active_overlap_s=0.0, external_wait_s=0.0, harness_overhead_s=2.0!
+    j1 = {"node": "root/job", "agent_run_id": "j1", "round": 1, "used_custom_runner": True}
+    rid_tool = _seed_timed_run(
+        state, 3, workflow="tool-wf", wall_seconds=10, leaves=leaves,
+        timed_events=[
+            (0, "leaf_dispatched", j1),
+            (8, "leaf_completed", {**j1, "elapsed_seconds": 8.0}),
+        ],
+    )
+
+    # Run 3b (P1-3): Concurrent agent [1, 7] + tool [2, 5] nested inside agent in 10s wall ->
+    # strict wait > agent > tool precedence: active_agent_s=6.0, active_tool_s=0.0, active_overlap_s=3.0,
+    # external_wait_s=0.0, harness_overhead_s=4.0 -> exact conservation: 6 + 0 + 0 + 4 == 10.0!
+    co_a = {"node": _WRITER, "agent_run_id": "coa", "round": 1, "used_custom_runner": True}
+    co_t = {"node": "root/job", "agent_run_id": "cot", "round": 1, "used_custom_runner": True}
+    rid_agent_tool_overlap = _seed_timed_run(
+        state, 10, workflow="overlap-wf", wall_seconds=10, leaves=leaves,
+        timed_events=[
+            (1, "leaf_dispatched", co_a),
+            (2, "leaf_dispatched", co_t),
+            (5, "leaf_completed", {**co_t, "elapsed_seconds": 3.0}),
+            (7, "leaf_completed", {**co_a, "elapsed_seconds": 6.0}),
+        ],
+    )
+
+    # Run 4 (P2-1): Two parallel 6s attempts + one skewed 1s attempt -> MUST withhold active_agent_s & harness_overhead_s (never sum to 13s!).
+    s1 = {"node": _WRITER, "agent_run_id": "s1", "round": 1, "used_custom_runner": True}
+    s2 = {"node": _REVIEW, "agent_run_id": "s2", "round": 1, "used_custom_runner": True}
+    s3 = {"node": _WRITER, "agent_run_id": "s3", "round": 2, "used_custom_runner": True}
+    rid_skewed = _seed_timed_run(
+        state, 4, workflow="skew-wf", wall_seconds=10, leaves=leaves,
+        timed_events=[
+            (0, "leaf_dispatched", s1),
+            (0, "leaf_dispatched", s2),
+            (6, "leaf_completed", {**s1, "elapsed_seconds": 6.0}),
+            (6, "leaf_completed", {**s2, "elapsed_seconds": 6.0}),
+            (8, "leaf_dispatched", s3),
+            (7, "leaf_completed", {**s3, "elapsed_seconds": 1.0}),  # reversed timestamp!
+        ],
+    )
+
+    # Run 4b/4c/4d (P2-1): Intervals outside [run_start_us, run_end_us] MUST withhold ALL exact totals (zero negative tolerance)!
+    rid_after_end = _seed_timed_run(
+        state, 11, workflow="oob-after-wf", wall_seconds=10, leaves=leaves,
+        timed_events=[
+            (12, "leaf_dispatched", {"node": _WRITER, "agent_run_id": "oob1", "round": 1, "used_custom_runner": True}),
+            (15, "leaf_completed", {"node": _WRITER, "agent_run_id": "oob1", "round": 1, "elapsed_seconds": 3.0}),
+        ],
+    )
+    rid_subms_over = _seed_timed_run(
+        state, 12, workflow="oob-subms-wf", wall_seconds=10, leaves=leaves,
+        timed_events=[
+            (0, "leaf_dispatched", {"node": _WRITER, "agent_run_id": "oob2", "round": 1, "used_custom_runner": True}),
+            (10.0005, "leaf_completed", {"node": _WRITER, "agent_run_id": "oob2", "round": 1, "elapsed_seconds": 10.0005}),
+        ],
+    )
+    rid_exceeds_wall = _seed_timed_run(
+        state, 13, workflow="oob-12s-wf", wall_seconds=10, leaves=leaves,
+        timed_events=[
+            (0, "leaf_dispatched", {"node": _WRITER, "agent_run_id": "oob3", "round": 1, "used_custom_runner": True}),
+            (12, "leaf_completed", {"node": _WRITER, "agent_run_id": "oob3", "round": 1, "elapsed_seconds": 12.0}),
+        ],
+    )
+
+    # Run 5 (P2-1): Missing elapsed_seconds on sibling attempt -> MUST withhold exact active_agent_s & harness_overhead_s!
+    m1 = {"node": _WRITER, "agent_run_id": "m1", "round": 1, "used_custom_runner": True}
+    m2 = {"node": _REVIEW, "agent_run_id": "m2", "round": 1, "used_custom_runner": True}
+    rid_missing_sibling = _seed_timed_run(
+        state, 5, workflow="missing-sib-wf", wall_seconds=10, leaves=leaves,
+        timed_events=[
+            (0, "leaf_dispatched", m1),
+            (2, "leaf_completed", {**m1, "elapsed_seconds": 2.0}),
+            (2, "leaf_dispatched", m2),
+            (9, "leaf_completed", m2),  # missing elapsed_seconds!
+        ],
+    )
+
+    # Run 6 (P2-3): Mismatched measurement IDs & conflicting shared fields MUST stay unresolved -> None!
+    rid_mismatch = _seed_timed_run(
+        state, 6, workflow="mismatch-wf", wall_seconds=10, leaves=leaves,
+        timed_events=[
+            (0, "leaf_dispatched", {"node": _WRITER, "agent_run_id": "mm1", "round": 1, "used_custom_runner": True}),
+            (3, "measurement_reserved", {"op_id": "meas-A"}),
+            (8, "measurement_settled", {"op_id": "meas-B"}),
+            (9, "leaf_completed", {"node": _WRITER, "agent_run_id": "mm1", "round": 1, "used_custom_runner": True, "elapsed_seconds": 9.0}),
+        ],
+    )
+    # Conflict case A: different op_id sharing identical request_sha256
+    rid_conflict_op = _seed_timed_run(
+        state, 14, workflow="conflict-op-wf", wall_seconds=10, leaves=leaves,
+        timed_events=[
+            (0, "leaf_dispatched", {"node": _WRITER, "agent_run_id": "cf1", "round": 1, "used_custom_runner": True}),
+            (2, "measurement_reserved", {"op_id": "meas-A", "request_sha256": "a" * 64}),
+            (8, "measurement_settled", {"op_id": "meas-B", "request_sha256": "a" * 64}),
+            (9, "leaf_completed", {"node": _WRITER, "agent_run_id": "cf1", "round": 1, "used_custom_runner": True, "elapsed_seconds": 9.0}),
+        ],
+    )
+    # Conflict case B: matching op_id with conflicting request_sha256
+    rid_conflict_sha = _seed_timed_run(
+        state, 15, workflow="conflict-sha-wf", wall_seconds=10, leaves=leaves,
+        timed_events=[
+            (0, "leaf_dispatched", {"node": _WRITER, "agent_run_id": "cf2", "round": 1, "used_custom_runner": True}),
+            (2, "measurement_reserved", {"op_id": "meas-A", "request_sha256": "a" * 64}),
+            (8, "measurement_settled", {"op_id": "meas-A", "request_sha256": "b" * 64}),
+            (9, "leaf_completed", {"node": _WRITER, "agent_run_id": "cf2", "round": 1, "used_custom_runner": True, "elapsed_seconds": 9.0}),
+        ],
+    )
+
+    # Run 7 (P2-2): Budget counter `execution_elapsed_seconds` without attempt events MUST NOT be labeled active_agent_s!
+    rid_budget_only = _seed_timed_run(
+        state, 7, workflow="budget-only-wf", wall_seconds=10, leaves=leaves, execution_elapsed_seconds=5.0,
+    )
+
+    # Run 8 (Zero completed runs): ratios must be None without ZeroDivisionError.
+    rid_zero_comp = _seed_timed_run(
+        state, 8, status="failed", workflow="zero-completed-wf", wall_seconds=30, leaves=leaves,
+        timed_events=[
+            (0, "leaf_dispatched", {"node": _WRITER, "agent_run_id": "z1", "round": 1, "used_custom_runner": True}),
+            (5, "leaf_failed", {"node": _WRITER, "agent_run_id": "z1", "round": 1, "used_custom_runner": True, "elapsed_seconds": 5.0}),
+        ],
+    )
+
+    rows = {r["run_id"]: r for r in trajectory_view(state)["trajectories"]}
+    assert rows[rid_nested]["wall_s"] == 10.0
+    assert rows[rid_nested]["active_agent_s"] == 4.0
+    assert rows[rid_nested]["active_tool_s"] == 0.0
+    assert rows[rid_nested]["external_wait_s"] == 4.0
+    assert rows[rid_nested]["harness_overhead_s"] == 2.0
+
+    assert rows[rid_parallel]["wall_s"] == 20.0
+    assert rows[rid_parallel]["active_agent_s"] == 16.0
+    assert rows[rid_parallel]["active_tool_s"] == 0.0
+    assert rows[rid_parallel]["external_wait_s"] == 0.0
+    assert rows[rid_parallel]["harness_overhead_s"] == 4.0
+
+    assert rows[rid_tool]["active_agent_s"] == 0.0
+    assert rows[rid_tool]["active_tool_s"] == 8.0
+    assert rows[rid_tool]["active_overlap_s"] == 0.0
+    assert rows[rid_tool]["external_wait_s"] == 0.0
+    assert rows[rid_tool]["harness_overhead_s"] == 2.0
+
+    # P1-3 conservation: concurrent agent + tool strictly conserves wall_s without double-counting!
+    ov = rows[rid_agent_tool_overlap]
+    assert ov["wall_s"] == 10.0
+    assert ov["active_agent_s"] == 6.0
+    assert ov["active_tool_s"] == 0.0
+    assert ov["active_overlap_s"] == 3.0
+    assert ov["external_wait_s"] == 0.0
+    assert ov["harness_overhead_s"] == 4.0
+    assert ov["active_agent_s"] + ov["active_tool_s"] + ov["external_wait_s"] + ov["harness_overhead_s"] == ov["wall_s"]
+
+    assert rows[rid_skewed]["active_agent_s"] is None
+    assert rows[rid_skewed]["harness_overhead_s"] is None
+
+    for oob_rid in (rid_after_end, rid_subms_over, rid_exceeds_wall):
+        for field_name in ("active_agent_s", "active_tool_s", "external_wait_s", "harness_overhead_s"):
+            assert rows[oob_rid][field_name] is None, (oob_rid, field_name)
+
+    assert rows[rid_missing_sibling]["active_agent_s"] is None
+    assert rows[rid_missing_sibling]["harness_overhead_s"] is None
+
+    for bad_wait_rid in (rid_mismatch, rid_conflict_op, rid_conflict_sha):
+        assert rows[bad_wait_rid]["external_wait_s"] is None
+        assert rows[bad_wait_rid]["active_agent_s"] is None
+        assert rows[bad_wait_rid]["harness_overhead_s"] is None
+
+    assert rows[rid_budget_only]["active_agent_s"] is None
+    assert rows[rid_budget_only]["active_tool_s"] is None
+    assert rows[rid_budget_only]["external_wait_s"] is None
+    assert rows[rid_budget_only]["harness_overhead_s"] is None
+
+    assert rows[rid_zero_comp]["active_agent_s"] == 5.0
+
+    buckets = {b["workflow_id"]: b for b in bucketed_telemetry(state)["buckets"]}
+    for oob_wf in ("oob-after-wf", "oob-subms-wf", "oob-12s-wf"):
+        assert buckets[oob_wf]["outcome_normalized"]["active_agent_s_per_completed_run"] is None
+    decomp = buckets["decomp-wf"]
+    assert decomp["wall_s"] == {"samples": 2, "median": 15.0, "p95": 20.0}
+    assert decomp["active_agent_s"] == {"samples": 2, "total": 20.0, "median": 10.0, "p95": 16.0}
+    assert decomp["active_tool_s"] == {"samples": 2, "total": 0.0, "median": 0.0, "p95": 0.0}
+    assert decomp["external_wait_s"] == {"samples": 2, "total": 4.0, "median": 2.0, "p95": 4.0}
+    assert decomp["harness_overhead_s"] == {"samples": 2, "total": 6.0, "median": 3.0, "p95": 4.0}
+    assert decomp["outcome_normalized"] == {
+        "denominator": "completed_runs",
+        "completed_runs": 2,
+        "active_agent_s_per_completed_run": 10.0,
+        "uncached_tokens_per_completed_run": None,
+        "failure_retries_per_completed_run": 0.0,
+    }
+
+    zero_b = buckets["zero-completed-wf"]
+    assert zero_b["completed"] == 0
+    assert zero_b["outcome_normalized"] == {
+        "denominator": "completed_runs",
+        "completed_runs": 0,
+        "active_agent_s_per_completed_run": None,
+        "uncached_tokens_per_completed_run": None,
+        "failure_retries_per_completed_run": None,
+    }
+
+    # P2-4: Partial uncached token count across 2 agent attempts (1 metered=20, 1 missing receipt) ->
+    # partial run total is preserved, but `uncached_tokens_per_completed_run` MUST be None!
+    rid_partial_tok = _seed_timed_run(
+        state, 9, workflow="partial-tok-wf", wall_seconds=10, leaves=leaves,
+        timed_events=[
+            (0, "leaf_dispatched", {"node": _WRITER, "agent_run_id": "pt1", "round": 1}),
+            (4, "leaf_completed", {"node": _WRITER, "agent_run_id": "pt1", "round": 1, "elapsed_seconds": 4.0}),
+            (4, "leaf_dispatched", {"node": _REVIEW, "agent_run_id": "pt2", "round": 1}),
+            (8, "leaf_completed", {"node": _REVIEW, "agent_run_id": "pt2", "round": 1, "elapsed_seconds": 4.0}),
+        ],
+    )
+
+    def fake_attempt(st, snap, dispatch, leaf, meters, errors):
+        if dispatch["agent_run_id"] == "pt1":
+            meters["uncached_input_tokens"] = 20
+            meters["total_input_tokens"] = 20
+            meters["input_tokens"] = 20
+            return {"input": {"available": True}, "telemetry": {"available": True}, "stage_timing": {"available": True}}
+        raise ValueError("missing receipt for pt2")
+
+    monkeypatch.setattr(rsi_observability, "_attempt", fake_attempt)
+    pt_row = next(r for r in trajectory_view(state, workflow="partial-tok-wf")["trajectories"] if r["run_id"] == rid_partial_tok)
+    assert pt_row["tokens"]["uncached_input_tokens"] == 20
+    assert pt_row["token_coverage"]["uncached_input_tokens"] == {
+        "observed_attempts": 1,
+        "applicable_attempts": 2,
+        "complete": False,
+    }
+    pt_bucket, = bucketed_telemetry(state, workflow="partial-tok-wf")["buckets"]
+    assert pt_bucket["tokens"]["uncached_input_tokens"] == 20
+    assert pt_bucket["outcome_normalized"]["uncached_tokens_per_completed_run"] is None
+
+
+def test_zero_duration_attempts_respect_run_window_placement(tmp_path):
+    state = State(tmp_path / "state-zero")
+    leaves = [
+        {"path": _WRITER, "role": "implementer"},
+        {"path": "root/job", "capability": "job.local"},
+    ]
+    rid_zero_after = _seed_timed_run(
+        state, 1, workflow="oob-zero-after-wf", wall_seconds=10, leaves=leaves,
+        timed_events=[
+            (1, "leaf_dispatched", {"node": _WRITER, "agent_run_id": "za1", "round": 1, "used_custom_runner": True}),
+            (7, "leaf_completed", {"node": _WRITER, "agent_run_id": "za1", "round": 1, "elapsed_seconds": 6.0}),
+            (10.000001, "leaf_dispatched", {"node": "root/job", "agent_run_id": "za2", "round": 1, "used_custom_runner": True}),
+            (10.000001, "leaf_completed", {"node": "root/job", "agent_run_id": "za2", "round": 1, "elapsed_seconds": 0.0}),
+        ],
+    )
+    rid_zero_before = _seed_timed_run(
+        state, 2, workflow="oob-zero-before-wf", wall_seconds=10, leaves=leaves,
+        timed_events=[
+            (-0.000001, "leaf_dispatched", {"node": "root/job", "agent_run_id": "zb1", "round": 1, "used_custom_runner": True}),
+            (-0.000001, "leaf_completed", {"node": "root/job", "agent_run_id": "zb1", "round": 1, "elapsed_seconds": 0.0}),
+            (1, "leaf_dispatched", {"node": _WRITER, "agent_run_id": "zb2", "round": 1, "used_custom_runner": True}),
+            (7, "leaf_completed", {"node": _WRITER, "agent_run_id": "zb2", "round": 1, "elapsed_seconds": 6.0}),
+        ],
+    )
+    rid_zero_inside = _seed_timed_run(
+        state, 3, workflow="ok-zero-inside-wf", wall_seconds=10, leaves=leaves,
+        timed_events=[
+            (1, "leaf_dispatched", {"node": _WRITER, "agent_run_id": "zi1", "round": 1, "used_custom_runner": True}),
+            (5, "leaf_dispatched", {"node": "root/job", "agent_run_id": "zi2", "round": 1, "used_custom_runner": True}),
+            (5, "leaf_completed", {"node": "root/job", "agent_run_id": "zi2", "round": 1, "elapsed_seconds": 0.0}),
+            (7, "leaf_completed", {"node": _WRITER, "agent_run_id": "zi1", "round": 1, "elapsed_seconds": 6.0}),
+        ],
+    )
+    rows = {r["run_id"]: r for r in trajectory_view(state)["trajectories"]}
+    for oob_rid in (rid_zero_after, rid_zero_before):
+        for field_name in ("active_agent_s", "active_tool_s", "external_wait_s", "harness_overhead_s"):
+            assert rows[oob_rid][field_name] is None, (oob_rid, field_name)
+    assert rows[rid_zero_inside]["active_agent_s"] == 6.0
+    assert rows[rid_zero_inside]["active_tool_s"] == 0.0
+    assert rows[rid_zero_inside]["external_wait_s"] == 0.0
+    assert rows[rid_zero_inside]["harness_overhead_s"] == 4.0
+
+    buckets = {b["workflow_id"]: b for b in bucketed_telemetry(state)["buckets"]}
+    for oob_wf in ("oob-zero-after-wf", "oob-zero-before-wf"):
+        assert buckets[oob_wf]["outcome_normalized"]["active_agent_s_per_completed_run"] is None
+    assert buckets["ok-zero-inside-wf"]["outcome_normalized"]["active_agent_s_per_completed_run"] == 6.0

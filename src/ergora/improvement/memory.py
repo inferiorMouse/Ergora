@@ -91,7 +91,7 @@ def _local_documents(state: State, project: str) -> list[dict]:
     with TemporaryDirectory() as temporary:
         private = Path(temporary) / database.name
         with (
-            tracked_connection(database, lambda: open_database(uri, uri=True), precheck=True, read_only=True) as db,
+            tracked_connection(database, lambda: open_database(uri, uri=True), precheck=True) as db,
             closing(open_database(private, writable=True)) as copy,
         ):
             db.backup(copy)

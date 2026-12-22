@@ -8,7 +8,7 @@ optional_references:
 
 ## Start with the decision
 
-Trace the failing behavior, relevant peers and clean controls using granted development evidence. Consider unchanged reuse, deletion, composition or an opt-in Skill. Missing observations and conflicting guidance often explain more than a missing rule. Reserve hard checks for numerical truth, authorization, isolation, durable effects, resource safety and machine-consumed contracts. See references/subtraction.md for comparisons.
+Trace the failing behavior, relevant peers and clean controls using granted development evidence. Consider unchanged reuse, deletion, composition or an opt-in Skill. Before proposing workflow or Skill changes, inspect `ergora exp telemetry --window 50 --json` and `ergora exp trajectories` for passive surface observations (advisory only, `execution_authorized=false`, never auto-prune). Missing observations and conflicting guidance often explain more than a missing rule. Reserve hard checks for numerical truth, authorization, isolation, durable effects, resource safety and machine-consumed contracts. See references/subtraction.md for comparisons.
 
 ## Pre-design tool and package discovery
 

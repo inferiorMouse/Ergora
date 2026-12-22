@@ -23,7 +23,7 @@ Stage B 移除了 Temporal 子系统。跨服务协调时，事件历史重放�
 
 `SCHEMA_VERSION = 3` 对应应用标识 `ERG3`。23 张标准表分别为 `INSERT`、`UPDATE` 和 `DELETE` 设置触发器，共 69 道写入围栏，检查各连接注册的令牌。只改 `user_version` 会让已打开的 `ERG2` 写者仍能修改数据。这些兼容性检查以数据库管理员可信为前提。
 
-只读打开不会改变 v2。可写升级先在初始化锁内验证结构、记录 `data_version`，再通过 SQLite 创建并校验备份。执行 `BEGIN IMMEDIATE` 后重新检查数据和模式。必须确认 `kernel_runs` 和 `memory_mirrors` **两张表都为空**才能删除其中任何一张。事务替换其余围栏，检查结构和外键，再一起提交两个头部标识。检查失败时回滚改动，保留已完成的备份。[迁移测试](../../../tests/test_state_migrations.py)覆盖非空表、并发修改、回滚和旧写者。
+旧版 `ERG2` 数据库在获取锁、备份或改写任何字节与 WAL 前即被快速拒绝。在初始化锁内，兼容的无版本数据库（`user_version = 0`、`application_id = 0`）会记录 `data_version`，在存在已有对象时创建并校验 SQLite 备份；执行 `BEGIN IMMEDIATE` 后复核数据和模式，创建 23 张标准表与 69 道 `ERG3` 写入围栏，再一起提交两个头部标识。检查失败时回滚改动并保留已完成的备份。[迁移测试](../../../tests/test_state_migrations.py)覆盖旧版本快速拒绝、初始化备份、并发修改、回滚和旧写者。
 
 ## 先发布内容，再提交引用
 

@@ -9,6 +9,8 @@ Check Git status and trace the requirement through the active configuration, cal
 
 Try deletion or reuse first. Prefer removing a costly speculative fix to layering workarounds over it. Repair the invariant at its owner. Share a public core when callers need the same policy. Migrate affected callers, preserve supported contracts and handle partial failure and cleanup. Retire redundant paths and point documentation to the surviving source.
 
+Keep code structure agent-friendly: assign one searchable owner per business decision, prefer explicit direct calls over runtime discovery or catch-all hooks, and split pure zero-I/O decisions from stateful side effects by independent change boundaries rather than arbitrary line-count rules. Keep package-private modules `_`-prefixed with self-remediating boundary tests, and retire displaced code, prompts, tests, and pointers in the same change.
+
 When a defect or contract spans equivalent entry points, compare relevant peers under their actual configurations, including unchanged callers. Fix verified in-scope omissions. Report those fixes, out-of-scope siblings and material coverage gaps.
 
 Treat performance, zero-sync, zero-copy, overlap and fast-path assertions as invariants. Never weaken or delete them to pass an edge case. Surface conflicts explicitly. Verify that new switches or fast paths reach a real caller under supported settings. Measure gains at the delivery boundary under matched conditions. Attribute coupled gains to the tested bundle unless isolated measurements support narrower claims.

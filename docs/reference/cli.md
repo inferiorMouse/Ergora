@@ -57,7 +57,7 @@ Output and exit-code rules:
 | `ergora ops state restore` | Move the original home aside. Restore requires the original path to be absent, even if the directory is empty. | `--offline` |
 | `ergora ops state recovery-scope` | Inspect recovery scope for a Development Task | `--task`, `--expected` |
 
-`ergora ops state info` reports the stored `database_schema_version` separately from the installed `current_schema_version` (3). A validated schema 2 database supports inspection and offline backup. Before a normal writable open, stop writers and follow [migration and rollback](../architecture/state-migrations.md). The upgrade requires both retired tables to be empty.
+`ergora ops state info` reports the stored `database_schema_version` separately from the installed `current_schema_version` (3). Only schema 3 (`ERG3`) and compatible unversioned (`0`) databases are supported; older schema 2 (`ERG2`) databases are refused fail-fast before backup or migration. See [migration and rollback](../architecture/state-migrations.md).
 
 See [Backup and recovery](../operations/backup-recovery.md).
 

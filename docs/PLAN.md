@@ -8,7 +8,7 @@ English · [简体中文](zh-CN/PLAN.md) · [Documentation](README.md)
 
 [Forge and the optional design council](operations/autopilot.md#forge-and-its-host-check) now freeze the design handoff and verify the winning archive before independent audit. [Evidence reports](review/evidence-reports.md) resolve citations against original grants at invocation and replay. Live model quality and adoption require separate evidence.
 
-Before opening a version 2 database for writing, follow the [offline backup and migration guide](architecture/state-migrations.md). Version 3 requires both retired tables to be empty.
+This build supports consolidated schema 3 (`ERG3`) and refuses older schema 2 (`ERG2`) databases fail-fast before backup or migration. See the [database migration and rollback guide](architecture/state-migrations.md) for backup, restore, and matching-release inspection rules.
 
 Inference effort is local to each leaf. Trial advancement requires independent measurement. [Autopilot](operations/autopilot.md#optimization-trials) describes the verifier and reconciliation. The executor still defaults to `high`.
 

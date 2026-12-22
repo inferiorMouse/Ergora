@@ -61,16 +61,10 @@ _TABLES = {
     "issue_writeback_observations": "(project TEXT NOT NULL, write_sha TEXT NOT NULL, sha TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(project,write_sha,sha))",
     "candidate_review_links": "(project TEXT NOT NULL, scope TEXT NOT NULL, sha TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(project,scope), UNIQUE(project,sha))",
 }
-_V2_ONLY = {
-    "memory_mirrors": "(project TEXT, endpoint TEXT, id TEXT, revision INTEGER, binding TEXT NOT NULL, PRIMARY KEY(project, endpoint, id))",
-    "kernel_runs": "(id TEXT PRIMARY KEY, project TEXT, document TEXT)",
-}
 SCHEMA_VERSION = 3
 APPLICATION_ID = 0x45524733  # ASCII 'ERG3', also the connection's writer token
-_V2_HEADER = (2, 0x45524732)
-_V2_UPGRADE_MESSAGE = "Schema 2 requires an upgrade. Stop writers, back up the home and open it with writable State."
-_READABLE_HEADERS = frozenset({_V2_HEADER, (SCHEMA_VERSION, APPLICATION_ID)})
-SUPPORTED_HEADERS = _READABLE_HEADERS | {(0, 0)}
+_CURRENT_HEADER = (SCHEMA_VERSION, APPLICATION_ID)
+SUPPORTED_HEADERS = frozenset({_CURRENT_HEADER, (0, 0)})
 _PROCESS_START = time.time_ns()
 _PROCESS_DOMAIN = uuid.uuid4().hex
 
@@ -100,7 +94,7 @@ def open_database(path: Path | str, *, uri: bool = False, timeout: float = 15, w
 def _expected_columns() -> dict[str, list[tuple]]:
     with closing(open_database(":memory:")) as expected:
         columns = {}
-        for table, declaration in (_TABLES | _V2_ONLY).items():
+        for table, declaration in _TABLES.items():
             expected.execute(f'CREATE TABLE "{table}" {declaration}')
             columns[table] = expected.execute(f'PRAGMA table_xinfo("{table}")').fetchall()
         return columns
@@ -254,16 +248,14 @@ def tracked_connection(
     database: Path,
     opener: Callable[[], sqlite3.Connection],
     *,
-    precheck: bool = False, read_only: bool = False,
+    precheck: bool = False,
 ):
     """Avoid closing raw FDs on a database while this process holds SQLite POSIX locks."""
     key = _db_key(database)
     with _CONNECTION_LOCK:
         if _ACTIVE_CONNECTIONS.get(key, 0) == 0 and precheck:
             header = _peek_header_ids_unlocked(database)
-            if header is not None and header[:2] == _V2_HEADER and not read_only:
-                raise ValueError(_V2_UPGRADE_MESSAGE)
-            if header is not None and header[:2] not in _READABLE_HEADERS:
+            if header is not None and header[:2] != _CURRENT_HEADER:
                 raise ValueError(unsupported_schema_message(header[0]))
         _ACTIVE_CONNECTIONS[key] = _ACTIVE_CONNECTIONS.get(key, 0) + 1
     try:
@@ -286,15 +278,11 @@ def _writer_fences(tables: dict[str, str], token: int) -> dict[str, str]:
 
 
 _EXPECTED_TRIGGERS = _writer_fences(_TABLES, APPLICATION_ID)
-_V2_TRIGGERS = _writer_fences(_TABLES | _V2_ONLY, _V2_HEADER[1])
 
 
-def _baseline_structure_valid(db: sqlite3.Connection, *, v2: bool = False) -> bool:
+def _baseline_structure_valid(db: sqlite3.Connection) -> bool:
     definitions = dict(db.execute("SELECT name, sql FROM sqlite_schema WHERE type='table'"))
-    if not v2 and definitions.keys() & _V2_ONLY.keys():
-        return False
-    tables = _TABLES | _V2_ONLY if v2 else _TABLES
-    for table, declaration in tables.items():
+    for table, declaration in _TABLES.items():
         expected = _EXPECTED_COLUMNS[table]
         if declaration.endswith(" STRICT") and definitions.get(table) != f'CREATE TABLE "{table}" {declaration}':
             return False
@@ -309,7 +297,7 @@ def _baseline_structure_valid(db: sqlite3.Connection, *, v2: bool = False) -> bo
         row[0]: (row[1] or "")
         for row in db.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name GLOB 'ergora_writer_*'")
     }
-    return triggers == (_V2_TRIGGERS if v2 else _EXPECTED_TRIGGERS)
+    return triggers == _EXPECTED_TRIGGERS
 
 
 def _schema_fingerprint(db: sqlite3.Connection) -> str:
@@ -321,13 +309,11 @@ def _schema_fingerprint(db: sqlite3.Connection) -> str:
 
 
 def inspect_schema(db: sqlite3.Connection) -> tuple[str, int, int]:
-    """Return ('current' | 'upgradeable' | 'uninitialized' | 'unsupported', user_version, application_id)."""
+    """Return ('current' | 'uninitialized' | 'unsupported', user_version, application_id)."""
     version = db.execute("PRAGMA user_version").fetchone()[0]
     app_id = db.execute("PRAGMA application_id").fetchone()[0]
     if version == 0 and app_id == 0:
         return ("uninitialized", 0, 0)
-    if (version, app_id) == _V2_HEADER and _baseline_structure_valid(db, v2=True):
-        return ("upgradeable", version, app_id)
     if version != SCHEMA_VERSION or app_id != APPLICATION_ID:
         return ("unsupported", version, app_id)
     digest = _schema_fingerprint(db)
@@ -357,24 +343,6 @@ def _init_schema(db: sqlite3.Connection) -> None:
     db.execute("CREATE INDEX IF NOT EXISTS autopilot_event_kind ON autopilot_events(run_id,event,seq)")
     if not _baseline_structure_valid(db):
         raise ValueError("Unsupported state table constraints")
-
-
-def _migrate_v2(db: sqlite3.Connection) -> None:
-    # Hold the writer reservation across both checks and all DDL.
-    for table in _V2_ONLY:
-        if db.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone():
-            raise ValueError(
-                f"Cannot upgrade nonempty {table}. Keep the backup and use the schema 2 release "
-                "to inspect and archive the records before retrying with empty tables."
-            )
-    for table in _V2_ONLY:
-        db.execute(f'DROP TABLE "{table}"')  # SQLite drops its three writer triggers too.
-    # A v2 connection may already be open. Fence it on every surviving table.
-    for name, sql in _EXPECTED_TRIGGERS.items():
-        db.execute(f'DROP TRIGGER "{name}"')
-        db.execute(sql)
-    if not _baseline_structure_valid(db) or db.execute("PRAGMA foreign_key_check").fetchone():
-        raise ValueError("Invalid database after schema 2 upgrade")
 
 
 def _backup_before_init(root: Path, version: int) -> Path:
@@ -513,12 +481,12 @@ class State:
             status, version, _ = inspect_schema(db)
             if status == "current":
                 return
-            if status not in ("uninitialized", "upgradeable"):
+            if status != "uninitialized":
                 raise ValueError(unsupported_schema_message(version))
             backup = None
             try:
                 observed = db.execute("PRAGMA data_version").fetchone()[0]
-                if status == "upgradeable" or db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+                if db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
                     backup = _backup_before_init(self.root, version)
                 with db:
                     db.execute("BEGIN IMMEDIATE")
@@ -526,10 +494,7 @@ class State:
                         raise ValueError("Database changed during initialization backup")
                     if inspect_schema(db)[0] != status:
                         raise ValueError("Database schema changed before migration")
-                    if status == "upgradeable":
-                        _migrate_v2(db)
-                    else:
-                        _init_schema(db)
+                    _init_schema(db)
                     db.execute(f"PRAGMA application_id={APPLICATION_ID}")
                     db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             except (OSError, sqlite3.Error, ValueError) as error:
@@ -548,9 +513,9 @@ class State:
             if _ACTIVE_CONNECTIONS.get(key, 0) > 0:
                 return False
             header = _peek_header_ids_unlocked(database)
-            if header is None or header[:2] in ((0, 0), _V2_HEADER):
+            if header is None or header[:2] == (0, 0):
                 return False
-            if header[:2] != (SCHEMA_VERSION, APPLICATION_ID):
+            if header[:2] != _CURRENT_HEADER:
                 raise ValueError(unsupported_schema_message(header[0]))
             if not header[2] or os.path.lexists(self.root / "ergora.sqlite3-journal"):
                 return False
@@ -597,7 +562,7 @@ class State:
             while True:
                 remaining = 0.0 if base_timeout <= 0 else max(0.0, deadline - time.monotonic())
                 try:
-                    db = stack.enter_context(tracked_connection(database, open_checked, precheck=True, read_only=self._read_only))
+                    db = stack.enter_context(tracked_connection(database, open_checked, precheck=True))
                     status, version, _ = inspect_schema(db)
                     break
                 except sqlite3.DatabaseError as error:
@@ -614,9 +579,7 @@ class State:
                         raise
                     time.sleep(min(_TRANSIENT_RETRY_DELAYS[attempt], left))
                     attempt += 1
-            if status == "upgradeable" and not self._read_only:
-                raise ValueError(_V2_UPGRADE_MESSAGE)
-            if status not in ("current", "upgradeable"):
+            if status != "current":
                 raise ValueError(unsupported_schema_message(version))
             try:
                 with db:
