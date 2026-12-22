@@ -2498,9 +2498,9 @@ def test_check_input_text_only_skill_attachment_diagnostic_is_non_blocking_and_p
     existing = {"code": "prior_notice", "severity": "info", "message": "retained"}
     orig_bind_scope = run_delivery._bind_scope_grant
 
-    def _inject_prior_diag(st, doc, requested, external_artifacts, repo_view):
+    def _inject_prior_diag(st, doc, requested, external_artifacts, repo_view, *, prepared=None):
         doc["diagnostics"] = [existing]
-        return orig_bind_scope(st, doc, requested, external_artifacts, repo_view)
+        return orig_bind_scope(st, doc, requested, external_artifacts, repo_view, prepared=prepared)
 
     monkeypatch.setattr(run_delivery, "_bind_scope_grant", _inject_prior_diag)
     preserved = run_admission.check_input(state, "demo", Path(prepared_with["path"]), mode="text-only", backend="codex")

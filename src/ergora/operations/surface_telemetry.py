@@ -1062,12 +1062,16 @@ class SurfaceFold:
         # - server-audit-only (native_matched_covered_bytes is None) NEVER earns verified credit
         # - a resource with native_matched_covered_bytes > 0 keeps its verified credit even if a sibling URI lacks corroboration
         native_corroboration_error = False
+        cov: dict[str, Any] = {}
         if parent_run_id is not None and dispatch.get("mode") in ("task-mcp", "workspace-task-mcp"):
             try:
                 cov = run_delivery.observed_read_coverage(state, project, parent_run_id, dispatch)
             except RECEIPT_ERRORS:
                 native_corroboration_error = True
-                cov = mcp_audit.summarize_read_coverage(scope, raw, delivered_output_digests=None)
+                try:
+                    cov = mcp_audit.summarize_read_coverage(scope, raw, delivered_output_digests=None)
+                except RECEIPT_ERRORS:
+                    cov = {}
         else:
             delivered_digests: frozenset[str] | None = None
             binding = original.get("binding")
@@ -1081,7 +1085,11 @@ class SurfaceFold:
                 except RECEIPT_ERRORS:
                     native_corroboration_error = True
                     delivered_digests = None
-            cov = mcp_audit.summarize_read_coverage(scope, raw, delivered_output_digests=delivered_digests)
+            try:
+                cov = mcp_audit.summarize_read_coverage(scope, raw, delivered_output_digests=delivered_digests)
+            except RECEIPT_ERRORS:
+                native_corroboration_error = True
+                cov = {}
 
         # Count raw calls & failures per MCP tool from authenticated audit events
         events = mcp_cleanup.parse_audit_events(raw, "Surface telemetry MCP audit")

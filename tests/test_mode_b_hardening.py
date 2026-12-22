@@ -890,7 +890,7 @@ def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, c
                                 delta="Measured but inconclusive, remains unverified.")
         return {"status": "succeeded", "verdict": "request-changes", "result": {} if kind == "invalid" else response}
 
-    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner, clock=lambda: 1000.0))
     expected = ["root/execute", "root/review"] * len(sequence)
     if sequence[-1] == "invalid":
         expected.append("root/review")

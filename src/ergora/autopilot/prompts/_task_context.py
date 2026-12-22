@@ -737,9 +737,15 @@ def _opening_task(
         run, leaf["path"], dispatch_round=dispatch_round, attempt_run_id=attempt_run_id, live_dispatch=live_dispatch,
     )
     project_line = f"Project: {run['project']}"
-    shared = ("\n".join([project_line, *context]) + "\n\n").encode("utf-8")
+    rendered_shared = ("\n".join([project_line, *context]) + "\n\n").encode("utf-8")
+    shared = shared_task_prefix(
+        run, leaf["path"], dispatch_round=dispatch_round, attempt_run_id=attempt_run_id, live_dispatch=live_dispatch,
+    )
     header_bytes = _task_bytes(header)
-    spans: list[tuple[str, int]] = [("shared_task", len(project_line.encode("utf-8"))), *ctx_spans, ("framing", 2)]
+    if shared == rendered_shared:
+        spans: list[tuple[str, int]] = [("shared_task", len(project_line.encode("utf-8"))), *ctx_spans, ("framing", 2)]
+    else:
+        spans = [("shared_task", len(shared))]
     if header_bytes:
         if len(header_bytes) > 1:
             spans.append(("shared_task", len(header_bytes) - 1))

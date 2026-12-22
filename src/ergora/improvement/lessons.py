@@ -441,8 +441,8 @@ def handles_for_backend(bundle: dict, backend: str | None = None) -> list[dict]:
         entry = {
             "kind": "shared_case" if uri.startswith("shared-case://") else "lesson",
             "id": uri.split("/")[-2] if "/" in uri else uri,
-            "revision": int(handle["revision"]),
-            "sha256": handle["sha256"],
+            "revision": int(handle.get("revision") or 0),
+            "sha256": str(handle.get("sha256") or ""),
             "uri": uri,
             "bytes": max(0, span_bytes),
         }

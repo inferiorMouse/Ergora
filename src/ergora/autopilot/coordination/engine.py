@@ -729,11 +729,15 @@ def _freeze_lessons(state, run, context, scope, admission, *, neutral=False) -> 
         obs["lessons_delivered_bytes"] = len(recalled["text"].encode("utf-8"))
         obs["offered_pointers"] = [
             {
-                "kind": "shared_case" if handle["uri"].startswith("shared-case://") else "lesson",
-                "id": handle["uri"].split("/")[-2] if "/" in handle["uri"] else handle["uri"],
-                "revision": int(handle["revision"]),
-                "sha256": handle["sha256"],
-                "match_reason": handle["category"],
+                "kind": "shared_case" if str(handle.get("uri") or "").startswith("shared-case://") else "lesson",
+                "id": (
+                    str(handle.get("uri") or "").split("/")[-2]
+                    if "/" in str(handle.get("uri") or "")
+                    else str(handle.get("uri") or "")
+                ),
+                "revision": int(handle.get("revision") or 0),
+                "sha256": str(handle.get("sha256") or ""),
+                "match_reason": str(handle.get("category") or ""),
             }
             for handle in recalled["handles"]
         ]

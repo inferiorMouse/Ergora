@@ -2179,3 +2179,71 @@ def test_component_role_classification_and_four_quadrant_triage_advisories(tmp_p
         assert tight["triage_advisories"]["auto_prune_forbidden"] is True
         assert tight["triage_advisories"]["rare_guard_immunity"] is True
         assert len(canonical_json_bytes(tight)) <= limit
+
+
+def test_git_object_store_missing_dir_reports_git_failure_not_version_error(tmp_path):
+    """A removed worktree/git_dir must report a Git read failure, never a false Git < 2.43 error."""
+    from ergora.agents.repository.git_object_store import _GitObjectStore
+
+    missing_dir = tmp_path / "deleted-worktree"
+    store = _GitObjectStore(missing_dir)
+    try:
+        with pytest.raises(ValueError, match="Git material read failed") as exc:
+            store._ensure_git_version()
+        assert "Git 2.43" not in str(exc.value)
+    finally:
+        store.close()
+
+
+def test_surface_telemetry_mcp_coverage_degrades_when_historical_repo_deleted(tmp_path, monkeypatch):
+    """If summarize_read_coverage raises ValueError (e.g. deleted worktree), telemetry marks incomplete instead of crashing."""
+    from ergora.agents.attempts import run_delivery
+    from ergora.agents.mcp import audit as mcp_audit
+    from ergora.evidence import mcp_cleanup
+    from ergora.operations import surface_telemetry
+
+    state = State(tmp_path / "state")
+    scope_dir = tmp_path / "scope"
+    scope_dir.mkdir()
+    scope_path = scope_dir / "task-mcp-scope.json"
+    tools = list(mcp_cleanup.TOOLS)
+    scope = {"schema_version": 1, "tools": tools, "files": {}}
+    scope_bytes = canonical_json_bytes(scope)
+    scope_sha = hashlib.sha256(scope_bytes).hexdigest()
+    scope_path.write_bytes(scope_bytes)
+    audit_path = scope_dir / "att-missing-repo.mcp-native.jsonl"
+    audit_lines = [
+        json.dumps({"method": "tools/list", "tools": tools, "success": True, "scope_sha256": scope_sha}),
+        json.dumps({"method": "tools/call", "tool": "read", "success": True, "scope_sha256": scope_sha}),
+    ]
+    audit_bytes = ("\n".join(audit_lines) + "\n").encode("utf-8")
+    audit_path.write_bytes(audit_bytes)
+    receipt = mcp_audit.native_receipt(audit_bytes, audit_path, scope_sha, expected_tools=tools)
+
+    monkeypatch.setattr(run_delivery, "verified_input_scope", lambda *_a, **_kw: (scope_path, scope, scope_sha))
+    monkeypatch.setattr(
+        run_delivery,
+        "observed_read_coverage",
+        lambda *_a, **_kw: (_ for _ in ()).throw(FileNotFoundError("deleted worktree")),
+    )
+    monkeypatch.setattr(
+        mcp_audit,
+        "summarize_read_coverage",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("Git material read failed: missing dir")),
+    )
+    fold = surface_telemetry.SurfaceFold()
+    delivered, incomplete = fold._observe_mcp_coverage_for_attempt(
+        state,
+        ("demo", "run-1"),
+        "demo",
+        "run-1",
+        {"mode": "task-mcp", "node": "root/review"},
+        {
+            "input": {"available": True},
+            "run": {"id": "att-missing-repo", "task_mcp": {"scope": {"sha256": scope_sha}, "native": receipt}},
+        },
+    )
+    assert delivered == {}
+    assert incomplete is True
+    assert fold._tool("mcp", "read").calls == 1
+    assert fold._tool("mcp", "read").incomplete_attempts == 1

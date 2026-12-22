@@ -156,10 +156,13 @@ class _GitObjectStore(git_blobs._BlobLRUMixin):
         if timeout <= 0:
             raise ValueError("Git material read timed out")
         ver_cmd, ver_env = offline_git_command(self.git_dir, "--version")
-        rc, ver_out, _ = git_commands.run(ver_cmd, ver_env, GitLimits(4096, timeout, 16_384))
+        rc, ver_out, ver_err = git_commands.run(ver_cmd, ver_env, GitLimits(4096, timeout, 16_384))
+        if rc != 0:
+            detail = ver_err.decode("utf-8", errors="replace").strip()
+            raise ValueError("Git material read failed: " + (detail or str(rc)))
         version = ver_out.decode("ascii", errors="replace").strip()
         match = re.fullmatch(r"git version (\d+)\.(\d+)[^\n]*", version)
-        if rc != 0 or match is None or tuple(map(int, match.groups())) < (2, 43):
+        if match is None or tuple(map(int, match.groups())) < (2, 43):
             raise ValueError("Offline material reading requires Git 2.43 or later with GIT_NO_LAZY_FETCH support")
         self._git_checked = True
 
