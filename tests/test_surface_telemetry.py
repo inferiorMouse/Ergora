@@ -8,6 +8,7 @@ import os
 import shutil
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from fixtures import autopilot_support as support
 from fixtures import workflow_support as wf
 from fixtures.git_support import init_git_repo
@@ -17,7 +18,7 @@ from ergora.autopilot.attempts import _routing
 from ergora.autopilot.coordination import engine
 from ergora.autopilot.inputs import _grants
 from ergora.configuration import projects
-from ergora.definitions import workflows
+from ergora.definitions import skill_material, workflows
 from ergora.evidence import surface_facts
 from ergora.identity import canonical_json_bytes
 from ergora.improvement import shared_cases
@@ -1460,6 +1461,384 @@ def test_r3_p1_cli_shutdown_drains_graph_facts_and_foreign_lesson_uri_rejected(b
     facts = surface_facts.iter_standalone_facts(state.root, project="demo", workflow="cli-drain-wf")
     assert len(facts) == 1
     assert facts[0]["status"] == "succeeded"
+
+
+def _golden_render_fixtures():
+    """Build deterministic multi-leaf compositions covering all 4 render paths and resource shapes."""
+    def _ref(kind: str, ident: str) -> dict:
+        return {"kind": kind, "id": ident, "version": "1.0.0", "digest": "a" * 64}
+
+    def _agent(path: str, resources: list[dict]) -> dict:
+        prompt = "\n\n".join(skill_material.render_resource(item) for item in resources)
+        return {
+            "path": path,
+            "kind": "agent",
+            "ref": _ref("agent", path.split("/")[-1]),
+            "role": "reviewer",
+            "resources": resources,
+            "prompt": prompt,
+            "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+            "material_bytes": len(prompt.encode("utf-8")),
+        }
+
+    def _comp(instances: list[dict]) -> dict:
+        return {
+            "root": _ref("workflow", "golden-wf"),
+            "grant": {
+                "schema_version": 1,
+                "permissions": {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []},
+                "limits": {"depth": 4, "instances": 16, "material_bytes": 262144},
+            },
+            "preview_sha256": "b" * 64,
+            "instances": [{"path": "root", "kind": "workflow", "ref": _ref("workflow", "golden-wf")}, *instances],
+        }
+
+    wf_ref, agent_a_ref, agent_b_ref = _ref("workflow", "golden-wf"), _ref("agent", "leaf-a"), _ref("agent", "leaf-b")
+    r_root_instr = {
+        "kind": "instructions",
+        "ids": ["root-guide", "root-guide-extra"],
+        "content_digest": "1" * 64,
+        "text": "Follow global protocol.\r\n中文说明 🚀",
+        "sources": [
+            {"instance": "root", "definition": wf_ref, "resource_id": "root-guide", "path": "a.md", "uri": "definitions/workflow/golden-wf/1.0.0/a.md"},
+            {"instance": "root", "definition": wf_ref, "resource_id": "root-guide", "path": "a2.md", "uri": "definitions/workflow/golden-wf/1.0.0/a2.md"},
+            {"instance": "root", "definition": wf_ref, "resource_id": "root-guide-extra", "path": "b.md", "uri": "definitions/workflow/golden-wf/1.0.0/b.md"},
+        ],
+    }
+    r_mixed_skill = {
+        "kind": "skill",
+        "ids": ["shared-skill", "leaf-skill-alias"],
+        "content_digest": "2" * 64,
+        "skill": {"name": "perf-audit", "files": ["SKILL.md", "checklist.md"]},
+        "text": "# Title\n## Step 1\n  ### Nested\nNot a heading\n优化建议 ✅",
+        "sources": [
+            {"instance": "root", "definition": wf_ref, "resource_id": "shared-skill", "path": "skills/perf", "uri": "definitions/shared-skills/perf-audit/" + "2" * 64},
+            {"instance": "root/leaf-a", "definition": agent_a_ref, "resource_id": "leaf-skill-alias", "path": "leaf-skills/perf", "uri": "definitions/shared-skills/perf-audit/" + "2" * 64},
+        ],
+    }
+    r_indexed_skill = {
+        "kind": "skill",
+        "indexed_skill": True,
+        "ids": ["idx-skill"],
+        "content_digest": "3" * 64,
+        "skill": {"name": "idx-skill"},
+        "text": skill_material.catalog_line("idx-skill", "3" * 64, "Indexed skill summary"),
+        "sources": [
+            {"instance": "root/leaf-a", "definition": agent_a_ref, "resource_id": "idx-skill", "path": "leaf-skills/idx-skill", "uri": skill_material.uri("idx-skill", "3" * 64)},
+        ],
+    }
+    r_mixed_indexed_skill = {
+        "kind": "skill",
+        "indexed_skill": True,
+        "ids": ["root-idx", "leaf-idx"],
+        "content_digest": "4" * 64,
+        "skill": {"name": "mixed-idx"},
+        "text": skill_material.catalog_line("mixed-idx", "4" * 64, "Mixed indexed skill"),
+        "sources": [
+            {"instance": "root", "definition": wf_ref, "resource_id": "root-idx", "path": "skills/mixed-idx", "uri": skill_material.uri("mixed-idx", "4" * 64)},
+            {"instance": "root/leaf-a", "definition": agent_a_ref, "resource_id": "leaf-idx", "path": "leaf-skills/mixed-idx", "uri": skill_material.uri("mixed-idx", "4" * 64)},
+        ],
+    }
+    r_local_inline_skill = {
+        "kind": "skill",
+        "ids": ["local-inline"],
+        "content_digest": "5" * 64,
+        "skill": {"name": "local-inline"},
+        "text": "# Local\nDo leaf-a work.",
+        "sources": [
+            {"instance": "root/leaf-a", "definition": agent_a_ref, "resource_id": "local-inline", "path": "leaf-skills/local-inline", "uri": skill_material.uri("local-inline", "5" * 64)},
+        ],
+    }
+    r_agent_instr = {
+        "kind": "instructions",
+        "ids": ["agent-instr"],
+        "content_digest": "6" * 64,
+        "text": "Agent A specific instructions.",
+        "sources": [
+            {"instance": "root/leaf-a", "definition": agent_a_ref, "resource_id": "agent-instr", "path": "instructions.md", "uri": "definitions/agent/leaf-a/1.0.0/instructions.md"},
+        ],
+    }
+    r_context = {
+        "kind": "context",
+        "ids": ["ctx-1"],
+        "content_digest": "7" * 64,
+        "text": "Root context snippet.",
+        "sources": [
+            {"instance": "root", "definition": wf_ref, "resource_id": "ctx-1", "path": "ctx.md", "uri": "definitions/workflow/golden-wf/1.0.0/ctx.md"},
+        ],
+    }
+    r_ref = {
+        "kind": "reference",
+        "ids": ["ref-1"],
+        "content_digest": "8" * 64,
+        "text": "Local reference doc.",
+        "sources": [
+            {"instance": "root/leaf-a", "definition": agent_a_ref, "resource_id": "ref-1", "path": "ref.md", "uri": "definitions/agent/leaf-a/1.0.0/ref.md"},
+        ],
+    }
+    r_agent_b_instr = {
+        "kind": "instructions",
+        "ids": ["agent-b-instr"],
+        "content_digest": "9" * 64,
+        "text": "Agent B completely different local instructions.",
+        "sources": [
+            {"instance": "root/leaf-b", "definition": agent_b_ref, "resource_id": "agent-b-instr", "path": "instructions.md", "uri": "definitions/agent/leaf-b/1.0.0/instructions.md"},
+        ],
+    }
+
+    rich = _comp([
+        _agent("root/leaf-a", [
+            r_root_instr, r_mixed_skill, r_indexed_skill, r_mixed_indexed_skill,
+            r_local_inline_skill, r_agent_instr, r_context, r_ref,
+        ]),
+        _agent("root/leaf-b", [
+            r_root_instr,
+            {**r_mixed_skill, "ids": ["shared-skill"], "sources": [r_mixed_skill["sources"][0]]},
+            {**r_mixed_indexed_skill, "ids": ["root-idx"], "sources": [r_mixed_indexed_skill["sources"][0]]},
+            r_context,
+            r_agent_b_instr,
+        ]),
+    ])
+    empty_single = _comp([_agent("root/solo", [])])
+    root_only = _comp([_agent("root/solo", [r_root_instr, r_context])])
+    local_only = _comp([_agent("root/solo", [r_agent_instr, r_local_inline_skill])])
+    return rich, empty_single, root_only, local_only
+
+
+def test_prompt_render_four_paths_golden_parity_and_boundary_invariants(monkeypatch):
+    """Batch B7: Byte-exact golden parity across all 4 render paths, _skill_structures, sibling LCP, errors, and fast path."""
+    rich, empty_single, root_only, local_only = _golden_render_fixtures()
+
+    # UTF-8 BOM + CJK + emoji + CRLF + embedded non-leading U+FEFF in tail
+    shared_str = "\ufeffProject: demo\r\n\r\nObjective:\r\n优化推理吞吐 🚀\r\n\r\n"
+    tail_str = "\ufeffTarget Leaf: root/leaf-a\r\nEvidence:\r\n结果对比 ✅\r\n"
+    full_task = (shared_str + tail_str).encode("utf-8")
+    shared_bytes = len(shared_str.encode("utf-8"))
+    exact_spans = (
+        ("shared_task", len("\ufeffProject: demo\r\n\r\n".encode())),
+        ("shared_task", len("Objective:\r\n优化推理吞吐 🚀\r\n\r\n".encode())),
+        ("framing", 0),
+        ("evidence", len(tail_str.encode("utf-8"))),
+    )
+    split_spans = (
+        ("shared_task", shared_bytes - 10),
+        ("context", 25),
+        ("evidence", len(full_task) - (shared_bytes + 15)),
+    )
+    partial_spans = (("shared_task", shared_bytes - 6),)
+
+    # Golden hashes & lengths captured directly from unmodified baseline b5cc18cb
+    golden_cases = [
+        # (comp, instance, kwargs, spans, spilled, expected_path, expected_len, expected_sha, expected_unattr)
+        (rich, "root/leaf-a", {"shared_task_bytes": None, "compact_sources": False, "input_origin": "operator-supplied"},
+         exact_spans, 0, "ordinary", 3644, "9667a9ea44932ba0377a01a83dba0ee8bae612d20306333e3ea2a2d2acc6f081", 0),
+        (rich, "root/leaf-a", {"shared_task_bytes": None, "compact_sources": True, "input_origin": "operator-supplied"},
+         exact_spans, 0, "ordinary", 3644, "9667a9ea44932ba0377a01a83dba0ee8bae612d20306333e3ea2a2d2acc6f081", 0),
+        (rich, "root/leaf-a", {"shared_task_bytes": shared_bytes, "compact_sources": False, "input_origin": "operator-supplied"},
+         exact_spans, 128, "shared_prefix", 4050, "f8a6dded71750b08c06a0e326c340d554904f8ea79f546a055dd3bb044e3968b", 0),
+        (rich, "root/leaf-a", {"shared_task_bytes": shared_bytes, "compact_sources": True, "input_origin": "operator-supplied"},
+         exact_spans, 256, "shared_prefix_compact", 1638, "c5ddab6de9a9e50d6a55a272436556beef59ab042e61671647665bf1126581d5", 0),
+        (rich, "root/leaf-a", {"shared_task_bytes": None, "compact_sources": False, "input_origin": "workflow-port"},
+         exact_spans, 0, "workflow_port", 4237, "42f3830f2e5943a1b43b72f114560ef22a2a10b03cd4bca0b12ce13629ac4c5f", 0),
+        (rich, "root/leaf-a", {"shared_task_bytes": len(full_task), "compact_sources": False, "input_origin": "workflow-port"},
+         exact_spans, 0, "workflow_port", 4237, "42f3830f2e5943a1b43b72f114560ef22a2a10b03cd4bca0b12ce13629ac4c5f", 0),
+        (rich, "root/leaf-a", {"shared_task_bytes": None, "compact_sources": True, "input_origin": "workflow-port"},
+         exact_spans, 0, "workflow_port", 1825, "ba7245569965b6f6753a64e1f75b62808c55acff6a4d5c3ae08e8e27464a3f69", 0),
+        (rich, "root/leaf-a", {"shared_task_bytes": shared_bytes, "compact_sources": True, "input_origin": "operator-supplied"},
+         split_spans, 0, "shared_prefix_compact", 1638, "c5ddab6de9a9e50d6a55a272436556beef59ab042e61671647665bf1126581d5", 0),
+        (rich, "root/leaf-a", {"shared_task_bytes": shared_bytes, "compact_sources": False, "input_origin": "operator-supplied"},
+         partial_spans, 0, "shared_prefix", 4050, "f8a6dded71750b08c06a0e326c340d554904f8ea79f546a055dd3bb044e3968b", 64),
+        (rich, "root/leaf-a", {"shared_task_bytes": shared_bytes, "compact_sources": False, "input_origin": "operator-supplied"},
+         (), 0, "shared_prefix", 4050, "f8a6dded71750b08c06a0e326c340d554904f8ea79f546a055dd3bb044e3968b", 0),
+        (rich, "root/leaf-a", {"shared_task_bytes": 3, "compact_sources": False, "input_origin": "operator-supplied"},
+         exact_spans, 0, "shared_prefix", 4050, "dd438b5e31765fd087f66257443c3bdff918612cc403d9426fcf1a8c4518c894", 0),
+        (empty_single, "root/solo", {"shared_task_bytes": None, "compact_sources": False, "input_origin": "operator-supplied"},
+         exact_spans, 0, "ordinary", 140, "149156520e3865d5269501c1d077e84bbe74ba1200833fc30fae24ff04b2e336", 0),
+        (empty_single, "root/solo", {"shared_task_bytes": shared_bytes, "compact_sources": False, "input_origin": "operator-supplied"},
+         exact_spans, 0, "shared_prefix", 140, "83cf60d5d3cfa9711efdf4446985a91a66178bbc478c1b32cab6cb163c02581c", 0),
+        (empty_single, "root/solo", {"shared_task_bytes": None, "compact_sources": False, "input_origin": "workflow-port"},
+         exact_spans, 0, "workflow_port", 149, "45e6516d4d01f2f9361d9c2185b1cd7ed56af592d8ee553bed7788f92e49150f", 0),
+        (root_only, "root/solo", {"shared_task_bytes": shared_bytes, "compact_sources": False, "input_origin": "operator-supplied"},
+         exact_spans, 0, "shared_prefix", 1401, "22fe04d589b423073bcba52d95dfd271a25421b0099b7ca8111135eedd547d1c", 0),
+        (root_only, "root/solo", {"shared_task_bytes": shared_bytes, "compact_sources": True, "input_origin": "operator-supplied"},
+         exact_spans, 0, "shared_prefix_compact", 469, "2cefbb934f0931b9be32d38ff7c952c310c4b03e6139d0af89b7669cf3c5a2d5", 0),
+        (local_only, "root/solo", {"shared_task_bytes": shared_bytes, "compact_sources": False, "input_origin": "operator-supplied"},
+         exact_spans, 0, "shared_prefix", 932, "1ad0394354d17b9e8d9041d122ac79405dba89d48caa350126ad06cd4d278710", 0),
+        (local_only, "root/solo", {"shared_task_bytes": shared_bytes, "compact_sources": True, "input_origin": "operator-supplied"},
+         exact_spans, 0, "shared_prefix_compact", 422, "2e708c633748d0004cfb20398faf990796d2d1955d245786e245754b6d93d41c", 0),
+    ]
+
+    for comp, instance, kwargs, spans, spilled, exp_path, exp_len, exp_sha, exp_unattr in golden_cases:
+        doc, prompt = workflows.compile_input(comp, instance, full_task, 262_144, **kwargs)
+        accounting, skills = workflows.measure_prompt_sections(
+            comp, instance, full_task, **kwargs, task_spans=spans, spilled_bytes=spilled,
+        )
+        assert len(prompt) == doc["prompt_bytes"] == accounting["total_utf8_bytes"] == exp_len
+        assert hashlib.sha256(prompt).hexdigest() == doc["prompt_sha256"] == exp_sha
+        assert accounting["render_path"] == exp_path
+        assert accounting["unattributed_bytes"] == exp_unattr
+        assert accounting["spilled_bytes"] == spilled
+        assert sum(row["utf8_bytes"] for row in accounting["sections"]) + accounting["unattributed_bytes"] == exp_len
+        # Leading BOM stripped while embedded U+FEFF in tail preserved verbatim
+        assert not prompt.startswith(b"\xef\xbb\xbf")
+        assert "\ufeffTarget Leaf:".encode() in prompt
+        # Standalone _skill_structures matches measure_prompt_sections exactly across every mode
+        selected = next(i for i in comp["instances"] if i["path"] == instance)
+        prefix_mode = exp_path != "ordinary"
+        assert skills == workflows._skill_structures(
+            selected, prefix_mode=prefix_mode, compact=bool(kwargs["compact_sources"]),
+        )
+
+    # Explicit byte-framing boundaries:
+    # 1) Empty resources ordinary has leading b"\n\n"; prefix mode does not
+    _, p_ord_empty = workflows.compile_input(empty_single, "root/solo", full_task, 262_144)
+    _, p_pre_empty = workflows.compile_input(empty_single, "root/solo", full_task, 262_144, shared_task_bytes=shared_bytes)
+    assert p_ord_empty.startswith(b"\n\nOperator supplied task:\nProject: demo\r\n")
+    assert p_pre_empty.startswith(b"Operator supplied task:\nProject: demo\r\n")
+    # 2) workflow_port preserves trailing b"\n\n" for both single-agent and multi-agent (with LEAF_SCOPE_NOTE)
+    doc_port_single, p_port_single = workflows.compile_input(empty_single, "root/solo", full_task, 262_144, input_origin="workflow-port")
+    doc_port_multi, p_port_multi = workflows.compile_input(rich, "root/leaf-a", full_task, 262_144, input_origin="workflow-port", compact_sources=True)
+    assert p_port_single.endswith(b"\r\n\n\n") and "leaf_scope_note" not in doc_port_single
+    assert p_port_multi.endswith(b"\n\n") and doc_port_multi.get("leaf_scope_note") is True
+    assert doc_port_multi.get("compact_sources") is True
+    # 3) Root resource deduplicates duplicate root resource_id in first-occurrence order
+    assert b"Resource root-guide,root-guide-extra (instructions) [" in p_port_multi
+    assert b'Additional sources for shared-skill: ["definitions/shared-skills/perf-audit/' in p_port_multi
+
+    # Same-source sibling leaves: pinned golden longest common byte prefix through shared objective
+    tail_b = "Target Leaf: root/leaf-b\r\nDifferent tail\r\n"
+    task_b = (shared_str + tail_b).encode("utf-8")
+    expected_lcp = {
+        False: (1944, "b1311ba9b0e1c19c0691aa9c1ccdf3eecf271aa8bd7183b1158961fd757fe44f"),
+        True: (766, "1c02120695f79b0681e0bcf46324ecc9978526b423d23afc28898b00d1e703ad"),
+    }
+    for compact, (exp_lcp_len, exp_lcp_sha) in expected_lcp.items():
+        _, pa = workflows.compile_input(rich, "root/leaf-a", full_task, 262_144, shared_task_bytes=shared_bytes, compact_sources=compact)
+        _, pb = workflows.compile_input(rich, "root/leaf-b", task_b, 262_144, shared_task_bytes=shared_bytes, compact_sources=compact)
+        lcp_len = 0
+        while lcp_len < min(len(pa), len(pb)) and pa[lcp_len] == pb[lcp_len]:
+            lcp_len += 1
+        assert lcp_len == exp_lcp_len
+        assert hashlib.sha256(pa[:lcp_len]).hexdigest() == exp_lcp_sha
+        assert "优化推理吞吐 🚀".encode() in pa[:lcp_len]
+
+    # Parity of error rejection across BOTH compile_input and measure_prompt_sections
+    cjk_pos = full_task.index("优".encode())
+    emoji_pos = full_task.index("🚀".encode())
+    for bad_cut in (1, 2, cjk_pos + 1, emoji_pos + 2):
+        with pytest.raises(UnicodeDecodeError):
+            workflows.compile_input(rich, "root/leaf-a", full_task, 262_144, shared_task_bytes=bad_cut)
+        with pytest.raises(UnicodeDecodeError):
+            workflows.measure_prompt_sections(rich, "root/leaf-a", full_task, shared_task_bytes=bad_cut)
+
+    for bad_bound in (0, -1, len(full_task), len(full_task) + 1, True):
+        with pytest.raises(ValueError, match="Shared task boundary must lie inside the prepared task"):
+            workflows.compile_input(rich, "root/leaf-a", full_task, 262_144, shared_task_bytes=bad_bound)
+        with pytest.raises(ValueError, match="Shared task boundary must lie inside the prepared task"):
+            workflows.measure_prompt_sections(rich, "root/leaf-a", full_task, shared_task_bytes=bad_bound)
+
+    # Conflicting supplied workflow-port cut MUST fail consistently in BOTH compile_input and measure_prompt_sections
+    with pytest.raises(ValueError, match="A workflow-port prefix must bind its complete projected value"):
+        workflows.compile_input(rich, "root/leaf-a", full_task, 262_144, input_origin="workflow-port", shared_task_bytes=shared_bytes)
+    with pytest.raises(ValueError, match="A workflow-port prefix must bind its complete projected value"):
+        workflows.measure_prompt_sections(rich, "root/leaf-a", full_task, input_origin="workflow-port", shared_task_bytes=shared_bytes)
+
+    # Operator evidence rejected on workflow-port in both; unknown input_origin rejected in both
+    ev = (workflows.OperatorEvidence("note.txt", b"evidence\r\n"),)
+    with pytest.raises(ValueError, match="Operator evidence requires an operator-supplied task"):
+        workflows.compile_input(rich, "root/leaf-a", full_task, 262_144, input_origin="workflow-port", operator_evidence=ev)
+    with pytest.raises(ValueError, match="Operator evidence requires an operator-supplied task"):
+        workflows.measure_prompt_sections(rich, "root/leaf-a", full_task, input_origin="workflow-port", operator_evidence=ev)
+    with pytest.raises(ValueError):
+        workflows.compile_input(rich, "root/leaf-a", full_task, 262_144, input_origin="bogus")
+    with pytest.raises(ValueError):
+        workflows.measure_prompt_sections(rich, "root/leaf-a", full_task, input_origin="bogus")
+
+    # Exact limit passes; 1 byte under raises PromptCapacityError with exact byte counts
+    exact_limit = 1638
+    doc_exact, p_exact = workflows.compile_input(
+        rich, "root/leaf-a", full_task, exact_limit, shared_task_bytes=shared_bytes, compact_sources=True,
+    )
+    assert doc_exact["prompt_bytes"] == len(p_exact) == exact_limit
+    with pytest.raises(workflows.PromptCapacityError) as exc_info:
+        workflows.compile_input(
+            rich, "root/leaf-a", full_task, exact_limit - 1, shared_task_bytes=shared_bytes, compact_sources=True,
+        )
+    assert exc_info.value.measured_bytes == exact_limit
+    assert exc_info.value.limit_bytes == exact_limit - 1
+
+    # Hot-path invariant: compile_input NEVER scans Markdown headings or builds skill structures;
+    # ordinary mode uses ONLY precompiled selected["prompt"] without partitioning resources
+    def _forbid(*_a, **_k):
+        raise AssertionError("compile_input must not run telemetry/Markdown helpers on hot path")
+
+    monkeypatch.setattr(workflows, "_count_markdown_headings", _forbid)
+    monkeypatch.setattr(workflows, "_skill_structure_entry", _forbid)
+    workflows.compile_input(rich, "root/leaf-a", full_task, 262_144, shared_task_bytes=shared_bytes, compact_sources=True)
+    monkeypatch.setattr(workflows, "_partition_resource", _forbid)
+    workflows.compile_input(rich, "root/leaf-a", full_task, 262_144)
+
+
+def test_prompt_render_evidence_proofs_and_bundle_recompilation(base, tmp_path):
+    """Operator/inlined evidence proofs and prepare_input/inspect_input recompilation match across render paths."""
+    state, reviewer, folder = base
+    repo = folder / "repo"
+    init_git_repo(repo)
+    projects.create(state, "demo", repo)
+    wf.imported(base, wf.definition("proof-wf", [wf.leaf("audit", reviewer)]), text="Workflow proof instructions.")
+    grant = {"schema_version": 1, "permissions": wf.READ, "limits": wf.LIMITS}
+    composition = workflows.preview(state.root, "proof-wf", "1.0.0", grant)
+
+    ev = (workflows.OperatorEvidence("metrics.txt", b"latency=1.2ms\r\n"),)
+    patch_body = b"diff --git a/x.py b/x.py\n+print('ok')\n"
+    patch_sha = hashlib.sha256(patch_body).hexdigest()
+    start_m, end_m = workflows.inlined_patch_markers("fix.patch", patch_sha, len(patch_body))
+    shared_part = b"Shared objective: verify proof\r\n\r\n"
+    tail_part = (start_m + patch_body.decode("utf-8") + end_m + "\n").encode("utf-8")
+    task = shared_part + tail_part
+    inlined = (workflows.OperatorEvidence("fix.patch", patch_body),)
+
+    manifest_dir = tmp_path / "proof-manifest"
+    workflows.prepare_manifest(state.root, "proof-wf", "1.0.0", grant, manifest_dir)
+
+    for idx, kwargs in enumerate((
+        {"shared_task_bytes": None, "compact_sources": False, "operator_evidence": ev, "inlined_evidence": inlined},
+        {"shared_task_bytes": len(shared_part), "compact_sources": True, "operator_evidence": ev, "inlined_evidence": inlined},
+    )):
+        dest = tmp_path / f"prepared-{idx}"
+        prepared = workflows.prepare_input(
+            state.root, "proof-wf", "1.0.0", "root/audit", grant, task, dest, 131_072, **kwargs,
+        )
+        verified = workflows.inspect_input(dest, material=True)
+        assert verified["digest"] == prepared["digest"]
+        assert verified["request"]["prompt_sha256"] == prepared["request"]["prompt_sha256"]
+        assert verified["request"]["prompt_bytes"] == prepared["request"]["prompt_bytes"]
+        assert verified["request"]["inlined_evidence"][0]["sha256"] == patch_sha
+        accounting, _ = workflows.measure_prompt_sections(
+            composition, "root/audit", task,
+            shared_task_bytes=kwargs["shared_task_bytes"],
+            compact_sources=kwargs["compact_sources"],
+            input_origin="operator-supplied",
+            operator_evidence=ev,
+        )
+        assert accounting["total_utf8_bytes"] == prepared["request"]["prompt_bytes"]
+
+    for compact in (False, True):
+        dest = tmp_path / f"prepared-port-{compact}"
+        prepared = workflows.prepare_input_from_manifest(
+            manifest_dir, "root/audit", task, dest, 131_072,
+            input_origin="workflow-port", compact_sources=compact,
+        )
+        verified = workflows.inspect_input(dest, material=True)
+        assert verified["digest"] == prepared["digest"]
+        assert verified["request"]["prompt_sha256"] == prepared["request"]["prompt_sha256"]
+        accounting, _ = workflows.measure_prompt_sections(
+            composition, "root/audit", task,
+            input_origin="workflow-port", compact_sources=compact,
+        )
+        assert accounting["render_path"] == "workflow_port"
+        assert accounting["total_utf8_bytes"] == prepared["request"]["prompt_bytes"]
+
 
 
 

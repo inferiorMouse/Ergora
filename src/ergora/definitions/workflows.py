@@ -924,7 +924,7 @@ class _Compilation:
 
     @staticmethod
     def _prompt(materials: list[dict]) -> str:
-        return "\n\n".join(skill_material.render_resource(item) for item in materials)
+        return "\n\n".join(_render_resource_item(item, compact=False) for item in materials)
 
     def _workflow(self, document: dict, path: str, parent: _Inheritance, inputs: dict, dependencies: list[str]) -> None:
         inherited, ceiling, scopes, lineage, project = parent
@@ -1623,109 +1623,183 @@ def _count_markdown_headings(text: str) -> int:
     return sum(1 for line in text.splitlines() if line.lstrip().startswith("#"))
 
 
+@dataclass(frozen=True)
+class _PromptRenderSpec:
+    input_origin: str
+    shared_task_bytes: int | None
+    compact: bool
+    port: bool
+    render_path: str
+
+
+class _PartitionedResource(NamedTuple):
+    in_root_prefix: bool
+    rendered: str
+    additional_framing: str | None
+
+
+def _resolve_prompt_render(
+    task_len: int,
+    *,
+    input_origin: str,
+    shared_task_bytes: int | None,
+    compact_sources: bool,
+) -> _PromptRenderSpec:
+    """Normalize origin, prefix boundary, effective compact flag, and render label."""
+    if input_origin not in ("operator-supplied", "workflow-port"):
+        raise ValueError(f"Unsupported input origin: {input_origin!r}")
+    port = input_origin == "workflow-port"
+    if port:
+        if shared_task_bytes is not None and (type(shared_task_bytes) is not int or shared_task_bytes != task_len):
+            raise ValueError("A workflow-port prefix must bind its complete projected value")
+        shared_task_bytes = task_len
+    if shared_task_bytes is not None:
+        if type(shared_task_bytes) is not int or not (0 < shared_task_bytes < task_len or (port and shared_task_bytes == task_len)):
+            raise ValueError("Shared task boundary must lie inside the prepared task")
+        compact = bool(compact_sources)
+        render_path = "workflow_port" if port else ("shared_prefix_compact" if compact else "shared_prefix")
+        return _PromptRenderSpec(input_origin, shared_task_bytes, compact, port, render_path)
+    return _PromptRenderSpec(input_origin, None, False, False, "ordinary")
+
+
+def _render_resource_item(item: dict[str, Any], *, compact: bool) -> str:
+    if not compact or item.get("indexed_skill"):
+        return skill_material.render_resource(item)
+    locations = [source["uri"] for source in item["sources"]]
+    return f"Resource {','.join(item['ids'])} ({item['kind']}) {json.dumps(locations, ensure_ascii=False)}\n" + item["text"]
+
+
+def _partition_resource(item: dict[str, Any], *, prefix_mode: bool, compact: bool) -> _PartitionedResource:
+    """Format one resource and split inherited root vs local sources in prefix mode."""
+    if not prefix_mode:
+        return _PartitionedResource(True, _render_resource_item(item, compact=False), None)
+    sources = item.get("sources") or ()
+    inherited = [source for source in sources if source.get("instance") == "root"]
+    if not inherited:
+        return _PartitionedResource(False, _render_resource_item(item, compact=compact), None)
+    ids = list(dict.fromkeys(source["resource_id"] for source in inherited))
+    rendered = _render_resource_item({**item, "ids": ids, "sources": inherited}, compact=compact)
+    additional_framing: str | None = None
+    if len(inherited) != len(sources):
+        additional: list[Any] = [source for source in sources if source.get("instance") != "root"]
+        if compact:
+            additional = [source["uri"] for source in additional]
+        additional_framing = (
+            f"Additional sources for {','.join(ids)}: " + json.dumps(additional, sort_keys=True, ensure_ascii=False)
+        )
+    return _PartitionedResource(True, rendered, additional_framing)
+
+
+def _skill_structure_entry(item: dict[str, Any], partitioned: _PartitionedResource) -> dict[str, Any]:
+    meta = item.get("skill") or {}
+    name = meta.get("name") or (item.get("ids") or ["unknown"])[0]
+    indexed = bool(item.get("indexed_skill"))
+    text = item.get("text", "")
+    meta_files = meta.get("files")
+    return {
+        "name": name,
+        "digest": item.get("content_digest"),
+        "delivery": "indexed" if indexed else "inline",
+        "files": len(meta_files) if isinstance(meta_files, list) else (1 if not indexed else None),
+        "headings": None if indexed else _count_markdown_headings(text),
+        "source_bytes": None if indexed else len(text.encode("utf-8")),
+        "rendered_bytes": len(partitioned.rendered.encode("utf-8")),
+        "duplicated_bytes": (
+            len(partitioned.additional_framing.encode("utf-8"))
+            if partitioned.additional_framing is not None
+            else 0
+        ),
+    }
+
+
 def _skill_structures(selected: dict, *, prefix_mode: bool = False, compact: bool = False) -> list[dict[str, Any]]:
+    effective_compact = bool(compact) and bool(prefix_mode)
+    return [
+        _skill_structure_entry(
+            item,
+            _partition_resource(item, prefix_mode=prefix_mode, compact=effective_compact),
+        )
+        for item in selected.get("resources", ())
+        if item.get("kind") == "skill"
+    ]
+
+
+def _partition_resources(
+    resources: Any,
+    *,
+    prefix_mode: bool,
+    compact: bool,
+    collect_metrics: bool = False,
+) -> tuple[list[tuple[str, str, int | None]], list[tuple[str, str, int | None]], list[dict[str, Any]]]:
+    root_entries: list[tuple[str, str, int | None]] = []
+    local_entries: list[tuple[str, str, int | None]] = []
     skills: list[dict[str, Any]] = []
-    for item in selected.get("resources", ()):
-        if item.get("kind") != "skill":
-            continue
-        meta = item.get("skill") or {}
-        name = meta.get("name") or (item.get("ids") or ["unknown"])[0]
-        indexed = bool(item.get("indexed_skill"))
-        sources = item.get("sources") or ()
-        emitted_item = item
-        dup_bytes = 0
-        # Prefix-ordered rendering emits only inherited root sources in the skill block and puts extra sources in framing.
-        if prefix_mode:
-            inherited = [source for source in sources if source.get("instance") == "root"]
-            if inherited:
-                ids = list(dict.fromkeys(source["resource_id"] for source in inherited))
-                emitted_item = {**item, "ids": ids, "sources": inherited}
-                if len(inherited) != len(sources):
-                    additional = [source for source in sources if source.get("instance") != "root"]
-                    if compact:
-                        additional = [source["uri"] for source in additional]
-                    dup_bytes = len(
-                        (f"Additional sources for {','.join(ids)}: " + json.dumps(additional, sort_keys=True, ensure_ascii=False)).encode("utf-8")
-                    )
-        if not (prefix_mode and compact) or indexed:
-            rendered = skill_material.render_resource(emitted_item)
+    for item in resources:
+        partitioned = _partition_resource(item, prefix_mode=prefix_mode, compact=compact)
+        sec = _resource_section(item) if collect_metrics else ""
+        src_bytes = (
+            len(item.get("text", "").encode("utf-8"))
+            if collect_metrics and not item.get("indexed_skill")
+            else None
+        )
+        if collect_metrics and item.get("kind") == "skill":
+            skills.append(_skill_structure_entry(item, partitioned))
+        if partitioned.in_root_prefix:
+            root_entries.append((sec, partitioned.rendered, src_bytes))
+            if partitioned.additional_framing is not None:
+                local_entries.append(("framing", partitioned.additional_framing, None))
         else:
-            locations = [source["uri"] for source in emitted_item["sources"]]
-            rendered = f"Resource {','.join(emitted_item['ids'])} ({emitted_item['kind']}) {json.dumps(locations, ensure_ascii=False)}\n" + emitted_item["text"]
-        rendered_len = len(rendered.encode("utf-8"))
-        text = item.get("text", "")
-        meta_files = meta.get("files")
-        skills.append({
-            "name": name,
-            "digest": item.get("content_digest"),
-            "delivery": "indexed" if indexed else "inline",
-            "files": len(meta_files) if isinstance(meta_files, list) else (1 if not indexed else None),
-            "headings": None if indexed else _count_markdown_headings(text),
-            "source_bytes": None if indexed else len(text.encode("utf-8")),
-            "rendered_bytes": rendered_len,
-            "duplicated_bytes": dup_bytes,
-        })
-    return skills
+            local_entries.append((sec, partitioned.rendered, src_bytes))
+    return root_entries, local_entries, skills
 
 
-def _prefix_ordered_prompt_parts(
-    selected: dict, label: str, task: bytes, shared_size: int, *, port: bool = False, compact: bool = False,
-) -> tuple[bytes, list[tuple[str, int, int | None]], int]:
-    if type(shared_size) is not int or not (0 < shared_size < len(task) or (port and shared_size == len(task))):
-        raise ValueError("Shared task boundary must lie inside the prepared task")
+def _ordinary_prompt_bytes(selected: dict[str, Any], label: str, text: str) -> bytes:
+    return (selected["prompt"] + "\n\n" + label + "\n" + text).encode("utf-8")
+
+
+def _emit_prefix_prompt(
+    selected: dict[str, Any],
+    label: str,
+    task: bytes,
+    shared_size: int,
+    *,
+    compact: bool,
+    collect_metrics: bool = False,
+) -> tuple[bytes, list[tuple[str, int, int | None]], int, list[dict[str, Any]]]:
     bom_bytes = 3 if task[:shared_size].startswith(b"\xef\xbb\xbf") else 0
     shared = task[:shared_size].decode("utf-8-sig")
     tail = task[shared_size:].decode("utf-8")
+    root_entries, local_entries, skills = _partition_resources(
+        selected.get("resources", ()),
+        prefix_mode=True,
+        compact=compact,
+        collect_metrics=collect_metrics,
+    )
+    if not collect_metrics:
+        prompt = "\n\n".join((
+            *(text for _, text, _ in root_entries),
+            label + "\n" + shared,
+            *(text for _, text, _ in local_entries),
+            tail,
+        )).encode("utf-8")
+        return prompt, [], bom_bytes, skills
 
-    def render(item):
-        if not compact or item.get("indexed_skill"):
-            return skill_material.render_resource(item)
-        locations = [source["uri"] for source in item["sources"]]
-        return f"Resource {','.join(item['ids'])} ({item['kind']}) {json.dumps(locations, ensure_ascii=False)}\n" + item["text"]
-
-    root_entries: list[tuple[str, str, int | None]] = []
-    local_entries: list[tuple[str, str, int | None]] = []
-    for item in selected["resources"]:
-        sec = _resource_section(item)
-        src_bytes = len(item.get("text", "").encode("utf-8")) if not item.get("indexed_skill") else None
-        inherited = [source for source in item["sources"] if source["instance"] == "root"]
-        if not inherited:
-            local_entries.append((sec, render(item), src_bytes))
-            continue
-        ids = list(dict.fromkeys(source["resource_id"] for source in inherited))
-        root_entries.append((sec, render({**item, "ids": ids, "sources": inherited}), src_bytes))
-        if len(inherited) != len(item["sources"]):
-            additional = [source for source in item["sources"] if source["instance"] != "root"]
-            if compact:
-                additional = [source["uri"] for source in additional]
-            local_entries.append((
-                "framing",
-                f"Additional sources for {','.join(ids)}: " + json.dumps(additional, sort_keys=True, ensure_ascii=False),
-                None,
-            ))
-
-    parts = [*(text for _, text, _ in root_entries), label + "\n" + shared, *(text for _, text, _ in local_entries), tail]
-    prompt = "\n\n".join(parts).encode("utf-8")
+    blocks: list[tuple[tuple[str, str, int | None], ...]] = [
+        *((entry,) for entry in root_entries),
+        (("framing", label + "\n", None), ("__shared__", shared, None)),
+        *((entry,) for entry in local_entries),
+        (("__tail__", tail, None),),
+    ]
+    pieces: list[str] = []
     segments: list[tuple[str, int, int | None]] = []
-    for idx, (sec, text, src_bytes) in enumerate(root_entries):
-        if idx > 0:
+    for block_idx, block in enumerate(blocks):
+        if block_idx > 0:
+            pieces.append("\n\n")
             segments.append(("framing", 2, None))
-        segments.append((sec, len(text.encode("utf-8")), src_bytes))
-    if root_entries:
-        segments.append(("framing", 2, None))
-    segments.append(("framing", len((label + "\n").encode("utf-8")), None))
-    segments.append(("__shared__", len(shared.encode("utf-8")), None))
-    for sec, text, src_bytes in local_entries:
-        segments.append(("framing", 2, None))
-        segments.append((sec, len(text.encode("utf-8")), src_bytes))
-    segments.append(("framing", 2, None))
-    segments.append(("__tail__", len(tail.encode("utf-8")), None))
-    return prompt, segments, bom_bytes
-
-
-def _prefix_ordered_prompt(selected: dict, label: str, task: bytes, shared_size: int, *, port=False, compact=False) -> bytes:
-    prompt, _, _ = _prefix_ordered_prompt_parts(selected, label, task, shared_size, port=port, compact=compact)
-    return prompt
+        for sec, text, src_bytes in block:
+            pieces.append(text)
+            segments.append((sec, len(text.encode("utf-8")), src_bytes))
+    return "".join(pieces).encode("utf-8"), segments, bom_bytes, skills
 
 
 def measure_prompt_sections(
@@ -1744,42 +1818,46 @@ def measure_prompt_sections(
     selected = next((item for item in composition["instances"] if item["path"] == instance and item["kind"] == "agent"), None)
     if selected is None:
         raise ValueError(f"Select an Agent leaf instance: {instance}")
-    doc: dict[str, Any] = {"input_origin": input_origin}
+    spec = _resolve_prompt_render(
+        len(task),
+        input_origin=input_origin,
+        shared_task_bytes=shared_task_bytes,
+        compact_sources=compact_sources,
+    )
+    doc: dict[str, Any] = {"input_origin": spec.input_origin}
     label = _task_label(composition, doc, operator_evidence)
-    if input_origin == "workflow-port":
-        shared_task_bytes = len(task)
 
     unattributed = 0
     raw_spans: list[tuple[str, int, int | None]] = []
-    if shared_task_bytes is None:
-        render_path = "ordinary"
+    if spec.shared_task_bytes is None:
         bom_bytes = 3 if task.startswith(b"\xef\xbb\xbf") else 0
         text = task.decode("utf-8-sig")
-        prompt = (selected["prompt"] + "\n\n" + label + "\n" + text).encode("utf-8")
-        resources = selected.get("resources", ())
-        for idx, item in enumerate(resources):
+        prompt = _ordinary_prompt_bytes(selected, label, text)
+        entries, _, skills = _partition_resources(
+            selected.get("resources", ()),
+            prefix_mode=False,
+            compact=False,
+            collect_metrics=True,
+        )
+        for idx, (sec, rendered, src_bytes) in enumerate(entries):
             if idx > 0:
                 raw_spans.append(("framing", 2, None))
-            rendered = skill_material.render_resource(item)
-            src_bytes = len(item.get("text", "").encode("utf-8")) if not item.get("indexed_skill") else None
-            raw_spans.append((_resource_section(item), len(rendered.encode("utf-8")), src_bytes))
+            raw_spans.append((sec, len(rendered.encode("utf-8")), src_bytes))
         raw_spans.append(("framing", len(("\n\n" + label + "\n").encode("utf-8")), None))
         sliced, unattr = _consume_task_spans(task_spans, bom_bytes, len(task))
         unattributed += unattr
         raw_spans.extend((sec, size, None) for sec, size in sliced)
     else:
-        port = input_origin == "workflow-port"
-        render_path = "workflow_port" if port else ("shared_prefix_compact" if compact_sources else "shared_prefix")
-        prompt, segments, bom_bytes = _prefix_ordered_prompt_parts(
-            selected, label, task, shared_task_bytes, port=port, compact=compact_sources,
+        prompt, segments, bom_bytes, skills = _emit_prefix_prompt(
+            selected, label, task, spec.shared_task_bytes, compact=spec.compact, collect_metrics=True,
         )
         for sec, size, src_bytes in segments:
             if sec == "__shared__":
-                sliced, unattr = _consume_task_spans(task_spans, bom_bytes, shared_task_bytes)
+                sliced, unattr = _consume_task_spans(task_spans, bom_bytes, spec.shared_task_bytes)
                 unattributed += unattr
                 raw_spans.extend((s_name, s_len, None) for s_name, s_len in sliced)
             elif sec == "__tail__":
-                sliced, unattr = _consume_task_spans(task_spans, shared_task_bytes, len(task))
+                sliced, unattr = _consume_task_spans(task_spans, spec.shared_task_bytes, len(task))
                 unattributed += unattr
                 raw_spans.extend((s_name, s_len, None) for s_name, s_len in sliced)
             elif size > 0:
@@ -1819,15 +1897,13 @@ def measure_prompt_sections(
         for row in sorted(aggregated.values(), key=lambda item: item["order"])
     ]
     accounting = {
-        "render_path": render_path,
+        "render_path": spec.render_path,
         "total_utf8_bytes": total,
         "unattributed_bytes": unattributed,
         "spilled_bytes": max(0, int(spilled_bytes)),
         "sections": sections,
     }
-    return accounting, _skill_structures(
-        selected, prefix_mode=shared_task_bytes is not None, compact=compact_sources,
-    )
+    return accounting, skills
 
 
 def _task_text(task: bytes, instance: str) -> str:
@@ -1846,7 +1922,6 @@ def compile_input(composition: dict, instance: str, task: bytes, max_prompt_byte
                   **options: Unpack[_InputOptions]) -> tuple[dict, bytes]:
     """Compile complete leaf prompt bytes without writing or authorizing a call."""
     input_origin = options.get("input_origin", "operator-supplied")
-    shared_task_bytes = options.get("shared_task_bytes")
     contracts.validate(max_prompt_bytes, contracts.COMPOSITION_INPUT["properties"]["max_prompt_bytes"], "Input byte limit")
     contracts.validate(input_origin, contracts.COMPOSITION_INPUT["properties"]["input_origin"], "Input origin")
     if input_origin == "operator-supplied" and graph_contracts.fixed_check_review(composition) is not None:
@@ -1855,23 +1930,26 @@ def compile_input(composition: dict, instance: str, task: bytes, max_prompt_byte
     selected = next((item for item in composition["instances"] if item["path"] == instance and item["kind"] == "agent"), None)
     if selected is None:
         raise ValueError(f"Select an Agent leaf instance: {instance}")
+    spec = _resolve_prompt_render(
+        len(task),
+        input_origin=input_origin,
+        shared_task_bytes=options.get("shared_task_bytes"),
+        compact_sources=bool(options.get("compact_sources")),
+    )
     document = {"schema_version": 1, "kind": "composition-input", "execution_authorized": False,
                 "root": composition["root"], "instance": instance, "grant": composition["grant"],
-                "input_origin": input_origin, "task_sha256": hashlib.sha256(task).hexdigest(),
+                "input_origin": spec.input_origin, "task_sha256": hashlib.sha256(task).hexdigest(),
                 "preview_sha256": composition["preview_sha256"], "max_prompt_bytes": max_prompt_bytes}
     label = _task_label(composition, document, options.get("operator_evidence", ()))
-    if input_origin == "workflow-port":
-        if shared_task_bytes is not None and shared_task_bytes != len(task):
-            raise ValueError("A workflow-port prefix must bind its complete projected value")
-        shared_task_bytes = len(task)
-    if shared_task_bytes is None:
-        prompt = (selected["prompt"] + "\n\n" + label + "\n" + text).encode("utf-8")
+    if spec.shared_task_bytes is None:
+        prompt = _ordinary_prompt_bytes(selected, label, text)
     else:
-        document["shared_task_bytes"] = shared_task_bytes
-        if options.get("compact_sources"):
+        document["shared_task_bytes"] = spec.shared_task_bytes
+        if spec.compact:
             document["compact_sources"] = True
-        prompt = _prefix_ordered_prompt(selected, label, task, shared_task_bytes, port=input_origin == "workflow-port",
-                                        compact=bool(options.get("compact_sources")))
+        prompt, _, _, _ = _emit_prefix_prompt(
+            selected, label, task, spec.shared_task_bytes, compact=spec.compact,
+        )
     if len(prompt) > max_prompt_bytes:
         raise PromptCapacityError(f"Complete composition prompt exceeds the input byte limit: {len(prompt)} > {max_prompt_bytes} "
                                   f"bytes at {instance}. Move context to --evidence-file with Task MCP.",
