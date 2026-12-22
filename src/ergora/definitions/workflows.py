@@ -1638,6 +1638,12 @@ class _PartitionedResource(NamedTuple):
     additional_framing: str | None
 
 
+def _validate_input_origin(input_origin: object) -> str:
+    if not isinstance(input_origin, str) or input_origin not in ("operator-supplied", "workflow-port"):
+        raise ValueError(f"Unsupported input origin: {input_origin!r}")
+    return input_origin
+
+
 def _resolve_prompt_render(
     task_len: int,
     *,
@@ -1646,20 +1652,20 @@ def _resolve_prompt_render(
     compact_sources: bool,
 ) -> _PromptRenderSpec:
     """Normalize origin, prefix boundary, effective compact flag, and render label."""
-    if input_origin not in ("operator-supplied", "workflow-port"):
-        raise ValueError(f"Unsupported input origin: {input_origin!r}")
-    port = input_origin == "workflow-port"
+    origin = _validate_input_origin(input_origin)
+    port = origin == "workflow-port"
     if port:
         if shared_task_bytes is not None and (type(shared_task_bytes) is not int or shared_task_bytes != task_len):
             raise ValueError("A workflow-port prefix must bind its complete projected value")
         shared_task_bytes = task_len
     if shared_task_bytes is not None:
-        if type(shared_task_bytes) is not int or not (0 < shared_task_bytes < task_len or (port and shared_task_bytes == task_len)):
+        upper = task_len if port else task_len - 1
+        if type(shared_task_bytes) is not int or not (1 <= shared_task_bytes <= upper):
             raise ValueError("Shared task boundary must lie inside the prepared task")
         compact = bool(compact_sources)
         render_path = "workflow_port" if port else ("shared_prefix_compact" if compact else "shared_prefix")
-        return _PromptRenderSpec(input_origin, shared_task_bytes, compact, port, render_path)
-    return _PromptRenderSpec(input_origin, None, False, False, "ordinary")
+        return _PromptRenderSpec(origin, shared_task_bytes, compact, port, render_path)
+    return _PromptRenderSpec(origin, None, False, False, "ordinary")
 
 
 def _render_resource_item(item: dict[str, Any], *, compact: bool) -> str:
@@ -1710,18 +1716,6 @@ def _skill_structure_entry(item: dict[str, Any], partitioned: _PartitionedResour
             else 0
         ),
     }
-
-
-def _skill_structures(selected: dict, *, prefix_mode: bool = False, compact: bool = False) -> list[dict[str, Any]]:
-    effective_compact = bool(compact) and bool(prefix_mode)
-    return [
-        _skill_structure_entry(
-            item,
-            _partition_resource(item, prefix_mode=prefix_mode, compact=effective_compact),
-        )
-        for item in selected.get("resources", ())
-        if item.get("kind") == "skill"
-    ]
 
 
 def _partition_resources(
@@ -1775,31 +1769,23 @@ def _emit_prefix_prompt(
         compact=compact,
         collect_metrics=collect_metrics,
     )
-    if not collect_metrics:
-        prompt = "\n\n".join((
-            *(text for _, text, _ in root_entries),
-            label + "\n" + shared,
-            *(text for _, text, _ in local_entries),
-            tail,
-        )).encode("utf-8")
-        return prompt, [], bom_bytes, skills
-
-    blocks: list[tuple[tuple[str, str, int | None], ...]] = [
+    blocks: tuple[tuple[tuple[str, str, int | None], ...], ...] = (
         *((entry,) for entry in root_entries),
         (("framing", label + "\n", None), ("__shared__", shared, None)),
         *((entry,) for entry in local_entries),
         (("__tail__", tail, None),),
-    ]
-    pieces: list[str] = []
+    )
+    prompt = "\n\n".join("".join(text for _, text, _ in block) for block in blocks).encode("utf-8")
+    if not collect_metrics:
+        return prompt, [], bom_bytes, skills
+
     segments: list[tuple[str, int, int | None]] = []
     for block_idx, block in enumerate(blocks):
         if block_idx > 0:
-            pieces.append("\n\n")
             segments.append(("framing", 2, None))
         for sec, text, src_bytes in block:
-            pieces.append(text)
             segments.append((sec, len(text.encode("utf-8")), src_bytes))
-    return "".join(pieces).encode("utf-8"), segments, bom_bytes, skills
+    return prompt, segments, bom_bytes, skills
 
 
 def measure_prompt_sections(
@@ -1921,9 +1907,8 @@ def _task_text(task: bytes, instance: str) -> str:
 def compile_input(composition: dict, instance: str, task: bytes, max_prompt_bytes: int,
                   **options: Unpack[_InputOptions]) -> tuple[dict, bytes]:
     """Compile complete leaf prompt bytes without writing or authorizing a call."""
-    input_origin = options.get("input_origin", "operator-supplied")
+    input_origin = _validate_input_origin(options.get("input_origin", "operator-supplied"))
     contracts.validate(max_prompt_bytes, contracts.COMPOSITION_INPUT["properties"]["max_prompt_bytes"], "Input byte limit")
-    contracts.validate(input_origin, contracts.COMPOSITION_INPUT["properties"]["input_origin"], "Input origin")
     if input_origin == "operator-supplied" and graph_contracts.fixed_check_review(composition) is not None:
         raise ValueError("A fixed-check review leaf must receive its task from the original gated graph")
     text = _task_text(task, instance)

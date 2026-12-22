@@ -1237,6 +1237,8 @@ def test_r2_p2_merged_prefix_skill_bytes_card_completeness_and_4space_fence():
     """R2 P2-9, P2-10, P2-11: Prefix skill measures emitted inherited block; tight card never claims complete with empty fields; 4-space fence stays inside code block."""
     # P2-9: Merged prefix skill with both root and child sources measures ONLY emitted inherited block
     selected = {
+        "path": "root/leaf",
+        "kind": "agent",
         "resources": [{
             "kind": "skill",
             "ids": ["root-skill", "leaf-skill"],
@@ -1249,11 +1251,14 @@ def test_r2_p2_merged_prefix_skill_bytes_card_completeness_and_4space_fence():
             ],
         }],
     }
-    structs = workflows._skill_structures(selected, prefix_mode=True, compact=True)
+    _, structs = workflows.measure_prompt_sections(
+        {"instances": [selected]}, "root/leaf", b"shared\ntail", shared_task_bytes=7, compact_sources=True,
+    )
     assert len(structs) == 1
     expected_emitted = 'Resource root-skill (skill) ["definitions/shared-skills/merged-skill/a.md"]\nFollow exact rule.'
+    expected_extra = 'Additional sources for root-skill: ["definitions/shared-skills/merged-skill/a.md"]'
     assert structs[0]["rendered_bytes"] == len(expected_emitted.encode("utf-8"))
-    assert structs[0]["duplicated_bytes"] > 0
+    assert structs[0]["duplicated_bytes"] == len(expected_extra.encode("utf-8"))
 
     # P2-10: Tight 512-byte budget with 5 64-byte fields MUST NOT return status=='complete' with empty fields!
     meta = {
@@ -1606,7 +1611,7 @@ def _golden_render_fixtures():
 
 
 def test_prompt_render_four_paths_golden_parity_and_boundary_invariants(monkeypatch):
-    """Batch B7: Byte-exact golden parity across all 4 render paths, _skill_structures, sibling LCP, errors, and fast path."""
+    """Batch B7: Byte-exact golden parity across all 4 render paths, telemetry rows, sibling LCP, errors, and fast path."""
     rich, empty_single, root_only, local_only = _golden_render_fixtures()
 
     # UTF-8 BOM + CJK + emoji + CRLF + embedded non-leading U+FEFF in tail
@@ -1629,46 +1634,132 @@ def test_prompt_render_four_paths_golden_parity_and_boundary_invariants(monkeypa
 
     # Golden hashes & lengths captured directly from unmodified baseline b5cc18cb
     golden_cases = [
-        # (comp, instance, kwargs, spans, spilled, expected_path, expected_len, expected_sha, expected_unattr)
-        (rich, "root/leaf-a", {"shared_task_bytes": None, "compact_sources": False, "input_origin": "operator-supplied"},
+        # (case_id, comp, instance, kwargs, spans, spilled, expected_path, expected_len, expected_sha, expected_unattr)
+        ("rich_ordinary", rich, "root/leaf-a", {"shared_task_bytes": None, "compact_sources": False, "input_origin": "operator-supplied"},
          exact_spans, 0, "ordinary", 3644, "9667a9ea44932ba0377a01a83dba0ee8bae612d20306333e3ea2a2d2acc6f081", 0),
-        (rich, "root/leaf-a", {"shared_task_bytes": None, "compact_sources": True, "input_origin": "operator-supplied"},
+        ("rich_ordinary_compact_ignored", rich, "root/leaf-a", {"shared_task_bytes": None, "compact_sources": True, "input_origin": "operator-supplied"},
          exact_spans, 0, "ordinary", 3644, "9667a9ea44932ba0377a01a83dba0ee8bae612d20306333e3ea2a2d2acc6f081", 0),
-        (rich, "root/leaf-a", {"shared_task_bytes": shared_bytes, "compact_sources": False, "input_origin": "operator-supplied"},
+        ("rich_shared_prefix", rich, "root/leaf-a", {"shared_task_bytes": shared_bytes, "compact_sources": False, "input_origin": "operator-supplied"},
          exact_spans, 128, "shared_prefix", 4050, "f8a6dded71750b08c06a0e326c340d554904f8ea79f546a055dd3bb044e3968b", 0),
-        (rich, "root/leaf-a", {"shared_task_bytes": shared_bytes, "compact_sources": True, "input_origin": "operator-supplied"},
+        ("rich_shared_prefix_compact", rich, "root/leaf-a", {"shared_task_bytes": shared_bytes, "compact_sources": True, "input_origin": "operator-supplied"},
          exact_spans, 256, "shared_prefix_compact", 1638, "c5ddab6de9a9e50d6a55a272436556beef59ab042e61671647665bf1126581d5", 0),
-        (rich, "root/leaf-a", {"shared_task_bytes": None, "compact_sources": False, "input_origin": "workflow-port"},
+        ("rich_workflow_port", rich, "root/leaf-a", {"shared_task_bytes": None, "compact_sources": False, "input_origin": "workflow-port"},
          exact_spans, 0, "workflow_port", 4237, "42f3830f2e5943a1b43b72f114560ef22a2a10b03cd4bca0b12ce13629ac4c5f", 0),
-        (rich, "root/leaf-a", {"shared_task_bytes": len(full_task), "compact_sources": False, "input_origin": "workflow-port"},
+        ("rich_workflow_port_explicit_len", rich, "root/leaf-a", {"shared_task_bytes": len(full_task), "compact_sources": False, "input_origin": "workflow-port"},
          exact_spans, 0, "workflow_port", 4237, "42f3830f2e5943a1b43b72f114560ef22a2a10b03cd4bca0b12ce13629ac4c5f", 0),
-        (rich, "root/leaf-a", {"shared_task_bytes": None, "compact_sources": True, "input_origin": "workflow-port"},
+        ("rich_workflow_port_compact", rich, "root/leaf-a", {"shared_task_bytes": None, "compact_sources": True, "input_origin": "workflow-port"},
          exact_spans, 0, "workflow_port", 1825, "ba7245569965b6f6753a64e1f75b62808c55acff6a4d5c3ae08e8e27464a3f69", 0),
-        (rich, "root/leaf-a", {"shared_task_bytes": shared_bytes, "compact_sources": True, "input_origin": "operator-supplied"},
+        ("rich_split_spans", rich, "root/leaf-a", {"shared_task_bytes": shared_bytes, "compact_sources": True, "input_origin": "operator-supplied"},
          split_spans, 0, "shared_prefix_compact", 1638, "c5ddab6de9a9e50d6a55a272436556beef59ab042e61671647665bf1126581d5", 0),
-        (rich, "root/leaf-a", {"shared_task_bytes": shared_bytes, "compact_sources": False, "input_origin": "operator-supplied"},
+        ("rich_partial_spans", rich, "root/leaf-a", {"shared_task_bytes": shared_bytes, "compact_sources": False, "input_origin": "operator-supplied"},
          partial_spans, 0, "shared_prefix", 4050, "f8a6dded71750b08c06a0e326c340d554904f8ea79f546a055dd3bb044e3968b", 64),
-        (rich, "root/leaf-a", {"shared_task_bytes": shared_bytes, "compact_sources": False, "input_origin": "operator-supplied"},
+        ("rich_empty_spans", rich, "root/leaf-a", {"shared_task_bytes": shared_bytes, "compact_sources": False, "input_origin": "operator-supplied"},
          (), 0, "shared_prefix", 4050, "f8a6dded71750b08c06a0e326c340d554904f8ea79f546a055dd3bb044e3968b", 0),
-        (rich, "root/leaf-a", {"shared_task_bytes": 3, "compact_sources": False, "input_origin": "operator-supplied"},
+        ("rich_bom_exact_cut", rich, "root/leaf-a", {"shared_task_bytes": 3, "compact_sources": False, "input_origin": "operator-supplied"},
          exact_spans, 0, "shared_prefix", 4050, "dd438b5e31765fd087f66257443c3bdff918612cc403d9426fcf1a8c4518c894", 0),
-        (empty_single, "root/solo", {"shared_task_bytes": None, "compact_sources": False, "input_origin": "operator-supplied"},
+        ("empty_res_ordinary", empty_single, "root/solo", {"shared_task_bytes": None, "compact_sources": False, "input_origin": "operator-supplied"},
          exact_spans, 0, "ordinary", 140, "149156520e3865d5269501c1d077e84bbe74ba1200833fc30fae24ff04b2e336", 0),
-        (empty_single, "root/solo", {"shared_task_bytes": shared_bytes, "compact_sources": False, "input_origin": "operator-supplied"},
+        ("empty_res_shared_prefix", empty_single, "root/solo", {"shared_task_bytes": shared_bytes, "compact_sources": False, "input_origin": "operator-supplied"},
          exact_spans, 0, "shared_prefix", 140, "83cf60d5d3cfa9711efdf4446985a91a66178bbc478c1b32cab6cb163c02581c", 0),
-        (empty_single, "root/solo", {"shared_task_bytes": None, "compact_sources": False, "input_origin": "workflow-port"},
+        ("empty_res_workflow_port_single", empty_single, "root/solo", {"shared_task_bytes": None, "compact_sources": False, "input_origin": "workflow-port"},
          exact_spans, 0, "workflow_port", 149, "45e6516d4d01f2f9361d9c2185b1cd7ed56af592d8ee553bed7788f92e49150f", 0),
-        (root_only, "root/solo", {"shared_task_bytes": shared_bytes, "compact_sources": False, "input_origin": "operator-supplied"},
+        ("root_only_shared_prefix", root_only, "root/solo", {"shared_task_bytes": shared_bytes, "compact_sources": False, "input_origin": "operator-supplied"},
          exact_spans, 0, "shared_prefix", 1401, "22fe04d589b423073bcba52d95dfd271a25421b0099b7ca8111135eedd547d1c", 0),
-        (root_only, "root/solo", {"shared_task_bytes": shared_bytes, "compact_sources": True, "input_origin": "operator-supplied"},
+        ("root_only_compact", root_only, "root/solo", {"shared_task_bytes": shared_bytes, "compact_sources": True, "input_origin": "operator-supplied"},
          exact_spans, 0, "shared_prefix_compact", 469, "2cefbb934f0931b9be32d38ff7c952c310c4b03e6139d0af89b7669cf3c5a2d5", 0),
-        (local_only, "root/solo", {"shared_task_bytes": shared_bytes, "compact_sources": False, "input_origin": "operator-supplied"},
+        ("local_only_shared_prefix", local_only, "root/solo", {"shared_task_bytes": shared_bytes, "compact_sources": False, "input_origin": "operator-supplied"},
          exact_spans, 0, "shared_prefix", 932, "1ad0394354d17b9e8d9041d122ac79405dba89d48caa350126ad06cd4d278710", 0),
-        (local_only, "root/solo", {"shared_task_bytes": shared_bytes, "compact_sources": True, "input_origin": "operator-supplied"},
+        ("local_only_compact", local_only, "root/solo", {"shared_task_bytes": shared_bytes, "compact_sources": True, "input_origin": "operator-supplied"},
          exact_spans, 0, "shared_prefix_compact", 422, "2e708c633748d0004cfb20398faf990796d2d1955d245786e245754b6d93d41c", 0),
     ]
 
-    for comp, instance, kwargs, spans, spilled, exp_path, exp_len, exp_sha, exp_unattr in golden_cases:
+    # Exact baseline section rows (order, repeats, utf8_bytes, source_bytes, share) and skill rows from b5cc18cb
+    expected_sections: dict[str, list[dict]] = {
+        "rich_ordinary": [
+            {"section": "workflow_instructions", "order": 0, "utf8_bytes": 929, "repeats": 1, "source_bytes": 42, "share": 0.25494},
+            {"section": "framing", "order": 1, "utf8_bytes": 40, "repeats": 8, "source_bytes": None, "share": 0.010977},
+            {"section": "inline_skills", "order": 2, "utf8_bytes": 1232, "repeats": 2, "source_bytes": 84, "share": 0.33809},
+            {"section": "indexed_skills", "order": 3, "utf8_bytes": 310, "repeats": 2, "source_bytes": None, "share": 0.085071},
+            {"section": "agent_instructions", "order": 4, "utf8_bytes": 367, "repeats": 1, "source_bytes": 30, "share": 0.100714},
+            {"section": "context", "order": 5, "utf8_bytes": 328, "repeats": 1, "source_bytes": 21, "share": 0.090011},
+            {"section": "evidence", "order": 6, "utf8_bytes": 382, "repeats": 2, "source_bytes": 20, "share": 0.10483},
+            {"section": "shared_task", "order": 7, "utf8_bytes": 56, "repeats": 2, "source_bytes": None, "share": 0.015368},
+        ],
+        "rich_shared_prefix": [
+            {"section": "workflow_instructions", "order": 0, "utf8_bytes": 929, "repeats": 1, "source_bytes": 42, "share": 0.229383},
+            {"section": "framing", "order": 1, "utf8_bytes": 814, "repeats": 14, "source_bytes": None, "share": 0.200988},
+            {"section": "inline_skills", "order": 2, "utf8_bytes": 864, "repeats": 2, "source_bytes": 84, "share": 0.213333},
+            {"section": "indexed_skills", "order": 3, "utf8_bytes": 310, "repeats": 2, "source_bytes": None, "share": 0.076543},
+            {"section": "context", "order": 4, "utf8_bytes": 328, "repeats": 1, "source_bytes": 21, "share": 0.080988},
+            {"section": "shared_task", "order": 5, "utf8_bytes": 56, "repeats": 2, "source_bytes": None, "share": 0.013827},
+            {"section": "agent_instructions", "order": 6, "utf8_bytes": 367, "repeats": 1, "source_bytes": 30, "share": 0.090617},
+            {"section": "evidence", "order": 7, "utf8_bytes": 382, "repeats": 2, "source_bytes": 20, "share": 0.094321},
+        ],
+        "rich_split_spans": [
+            {"section": "workflow_instructions", "order": 0, "utf8_bytes": 231, "repeats": 1, "source_bytes": 42, "share": 0.141026},
+            {"section": "framing", "order": 1, "utf8_bytes": 325, "repeats": 14, "source_bytes": None, "share": 0.198413},
+            {"section": "inline_skills", "order": 2, "utf8_bytes": 358, "repeats": 2, "source_bytes": 84, "share": 0.218559},
+            {"section": "indexed_skills", "order": 3, "utf8_bytes": 310, "repeats": 2, "source_bytes": None, "share": 0.189255},
+            {"section": "context", "order": 4, "utf8_bytes": 119, "repeats": 3, "source_bytes": 21, "share": 0.07265},
+            {"section": "shared_task", "order": 5, "utf8_bytes": 46, "repeats": 1, "source_bytes": None, "share": 0.028083},
+            {"section": "agent_instructions", "order": 6, "utf8_bytes": 117, "repeats": 1, "source_bytes": 30, "share": 0.071429},
+            {"section": "evidence", "order": 7, "utf8_bytes": 132, "repeats": 2, "source_bytes": 20, "share": 0.080586},
+        ],
+        "rich_workflow_port": [
+            {"section": "workflow_instructions", "order": 0, "utf8_bytes": 929, "repeats": 1, "source_bytes": 42, "share": 0.219259},
+            {"section": "framing", "order": 1, "utf8_bytes": 1001, "repeats": 14, "source_bytes": None, "share": 0.236252},
+            {"section": "inline_skills", "order": 2, "utf8_bytes": 864, "repeats": 2, "source_bytes": 84, "share": 0.203918},
+            {"section": "indexed_skills", "order": 3, "utf8_bytes": 310, "repeats": 2, "source_bytes": None, "share": 0.073165},
+            {"section": "context", "order": 4, "utf8_bytes": 328, "repeats": 1, "source_bytes": 21, "share": 0.077413},
+            {"section": "shared_task", "order": 5, "utf8_bytes": 56, "repeats": 2, "source_bytes": None, "share": 0.013217},
+            {"section": "evidence", "order": 6, "utf8_bytes": 382, "repeats": 2, "source_bytes": 20, "share": 0.090158},
+            {"section": "agent_instructions", "order": 7, "utf8_bytes": 367, "repeats": 1, "source_bytes": 30, "share": 0.086618},
+        ],
+        "rich_workflow_port_compact": [
+            {"section": "workflow_instructions", "order": 0, "utf8_bytes": 231, "repeats": 1, "source_bytes": 42, "share": 0.126575},
+            {"section": "framing", "order": 1, "utf8_bytes": 512, "repeats": 14, "source_bytes": None, "share": 0.280548},
+            {"section": "inline_skills", "order": 2, "utf8_bytes": 358, "repeats": 2, "source_bytes": 84, "share": 0.196164},
+            {"section": "indexed_skills", "order": 3, "utf8_bytes": 310, "repeats": 2, "source_bytes": None, "share": 0.169863},
+            {"section": "context", "order": 4, "utf8_bytes": 94, "repeats": 1, "source_bytes": 21, "share": 0.051507},
+            {"section": "shared_task", "order": 5, "utf8_bytes": 56, "repeats": 2, "source_bytes": None, "share": 0.030685},
+            {"section": "evidence", "order": 6, "utf8_bytes": 147, "repeats": 2, "source_bytes": 20, "share": 0.080548},
+            {"section": "agent_instructions", "order": 7, "utf8_bytes": 117, "repeats": 1, "source_bytes": 30, "share": 0.06411},
+        ],
+    }
+    expected_skills: dict[str, list[dict]] = {
+        "rich_ordinary": [
+            {"name": "perf-audit", "digest": "2" * 64, "delivery": "inline", "files": 2, "headings": 3, "source_bytes": 61, "rendered_bytes": 811, "duplicated_bytes": 0},
+            {"name": "idx-skill", "digest": "3" * 64, "delivery": "indexed", "files": None, "headings": None, "source_bytes": None, "rendered_bytes": 156, "duplicated_bytes": 0},
+            {"name": "mixed-idx", "digest": "4" * 64, "delivery": "indexed", "files": None, "headings": None, "source_bytes": None, "rendered_bytes": 154, "duplicated_bytes": 0},
+            {"name": "local-inline", "digest": "5" * 64, "delivery": "inline", "files": 1, "headings": 1, "source_bytes": 23, "rendered_bytes": 421, "duplicated_bytes": 0},
+        ],
+        "rich_shared_prefix": [
+            {"name": "perf-audit", "digest": "2" * 64, "delivery": "inline", "files": 2, "headings": 3, "source_bytes": 61, "rendered_bytes": 443, "duplicated_bytes": 388},
+            {"name": "idx-skill", "digest": "3" * 64, "delivery": "indexed", "files": None, "headings": None, "source_bytes": None, "rendered_bytes": 156, "duplicated_bytes": 0},
+            {"name": "mixed-idx", "digest": "4" * 64, "delivery": "indexed", "files": None, "headings": None, "source_bytes": None, "rendered_bytes": 154, "duplicated_bytes": 380},
+            {"name": "local-inline", "digest": "5" * 64, "delivery": "inline", "files": 1, "headings": 1, "source_bytes": 23, "rendered_bytes": 421, "duplicated_bytes": 0},
+        ],
+        "rich_shared_prefix_compact": [
+            {"name": "perf-audit", "digest": "2" * 64, "delivery": "inline", "files": 2, "headings": 3, "source_bytes": 61, "rendered_bytes": 197, "duplicated_bytes": 142},
+            {"name": "idx-skill", "digest": "3" * 64, "delivery": "indexed", "files": None, "headings": None, "source_bytes": None, "rendered_bytes": 156, "duplicated_bytes": 0},
+            {"name": "mixed-idx", "digest": "4" * 64, "delivery": "indexed", "files": None, "headings": None, "source_bytes": None, "rendered_bytes": 154, "duplicated_bytes": 137},
+            {"name": "local-inline", "digest": "5" * 64, "delivery": "inline", "files": 1, "headings": 1, "source_bytes": 23, "rendered_bytes": 161, "duplicated_bytes": 0},
+        ],
+        "rich_workflow_port": [
+            {"name": "perf-audit", "digest": "2" * 64, "delivery": "inline", "files": 2, "headings": 3, "source_bytes": 61, "rendered_bytes": 443, "duplicated_bytes": 388},
+            {"name": "idx-skill", "digest": "3" * 64, "delivery": "indexed", "files": None, "headings": None, "source_bytes": None, "rendered_bytes": 156, "duplicated_bytes": 0},
+            {"name": "mixed-idx", "digest": "4" * 64, "delivery": "indexed", "files": None, "headings": None, "source_bytes": None, "rendered_bytes": 154, "duplicated_bytes": 380},
+            {"name": "local-inline", "digest": "5" * 64, "delivery": "inline", "files": 1, "headings": 1, "source_bytes": 23, "rendered_bytes": 421, "duplicated_bytes": 0},
+        ],
+        "rich_workflow_port_compact": [
+            {"name": "perf-audit", "digest": "2" * 64, "delivery": "inline", "files": 2, "headings": 3, "source_bytes": 61, "rendered_bytes": 197, "duplicated_bytes": 142},
+            {"name": "idx-skill", "digest": "3" * 64, "delivery": "indexed", "files": None, "headings": None, "source_bytes": None, "rendered_bytes": 156, "duplicated_bytes": 0},
+            {"name": "mixed-idx", "digest": "4" * 64, "delivery": "indexed", "files": None, "headings": None, "source_bytes": None, "rendered_bytes": 154, "duplicated_bytes": 137},
+            {"name": "local-inline", "digest": "5" * 64, "delivery": "inline", "files": 1, "headings": 1, "source_bytes": 23, "rendered_bytes": 161, "duplicated_bytes": 0},
+        ],
+    }
+
+    for case_id, comp, instance, kwargs, spans, spilled, exp_path, exp_len, exp_sha, exp_unattr in golden_cases:
         doc, prompt = workflows.compile_input(comp, instance, full_task, 262_144, **kwargs)
         accounting, skills = workflows.measure_prompt_sections(
             comp, instance, full_task, **kwargs, task_spans=spans, spilled_bytes=spilled,
@@ -1682,12 +1773,10 @@ def test_prompt_render_four_paths_golden_parity_and_boundary_invariants(monkeypa
         # Leading BOM stripped while embedded U+FEFF in tail preserved verbatim
         assert not prompt.startswith(b"\xef\xbb\xbf")
         assert "\ufeffTarget Leaf:".encode() in prompt
-        # Standalone _skill_structures matches measure_prompt_sections exactly across every mode
-        selected = next(i for i in comp["instances"] if i["path"] == instance)
-        prefix_mode = exp_path != "ordinary"
-        assert skills == workflows._skill_structures(
-            selected, prefix_mode=prefix_mode, compact=bool(kwargs["compact_sources"]),
-        )
+        if case_id in expected_sections:
+            assert accounting["sections"] == expected_sections[case_id]
+        if case_id in expected_skills:
+            assert skills == expected_skills[case_id]
 
     # Explicit byte-framing boundaries:
     # 1) Empty resources ordinary has leading b"\n\n"; prefix mode does not
@@ -1743,15 +1832,20 @@ def test_prompt_render_four_paths_golden_parity_and_boundary_invariants(monkeypa
     with pytest.raises(ValueError, match="A workflow-port prefix must bind its complete projected value"):
         workflows.measure_prompt_sections(rich, "root/leaf-a", full_task, input_origin="workflow-port", shared_task_bytes=shared_bytes)
 
-    # Operator evidence rejected on workflow-port in both; unknown input_origin rejected in both
+    # Zero-byte full workflow-port cut on empty task MUST fail in measurement too (without invoking full admission)
+    for port_cut in (None, 0):
+        with pytest.raises(ValueError, match="Shared task boundary must lie inside the prepared task"):
+            workflows.measure_prompt_sections(empty_single, "root/solo", b"", input_origin="workflow-port", shared_task_bytes=port_cut)
+
+    # Operator evidence rejected on workflow-port in both; unknown input_origin produces identical diagnostic in both
     ev = (workflows.OperatorEvidence("note.txt", b"evidence\r\n"),)
     with pytest.raises(ValueError, match="Operator evidence requires an operator-supplied task"):
         workflows.compile_input(rich, "root/leaf-a", full_task, 262_144, input_origin="workflow-port", operator_evidence=ev)
     with pytest.raises(ValueError, match="Operator evidence requires an operator-supplied task"):
         workflows.measure_prompt_sections(rich, "root/leaf-a", full_task, input_origin="workflow-port", operator_evidence=ev)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Unsupported input origin: 'bogus'"):
         workflows.compile_input(rich, "root/leaf-a", full_task, 262_144, input_origin="bogus")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Unsupported input origin: 'bogus'"):
         workflows.measure_prompt_sections(rich, "root/leaf-a", full_task, input_origin="bogus")
 
     # Exact limit passes; 1 byte under raises PromptCapacityError with exact byte counts
@@ -1838,8 +1932,5 @@ def test_prompt_render_evidence_proofs_and_bundle_recompilation(base, tmp_path):
         )
         assert accounting["render_path"] == "workflow_port"
         assert accounting["total_utf8_bytes"] == prepared["request"]["prompt_bytes"]
-
-
-
 
 
