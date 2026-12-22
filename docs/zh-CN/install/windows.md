@@ -55,7 +55,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -I
 .\scripts\install.ps1 -Python 'C:\Path\To\python.exe' -InstallRoot "$HOME\Apps\Ergora" -BinDir "$HOME\bin"
 ```
 
-`-Profile` 是 `-InstallationProfile` 的别名，可选 `control`（默认）、`development` 与 `research`。两个平台共用同一套[安装 profile](linux.md#选择安装-profile)，仅安装 SDK，完整六阶段仍在 Linux/WSL2 运行。重跑安装器会保留独立数据目录。安装后可用 `ergora tools profiles` 查看配方，认证、连接与任务前置条件须另行核验。
+`-Profile` 是 `-InstallationProfile` 的别名，可选 `control`（默认）、`development` 与 `research`。两个平台共用同一套[安装 profile](linux.md#选择安装-profile)，仅安装 SDK；Linux Landlock 隔离、本地 GPU 池与已登记固定检查执行仍在 Linux/WSL2 上运行。重跑安装器会保留独立数据目录。安装后可用 `ergora tools profiles` 查看配方，认证、连接与任务前置条件须另行核验。
 
 默认目录：
 

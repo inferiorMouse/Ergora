@@ -357,7 +357,7 @@ Read `route_decisions` and the joined `findings` in the original `run.json`. A `
 
 ## Nested workflow definitions
 
-Use `ergora workflow` to inspect, import, share and preview versioned Agent and subworkflow DAGs. A leaf preview lists ancestor materials, permission chains, named ports and global budgets. Follow the [worked example](#run-the-example) for the command sequence. Formal execution retains the original six-stage approval contract.
+Use `ergora workflow` to inspect, import, share and preview versioned Agent and subworkflow DAGs. A leaf preview lists ancestor materials, permission chains, named ports and global budgets. Follow the [worked example](#run-the-example) for the command sequence. Checkpointed Autopilot execution enforces frozen grants, required independent review, and explicit operator acceptance.
 
 ### Browse and preview definitions in the page
 

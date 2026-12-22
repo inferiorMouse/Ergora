@@ -16,11 +16,11 @@ flowchart TD
     D --> E[Skill: fix a trusted evaluation suite, evaluate both sides, explicitly adopt]
     D --> F[Memory: verify text, sources, and expiry; explicitly save]
     D --> G[Workflow: import a new version, preview permissions, save the exact manifest]
-    E --> H[Explicitly select current materials for a new Development Task]
+    E --> H[Explicitly select current materials for a new workflow run]
     F --> H
     G --> H
-    H --> I[Prepare, preview, and create; freeze all ancestor materials]
-    I --> J[Separately submit six-stage execution and approve its plan]
+    H --> I[Prepare, preview, and freeze all ancestor materials]
+    I --> J[Start a checkpointed Autopilot or standalone graph run]
 ```
 
 ## Prepare and inspect candidates

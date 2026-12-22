@@ -482,7 +482,6 @@ def test_contextive_glossary_yaml_is_valid_and_disambiguates_core_terms():
         "Acceptance Decision",
         "Fixed Check",
         "Handoff Packet",
-        "Writeback",
         "Manifest",
         "Intent",
         "Attempt",

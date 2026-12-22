@@ -25,7 +25,7 @@ flowchart LR
 Ergora 支持两级项目登记方式。
 
 - **轻量项目（`ergora project add`）**：登记项目 ID、仓库路径与工具绑定。该级别支持静态组合、单叶调用（`run-input`）、长期记忆、Skill 与本地控制台。
-- **统一登记（`ergora project register`）**：进一步声明规范化的执行目录（`installation`、`config_directory`、`state_directory`）、允许写域与可信检查命令，用于正式六阶段开发任务。
+- **统一登记（`ergora project register`）**：进一步声明规范化的执行目录（`installation`、`config_directory`、`state_directory`）、允许写域与可信检查命令，用于已登记的固定候选检查与工作区执行。
 
 ## `demo-opt` 实操示例
 

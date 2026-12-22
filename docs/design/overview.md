@@ -14,7 +14,7 @@ Ergora gives an individual engineer a local way to keep those facts together acr
 
 These responsibilities form one trusted core. [ADR 0011](../architecture/decisions/0011-two-mode-coordination-and-harness-principles.md) gives it two coordination modes. In Mode A the host limits what each judge can see. In Mode B an actor keeps observations close to the next edit and hands a milestone back for independent assessment.
 
-Formal development retains the six-stage contract of inventory, plan, work, integrate, verify and review. Plan approval, trusted integration and checks, and independent review stay with the original owners. The [task schema](../../src/ergora/data/schemas/task-definition.json) can identify a native six-stage instance. Freezing a standalone graph neither invokes that executor nor grants merge permission. See [current execution scope](../architecture/current.md).
+Delivery and optimization workflows pair a workspace writer with host-verified checks and independent review under frozen grants and explicit acceptance checkpoints. Freezing a standalone graph neither invokes a workspace writer nor grants merge permission. See [current execution scope](../architecture/current.md).
 
 ## Where other tools fit
 

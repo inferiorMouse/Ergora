@@ -156,7 +156,7 @@ Antigravity 在受信任工作区中执行单次原生实现请求；并发实�
 
 单次 `ergora workflow plumbing agent run` 使用独立进程和临时 Codex 会话。在 Linux/WSL2 上，提供 `--session-intent`、所需修订号及配置可启动[持久项目会话](../reference/cli.md#项目原生会话)。Codex 审查者默认使用只读沙箱，已保存的绑定可以选择其他受支持的沙箱。在 Linux 上，`current-container` 使用当前受信任容器与用户权限。调用前可通过 `ergora project show --effective PROJECT` 查看审查者的有效绑定及其来源；调用记录也会保存该绑定与配置快照。Claude 审查者限制内置读取工具并使用严格空白的 MCP 配置。这些限制仍取决于工具实现与实际用户/容器环境，不能证明操作系统级隔离；新入口不会为求执行成功而自动移除 sandbox。
 
-普通 `ergora workflow plumbing agent run` 在已登记项目目录中调用工具，不具备正式工作流外层的 checkout 与前后 HEAD 监控。正式六阶段额外检查只读阶段未修改候选工作区，并核验候选与独立审查证据。独立进程、后端只读设置、正式候选门禁与操作系统隔离需分别评估，互不替代证明。
+普通 `ergora workflow plumbing agent run` 在已登记项目目录中调用工具，不具备 Autopilot 外层工作区封装与前后 HEAD 监控。带检查点的 Autopilot 运行与独立工作流图会额外核验只读叶节点未修改工作区，并绑定候选与独立审查证据。独立进程、后端只读设置、正式候选门禁与操作系统隔离需分别评估，互不替代证明。
 
 退出码、超时和 SIGINT 取消均会保留；命令结束时会清理同进程组的派生子进程。工具必须作为受控前台命令运行。机器故障后遗留的 running 记录不是可靠的恢复终态，需要操作员对账。返回成功仅证明命令正常退出，不代表正式代码审查批准。
 

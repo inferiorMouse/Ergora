@@ -357,7 +357,7 @@ ergora workflow plumbing run my-project ./conditional-review-manifest --manifest
 
 ## 可嵌套工作流定义
 
-基础安装提供 `ergora workflow`，可检查、导入、分享和预览版本化的 Agent 与子工作流 DAG。叶预览列出祖先材料、权限链、命名端口和全局预算。[运行示例](#运行示例)展示操作顺序。正式执行仍遵循原六阶段审批合同。
+基础安装提供 `ergora workflow`，可检查、导入、分享和预览版本化的 Agent 与子工作流 DAG。叶预览列出祖先材料、权限链、命名端口和全局预算。[运行示例](#运行示例)展示操作顺序。带检查点的 Autopilot 执行会强制核验冻结授权、必需独立审查与显式人工验收。
 
 ### 在页面浏览与预览定义
 

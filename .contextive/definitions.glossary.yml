@@ -76,10 +76,6 @@ contexts:
         definition: >
           An immutable exported archive of verified inputs and evidence carried across
           stages or sessions for offline inspection and replay.
-      - name: Writeback
-        definition: >
-          An idempotent external issue-tracker mutation (comment or label) recorded
-          before sending and reconciled by receipt.
       - name: Candidate
         definition: >
           A proposed artifact under review or evaluation; qualify explicitly as Code

@@ -18,7 +18,7 @@ codex --version
 codex
 ```
 
-在 `codex` 首次交互会话中选择账号或 API 认证，详见 [OpenAI 官方安装说明](https://learn.chatgpt.com/docs/codex/cli) 与 [认证说明](https://learn.chatgpt.com/docs/auth)。独立角色调用使用 Codex 自身配置；正式参考模型配置通过下方的[配置正式参考执行](#配置正式参考执行)完成。当仅提供 `--model MODEL` 时，参考模型配置器使用 Codex 原生认证；自定义 API provider 可指定 `--base-url` 及可选的 `--env-key` 环境变量名引用。缺少固定的 API-key 变量不会阻塞能够自行认证的后端，但 provider 自身要求仍然生效，实际认证失败仍为任务失败。请以预期的 `HOME`/`CODEX_HOME` 启动服务；Ergora 不会代为登录或复制账号状态。
+在 `codex` 首次交互会话中选择账号或 API 认证，详见 [OpenAI 官方安装说明](https://learn.chatgpt.com/docs/codex/cli) 与 [认证说明](https://learn.chatgpt.com/docs/auth)。Ergora 直接使用 Codex 自身的原生配置与环境变量调用后端；自定义 API provider 遵循 Codex 自身的 `config.toml` 或 profile 配置。缺少固定的 API-key 变量不会阻塞能够自行认证的后端，但 provider 自身要求仍然生效，实际认证失败仍为任务失败。请以预期的 `HOME`/`CODEX_HOME` 启动服务；Ergora 不会代为登录或复制账号状态。
 
 Claude Code 为可选工具，按[官方安装说明](https://code.claude.com/docs/en/setup)安装：
 
@@ -34,25 +34,16 @@ claude
 
 在首次交互会话中完成 [Claude 认证](https://code.claude.com/docs/en/authentication)。上述独立安装器不要求 Node.js；若改用 npm 或其他安装方式，请遵循其官方依赖要求。确认命令在启动 Ergora 的同一 shell 中可用后，再执行 `ergora doctor --project PROJECT` 并运行一个明确的小任务。安装/版本检查不证明认证成功或模型任务验收。
 
-## 配置正式参考执行
+## 绑定角色后端与模型
 
-若外部六阶段安装已初始化原生配置，请从登记路径运行其模型配置器。将 `/PATH/TO/CURRENT_NATIVE` 替换为该路径，并选择受支持的模型。独立 Agent 调用使用后端自身的配置。
-
-```bash
-python3 "/PATH/TO/CURRENT_NATIVE/bootstrap/configure-model.py" \
-  --model YOUR_SUPPORTED_MODEL_ID
-```
-
-若显式选择自定义 Responses API provider，提供其真实 URL 和可选凭据变量名引用：
+通过 `ergora project bind-roles`（先用 `--dry-run` 预览，再携带 `--revision` 与 `--preview-sha256` 应用）或在控制台的“工具绑定”页配置各角色的后端、模型与推理强度：
 
 ```bash
-python3 "/PATH/TO/CURRENT_NATIVE/bootstrap/configure-model.py" \
-  --model YOUR_SUPPORTED_MODEL_ID \
-  --base-url https://YOUR_PROVIDER/v1 \
-  --env-key YOUR_PROVIDER_KEY
+ergora project role-bindings PROJECT_ID
+ergora project bind-roles PROJECT_ID --preset dev-loop --dry-run
 ```
 
-`--env-key` 为可选项，接收环境变量名而非密钥本身。配置器会报告 `authentication: not_checked`；写入配置不证明已登录、已连通或模型任务可执行。启动运行时的进程须使用预期的 `HOME`/`CODEX_HOME`，provider 要求与实际认证失败保持可见。请在启动所选服务之前完成配置，或在变更后显式重启相关已停止/受管服务；配置器不会自动重启服务。
+保存项目绑定会报告 `authentication: not_checked`；写入配置不证明已登录、已连通或模型运行可执行。启动 Ergora 的进程须使用预期的 `HOME`/`CODEX_HOME`，provider 要求与实际认证失败保持可见。
 
 ## 首个项目与工具选择
 
@@ -60,7 +51,7 @@ python3 "/PATH/TO/CURRENT_NATIVE/bootstrap/configure-model.py" \
 
 |层|可选实现|实际消费者|
 |---|---|---|
-|盘点 / 规划 / 实现 / 审查及训练提案角色|Codex、Claude Code、Antigravity CLI、[pi](backends.md#通过-pi-调用-gemini) 和自定义命令。运行 `ergora project role-bindings PROJECT_ID`，可在 `compatible_tools` 中查看各角色的可选后端。|独立调用与可选六阶段桥接|
+|盘点 / 规划 / 实现 / 审查及训练提案角色|Codex、Claude Code、Antigravity CLI、[pi](backends.md#通过-pi-调用-gemini) 和自定义命令。运行 `ergora project role-bindings PROJECT_ID`，可在 `compatible_tools` 中查看各角色的可选后端。|独立调用、工作流图与带检查点的 Autopilot 运行|
 |记忆|SQLite|保存、修订、检索与恢复|
 |Skill 候选|手动导入|可信评价与显式采用|
 |资料来源|明确 URL|有界观察、快照与审阅|
@@ -76,6 +67,6 @@ python3 "/PATH/TO/CURRENT_NATIVE/bootstrap/configure-model.py" \
 
 `sha256` 在移除自身字段后计算，采用排序键、紧凑分隔符、保留 Unicode 且拒绝非有限数字的 UTF-8 JSON。它仅标识该视图内容，不能替代正式任务、产物或可信检查的证据摘要。视图校验不调用工具；无效继承会报告精确的层错误，须显式保存兼容绑定。认证与可用性另通过 doctor 检查。
 
-独立 Agent 调用在启动工具前将该视图保存为运行记录的 `configuration`，并保留原 `binding`/`project_revision`。通过主入口创建的正式任务在创建时冻结该视图；旧创建路径在首次接入可选执行器时将其写入 `agent-bindings.json`。后续项目或推荐默认值修改不会更新在途任务。缺少此附加字段的旧任务继续读取原绑定快照，不补造历史来源；旧运行记录也不改写。Skill/记忆实际上下文另行记录在调用记录中。当前快照不宣称冻结所有外部工具的内部行为。
+独立 Agent 调用在启动工具前将该视图保存为运行记录的 `configuration`，并保留原 `binding`/`project_revision`。带检查点的 Autopilot 运行与冻结的工作流清单同样会在启动或冻结时固化有效绑定快照。后续项目或推荐默认值修改不会更新在途运行；旧运行记录也不改写。Skill/记忆实际上下文另行记录在调用记录中。当前快照不宣称冻结所有外部工具的内部行为。
 
 继续阅读：[登记项目](../projects/registration.md) · [选择与调用 Agent 后端](backends.md)。

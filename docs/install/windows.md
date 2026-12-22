@@ -55,7 +55,7 @@ Optional arguments:
 .\scripts\install.ps1 -Python 'C:\Path\To\python.exe' -InstallRoot "$HOME\Apps\Ergora" -BinDir "$HOME\bin"
 ```
 
-`-Profile` aliases `-InstallationProfile`; the choices are `control` (default), `development` and `research`. Both platforms consume the same [installation profiles](linux.md#choose-an-installation-profile). They install SDKs; complete six-stage execution remains on Linux/WSL2. Rerunning the installer preserves the separate data directory. After installation, use `ergora tools profiles` to inspect the recipes; check authentication, connections and task prerequisites separately.
+`-Profile` aliases `-InstallationProfile`; the choices are `control` (default), `development` and `research`. Both platforms consume the same [installation profiles](linux.md#choose-an-installation-profile). They install SDKs; Linux Landlock isolation, local GPU pooling, and registered fixed-check execution remain on Linux/WSL2. Rerunning the installer preserves the separate data directory. After installation, use `ergora tools profiles` to inspect the recipes; check authentication, connections and task prerequisites separately.
 
 Default directories:
 

@@ -18,7 +18,7 @@ codex --version
 codex
 ```
 
-During the first interactive `codex` session, choose account or API authentication. See the [official OpenAI installation instructions](https://learn.chatgpt.com/docs/codex/cli) and [authentication instructions](https://learn.chatgpt.com/docs/auth). Standalone role invocations use Codex's own configuration; configure the formal reference model through the [native configuration step](#configure-formal-reference-execution) below. The reference model configurator uses native Codex authentication when only `--model MODEL` is supplied; custom API providers can specify `--base-url` and an optional `--env-key` reference. A missing fixed API-key variable does not block a backend that can authenticate itself. Provider requirements still apply, and actual authentication failures remain task failures. Start services with the intended HOME/CODEX_HOME; Ergora does not log in or copy login state.
+During the first interactive `codex` session, choose account or API authentication. See the [official OpenAI installation instructions](https://learn.chatgpt.com/docs/codex/cli) and [authentication instructions](https://learn.chatgpt.com/docs/auth). Ergora invokes `codex` with its own native configuration and environment; custom API providers follow Codex's own `config.toml` or profile settings. A missing fixed API-key variable does not block a backend that can authenticate itself. Provider requirements still apply, and actual authentication failures remain task failures. Start services with the intended `HOME`/`CODEX_HOME`; Ergora does not log in or copy login state.
 
 Claude Code is optional. Install it according to the [official setup instructions](https://code.claude.com/docs/en/setup):
 
@@ -34,25 +34,16 @@ claude
 
 Complete [Claude authentication](https://code.claude.com/docs/en/authentication) during the first interactive session. The standalone installers above do not require Node.js; if you use npm or another installation method, follow its official dependency requirements. Confirm that the commands are available in the same shell that starts Ergora, then run `ergora doctor --project PROJECT` and execute an explicit small task. Installation/version checks do not establish authentication or acceptance of a model task.
 
-## Configure formal reference execution
+## Bind role backends and models
 
-For an external six-stage installation with an initialized native configuration, run its model configurator from the registered path. Replace `/PATH/TO/CURRENT_NATIVE` with that path and select a supported model. Standalone Agent invocations use their own backend configuration.
-
-```bash
-python3 "/PATH/TO/CURRENT_NATIVE/bootstrap/configure-model.py" \
-  --model YOUR_SUPPORTED_MODEL_ID
-```
-
-For an explicitly selected custom Responses provider, supply its real URL and optional credential-variable reference:
+Configure per-role backends, models, and reasoning effort for a project with `ergora project bind-roles` (preview first with `--dry-run`, then apply with `--revision` and `--preview-sha256`), or through the console's Tool bindings page:
 
 ```bash
-python3 "/PATH/TO/CURRENT_NATIVE/bootstrap/configure-model.py" \
-  --model YOUR_SUPPORTED_MODEL_ID \
-  --base-url https://YOUR_PROVIDER/v1 \
-  --env-key YOUR_PROVIDER_KEY
+ergora project role-bindings PROJECT_ID
+ergora project bind-roles PROJECT_ID --preset dev-loop --dry-run
 ```
 
-`--env-key` is optional and accepts a variable name rather than its secret value. The configurator reports `authentication: not_checked`; writing configuration proves no login, connectivity or successful model task. Use the intended HOME/CODEX_HOME for the processes that start the runtime. Provider requirements and actual authentication failures remain visible. Configure before starting selected services, or explicitly restart the relevant stopped/owned services after a change; the configurator does not do this automatically.
+Writing a project binding reports `authentication: not_checked`; saving configuration proves no login, connectivity, or successful model run. Use the intended `HOME`/`CODEX_HOME` for the processes that launch Ergora. Provider requirements and actual authentication failures remain visible.
 
 ## Your first project and tool choices
 
@@ -60,7 +51,7 @@ python3 "/PATH/TO/CURRENT_NATIVE/bootstrap/configure-model.py" \
 
 |Layer|Available implementations|Actual consumers|
 |---|---|---|
-|Inventory / planning / implementation / review and training proposal roles|Codex, Claude Code, Antigravity CLI, [pi](backends.md#run-gemini-through-pi) and custom commands. See `compatible_tools` in `ergora project role-bindings PROJECT_ID` for role-specific options.|Standalone invocations and the optional six-stage bridge|
+|Inventory / planning / implementation / review and training proposal roles|Codex, Claude Code, Antigravity CLI, [pi](backends.md#run-gemini-through-pi) and custom commands. See `compatible_tools` in `ergora project role-bindings PROJECT_ID` for role-specific options.|Standalone calls, workflow graphs, and checkpointed Autopilot runs|
 |Memory|SQLite|Save, revise, retrieve and restore|
 |Skill candidates|Manual import|Trusted evaluation and explicit adoption|
 |Source material|Explicit URL|Bounded observation, snapshots and review|
@@ -76,6 +67,6 @@ Authenticate using each tool's login or environment variables. Configuration sto
 
 `sha256` is computed after removing itself, using UTF-8 JSON with sorted keys, compact separators, preserved Unicode and nonfinite numbers refused. It identifies this view's content and cannot replace evidence digests for Development Tasks, artifacts or trusted checks. View validation invokes no tools. Invalid inheritance reports the exact layer error; explicitly save a compatible binding. Check authentication and availability separately through doctor.
 
-A standalone Agent call saves this view as `configuration` in its run record before starting the tool, retaining original `binding/project_revision`. Development Tasks created through the primary entry point freeze the view at creation. Older creation paths add it to `agent-bindings.json` when first using the optional executor. Later project or recommended-default changes do not update in-flight tasks. Older tasks without the extra field continue using their original binding snapshot, without fabricating historical provenance; old run records are not rewritten. Actual Skill/memory context is recorded separately in invocation records. This snapshot does not claim to freeze all external tools' internal behavior.
+A standalone Agent call saves this view as `configuration` in its run record before starting the tool, retaining original `binding/project_revision`. Checkpointed Autopilot runs and frozen workflow manifests likewise snapshot effective bindings at start/freeze time. Later project or recommended-default changes do not update in-flight runs; old run records are never rewritten. Actual Skill/memory context is recorded separately in invocation records. This snapshot does not claim to freeze all external tools' internal behavior.
 
 Continue: [Register a project](../projects/registration.md) · [Select and invoke Agent backends](backends.md).

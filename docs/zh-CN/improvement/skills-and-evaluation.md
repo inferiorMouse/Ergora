@@ -109,6 +109,6 @@ ergora workflow plumbing agent run my-project implementer --prompt task.md --ski
 ergora project skill export my-project ADOPTED_DIGEST ./export/my-skill
 ```
 
-`--skill` 读取该名称当前已采用的完整版本；`--recall` 使用当前项目的记忆后端。运行记录会保存实际的 Skill 摘要、记忆修订版本与 prompt 摘要；归档输入可用于核对其实际消费情况。回退后，下一次调用将读取恢复后的活动版本。导出会选择一个同名的新目录，不会覆盖现有项目文件；维护者可按宿主约定将其安装到项目的 `.agents/skills/` 目录。这些操作既不改变参考六阶段执行器，也不修改全局宿主配置。
+`--skill` 读取该名称当前已采用的完整版本；`--recall` 使用当前项目的记忆后端。运行记录会保存实际的 Skill 摘要、记忆修订版本与 prompt 摘要；归档输入可用于核对其实际消费情况。回退后，下一次调用将读取恢复后的活动版本。导出会选择一个同名的新目录，不会覆盖现有项目文件；维护者可按宿主约定将其安装到项目的 `.agents/skills/` 目录。这些操作既不改变在途 Autopilot 运行，也不修改全局宿主配置。
 
 继续阅读：[将复盘成果带入下一次任务](workflow.md) · [工作流组合](../definitions/workflows/compose.md)。

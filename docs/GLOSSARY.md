@@ -36,5 +36,4 @@ Avoid bare ambiguous nouns when multiple domain meanings appear in the same spec
 - **Acceptance Decision**: Authoritative verdict on a completed Work Unit or measured candidate, bound to verified evidence and distinct from execution completion.
 - **Fixed Check**: Operator-pinned read-only verification check bound to a specific candidate before review or promotion.
 - **Handoff Packet**: Immutable exported evidence archive carried between stages or sessions for offline inspection and replay.
-- **Writeback**: Idempotent external tracker mutation (comment or label) recorded before sending and reconciled by receipt.
 - **Readback**: Re-observing persisted state after a lost acknowledgement rather than issuing a duplicate start or write.

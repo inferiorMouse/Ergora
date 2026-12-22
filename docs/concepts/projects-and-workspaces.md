@@ -25,7 +25,7 @@ flowchart LR
 Ergora supports two project registration levels.
 
 - **Lightweight project (`ergora project add`)**: Registers a project ID, repository path, and tool bindings. This level supports static compositions, single-leaf calls (`run-input`), memory, Skills, and the local console.
-- **Unified registration (`ergora project register`)**: Adds normalized execution directories (`installation`, `config_directory`, `state_directory`), allowed write paths, and trusted check commands required by formal six-stage development tasks.
+- **Unified registration (`ergora project register`)**: Adds normalized execution directories (`installation`, `config_directory`, `state_directory`), allowed write paths, and trusted check commands required by registered fixed candidate checks and workspace execution.
 
 ## Concrete `demo-opt` example
 
