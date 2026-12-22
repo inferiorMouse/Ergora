@@ -268,3 +268,125 @@ def text_evidence(evidence: tuple[dict, bytes], texts: Sequence[str | bytes]) ->
         [{"job_id": job["job_id"], "job_sha256": job["job_sha256"]} for job in index["jobs"]]
     )
     return index, blobs
+
+
+def assemble_ablation_archive(
+    state: State,
+    baseline: Path,
+    candidate: Path,
+    suite: Path,
+    directory: Path,
+    replay,
+    budget,
+    limits: dict,
+    *,
+    tool_attempts: dict | None = None,
+    suite_sha256: str | None = None,
+    source: dict | None = None,
+    simplified: Path | None = None,
+) -> dict:
+    """Test-only helper to assemble a pinned paired replay archive for offline ablation grading."""
+    import shutil
+    from itertools import combinations
+
+    from ergora.definitions import bundles
+    from ergora.improvement import evaluation, retrospectives, template_forge_eval
+    from ergora.storage.assets import check_input_path, read_raw, write_immutable_record
+
+    suite_sha, spec = evaluation.workflow_suite(suite, suite_sha256)
+    oracle_sha = template_forge_eval.workload_oracle_sha256()
+    limits = evaluation.workflow_limits(spec, limits)
+    inputs = {"baseline": baseline, "candidate": candidate}
+    if simplified is not None:
+        inputs["simplified"] = simplified
+    check_input_path(directory.absolute(), directory.absolute().parent)
+    directory.mkdir(mode=0o700)
+    manifests = {}
+    for label, path in inputs.items():
+        budget.remaining()
+        frozen = directory / label / "manifest"
+        shutil.copytree(path, frozen, symlinks=True)
+        manifests[label] = workflows.inspect_manifest(frozen, material=True, include_inventory=True)
+    limits["leaf_projections"] = evaluation.trial_inputs(manifests, spec, source)
+    frozen_candidate = Path(manifests["candidate"]["path"])
+    candidate_policy = retrospectives.arm_projections(manifests["candidate"]["composition"], limits["leaf_projections"])
+    units = retrospectives.scheduled_probes(
+        Path(manifests["baseline"]["path"]), frozen_candidate, spec, simplified=simplified is not None
+    )
+    arms = {label: evaluation.workflow_arm_pin(checked) for label, checked in manifests.items()}
+    for i, unit in enumerate(units):
+        label = f"deletion-{i}"
+        try:
+            budget.remaining()
+            with TemporaryDirectory(dir=directory) as temp:
+                deletion = retrospectives.observer_candidate(
+                    state,
+                    frozen_candidate,
+                    Path(temp) / "assets",
+                    unit["patch"],
+                    spec,
+                    source={"leaf_projections": candidate_policy},
+                )
+                frozen = directory / label / "manifest"
+                shutil.copytree(deletion["path"], frozen, symlinks=True)
+            manifests[label] = {**deletion, "path": str(frozen)}
+            arms[label] = evaluation.workflow_arm_pin(deletion)
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            arms[label] = {"error": str(error)}
+
+    measurements: set[tuple[str, str]] = set()
+    attempts = tool_attempts or {}
+
+    def measure(label: str, sample: str) -> dict:
+        evaluation.workflow_suite(suite, suite_sha)
+        result = evaluation.workflow_replay(
+            Path(manifests[label]["path"]),
+            spec,
+            directory / label / sample,
+            replay,
+            budget,
+            limits,
+            tool_attempts=attempts,
+            source_composition=manifests["baseline"]["composition"],
+            source=source,
+            seen_measurements=measurements,
+        )
+        arms[label][sample + "_sha256"] = result["ref"]
+        return result
+
+    if len(manifests) == len(arms):
+        results = {}
+        complete = True
+        for label in manifests:
+            results[label] = measure(label, "replay")
+            if not results[label]["complete"]:
+                complete = False
+                break
+        if complete:
+            repeats: set[str] = set()
+            for left, right in combinations(results, 2):
+                if left.startswith("deletion-") or (right.startswith("deletion-") and left != "candidate"):
+                    continue
+                a, b = results[left], results[right]
+                if not a["reason"] and not b["reason"] and evaluation.timing_only(a["metrics"], b["metrics"], spec):
+                    repeats.update((left, right))
+            for label in reversed(manifests):
+                if label in repeats and not measure(label, "repeat")["complete"]:
+                    break
+
+    path = directory / "ablation.json"
+    index = {
+        "format": "workflow-ablation",
+        "suite_sha256": suite_sha,
+        "evaluator_sha256": spec["evaluator_sha256"],
+        "source": source,
+        "oracle_sha256": oracle_sha,
+        "challengers": list(inputs)[1:],
+        "limits": limits,
+        "arms": arms,
+        "units": [unit["selector"] for unit in units],
+    }
+    write_immutable_record(path, index)
+    raw = read_raw(path, 1_048_576)
+    assert bundles.parse_json(raw.decode(), "Sealed ablation index") == index
+    return {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest()}

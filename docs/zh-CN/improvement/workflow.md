@@ -2,7 +2,7 @@
 
 [English](../../improvement/workflow.md) · 简体中文 · [文档索引](../../README.zh-CN.md)
 
-用 `ergora exp trajectories --project my-project` 查找已完成的运行，包括值得复现的成功案例。将 `ergora exp telemetry` 和 `ergora exp audit` 与原始回执对照。若要检验更简单的工作流能否保留成果，在明确预算下[观察并回放验证](retrospectives.md#观察已完成的运行并验证工作流提案)。
+用 `ergora exp trajectories --project my-project` 查找已完成的运行，包括值得复现的成功案例。将 `ergora exp telemetry` 和 `ergora exp audit` 与原始回执对照。若要离线评估已有配对回放归档，请参阅[评估故障用例与有效对照](retrospectives.md#评估故障用例与有效对照)。
 
 Ergora 将复盘产出分为三类相互独立的候选：项目记忆、标准 Skill 以及工作流版本。你可以只采用其中任意一类。候选生成、模型审查与导出都不会自动采用任何内容；每份产出都保留各自的原始记录，正式任务仍需重新显式选择并冻结它们。
 

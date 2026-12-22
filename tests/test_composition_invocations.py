@@ -3908,7 +3908,7 @@ def test_round_routes_share_nested_order_capacity_and_original_tool_evidence(bas
     from ergora.agents.workflows import replay
     from ergora.autopilot.coordination import engine
     from ergora.graph import kernel
-    from ergora.improvement.rsi_policy import ObserverBudget
+    from ergora.improvement.observer_budget import ObserverBudget
     from ergora.storage.assets import canonical_sha256
 
     state, reviewer, directory = base

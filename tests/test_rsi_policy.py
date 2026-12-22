@@ -1,4 +1,4 @@
-"""Tests for milestone-gated RSI and repository-disjoint public evaluation."""
+"""Tests for observer budget, repository-disjoint evaluation suites, and terminal lesson distillation."""
 
 from __future__ import annotations
 
@@ -13,44 +13,7 @@ from fixtures import autopilot_support as persistence
 from ergora.autopilot import handoff
 from ergora.autopilot.inputs import _sources
 from ergora.autopilot.prompts import _task_context, _tasks
-from ergora.improvement.rsi_policy import (
-    RsiCadencePolicy,
-    check_milestone_rsi_admission,
-    validate_disjoint_public_suite,
-)
-
-
-class TestMilestoneRsiGate:
-    def test_default_policy_is_one_review_per_milestone(self) -> None:
-        policy = RsiCadencePolicy()
-        assert policy.trigger == "per_deliverable_milestone"
-        assert policy.max_reviews_per_milestone == 1
-
-    def test_strips_whitespace_and_tracks_prior_reviews_even_when_incomplete(self) -> None:
-        pending = check_milestone_rsi_admission(
-            " M2 ",
-            completed_milestones=["M1"],
-            recorded_reviews=[{"milestone_id": "M2", "run_id": "prior-0"}],
-        )
-        assert pending["admitted"] is False
-        assert pending["milestone_id"] == "M2"
-        assert pending["prior_reviews"] == 1
-
-        first = check_milestone_rsi_admission(
-            " M1 ",
-            completed_milestones=["M1"],
-            recorded_reviews=[],
-        )
-        assert first["admitted"] is True
-        assert first["prior_reviews"] == 0
-
-        second = check_milestone_rsi_admission(
-            "M1",
-            completed_milestones=["M1"],
-            recorded_reviews=[{"milestone_id": " M1 ", "run_id": "rsi-1"}],
-        )
-        assert second["admitted"] is False
-        assert "cadence cap" in second["reason"]
+from ergora.improvement import evaluation
 
 
 class TestDisjointPublicSuite:
@@ -67,7 +30,7 @@ class TestDisjointPublicSuite:
                 {"id": "ho-1", "split": "holdout", "lineage": "pkg-1", "input": {"repo": "pypa/packaging", "n": 3}},
             ]
         }
-        report = validate_disjoint_public_suite(manifest)
+        report = evaluation.validate_disjoint_cases(manifest)
         assert report["valid"] is True
         assert report["total_cases"] == 3
         assert report["repositories_by_split"] == {
@@ -84,9 +47,8 @@ class TestDisjointPublicSuite:
                 {"id": "ho-1", "split": "holdout", "lineage": "l3", "input": {"a": "x", "k": 1.0}},
             ]
         }
-        relaxed = RsiCadencePolicy(require_disjoint_repositories=False)
         with pytest.raises(ValueError, match="leaks identical case inputs across train/holdout"):
-            validate_disjoint_public_suite(same_input, policy=relaxed)
+            evaluation.validate_disjoint_cases(same_input, require_repo=False)
 
         missing_repo = {
             "cases": [
@@ -96,7 +58,7 @@ class TestDisjointPublicSuite:
             ]
         }
         with pytest.raises(ValueError, match="missing required non-empty input.repo"):
-            validate_disjoint_public_suite(missing_repo)
+            evaluation.validate_disjoint_cases(missing_repo)
 
         for bad_case in (
             {"id": "tr-1", "split": "train", "input": {"repo": "pallets/click"}},
@@ -111,7 +73,7 @@ class TestDisjointPublicSuite:
                 ]
             }
             with pytest.raises(ValueError, match="missing required non-empty string 'lineage'"):
-                validate_disjoint_public_suite(manifest)
+                evaluation.validate_disjoint_cases(manifest)
 
         non_string_id = {
             "cases": [
@@ -121,7 +83,7 @@ class TestDisjointPublicSuite:
             ]
         }
         with pytest.raises(ValueError, match="id must be a non-empty string"):
-            validate_disjoint_public_suite(non_string_id)
+            evaluation.validate_disjoint_cases(non_string_id)
 
         nan_input = {
             "cases": [
@@ -131,7 +93,7 @@ class TestDisjointPublicSuite:
             ]
         }
         with pytest.raises(ValueError, match="non-finite numeric value"):
-            validate_disjoint_public_suite(nan_input)
+            evaluation.validate_disjoint_cases(nan_input)
 
     def test_rejects_cross_split_repo_and_lineage_leakage(self) -> None:
         leaked_repo = {
@@ -142,7 +104,7 @@ class TestDisjointPublicSuite:
             ]
         }
         with pytest.raises(ValueError, match="leaks repositories across train/validation"):
-            validate_disjoint_public_suite(leaked_repo)
+            evaluation.validate_disjoint_cases(leaked_repo)
 
         leaked_lineage = {
             "cases": [
@@ -162,70 +124,50 @@ class TestDisjointPublicSuite:
             ]
         }
         with pytest.raises(ValueError, match="leaks lineages across train/holdout"):
-            validate_disjoint_public_suite(leaked_lineage)
+            evaluation.validate_disjoint_cases(leaked_lineage)
 
 
-def test_settled_verification_binds_proposal_suite_and_expected_best(tmp_path, monkeypatch):
+def test_synthesis_marker_validates_path_before_creating_owner_directory(tmp_path):
     import hashlib
-    from unittest.mock import Mock
 
-    from ergora.improvement import rsi_policy
-    from ergora.storage.assets import canonical_json_bytes, write_immutable_record
+    from fixtures.git_support import init_git_repo
+
+    from ergora.configuration import projects
+    from ergora.improvement import lessons, memory
     from ergora.storage.state import State
 
     state = State(tmp_path / "state")
-    suite = tmp_path / "suite.json"
-    suite.write_bytes(b"{}")
-    snapshot = "a" * 64
-    stale = "b" * 64
-    monkeypatch.setattr(rsi_policy, "_owner", lambda *args: tmp_path)
-    monkeypatch.setattr(rsi_policy, "_best", lambda *args: snapshot)
-    def proposal_for(text):
-        document = {"project": "demo", "run": "run-1", "snapshot": snapshot,
-                    "suite": hashlib.sha256(suite.read_bytes()).hexdigest(), "tokens": 100, "seconds": 30,
-                    "candidate": {"id": "summary", "version": "1.0.1", "digest": hashlib.sha256(text.encode()).hexdigest()},
-                    "patch": {"path": "instructions.md", "before": "rule", "after": text}}
-        proposal = hashlib.sha256(canonical_json_bytes(document)).hexdigest()
-        write_immutable_record(tmp_path / (proposal + ".json"), {**document, "proposal": proposal})
-        return proposal
-    proposal = proposal_for("first")
-    other = proposal_for("second")
-    unused = Mock(side_effect=AssertionError("Unexpected replay or telemetry read"))
-    def verify(identity, expected):
-        return rsi_policy.verify(state, "demo", identity, suite, expected, read=unused, replay=unused)
-    ledger = tmp_path / "observer-results.jsonl"
-    suite.unlink()
-    with pytest.raises(ValueError, match="Cannot identify verification suite"):
-        verify(proposal, stale)
-    assert not ledger.exists()
-    suite.write_bytes(b"{}")
-    settled = verify(proposal, stale)
-    original = ledger.read_bytes()
-    assert settled["verdict"] == "no-change" and "Stale" in settled["reason"]
-    assert verify(proposal, stale) == settled
-    assert len(original.splitlines()) == 1 and ledger.read_bytes() == original
-    for identity, expected in ((other, stale), (proposal, snapshot), (proposal, None)):
-        with pytest.raises(ValueError, match="conflict"):
-            verify(identity, expected)
-        assert ledger.read_bytes() == original
-    suite.write_bytes(b"{}\n")
-    with pytest.raises(ValueError, match="conflict"):
-        verify(proposal, stale)
-    assert ledger.read_bytes() == original
-    suite.write_bytes(b"{}")
-    incomplete = {**settled, "baseline_replay": "baseline"}
-    del incomplete["verification"]
-    ledger.write_bytes(canonical_json_bytes(incomplete) + b"\n")
-    with pytest.raises(ValueError, match="conflict"):
-        verify(proposal, snapshot)
+    repo = tmp_path / "repo"
+    init_git_repo(repo)
+    projects.create(state, "demo", repo)
+    target = tmp_path / "outside"
+    target.mkdir()
+    retrospectives_dir = state.root / "retrospectives"
+    retrospectives_dir.symlink_to(target)
+    evidence = {
+        "project": "demo",
+        "run_id": "run-1",
+        "evidence_sha256": "a" * 64,
+        "terminal_at": "2026-01-01T00:00:00+00:00",
+        "repo_scope": {"project": "demo", "commit": "1" * 40, "applicability": {}},
+    }
+    with pytest.raises(ValueError, match="symlinks"):
+        lessons._synthesis_marker(state, evidence, "failure_signature")
+    assert not list(target.iterdir())
+    retrospectives_dir.unlink()
+    marker = lessons._synthesis_marker(state, evidence, "failure_signature")
+    expected_owner = retrospectives_dir / hashlib.sha256(b"demo").hexdigest()
+    expected_key = memory.lesson_id("demo", {**evidence, "category": "failure_signature"})
+    assert marker == expected_owner / f"lesson-{expected_key}.json"
+    assert expected_owner.is_dir()
 
 
 def test_retrospective_budget_checks_the_same_clock_before_and_after_send(monkeypatch):
-    from ergora.improvement import rsi_policy
+    from ergora.improvement import observer_budget
 
     clock = [100.0]
-    monkeypatch.setattr(rsi_policy.time, "monotonic", lambda: clock[0])
-    budget = rsi_policy.ObserverBudget.from_task(10, 200, 0.2, 0.25)
+    monkeypatch.setattr(observer_budget.time, "monotonic", lambda: clock[0])
+    budget = observer_budget.ObserverBudget.from_task(10, 200, 0.2, 0.25)
     calls = []
     def send(request):
         calls.append((request["timeout_seconds"], request["max_total_tokens"]))
@@ -769,7 +711,7 @@ def test_retry_committed_after_recheck_fences_lesson_writes(base, monkeypatch, b
 
     from ergora.autopilot.coordination import engine, observer_input
     from ergora.improvement import memory
-    from ergora.improvement.rsi_policy import ObserverBudget
+    from ergora.improvement.observer_budget import ObserverBudget
 
     ambiguous = boundary != "deterministic-insert"
     state, run, _ = _terminal_review(base, monkeypatch, failed=True, process_exit=ambiguous)
@@ -939,11 +881,11 @@ def test_blind_review_excludes_frozen_advice_at_exact_compiled_prompt_limit(base
 
 
 def test_observer_budget_remaining_never_exceeds_wall_cap_from_float_rounding(monkeypatch):
-    from ergora.improvement import rsi_policy
+    from ergora.improvement import observer_budget
 
     # On coarse monotonic clocks (e.g. Windows), (4000.1 + 120.0) - 4000.1 rounds above 120.0.
-    monkeypatch.setattr(rsi_policy.time, "monotonic", lambda: 4000.1)
-    budget = rsi_policy.ObserverBudget.from_task(600, 1000, 0.2, 0.1)
+    monkeypatch.setattr(observer_budget.time, "monotonic", lambda: 4000.1)
+    budget = observer_budget.ObserverBudget.from_task(600, 1000, 0.2, 0.1)
     assert budget.remaining() == 120.0
     assert budget.reserve(50).remaining() == 120.0
 

@@ -2,7 +2,7 @@
 
 English · [简体中文](../zh-CN/improvement/retrospectives.md) · [Documentation](../README.md)
 
-For diagnosis, inspect `ergora exp audit` alongside the original run. To learn from a success, `observe` requests a hypothesis and `verify` replays it against the incumbent. Use `ablate` to grade an existing paired archive offline. To draft a specific Skill, memory or workflow change, start with [offline evidence selection](#select-complete-offline-evidence-for-a-retrospective).
+For diagnosis, inspect `ergora exp audit` alongside the original run. Use `ablate` to grade an existing paired replay archive offline, and manage staged optimizations explicitly through `ergora exp verify`, `adopt`, and `revert`. To draft a specific Skill, memory or workflow change, start with [offline evidence selection](#select-complete-offline-evidence-for-a-retrospective).
 
 ## Local lessons at run boundaries
 
@@ -25,25 +25,6 @@ Every `no-new-lesson` response includes a bounded `reason`. For example, an auth
 
 The observer reports incomplete capture as `incomplete-evidence`. Distillation groups it under `insufficient-evidence`.
 
-## Observe a completed run and verify a proposed workflow
-
-Select a settled Autopilot run, its installed root workflow bundle digest and a pinned `workflow-replay` suite. Supply a metered HTTPS inference endpoint and explicit shares of the original wall time and provider tokens. Both shares must be greater than zero and at most one. Observation and all replay arms share that allowance. The observer reads original receipts, prompts, resources and usage. A proposal can combine changes to declared instruction or Skill text, additions or removals of declared optional nodes, and revisions to topology and output bindings in one `edits` list. The host recompiles the graph and checks grants, review independence and protected behavior.
-
-The observer verifies the telemetry sealed for each provider attempt, including retries. Missing or inconsistent receipts block observation. Unavailable token counts remain unknown. Verification requires an exact match with the recorded telemetry digest.
-
-The [Autopilot observer](../../src/ergora/autopilot/coordination/observer_input.py) supplies the original run’s frozen `leaf_projections`. Observation verifies that policy before inference and preserves it for replay.
-
-```bash
-ergora workflow plumbing retrospective observe PROJECT --run RUN_ID --snapshot ROOT_DIGEST --suite suite.json --endpoint https://inference.example/observe --wall-share 0.1 --cost-share 0.1
-ergora workflow plumbing retrospective verify PROJECT --proposal PROPOSAL_DIGEST --suite suite.json --expected-best ROOT_DIGEST
-```
-
-Pass the returned `proposal` digest to `verify`. Supply `--expected-best` to require a particular incumbent digest. If omitted, the proposal’s original snapshot must still be current at selection. The verifier runs the baseline and candidate graphs on the same training, validation and holdout cases and checks each manifest. For a benchmark Job, bind the compiled tool path to its original attempt ID in each case’s `tool_receipts`. Preserve the request port and value. Both graphs consume the same verified output without launching a Job. Missing or foreign receipts and changes to the protected tool request block replay.
-
-Promotion requires the selected arm to meet required outputs, approvals, protected behavior and spending limits. The append-only `observer-results.jsonl` records the verdict, replay references, deltas and selected digest. A stale incumbent or incomplete evidence yields `no-change`. An ordinary workflow promotion publishes an immutable version. For a run-local specialist benchmark, the winning manifest is archived for replay. Live execution needs fresh authorization. [Autopilot](../operations/autopilot.md)
-
-To retrieve a settled verification, repeat the proposal digest, suite bytes and original `--expected-best` choice. A conflicting retry exits with an error and leaves the ledger intact. Keep `trial/promotion.json` with the trial archive. Recovery and subsequent observations verify the recorded selection, original evaluator and oracle digests, manifests, measurements and nested archives without regrading. Fresh certification and explicit offline scoring require current evaluator and oracle digests.
-
 ## Grade faulty cases and clean controls
 
 Add `pairs` to a frozen workflow replay suite. Each entry lists the faulty case ID first and its clean control second, for example `["shape-fault", "shape-control"]`. Pair every case once. Each split needs a pair. Use different effective workflow inputs within a pair and the same repository and lineage. Keep repositories, lineages and effective inputs disjoint across training, validation and holdout.
@@ -60,7 +41,7 @@ At equivalent quality, lower burden requires an improvement in at least one meas
 
 For optimization, supply `HostRunner.execution_receipts` or `WorkspaceRunner.execution_receipts` from the trusted execution records, independently of grader output. Index by the original job’s `execution_id`. Each value is the canonical JSON SHA-256 of `execution_id`, `subject_sha256`, `input_digest`, `hardware`, `workload`, `baseline` and `candidate` in one object. Forge uses the scheduled `arm_sha256` over the complete staged arm, including its runtime and activation configuration, and the scheduled input digest. Workspace replay uses the measured workspace digest and `case_input_sha256(case["input"])`. Each pair needs a unique `measurement_id` and a distinct certified execution across cases, repeats and arms. Equal numeric results are valid.
 
-Read the archive path (relative to the ledger directory) and its SHA-256 from the decision’s `ablation` field. Keep the entire trial directory and the original suite. The following command recomputes the report locally without model calls, Jobs or ledger writes.
+Keep the entire trial directory and the original pinned suite. The following command recomputes the report locally without model calls, Jobs or state writes.
 
 ```bash
 ergora workflow plumbing retrospective ablate --suite suite.json --archive trial/ablation.json --archive-sha256 INDEX_SHA256

@@ -71,9 +71,9 @@ ergora project skill rollback my-project my-skill BASELINE_DIGEST --revision 2 -
 
 原始记录在进入评价器之前即标记为未完成，每笔已接受的完整成本在继续下一步工作前都会先持久化。未知上报会中止后续调用；中断不会授权替代调用或重置时钟。超出上报成本预算时会保留完整的超支数额并停止后续调用。完整的上报覆盖率不能认证实际的供应商账单、内部用量、模型身份或硬性费用上限；请结合供应商配额共同控制实际开销。进程输出、失败记录与输入保存在私有运行目录中；删除记忆不会追溯改写已归档的任务输入或独立备份。
 
-### 检查 RSI 回顾与评测套件
+### 检查评测套件独立性
 
-手动运行 RSI 回顾时，将原始已完成里程碑的 ID 和已有回顾回执传给 `check_milestone_rsi_admission`。默认每个已完成里程碑允许一次回顾。公开评测套件用 `validate_disjoint_public_suite` 检查训练集、验证集和留出集的仓库、谱系和用例输入是否独立。
+公开评测套件用 `evaluation.validate_disjoint_cases` 检查训练集、验证集和留出集的仓库、谱系和用例输入是否独立。操作者管理的优化托管通过 `ergora exp verify`、`adopt` 与 `revert` 执行。
 
 ### 真实仓库预设评测协议
 

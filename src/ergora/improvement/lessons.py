@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ergora.evidence.workspace import capture_complete
-from ergora.improvement import memory, rsi_policy, shared_cases
+from ergora.improvement import memory, observer_budget, shared_cases
 from ergora.storage.assets import (
     canonical_json_bytes,
     canonical_sha256,
@@ -245,11 +245,13 @@ def _request(evidence, selected):
 
 
 def _synthesis_marker(state, evidence, category):
-    owner = rsi_policy._owner(state, evidence["project"])
-    # A sibling of the workflow observer's reservation: either observation may run first.
-    key = memory.lesson_id(evidence["project"], {**evidence, "category": category})
+    project = evidence["project"]
+    state.project(project)
+    owner = state.root / "retrospectives" / hashlib.sha256(project.encode()).hexdigest()
+    key = memory.lesson_id(project, {**evidence, "category": category})
     path = owner / ("lesson-" + key + ".json")
     check_input_path(path, state.root)
+    owner.mkdir(mode=0o700, parents=True, exist_ok=True)
     return path
 
 
@@ -265,7 +267,7 @@ def _reserve_synthesis(path, original, budget):
 
 @dataclass
 class _Synthesis:
-    budget: rsi_policy.ObserverBudget
+    budget: observer_budget.ObserverBudget
     send: Callable[[dict], dict]
 
     def _reply(self, path, original, reservation, request):
@@ -318,7 +320,7 @@ def _current(evidence, recheck, expected):
 
 
 def distill_lessons(state: State, evidence: dict, *, send: Callable[[dict], dict] | None = None,
-                    budget: rsi_policy.ObserverBudget | None = None, recheck: Callable[[], dict] | None = None) -> dict:
+                    budget: observer_budget.ObserverBudget | None = None, recheck: Callable[[], dict] | None = None) -> dict:
     """Reopen the observation outside the owner's short reservation and insert guard."""
     selected = select_lesson_signal(evidence)
     if selected["status"] != "eligible":

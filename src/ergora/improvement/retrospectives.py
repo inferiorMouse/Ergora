@@ -1033,19 +1033,3 @@ def observer_candidate(state: State | None, manifest: Path, scratch: Path, patch
     validate_revision(checked["composition"], compiled["composition"], projections=spec.get("leaf_projections"), source=source,
                       additions=tuple(additions))
     return compiled
-
-
-def observer_source(state, project, run, snapshot, spec, read):  # noqa: PLR0913, RUF100 - public call signature
-    telemetry = read(state, project, run, snapshot)
-    root = telemetry["root"]
-    if (telemetry["project"] != project or telemetry["run"] != run or root["digest"] != snapshot
-            or root["id"] != spec["workflow"]):
-        raise ValueError("Telemetry does not belong to the selected run and snapshot")
-    current = workflow_definitions.library(state.root).lookup(root["id"], root["version"])
-    if (current["digest"] if current else telemetry.get("frozen_incumbent")) != snapshot:
-        raise ValueError("Installed workflow differs from the selected snapshot")
-    checked = workflow_definitions.inspect_manifest(Path(telemetry["manifest"]), material=True, include_inventory=True)
-    if checked["manifest"]["root"] != root or checked["digest"] != telemetry["manifest_digest"]:
-        raise ValueError("Telemetry differs from the exact frozen workflow manifest")
-    revision_projections(checked["composition"], spec.get("leaf_projections"), source=telemetry)
-    return telemetry, checked

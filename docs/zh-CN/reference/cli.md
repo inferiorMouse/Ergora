@@ -169,9 +169,7 @@ Autopilot 的 `start`、`advance`、`status` 与 `decide` 默认输出 JSON。�
 | `ergora review bundle-slices` | `--plan DIR --slice-result FILE --output NEW_DIR` | 每个结果重复一次 `--slice-result`。查看缺失分片并交给 [`ergora-subsystem-audit`](../review/materials.md#跨分片审查) 独立复核。 |
 | `ergora workflow plumbing handoff` | `verify`、`read` | 按 SHA-256 校验并读取结构化交接包 |
 | `ergora workflow plumbing retrospective` | `prepare`、`check`、`export` | 以上命令用于 Skill 候选。处理其他候选时，为每个动词添加 `-memory` 或 `-workflow`。 |
-| `ergora workflow plumbing retrospective observe` | `PROJECT --run ID --snapshot DIGEST --suite FILE --endpoint URL --wall-share FRACTION --cost-share FRACTION` | 在指定预算内根据已完成的运行生成一项提案。 |
-| `ergora workflow plumbing retrospective verify` | `PROJECT --proposal DIGEST --suite FILE --expected-best DIGEST` | 回放两个不可变工作流并记录选择结果。[观察与回放](../improvement/retrospectives.md) |
-| `ergora workflow plumbing retrospective ablate` | `--suite FILE --archive FILE --archive-sha256 DIGEST` | 离线评估已固定的配对回放归档。 |
+| `ergora workflow plumbing retrospective ablate` | `--suite FILE --archive FILE --archive-sha256 DIGEST` | 离线评估已固定的配对回放归档。[复盘](../improvement/retrospectives.md) |
 | `ergora project memory` | `list`、`catalog`、`search`、`save`、`history`、`delete`、`restore`、`shared` | 在 SQLite 中存取与检索项目记忆 |
 | `ergora project skill` | `import`、`list`、`export`、`adopt`、`activate`、`deactivate`、`rollback` | [管理项目 Skill](../improvement/skills-and-evaluation.md)。启停调整当前版本的选择状态，采用依赖已比较的评测记录。 |
 | `ergora workflow plumbing evaluation` | `register`、`run`、`list`、`show`、`compare` | 运行配对评测套件并对比候选指标 |

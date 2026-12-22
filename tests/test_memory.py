@@ -486,7 +486,7 @@ def test_duplicate_terminal_notifications_preserve_all_local_revisions(memories)
 @pytest.mark.parametrize("outcome", ["claim", "unsupported", "abstain", "uncited", "timeout", "over-budget", "drift", "source-replaced"])
 def test_metered_reflection_selects_only_the_verified_fact_or_abstains(memories, outcome):
     from ergora.improvement import lessons
-    from ergora.improvement.rsi_policy import ObserverBudget
+    from ergora.improvement.observer_budget import ObserverBudget
 
     evidence = _lesson_observation(memories, ambiguous=True)
     budget = ObserverBudget.from_task(600, 1000, .2, .1)

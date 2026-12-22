@@ -71,9 +71,9 @@ Costs come from tool reports. `reported_cost_complete` is true when every entere
 
 The original record is marked incomplete before evaluator entry, and each accepted full cost is persisted before further work. Unknown reports halt later calls; interruption does not authorize a replacement or renewed clock. Exceeding a reported-cost budget preserves the full overshoot and stops later calls. Complete reported coverage does not authenticate actual provider billing, inner usage, model identity or a hard ceiling; combine actual cost control with provider quotas. Process outputs, failures, and inputs are saved in private run directories; deleting memory does not retroactively rewrite archived task inputs or independent backups.
 
-### Check RSI review and suite eligibility
+### Check disjoint evaluation suites
 
-For an operator-managed RSI review, use `check_milestone_rsi_admission` with the original completed milestone IDs and existing review receipts. The default allows one review per completed milestone. For public suites, `validate_disjoint_public_suite` checks that repository, lineage and case inputs are disjoint across train, validation and holdout.
+For public suites, `evaluation.validate_disjoint_cases` checks that repository, lineage and case inputs are disjoint across train, validation and holdout. Operator-managed optimization custody uses `ergora exp verify`, `adopt` and `revert`.
 
 ### Real-repo preset evaluation protocols
 

@@ -2,7 +2,7 @@
 
 [English](../../improvement/retrospectives.md) · 简体中文 · [文档目录](../../README.zh-CN.md)
 
-诊断时对照 `ergora exp audit` 和原运行。从成功运行中学习时，用 `observe` 请求假设，用 `verify` 对照当前版本回放验证。用 `ablate` 离线评估已有配对归档。若要起草具体的 Skill、记忆或工作流改动，从[选择离线证据](#完整选择离线证据用于复盘)开始。
+诊断时对照 `ergora exp audit` 和原运行。用 `ablate` 离线评估已有配对回放归档，并通过 `ergora exp verify`、`adopt` 与 `revert` 显式管理已暂存的优化。若要起草具体的 Skill、记忆或工作流改动，从[选择离线证据](#完整选择离线证据用于复盘)开始。
 
 ## 运行边界上的本地经验
 
@@ -25,25 +25,6 @@
 
 证据采集不完整时，观察器返回 `incomplete-evidence`，提炼结果将其归入 `insufficient-evidence`。
 
-## 观察已完成的运行并验证工作流提案
-
-选择已结算的自动驾驶运行、已安装的根工作流包摘要以及固定的 `workflow-replay` 套件。指定能计量用量的 HTTPS 推理端点，以及可使用的原运行耗时和提供方词元份额。两项份额均须大于零且不超过一。观察与所有回放共用这份额度。观察器只读原始回执、提示词、资源与用量，可以在同一份 `edits` 提案中修改多处已授权的指令或 Skill 文本、增删声明的可选节点，或一起修改节点拓扑与输出绑定。宿主重新编译并核对授权、独立审查与受保护的行为。
-
-观察器核验每次提供方调用的密封遥测回执，包括重试。回执缺失或不一致时无法观察。无法获取的令牌数保持未知。验证时遥测摘要必须与原始记录完全一致。
-
-[自动驾驶观察器](../../../src/ergora/autopilot/coordination/observer_input.py)提供原始运行冻结的 `leaf_projections`。观察时在推理前验证该策略，并保留它用于回放。
-
-```bash
-ergora workflow plumbing retrospective observe PROJECT --run RUN_ID --snapshot ROOT_DIGEST --suite suite.json --endpoint https://inference.example/observe --wall-share 0.1 --cost-share 0.1
-ergora workflow plumbing retrospective verify PROJECT --proposal PROPOSAL_DIGEST --suite suite.json --expected-best ROOT_DIGEST
-```
-
-将返回的 `proposal` 摘要传给 `verify`。可通过 `--expected-best` 指定当前最优版本的摘要。省略时，选定版本仍须与提案的原始快照一致。验证器以相同的训练、验证和留出用例运行基线图与候选图，分别校验清单。若包含基准作业，须在每个用例的 `tool_receipts` 中将编译后的工具路径绑定到原尝试标识，并保留请求端口和值。两个图读取相同的已核验输出，回放期间不启动作业。回执缺失、来自其他作业或受保护的工具请求有变更时，回放会被拒绝。
-
-晋升要求选定版本通过必需输出、审批和受保护行为检查，并满足开销限制。仅追加的 `observer-results.jsonl` 记录裁决、回放引用、差值及选定摘要。当前最优版本已变化或证据不完整时，结果为 `no-change`。普通工作流晋升会发布新的不可变版本。对于运行专用的专家基准流程，获胜清单归档供回放。实际执行须重新授权。[自动驾驶](../operations/autopilot.md)
-
-要读取已结算的验证结果，请使用相同的提案摘要和套件字节，并沿用首次验证时的 `--expected-best` 参数（包括省略该参数）。重试参数冲突时，命令以错误状态退出，账本内容保持不变。请将 `trial/promotion.json` 与试验归档一同保留。恢复和后续观察核验原始选择、评估器和判定逻辑的原始摘要、清单、测量及嵌套归档，不会重新评分。新认证和显式离线评分要求评估器和判定逻辑的摘要与当前代码一致。
-
 ## 评估故障用例与有效对照
 
 在固定的工作流回放套件中添加 `pairs`。每项依次列出故障用例与有效对照的标识，例如 `["shape-fault", "shape-control"]`。每个用例恰好出现一次，每个分组至少有一对。同一对用例使用不同的实际工作流输入，且属于同一仓库和谱系。训练、验证与留出分组之间的仓库、谱系和实际输入均须互不重叠。
@@ -60,7 +41,7 @@ ergora workflow plumbing retrospective verify PROJECT --proposal PROPOSAL_DIGEST
 
 优化评估时，宿主从独立于评分器输出的可信执行记录提供 `HostRunner.execution_receipts` 或 `WorkspaceRunner.execution_receipts`。键为原始作业的 `execution_id`。值为包含 `execution_id`、`subject_sha256`、`input_digest`、`hardware`、`workload`、`baseline` 和 `candidate` 的规范 JSON 对象的 SHA-256。Forge 使用计划中的 `arm_sha256` 和输入摘要。前者覆盖暂存版本的完整绑定，包括运行和激活配置。工作区回放使用实测工作区摘要和 `case_input_sha256(case["input"])`。每对测量都须有唯一的 `measurement_id`，并在所有用例、复测和版本之间对应不同的已认证执行。测量数值可以相同。
 
-从裁决的 `ablation` 字段读取归档路径（相对于账本目录）及其 SHA-256，保留完整试验目录和原始套件。以下命令在本地重新评分，不调用模型、不运行作业，也不写入账本。
+保留完整试验目录和原始固定套件。以下命令在本地重新评分，不调用模型、不运行作业，也不写入状态目录。
 
 ```bash
 ergora workflow plumbing retrospective ablate --suite suite.json --archive trial/ablation.json --archive-sha256 INDEX_SHA256

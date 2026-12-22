@@ -169,9 +169,7 @@ Use `ergora workflow plumbing run` or `ergora run start` to dispatch a graph. Bo
 | `ergora review bundle-slices` | `--plan DIR --slice-result FILE --output NEW_DIR` | Repeat `--slice-result` per result. Check missing slices before an independent [`ergora-subsystem-audit`](../review/materials.md#cross-slice-audit). |
 | `ergora workflow plumbing handoff` | `verify`, `read` | Check and inspect structured handoff packets by SHA-256 |
 | `ergora workflow plumbing retrospective` | `prepare`, `check`, `export` | Use these names for Skill candidates. Append `-memory` or `-workflow` to each verb for other candidates. |
-| `ergora workflow plumbing retrospective observe` | `PROJECT --run ID --snapshot DIGEST --suite FILE --endpoint URL --wall-share FRACTION --cost-share FRACTION` | Request one bounded hypothesis from a completed run. |
-| `ergora workflow plumbing retrospective verify` | `PROJECT --proposal DIGEST --suite FILE --expected-best DIGEST` | Replay both immutable workflows and record the selection. [Observer and replay](../improvement/retrospectives.md) |
-| `ergora workflow plumbing retrospective ablate` | `--suite FILE --archive FILE --archive-sha256 DIGEST` | Grade a pinned paired replay archive offline. |
+| `ergora workflow plumbing retrospective ablate` | `--suite FILE --archive FILE --archive-sha256 DIGEST` | Grade a pinned paired replay archive offline. [Retrospectives](../improvement/retrospectives.md) |
 | `ergora project memory` | `list`, `catalog`, `search`, `save`, `history`, `delete`, `restore`, `shared` | Store and retrieve project memory in SQLite |
 | `ergora project skill` | `import`, `list`, `export`, `adopt`, `activate`, `deactivate`, `rollback` | [Manage project Skills](../improvement/skills-and-evaluation.md). Activation changes selection of the current head. Adoption uses compared evaluation runs. |
 | `ergora workflow plumbing evaluation` | `register`, `run`, `list`, `show`, `compare` | Run paired evaluation suites and compare candidate metrics |

@@ -20,7 +20,7 @@ from ergora.autopilot.state import _projections, _store
 from ergora.configuration import projects, validation
 from ergora.definitions import agents, graph_contracts, workflows
 from ergora.identity import canonical_sha256, sha256_bytes
-from ergora.improvement import evaluation, retrospectives, rsi_policy
+from ergora.improvement import evaluation, observer_budget, retrospectives
 from ergora.improvement import template_forge_eval as forge
 from ergora.review import findings, tiering
 from ergora.storage import blobs
@@ -362,28 +362,22 @@ def test_concrete_nonreview_quality_assertions_can_qualify(evidence):
     assert report["eligible"] and report["comparative_verdict"] == "parsimony_gain"
 
 
-def _paired_observer(revision, tmp_path, *, detect):
+def _paired_archive(revision, tmp_path, *, detect):
     state, source, spec, _ = revision
     _paired(spec)
     spec["subtraction_probes"] = []
-    repo = tmp_path / "repo"
-    init_git_repo(repo)
-    projects.create(state, "demo", repo)
     suite = tmp_path / "suite.json"
     suite.write_text(json.dumps(spec))
     checked = workflows.inspect_manifest(source, material=True)
     root = checked["manifest"]["root"]
     leaves = graph_contracts.flatten_composition_leaves(checked["composition"])
-
-    def read(_state, project, run, _snapshot):
-        return {"project": project, "run": run, "root": root, "manifest": str(source),
-                "leaf_projections": _projections.validate_run_projections({"leaves": leaves}),
-                "manifest_digest": checked["digest"], "wall_seconds": 400, "tokens": 10000, "attempts": {}, **_LIMITS}
+    policy = _projections.validate_run_projections({"leaves": leaves})
+    candidate = retrospectives.observer_candidate(
+        state, source, tmp_path / "candidate-stage/assets", {**_PROPOSED, "after": "Check."}, spec,
+        source={"leaf_projections": policy},
+    )
 
     def send(req):
-        if req["operation"] == "observe":
-            patch = {**_PROPOSED, "after": "Check."}
-            return {"response": {"run": req["run"], "snapshot": req["snapshot"], "patch": patch}, "tokens": 10}
         cheaper = "Check." in req["prompt"]
         action = "intervene" if detect and cheaper and "-intervene" in req["prompt"] else "preserve"
         result = {"summary": action, "artifacts": {"response": "ok"}}
@@ -393,22 +387,21 @@ def _paired_observer(revision, tmp_path, *, detect):
             result["decision"] = "approve"
         return {"response": result, "tokens": 5 if cheaper else 10, **_PINS}
 
-    proposal = rsi_policy.observe(state, "demo", "milestone", root["digest"], suite,
-                                  wall_share=1, cost_share=1, read=read, send=send)
-    row = rsi_policy.verify(state, "demo", proposal["proposal"], suite, root["digest"], read=read, replay=_run_replay(send))
-    ledger, = state.root.rglob("observer-results.jsonl")
-    return row, suite, ledger
+    source_pin = {"project": "demo", "run": "milestone", "snapshot": root["digest"],
+                  "manifest_sha256": checked["digest"], "leaf_projections": policy}
+    sealed = wf.assemble_ablation_archive(
+        state, source, Path(candidate["path"]), suite, tmp_path / "trial", _run_replay(send),
+        observer_budget.ObserverBudget.from_task(400, 10000, 1, 1),
+        {**_LIMITS, "endpoint": spec["replay_endpoint"]}, tool_attempts={}, source=source_pin,
+    )
+    return sealed, suite
 
 
-def test_rsi_never_promotes_cheaper_all_preserve_despite_equal_half_quality(revision, tmp_path):
-    state, _, _, _ = revision
-    row, suite, ledger = _paired_observer(revision, tmp_path, detect=False)
-    assert row["verdict"] == "no-change" and row["winner_arm"] is None
-    assert row["selected_digest"] == row["snapshot"] and "replay_selection" not in row
-    assert row["comparative_verdict"] == "no_qualified_improvement"
-    assert rsi_policy._best(state, ledger.parent, row) == row["snapshot"]
-    report = evaluation.ablation_report(suite, ledger.parent / row["ablation"]["path"], row["ablation"]["sha256"])
-    assert report["complete"] and not report["eligible"] and report["deltas"]["cost"] < 0
+def test_ablation_never_promotes_cheaper_all_preserve_despite_equal_half_quality(revision, tmp_path):
+    sealed, suite = _paired_archive(revision, tmp_path, detect=False)
+    report = evaluation.ablation_report(suite, Path(sealed["path"]), sealed["sha256"])
+    assert report["complete"] and not report["eligible"] and report["winner_arm"] is None
+    assert report["comparative_verdict"] == "no_qualified_improvement" and report["deltas"]["cost"] < 0
     for arm in report["arms"].values():
         assert arm["metrics"]["score"] == .5 and arm["metrics"]["cost"] > 0
         assert not arm["required_failures"] and len(arm["correct_controls"]) == len(_SPLITS)
@@ -416,95 +409,38 @@ def test_rsi_never_promotes_cheaper_all_preserve_despite_equal_half_quality(revi
 
 
 @pytest.mark.parametrize("upgrade", ["evaluator", "oracle"])
-def test_historical_winner_survives_upgrade_but_stale_evidence_cannot_recertify(revision, tmp_path, monkeypatch, upgrade):
-    state, _, _, _ = revision
-    row, suite, ledger = _paired_observer(revision, tmp_path, detect=True)
-    assert row["verdict"] == "promote" and row["winner_arm"] == "proposed", row
-    owner = ledger.parent
-    archive = owner / row["ablation"]["path"]
-    selected = row["selected_digest"]
-    receipt = archive.with_name("promotion.json")
-    original = json.loads(receipt.read_bytes())
-    assert original["evaluator_sha256"] == sha256_bytes(Path(evaluation.__file__).read_bytes())
-    assert original["oracle_sha256"] == sha256_bytes(Path(forge.__file__).read_bytes())
+def test_ablation_report_rejects_stale_evaluator_or_oracle_digest(revision, tmp_path, monkeypatch, upgrade):
+    sealed, suite = _paired_archive(revision, tmp_path, detect=True)
+    archive = Path(sealed["path"])
+    report = evaluation.ablation_report(suite, archive, sealed["sha256"])
+    assert report["complete"] and report["eligible"] and report["winner_arm"] == "proposed"
     module, digest = ((evaluation, "workflow_evaluator_sha256") if upgrade == "evaluator"
                       else (forge, "workload_oracle_sha256"))
     monkeypatch.setattr(module, digest, lambda: "a" * 64)
     with pytest.raises(ValueError, match=upgrade):
-        evaluation.ablation_report(suite, archive, row["ablation"]["sha256"])
-    with monkeypatch.context() as historical:
-        historical.setattr(evaluation, "ablation_report", lambda *_: pytest.fail("History regraded the winner"))
-        assert rsi_policy._best(state, owner, row) == selected
-        assert rsi_policy.verify(state, "demo", row["proposal"], suite, row["snapshot"], read=None, replay=None) == row
-        # A crash after the durable append intent must recover the same row even across an upgrade.
-        committed = ledger.read_bytes()
-        intent = owner / "pending.json"
-        intent.write_text(json.dumps({"offset": 0, "row": row}))
-        ledger.write_bytes(committed[:15])
-        assert rsi_policy.verify(state, "demo", row["proposal"], suite, row["snapshot"], read=None, replay=None) == row
-        assert not intent.exists() and ledger.read_bytes() == committed
-
-    # A new observation must see the original selection. Drift after reservation blocks its own certification.
-    source = owner / row["replay_selection"]["path"]
-    checked = workflows.inspect_manifest(source, material=True)
-    leaves = graph_contracts.flatten_composition_leaves(checked["composition"])
-    updated = tmp_path / "current-suite.json"
-    updated.write_text(json.dumps({**json.loads(suite.read_bytes()), "evaluator_sha256": evaluation.workflow_evaluator_sha256()}))
-
-    def read(_state, project, run, _snapshot):
-        return {"project": project, "run": run, "root": checked["manifest"]["root"], "manifest": str(source),
-                "leaf_projections": _projections.validate_run_projections({"leaves": leaves}),
-                "manifest_digest": checked["digest"], "wall_seconds": 400, "tokens": 10000, "attempts": {}, **_LIMITS}
-
-    def propose(req):
-        assert req["history"] == [row] and req["snapshot"] == selected
-        return {"response": {"run": req["run"], "snapshot": selected,
-                             "patch": {**_PROPOSED, "before": "Check."}}, "tokens": 10}
-
-    proposal = rsi_policy.observe(state, "demo", "next", selected, updated, wall_share=1, cost_share=1, read=read, send=propose)
-    assert proposal["proposal"], proposal
-    monkeypatch.setattr(module, digest, lambda: "b" * 64)
-    stale = rsi_policy.verify(state, "demo", proposal["proposal"], updated, selected, read=read,
-                              replay=lambda *_: pytest.fail("Stale evidence reached replay"))
-    assert stale["verdict"] == "no-change" and stale["selected_digest"] == selected
-    assert upgrade in stale["reason"] and "changed" in stale["reason"]
-    assert json.loads(receipt.read_bytes()) == original
-    receipt.write_text(json.dumps({**original, upgrade + "_sha256": "b" * 64}))
-    with pytest.raises(ValueError, match="receipt|evaluator|oracle"):
-        rsi_policy._best(state, owner, row)
-    receipt.write_text(json.dumps(original))
-    assert rsi_policy._best(state, owner, row) == selected
-    (archive.parent / "baseline/replay/0/observed.json").write_text("{}")
-    with pytest.raises(ValueError, match="observation"):
-        rsi_policy._best(state, owner, row)
+        evaluation.ablation_report(suite, archive, sealed["sha256"])
 
 
 @pytest.mark.parametrize("winner,paired", [("simplified", True), ("simplified", False), ("proposed", True), ("proposed", False)])
-def test_exact_frozen_winner_is_published_and_recovered(revision, tmp_path, winner, paired):
+def test_paired_archive_grades_candidate_and_simplified_offline(revision, tmp_path, winner, paired):
     state, source, spec, patch = revision
     if paired:
         _paired(spec)
-    repo = tmp_path / "repo"
-    init_git_repo(repo, {"input.txt": "original"})
-    projects.create(state, "demo", repo)
     suite = tmp_path / "suite.json"
     suite.write_text(json.dumps(spec))
-    before = workflows.inspect_manifest(source)
+    before = workflows.inspect_manifest(source, material=True)
     root = before["manifest"]["root"]
+    leaves = graph_contracts.flatten_composition_leaves(before["composition"])
+    policy = _projections.validate_run_projections({"leaves": leaves})
+    candidate = retrospectives.observer_candidate(
+        state, source, tmp_path / "candidate-stage/assets", _PROPOSED, spec, source={"leaf_projections": policy},
+    )
+    simplified = retrospectives.observer_candidate(
+        state, source, tmp_path / "simplified-stage/assets", patch, spec, source={"leaf_projections": policy},
+    )
     calls = []
-    leaves = graph_contracts.flatten_composition_leaves(workflows.inspect_manifest(source, material=True)["composition"])
-    telemetry = {"project": "demo", "run": "milestone", "root": root, "manifest": str(source),
-                 "leaf_projections": _projections.validate_run_projections({"leaves": leaves}),
-                 "manifest_digest": before["digest"], "wall_seconds": 400, "tokens": 10000, "attempts": {}, **_LIMITS}
-
-    def read(*_):
-        return deepcopy(telemetry)
 
     def send(req):
-        if req["operation"] == "observe":
-            assert "cases" not in req
-            return {"response": {"run": req["run"], "snapshot": req["snapshot"], "patch": _PROPOSED,
-                                 "simplified_patch": patch}, "tokens": 10}
         assert all(req[k] == v for k, v in _PINS.items())
         calls.append(req["instance"])
         prompt = req["prompt"]
@@ -517,73 +453,20 @@ def test_exact_frozen_winner_is_published_and_recovered(revision, tmp_path, winn
             result["decision"] = "approve"
         return {"response": result, "tokens": 10, **_PINS}
 
-    proposal = rsi_policy.observe(state, "demo", "milestone", root["digest"], suite,
-                                  wall_share=1, cost_share=1, read=read, send=send)
-    assert proposal["proposal"], proposal
-    assert proposal["leaf_projections"] == telemetry["leaf_projections"]
-    assert proposal["simplified"]["version"] == proposal["candidate"]["version"]
-    assert proposal["simplified"]["digest"] != proposal["candidate"]["digest"]
-
-    def verify():
-        return rsi_policy.verify(state, "demo", proposal["proposal"], suite, root["digest"], read=read, replay=_run_replay(send))
-
-    row = verify()
-    assert row["verdict"] == "promote" and row["winner_arm"] == winner, row
-    label = "candidate" if winner == "proposed" else "simplified"
-    selected = proposal[label]
-    assert row["patch"] == canonical_sha256(patch if winner == "simplified" else _PROPOSED)
-    assert row["selected_digest"] == selected["digest"] and row["version"] == selected["version"]
-    assert workflows.library(state.root).get("consumer", row["version"])["digest"] == row["selected_digest"]
-    ledger, = state.root.rglob("observer-results.jsonl")
-    archived = workflows.inspect_manifest(ledger.parent / row["replay_selection"]["path"])
-    assert archived["manifest"]["root"] == selected and archived["digest"] == proposal[label + "_sha256"]
-    report = evaluation.ablation_report(suite, ledger.parent / row["ablation"]["path"], row["ablation"]["sha256"])
+    source_pin = {"project": "demo", "run": "milestone", "snapshot": root["digest"],
+                  "manifest_sha256": before["digest"], "leaf_projections": policy}
+    sealed = wf.assemble_ablation_archive(
+        state, source, Path(candidate["path"]), suite, tmp_path / "trial", _run_replay(send),
+        observer_budget.ObserverBudget.from_task(400, 10000, 1, 1),
+        {**_LIMITS, "endpoint": spec["replay_endpoint"]}, tool_attempts={}, source=source_pin,
+        simplified=Path(simplified["path"]),
+    )
+    report = evaluation.ablation_report(suite, Path(sealed["path"]), sealed["sha256"])
     assert set(report["comparisons"]) == {"P-I", "S-I", "P-S"} and not report["units"]
     assert report["winner_arm"] == winner and report["eligible"]
-    assert report["source"]["leaf_projections"] == telemetry["leaf_projections"]
+    assert report["source"]["leaf_projections"] == policy
     assert report["comparisons"]["P-I"]["verdict"] == "quality_gain"
     assert report["comparisons"]["P-S"]["verdict"] == ("higher_burden" if winner == "simplified" else "quality_gain")
-    assert verify() == row and len(calls) == len(spec["cases"]) * 8
-    assert len(ledger.read_bytes().splitlines()) == 1
-    # A valid but differently selected artifact is still the wrong certificate, even at the same version.
-    other = "simplified" if label == "candidate" else "candidate"
-    original = ledger.read_bytes()
-    forgery = {**row, "winner_arm": "simplified" if other == "simplified" else "proposed",
-               "patch": canonical_sha256(patch if other == "simplified" else _PROPOSED),
-               "selected_digest": proposal[other]["digest"], "replay_selection": {
-                   "path": row["replay_selection"]["path"].replace("/" + label + "/", "/" + other + "/"),
-                   "sha256": proposal[other + "_sha256"]}}
-    ledger.write_text(json.dumps(forgery) + "\n")
-    with pytest.raises(ValueError, match="winner|winning"):
-        verify()
-    for mutation in ({"version": "9.9.9"}, {"patch": canonical_sha256({"other": True})}):
-        ledger.write_text(json.dumps({**row, **mutation}) + "\n")
-        with pytest.raises(ValueError, match="winner"):
-            verify()
-    ledger.write_bytes(original)
-    extra = ledger.parent / row["replay_selection"]["path"] / "assets" / "extra-empty"
-    extra.mkdir()
-    with pytest.raises(ValueError, match="winning|manifest|Unexpected"):
-        verify()
-    extra.rmdir()
-    assert verify() == row
-    installed = Path(workflows.library(state.root).get("consumer", row["version"])["path"])
-    extra = installed / "extra-empty"
-    extra.mkdir()
-    with pytest.raises(ValueError, match="tree"):
-        verify()
-    extra.rmdir()
-    absent = installed.rename(tmp_path / "unavailable")
-    with pytest.raises((OSError, ValueError)):
-        verify()
-    with pytest.raises((OSError, ValueError)):
-        rsi_policy.observe(state, "demo", "milestone", root["digest"], suite,
-                           wall_share=1, cost_share=1, read=read, send=lambda *_: pytest.fail("re-sent"))
-    absent.rename(installed)
-    assert verify() == row
-    (ledger.parent / row[label + "_replay"]["path"]).write_bytes(b"{}")
-    with pytest.raises(ValueError, match="winning|receipt"):
-        verify()
     assert len(calls) == len(spec["cases"]) * 8
 
 
@@ -614,7 +497,7 @@ def test_data_only_replay_refuses_restricted_views_before_exposing_inputs(revisi
     with pytest.raises(ValueError, match="restricted leaf"):
         _run(source, spec, tmp_path / "attempt", runner)
     with pytest.raises(ValueError, match="projection"):
-        evaluation.workflow_replay(source, spec, tmp_path / "override", runner, rsi_policy.ObserverBudget.from_task(30, 1000, 1, 1),
+        evaluation.workflow_replay(source, spec, tmp_path / "override", runner, observer_budget.ObserverBudget.from_task(30, 1000, 1, 1),
                                    {**_LIMITS, "leaf_projections": {}})
 
 
@@ -625,7 +508,7 @@ def test_direct_replay_cannot_remove_a_restricted_source_leaf_before_projecting(
     policy = {"root/plan": "lead_calibration", "root/produce": "default", "root/inspect": "default"}
     with pytest.raises(ValueError, match="Restricted source projection"):
         evaluation.workflow_replay(Path(revised["path"]), spec, tmp_path / "attempt", lambda *_: pytest.fail("dispatched"),
-                                   rsi_policy.ObserverBudget.from_task(30, 1000, 1, 1), _LIMITS,
+                                   observer_budget.ObserverBudget.from_task(30, 1000, 1, 1), _LIMITS,
                                    source_composition=original, source={"leaf_projections": policy})
 
 
@@ -638,7 +521,7 @@ def test_metered_leaf_deployment_must_match_the_actual_invocation(revision, tmp_
         return {"tokens": 1, "response": {"summary": "observed", "artifacts": {"response": "ok"}}, **_PINS, pin: "drift"}
 
     result = evaluation.workflow_replay(source, spec, tmp_path / "trial", _run_replay(send),
-                                        rsi_policy.ObserverBudget.from_task(30, 1000, 1, 1), _LIMITS)
+                                        observer_budget.ObserverBudget.from_task(30, 1000, 1, 1), _LIMITS)
     assert not result["complete"] and "pinned model" in result["reason"]
 
 
@@ -654,7 +537,7 @@ def _preset(base, preset, *, workflow=None):
 
 
 def _run(source, spec, scratch, runner):
-    return evaluation.workflow_replay(source, spec, scratch, runner, rsi_policy.ObserverBudget.from_task(90, 10000, 1, 1),
+    return evaluation.workflow_replay(source, spec, scratch, runner, observer_budget.ObserverBudget.from_task(90, 10000, 1, 1),
                                       {**_LIMITS, "max_prompt_bytes": 131072, "max_concurrency": 1})
 
 
@@ -815,9 +698,9 @@ def test_paired_reviewer_cannot_echo_the_target_while_approving_every_fault(base
         result = {"summary": summary, "decision": "approve", "artifacts": {"response": payload}}
         return {"response": result, "tokens": 10 if calls <= len(spec["cases"]) else 5, **_PINS}
 
-    trial = rsi_policy.measure_template_trial(
+    trial = wf.assemble_ablation_archive(
         state, source, source, suite, tmp_path / "trial", _run_replay(send),
-        rsi_policy.ObserverBudget.from_task(90, 10000, 1, 1), {**_LIMITS, "endpoint": spec["replay_endpoint"]}, tool_attempts={})
+        observer_budget.ObserverBudget.from_task(90, 10000, 1, 1), {**_LIMITS, "endpoint": spec["replay_endpoint"]}, tool_attempts={})
     report = evaluation.ablation_report(suite, Path(trial["path"]), trial["sha256"])
     assert report["complete"] and not report["eligible"] and report["winner_arm"] is None
     assert report["deltas"]["cost"] == -30
@@ -885,7 +768,7 @@ def _workspace_result(checked, budget, projections):
 
 
 @pytest.mark.usefixtures("source_task_mcp", "supported_headless_preflight")
-def test_original_run_policy_and_live_runner_preflight_survive_retry_and_cold_replay(base, tmp_path):
+def test_original_run_policy_and_live_runner_preflight_survive_cold_replay(base, tmp_path):
     state, _, _ = base
     repo = tmp_path / "repo"
     init_git_repo(repo)
@@ -899,8 +782,6 @@ def test_original_run_policy_and_live_runner_preflight_survive_retry_and_cold_re
     root = checked["manifest"]["root"]
     policy = _projections.validate_run_projections(run)
     assert policy == {"root/develop": "lead_calibration", "root/review": "reviewer_factual_manifest"}
-    telemetry = {"project": "demo", "run": run["run_id"], "root": root, "manifest": str(source),
-                 "manifest_digest": checked["digest"], "wall_seconds": 400, "tokens": 10000, "attempts": {}, **_LIMITS}
     fixture = tmp_path / "fixture"
     fixture.mkdir()
     (fixture / "value").write_text("original")
@@ -916,30 +797,20 @@ def test_original_run_policy_and_live_runner_preflight_survive_retry_and_cold_re
     original = (Path(installed["path"]) / "instructions.md").read_text()
     patch = {"path": "instructions.md", "before": original, "after": original + "\nChanged proposal.\n"}
     calls = []
-
-    def read(*_):
-        return deepcopy(telemetry)
-
-    def send(req):
-        assert req["telemetry"]["leaf_projections"] == policy
-        return {"response": {"run": req["run"], "snapshot": req["snapshot"], "patch": patch}, "tokens": 10}
-
-    def observe():
-        return rsi_policy.observe(state, "demo", run["run_id"], root["digest"], suite,
-                                  wall_share=1, cost_share=1, read=read, send=send)
-
+    source_pin = {"project": "demo", "run": run["run_id"], "snapshot": root["digest"],
+                  "manifest_sha256": checked["digest"], "leaf_projections": policy}
     with pytest.raises(ValueError, match="source-run leaf projections"):
-        observe()
-    telemetry["leaf_projections"] = policy
-    proposal = observe()
-    assert proposal["leaf_projections"] == policy, proposal
+        retrospectives.revision_projections(checked["composition"], spec.get("leaf_projections"), source={})
+    candidate = retrospectives.observer_candidate(
+        state, source, tmp_path / "candidate-stage/assets", patch, spec, source=source_pin,
+    )
     changed = deepcopy(installed["definition"]["nodes"])
     changed[-1]["id"] = "different-reviewer"
     outputs = deepcopy(installed["definition"]["outputs"])
     outputs["result"]["node"] = "different-reviewer"
     with pytest.raises(ValueError, match="Restricted source projection"):
         retrospectives.observer_candidate(state, source, tmp_path / "revision/assets", {"nodes": changed, "outputs": outputs},
-                                          spec, source=proposal)
+                                          spec, source=source_pin)
     for path in policy:
         with pytest.raises(ValueError, match="Projection differs"):
             evaluation.trial_inputs({"baseline": checked}, {**spec, "leaf_projections": {path: "default"}},
@@ -948,7 +819,7 @@ def test_original_run_policy_and_live_runner_preflight_survive_retry_and_cold_re
     def execute(manifest, inputs, work, budget, limits):
         assert limits["leaf_projections"] == policy
         calls.append(inputs["task"])
-        if manifest["manifest"]["root"] == proposal["candidate"]:
+        if manifest["manifest"]["root"] == candidate["manifest"]["root"]:
             (work / "value").write_text(inputs["task"])
         return _workspace_result(manifest, budget, limits["leaf_projections"])
 
@@ -956,27 +827,29 @@ def test_original_run_policy_and_live_runner_preflight_survive_retry_and_cold_re
         return {"cost_micros": 1, "violations": [], "new_behavior": (work / "value").read_text() == inputs["task"],
                 "protected_behavior": True, "regressions": []}
 
-    def verify(runner=None):
-        return rsi_policy.verify(state, "demo", proposal["proposal"], suite, root["digest"], read=read,
-                                 replay=lambda *_: pytest.fail("data-only dispatch"), workspace_runner=runner)
-
+    arms = {"baseline": checked, "candidate": candidate}
     for unavailable in (None, evaluation.WorkspaceRunner({}, execute, grade, shell_egress="enforced"),
                         evaluation.WorkspaceRunner({digest: fixture}, execute, grade)):
         with pytest.raises(evaluation.RunnerUnavailable, match="workspace runner|fixture|isolation"):
-            verify(unavailable)
-        assert not calls and not list(state.root.rglob("observer-results.jsonl"))
-        assert not list(state.root.rglob(proposal["proposal"] + "-replay"))
+            evaluation.select_replay_runner(arms, spec, tmp_path / "reservation",
+                                            lambda *_: pytest.fail("data-only dispatch"), unavailable)
+        assert not calls
     runner = evaluation.WorkspaceRunner({digest: fixture}, execute, grade, shell_egress="enforced")
     downgraded = {**policy, "root/review": "default"}
     drift = replace(runner, execute=lambda checked, inputs, work, budget, limits: _workspace_result(checked, budget, downgraded))
     rejected = evaluation.workflow_replay(source, spec, tmp_path / "drift", drift,
-                                          rsi_policy.ObserverBudget.from_task(30, 1000, 1, 1), _LIMITS, source=proposal)
+                                          observer_budget.ObserverBudget.from_task(30, 1000, 1, 1), _LIMITS, source=source_pin)
     assert not rejected["complete"] and "isolation policy" in rejected["reason"]
-    row = verify(runner)
-    assert row["verdict"] == "promote", row
-    assert verify() == row and calls == [*_SPLITS, *_SPLITS]
-    ledger, = state.root.rglob("observer-results.jsonl")
-    archive = ledger.parent / row["ablation"]["path"]
+    selected_runner = evaluation.select_replay_runner(arms, spec, tmp_path / "reservation",
+                                                      lambda *_: pytest.fail("data-only dispatch"), runner)
+    sealed = wf.assemble_ablation_archive(
+        state, source, Path(candidate["path"]), suite, tmp_path / "trial", selected_runner,
+        observer_budget.ObserverBudget.from_task(400, 10000, 1, 1), _LIMITS, tool_attempts={}, source=source_pin,
+    )
+    archive = Path(sealed["path"])
+    report = evaluation.ablation_report(suite, archive, sealed["sha256"])
+    assert report["eligible"] and report["winner_arm"] == "proposed", report
+    assert calls == [*_SPLITS, *_SPLITS]
     index = json.loads(archive.read_bytes())
     assert index["limits"]["leaf_projections"] == index["source"]["leaf_projections"] == policy
     # Even a self-consistent row and observation cannot redefine the source policy on cold readback.
@@ -1180,9 +1053,9 @@ def test_physical_execution_identity_is_rechecked_across_structural_arms_and_rep
     def trial(folder):
         nonlocal calls
         calls = 0
-        return rsi_policy.measure_template_trial(state, source, source, suite, tmp_path / folder, runner,
-                                                 rsi_policy.ObserverBudget.from_task(90, 10000, 1, 1),
-                                                 {**_LIMITS, "max_prompt_bytes": 131072}, tool_attempts={})
+        return wf.assemble_ablation_archive(state, source, source, suite, tmp_path / folder, runner,
+                                            observer_budget.ObserverBudget.from_task(90, 10000, 1, 1),
+                                            {**_LIMITS, "max_prompt_bytes": 131072}, tool_attempts={})
 
     sealed = trial("valid")
     archive = Path(sealed["path"])
@@ -1424,44 +1297,40 @@ def test_challenger_only_host_check_is_preflighted_before_reservation(base, tmp_
     leaves = graph_contracts.flatten_composition_leaves(checked["composition"])
     policy = _projections.validate_run_projections({"leaves": leaves, "admission": {"coverage": {"kind": "workspace-loop"}}})
     assert policy["root/review"] == policy["root/adversarial-stress-auditor"] == "reviewer_factual_manifest"
-    telemetry = {"project": "demo", "run": "milestone", "root": root, "manifest": str(source), "leaf_projections": policy,
-                 "manifest_digest": checked["digest"], "wall_seconds": 400, "tokens": 10000, "attempts": {}, **_LIMITS}
     suite = tmp_path / "suite.json"
-    suite.write_text(json.dumps(_certified_suite(doc["id"], runner)))
+    spec = _certified_suite(doc["id"], runner)
+    suite.write_text(json.dumps(spec))
     audit = {**advisory, "review_requirement": "required", "required_host_check": forge.COUNTERFACTUAL_CHECK}
-
-    def read(*_):
-        return deepcopy(telemetry)
-
-    def send(req):
-        return {"response": {"run": req["run"], "snapshot": req["snapshot"], "patch": _PROPOSED,
-                             "simplified_patch": {"nodes": [writer, audit, required]}}, "tokens": 10}
-
-    proposal = rsi_policy.observe(state, "demo", "milestone", root["digest"], suite,
-                                  wall_share=1, cost_share=1, read=read, send=send)
-
-    def verify(live):
-        return rsi_policy.verify(state, "demo", proposal["proposal"], suite, root["digest"], read=read,
-                                 replay=lambda *_: pytest.fail("data-only dispatch"), workspace_runner=live)
-
+    source_pin = {"project": "demo", "run": "milestone", "snapshot": root["digest"],
+                  "manifest_sha256": checked["digest"], "leaf_projections": policy}
+    candidate = retrospectives.observer_candidate(
+        state, source, tmp_path / "candidate-stage/assets", _PROPOSED, spec, source=source_pin,
+    )
+    simplified = retrospectives.observer_candidate(
+        state, source, tmp_path / "simplified-stage/assets", {"nodes": [writer, audit, required]}, spec, source=source_pin,
+    )
+    arms = {"baseline": checked, "candidate": candidate, "simplified": simplified}
     with pytest.raises(evaluation.RunnerUnavailable, match="host check key"):
-        verify(replace(runner, counterfactual_key=None))
-    assert not paths and not list(state.root.rglob("observer-results.jsonl"))
-    assert not list(state.root.rglob(proposal["proposal"] + "-replay"))
-    row = verify(runner)
-    assert row["verdict"] == "promote" and row["winner_arm"] == "simplified", row
-    selection = row["replay_selection"]
-    assert selection["archive_sha256"] == row["ablation"]["sha256"]
-    assert selection["winner_arm"] == row["winner_arm"]
-    assert selection["counterfactuals"]["replay"]["train"] == forge.winning_comparison(
+        evaluation.select_replay_runner(arms, spec, tmp_path / "reservation",
+                                        lambda *_: pytest.fail("data-only dispatch"),
+                                        replace(runner, counterfactual_key=None))
+    assert not paths
+    selected_runner = evaluation.select_replay_runner(arms, spec, tmp_path / "reservation",
+                                                      lambda *_: pytest.fail("data-only dispatch"), runner)
+    sealed = wf.assemble_ablation_archive(
+        state, source, Path(candidate["path"]), suite, tmp_path / "trial", selected_runner,
+        observer_budget.ObserverBudget.from_task(400, 10000, 1, 1), _LIMITS, tool_attempts={},
+        source=source_pin, simplified=Path(simplified["path"]),
+    )
+    archive = Path(sealed["path"])
+    report = evaluation.ablation_report(suite, archive, sealed["sha256"])
+    assert report["eligible"] and report["winner_arm"] == "simplified", report
+    assert report["arms"]["simplified"]["counterfactuals"]["train"] == forge.winning_comparison(
         certified_workspace[4]["host_checks"][forge.COUNTERFACTUAL_CHECK])
-    monkeypatch.setattr(forge, "workload_oracle_sha256", lambda: "a" * 64)
-    assert verify(None) == row and len(paths) == 2 * 3 * len(_SPLITS)
-    ledger, = state.root.rglob("observer-results.jsonl")
-    trial = (ledger.parent / row["ablation"]["path"]).parent
-    (trial / "simplified/replay/0/counterfactual.json").write_bytes(b"{}")
-    with pytest.raises(ValueError, match="Historical counterfactual archive authentication"):
-        verify(None)
+    assert len(paths) == 2 * 3 * len(_SPLITS)
+    (archive.parent / "simplified/replay/0/counterfactual.json").write_bytes(b"{}")
+    damaged = evaluation.ablation_report(suite, archive, sealed["sha256"])
+    assert not damaged["eligible"] and "error" in damaged["arms"]["simplified"]
 
 
 def test_optional_probes_require_only_scheduled_selectors(revision, tmp_path):
@@ -1549,7 +1418,7 @@ def test_blind_policy_is_resolved_at_the_source_for_a_new_fork_digest(base, tmp_
 def test_spending_exactly_the_allowance_keeps_final_evidence_but_funds_no_more_calls(revision, tmp_path):
     _, source, spec, _ = revision
     spec["max_leaf_tokens"] = 10
-    budget = rsi_policy.ObserverBudget.from_task(60, 90, 1, 1)
+    budget = observer_budget.ObserverBudget.from_task(60, 90, 1, 1)
     calls = []
 
     def send(req):
@@ -1632,7 +1501,7 @@ def test_report_replay_credits_the_forwarded_task_and_only_its_frozen_tool_depen
                                    ("other", canonical_sha256(request), "unverified")):
         runner = _run_replay(lambda req, pin=pin: send(req, pin))
         measured = evaluation.workflow_replay(manifest, spec, tmp_path / directory, runner,
-                                               rsi_policy.ObserverBudget.from_task(30, 1000, 1, 1), _LIMITS,
+                                               observer_budget.ObserverBudget.from_task(30, 1000, 1, 1), _LIMITS,
                                                tool_attempts={"original": attempt})
         assert measured["complete"], measured
         rows = json.loads(Path(measured["path"]).read_bytes())["cases"]
@@ -1681,7 +1550,7 @@ def test_tool_receipts_do_not_exempt_the_graph_from_output_verification(base, tm
 
     def trial(runner, directory):
         return evaluation.workflow_replay(source, spec, tmp_path / directory, runner,
-                                          rsi_policy.ObserverBudget.from_task(30, 1000, 1, 1), _LIMITS,
+                                          observer_budget.ObserverBudget.from_task(30, 1000, 1, 1), _LIMITS,
                                           tool_attempts={"original": attempt})
 
     actual = trial(_run_replay(send), "genuine")

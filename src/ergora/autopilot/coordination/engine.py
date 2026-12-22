@@ -81,7 +81,7 @@ from ergora.evidence import surface_facts
 from ergora.evidence.mcp_cleanup import require_same_git_repository
 from ergora.execution.capabilities import acceptance_capability, execution_capability_matrix
 from ergora.graph.kernel import RoundPlan, root_input_port
-from ergora.improvement import lessons, rsi_policy
+from ergora.improvement import lessons, observer_budget
 from ergora.review import findings, hotspot_tool, packets, preflight, tiering
 from ergora.runtime import landlock
 from ergora.storage.assets import (
@@ -1486,7 +1486,7 @@ class DistillSynthesisOptions:
     codex_config: Path | str | None = None
 
 
-def _default_distill_budget(evidence: dict[str, Any]) -> rsi_policy.ObserverBudget:
+def _default_distill_budget(evidence: dict[str, Any]) -> observer_budget.ObserverBudget:
     raw_wall = evidence.get("wall_seconds")
     wall = (
         float(raw_wall)
@@ -1497,7 +1497,7 @@ def _default_distill_budget(evidence: dict[str, Any]) -> rsi_policy.ObserverBudg
     raw_tokens = evidence.get("metered_tokens")
     observed_tokens = int(raw_tokens) if type(raw_tokens) is int and raw_tokens > 0 else _DISTILL_MIN_TOKENS
     tokens = min(_DISTILL_MAX_TOKENS, max(_DISTILL_MIN_TOKENS, observed_tokens))
-    return rsi_policy.ObserverBudget(time.monotonic() + seconds, tokens, seconds)
+    return observer_budget.ObserverBudget(time.monotonic() + seconds, tokens, seconds)
 
 
 def distill_terminal_lessons(

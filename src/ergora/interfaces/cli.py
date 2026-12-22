@@ -49,7 +49,6 @@ from ergora.configuration import validation as contracts
 from ergora.evidence import surface_facts
 from ergora.stdio import emit_json, emit_utf8, write_all, write_utf8
 from ergora.storage.state import State, resolve_home
-from ergora.storage.urls import direct_https, parse_http_url
 
 
 def _definition_edit_parsers(operations, *, workflow=False) -> None:
@@ -107,29 +106,6 @@ def _register_retrospective_parser(commands) -> None:
     retrospective = commands.add_parser("retrospective", help="Propose or apply project improvements")
     retrospective.set_defaults(command="retrospective")
     operations = retrospective.add_subparsers(dest="operation", required=True)
-    observe = operations.add_parser("observe", help="Request one bounded post-run workflow hypothesis")
-    observe.epilog = (
-        "Supply a workflow-replay JSON suite with workflow, editable_text, optional_nodes, replay_endpoint, "
-        "max_leaf_tokens, evaluator_sha256 (installed evaluation.py), score_tolerance, latency_tolerance_seconds "
-        "and cases. Each train, validation and holdout case declares id, split, lineage, input {repo, task}, "
-        "required outputs and quality outputs as exact JSON values keyed by workflow output port. "
-        "For job tools, case.tool_receipts maps every tool instance path to its original successful attempt ID. "
-        "Include the original job request at its declared input.ports entry. Replay reads the frozen output. "
-        "A winning run-local benchmark selection is recorded as replay_selection with its manifest path and digest. "
-        "The service enforces max_total_tokens including input and output, and returns independently metered tokens."
-    )
-    observe.add_argument("project")
-    observe.add_argument("--run", required=True)
-    observe.add_argument("--snapshot", required=True, help="Exact root workflow bundle digest from the frozen run")
-    observe.add_argument("--suite", type=Path, required=True, help="Pinned workflow replay benchmark JSON")
-    observe.add_argument("--endpoint", required=True, help="HTTPS service accepting JSON with max_total_tokens and timeout_seconds and returning {response,tokens}")
-    observe.add_argument("--wall-share", type=float, required=True)
-    observe.add_argument("--cost-share", type=float, required=True)
-    verify = operations.add_parser("verify", help="Replay both workflows and select the next immutable version")
-    verify.add_argument("project")
-    verify.add_argument("--proposal", required=True)
-    verify.add_argument("--suite", type=Path, required=True)
-    verify.add_argument("--expected-best", help="Require this incumbent digest before replay and selection")
     ablate = operations.add_parser("ablate", help="Grade a pinned paired replay archive offline")
     ablate.add_argument("--suite", type=Path, required=True)
     ablate.add_argument("--archive", type=Path, required=True)
@@ -870,88 +846,21 @@ def _handle_retrospective_prepare(args, retrospectives) -> int:
     return _emit(operations[args.operation]())
 
 
-def _observer_request(endpoint: str, data: dict) -> dict:
-    """Send one bounded JSON request to the operator's metered inference service."""
-    from http.client import HTTPException
-    from socket import SHUT_RDWR
-    from threading import Timer
-    from time import monotonic
+def _handle_retrospective_ablate(args) -> int:
+    from ergora.improvement import evaluation
 
-    url = parse_http_url(endpoint)
-    if url.scheme != "https":
-        raise ValueError("Select an HTTPS data-only inference endpoint without embedded credentials")
-    deadline = monotonic() + data["timeout_seconds"]
-    payload = json.dumps(data, allow_nan=False).encode()
-    remaining = deadline - monotonic()
-    if remaining <= 0:
-        raise ValueError("Inference deadline expired before connection")
-    connection = direct_https(url, timeout=remaining)
-    timer = None
     try:
-        connection.connect()
-        sock = connection.sock
-        if sock is None:
-            raise RuntimeError("HTTP connection socket unavailable after connect()")
-        def expire():
-            with suppress(OSError):
-                sock.shutdown(SHUT_RDWR)
-        remaining = deadline - monotonic()
-        if remaining <= 0:
-            raise ValueError("Inference deadline expired before dispatch")
-        timer = Timer(remaining, expire)
-        timer.start()
-        connection.request("POST", url.path or "/", payload,
-                           {"Content-Type": "application/json"})
-        response = connection.getresponse()
-        if response.status != 200:
-            raise ValueError(f"Inference service returned HTTP {response.status}")
-        raw = response.read(1_048_577)
-        if len(raw) > 1_048_576:
-            raise ValueError("Inference response exceeded capacity")
-        return definition_bundles.parse_json(raw.decode(), "Metered inference response", finite=True, bounded=True)
-    except HTTPException as error:
-        raise ValueError("Unconfirmed inference service reply") from error
-    finally:
-        if timer is not None:
-            timer.cancel()
-            timer.join()
-        connection.close()
-
-
-def _replay_workflow_case(manifest, case, directory, budget, limits):
-    from ergora.agents.workflows import replay
-
-    return replay.run_case(manifest, case, directory, replay.ReplayRequest(budget, limits),
-                           send=lambda data: _observer_request(limits["endpoint"], data))
-
-
-def _handle_retrospective_trial(args) -> int:
-    if args.operation == "ablate":
-        from ergora.improvement import evaluation
-
-        try:
-            report = evaluation.ablation_report(args.suite, args.archive, args.archive_sha256)
-        except (KeyError, TypeError, ValueError, OSError) as error:
-            return _emit({"complete": False, "eligible": False, "verdict": "inconclusive", "reason": str(error)}, 1)
-        return _emit(report, 0 if report["complete"] else 1)
-
-    from ergora.autopilot.coordination import observer_input
-    from ergora.improvement import rsi_policy
-
-    state = State(args.home, read_only=True)
-    if args.operation == "observe":
-        return _emit(rsi_policy.observe(state, args.project, args.run, args.snapshot, args.suite,
-            wall_share=args.wall_share, cost_share=args.cost_share, read=observer_input.read,
-            send=lambda data: _observer_request(args.endpoint, data)))
-    return _emit(rsi_policy.verify(state, args.project, args.proposal, args.suite, args.expected_best,
-                                   read=observer_input.read, replay=_replay_workflow_case))
+        report = evaluation.ablation_report(args.suite, args.archive, args.archive_sha256)
+    except (KeyError, TypeError, ValueError, OSError) as error:
+        return _emit({"complete": False, "eligible": False, "verdict": "inconclusive", "reason": str(error)}, 1)
+    return _emit(report, 0 if report["complete"] else 1)
 
 
 def _handle_retrospective(args) -> int:
     import ergora.improvement.retrospectives as retrospectives
 
-    if args.operation in {"observe", "verify", "ablate"}:
-        return _handle_retrospective_trial(args)
+    if args.operation == "ablate":
+        return _handle_retrospective_ablate(args)
     check_ops = {
         "check": retrospectives.check,
         "check-memory": retrospectives.check_memory,

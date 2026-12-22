@@ -2,7 +2,7 @@
 
 English · [简体中文](../zh-CN/improvement/workflow.md) · [Documentation](../README.md)
 
-Start with `ergora exp trajectories --project my-project` to find a completed run, including a success worth repeating. Compare `ergora exp telemetry` and `ergora exp audit` with its original receipts. To test whether a simpler workflow retains that result, [observe and replay](retrospectives.md#observe-a-completed-run-and-verify-a-proposed-workflow) under an explicit budget.
+Start with `ergora exp trajectories --project my-project` to find a completed run, including a success worth repeating. Compare `ergora exp telemetry` and `ergora exp audit` with its original receipts. To grade an existing paired replay archive offline, see [grade faulty cases and clean controls](retrospectives.md#grade-faulty-cases-and-clean-controls).
 
 Ergora separates retrospective outputs into three independent candidates: project memory, a standard Skill, and a workflow version. You can adopt any one of them. Candidate generation, model review, and export do not adopt anything automatically; each output retains its own original record, and Development Tasks explicitly select and freeze them again.
 
