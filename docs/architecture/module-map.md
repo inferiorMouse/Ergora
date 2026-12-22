@@ -15,7 +15,7 @@ The 14 top-level Python packages under `src/ergora/` have the following owners. 
 |[graph](../../src/ergora/graph/)|Ready-node scheduling, bounded LoopNode and STOP fences|
 |[improvement](../../src/ergora/improvement/)|Memory, evaluation, retrospective candidates and research|
 |[interfaces](../../src/ergora/interfaces/)|CLI parser, HTTP routes, TUI and transport-specific presentation|
-|[issues](../../src/ergora/issues/)|Tracker observations, issue snapshots and candidate writeback intents|
+|[issues](../../src/ergora/issues/)|Read-only GitHub/GitLab API clients, tracker origin identity and `ergora ops github` inspection|
 |[operations](../../src/ergora/operations/)|Backup, recovery and tool diagnostics|
 |[review](../../src/ergora/review/)|Review material, review DAGs and source packets|
 |[runtime](../../src/ergora/runtime/)|Process supervision, budget clocks, GPU leases and local/k8s JobRunner implementations|

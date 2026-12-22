@@ -36,8 +36,6 @@ import ergora.interfaces.terminal.review_cli as review_cli
 import ergora.interfaces.terminal.routing_cli as routing_cli
 import ergora.interfaces.terminal.session_cli as session_cli
 import ergora.interfaces.tui.ui_cli as ui_cli
-import ergora.issues.application as issues
-import ergora.issues.writebacks as issue_writebacks
 import ergora.operations.tools as tools
 from ergora import __version__
 from ergora.agents import run_inspection
@@ -333,7 +331,7 @@ def _register_project_parser(commands) -> None:
     project = commands.add_parser("project", help="Manage project settings and resources")
     project.set_defaults(command="project")
     operations = project.add_subparsers(dest="operation", required=True, metavar="ACTION")
-    for register in (_register_issue_parser, _register_memory_parser, _register_skill_parser, _register_research_parser):
+    for register in (_register_memory_parser, _register_skill_parser, _register_research_parser):
         register(operations)
     create = operations.add_parser("add", help="Register a Git repository")
     create.add_argument("id")
@@ -371,87 +369,6 @@ def _register_project_parser(commands) -> None:
                             help="Apply a reasoning effort level to every updated role using TOOL (repeatable)")
     bind_roles.add_argument("--revision", type=int, required=True)
     bind_roles.add_argument("--preview-sha256", help="Optional exact preview_sha256 to verify before committing")
-
-
-def _register_issue_writeback_parsers(operations) -> None:
-    for name in ("writeback-prepare", "writeback-label-prepare"):
-        writing = operations.add_parser(name, help={
-            'writeback-prepare': 'Prepare a fixed comment for an exact exported v7 candidate; sends no comment',
-            'writeback-label-prepare': 'Prepare one existing GitHub label by native ID; sends no mutation'}[name])
-        writing.add_argument("project")
-        writing.add_argument("task_id")
-        writing.add_argument("--revision", type=int, required=True)
-        writing.add_argument("--run-id", required=True)
-        writing.add_argument("--candidate-sha", required=True)
-        if name == 'writeback-label-prepare':
-            writing.add_argument("--label-name", required=True)
-    candidate = operations.add_parser("candidate-observe", help="Compare original exported content with current local and remote refs; read only")
-    candidate.add_argument("project")
-    candidate.add_argument("task_id")
-    candidate.add_argument("--revision", type=int, required=True)
-    candidate.add_argument("--run-id", required=True)
-    candidate.add_argument("--candidate-sha", required=True)
-    candidate.add_argument("--base-branch", required=True, help="Explicit remote base branch; never inferred from its current default")
-    review = operations.add_parser("review-link", help="Save an explicit existing PR/MR as immutable candidate context; provider GET only")
-    review.add_argument("project")
-    review.add_argument("task_id")
-    review.add_argument("--revision", type=int, required=True)
-    review.add_argument("--run-id", required=True)
-    review.add_argument("--candidate-sha", required=True)
-    review.add_argument("--base-branch", required=True)
-    review.add_argument("--review-number", required=True, help="Repository PR number or project MR iid, not a global ID or URL")
-    review.add_argument("--reason", required=True)
-    saved_review = operations.add_parser("review-link-show", help="Read saved candidate review context offline by content identity")
-    saved_review.add_argument("project")
-    saved_review.add_argument("sha256")
-    for name in ("writeback-status", "writeback-send", "writeback-observe"):
-        writing = operations.add_parser(name, help={
-            'writeback-status': 'Read the saved writeback offline',
-            'writeback-send': 'Confirm one saved intent; an existing attempt is never resent',
-            'writeback-observe': 'Read one current resource or comment page without acknowledging an unknown attempt'}[name])
-        writing.add_argument("project")
-        writing.add_argument("intent_sha256")
-        if name == 'writeback-send':
-            writing.add_argument("--revision", type=int, required=True)
-            writing.add_argument("--confirm", action="store_true", required=True)
-        elif name == 'writeback-observe':
-            writing.add_argument("--comment-id")
-            writing.add_argument("--page", type=int, default=1)
-            writing.add_argument("--cursor", help="Read one current label page using its opaque GraphQL cursor")
-
-
-def _register_issue_parser(commands) -> None:
-    issue = commands.add_parser("issue", help="Read tracker context and explicitly confirm candidate association comments")
-    issue.set_defaults(command="issue")
-    operations = issue.add_subparsers(dest="operation", required=True)
-    show_issue = operations.add_parser("show", help="Read one GitHub number or GitLab iid using the selected tracker")
-    show_issue.add_argument("project")
-    show_issue.add_argument("issue_id")
-    capture_issue = operations.add_parser("capture", help="Save a complete immutable issue context snapshot")
-    capture_issue.add_argument("project")
-    capture_issue.add_argument("issue_id")
-    capture_issue.add_argument("--revision", type=int, required=True)
-    saved_issue = operations.add_parser("snapshot", help="Read one complete saved snapshot offline")
-    saved_issue.add_argument("project")
-    saved_issue.add_argument("sha256")
-    saved_issues = operations.add_parser("snapshots", help="List bounded saved snapshot metadata offline")
-    saved_issues.add_argument("project")
-    saved_issues.add_argument("--limit", type=int, default=50)
-    saved_issues.add_argument("--after")
-    link_issue = operations.add_parser("link-task", help="Associate context with an exact published creation; does not start execution")
-    link_issue.add_argument("project")
-    link_issue.add_argument("snapshot_sha256")
-    link_issue.add_argument("task_id")
-    link_issue.add_argument("--creation-sha256", required=True)
-    link_issue.add_argument("--revision", type=int, required=True)
-    link_issue.add_argument("--reason", required=True)
-    issue_links = operations.add_parser("links", help="Read saved task context associations offline")
-    issue_links.add_argument("project")
-    issue_links.add_argument("--snapshot", dest="snapshot_sha256")
-    issue_links.add_argument("--task", dest="task_id")
-    issue_links.add_argument("--limit", type=int, default=50)
-    issue_links.add_argument("--after")
-    _register_issue_writeback_parsers(operations)
 
 
 def _register_tools_parser(commands) -> None:
@@ -937,46 +854,6 @@ def _handle_project(args) -> int:
     return _emit(projects.project_output(operations[args.operation]()))
 
 
-def _handle_issue(args) -> int:
-    read_only = args.operation in {"show", "snapshot", "snapshots", "links", "review-link-show", "writeback-status"}
-    state = State(args.home, read_only=read_only)
-    operations = {
-        "show": lambda: issues.show(state, args.project, args.issue_id),
-        "capture": lambda: issues.capture(state, args.project, args.issue_id, args.revision),
-        "snapshot": lambda: issues.snapshot(state, args.project, args.sha256),
-        "snapshots": lambda: issues.snapshots(state, args.project, limit=args.limit, after=args.after),
-        "link-task": lambda: issues.link_task(
-            state, args.project, args.snapshot_sha256, args.task_id,
-            args.creation_sha256, args.revision, args.reason),
-        "links": lambda: issues.links(
-            state, args.project, snapshot_sha256=args.snapshot_sha256,
-            task_id=args.task_id, limit=args.limit, after=args.after),
-        "writeback-prepare": lambda: issue_writebacks.prepare(
-            state, args.project, args.task_id, args.revision,
-            run_id=args.run_id, candidate_sha=args.candidate_sha),
-        "writeback-label-prepare": lambda: issue_writebacks.prepare_label(
-            state, args.project, args.task_id, args.revision,
-            run_id=args.run_id, candidate_sha=args.candidate_sha, label_name=args.label_name),
-        "candidate-observe": lambda: issues.remote_candidate(
-            state, args.project, args.task_id, args.revision,
-            run_id=args.run_id, candidate_sha=args.candidate_sha, base_branch=args.base_branch),
-        "review-link": lambda: issues.link_review(
-            state, args.project, args.task_id, args.revision,
-            run_id=args.run_id, candidate_sha=args.candidate_sha, base_branch=args.base_branch,
-            review_number=args.review_number, reason=args.reason),
-        "review-link-show": lambda: issues.review_link(state, args.project, args.sha256),
-        "writeback-status": lambda: issue_writebacks.status(state, args.project, args.intent_sha256),
-        "writeback-send": lambda: issue_writebacks.send(
-            state, args.project, args.intent_sha256, args.revision, confirm=args.confirm),
-        "writeback-observe": lambda: issue_writebacks.observe(
-            state, args.project, args.intent_sha256,
-            comment_id=args.comment_id, page=args.page, cursor=args.cursor),
-    }
-    output = operations[args.operation]()
-    code = (0 if output["status"] == "acknowledged" else 1) if args.operation == "writeback-send" else 0
-    return _emit(output, code)
-
-
 def _handle_tools(args) -> int:
     operations = {
         "profiles": tools.installation_profiles,
@@ -1321,7 +1198,6 @@ _COMMAND_HANDLERS = {
     "state": _handle_state,
     "web": _handle_serve,
     "project": _handle_project,
-    "issue": _handle_issue,
     "tools": _handle_tools,
     "candidate-check": _handle_candidate_check,
     "workflow": _handle_composition,

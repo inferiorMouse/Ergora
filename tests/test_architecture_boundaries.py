@@ -274,16 +274,6 @@ _AUTHORITATIVE_WRITE_GATES: tuple[tuple[str, frozenset[str], frozenset[str]], ..
         frozenset({"ergora.interfaces.cli"}),
     ),
     (
-        "ergora.issues.backends",
-        frozenset({"create_comment", "add_label"}),
-        frozenset({"ergora.issues.backends", "ergora.issues.writebacks"}),
-    ),
-    (
-        "ergora.issues.writebacks",
-        frozenset({"send"}),
-        frozenset({"ergora.issues.writebacks", "ergora.interfaces.cli", "ergora.interfaces.http.web"}),
-    ),
-    (
         "ergora.operations.backups",
         frozenset({"create", "restore"}),
         frozenset({"ergora.operations.backups", "ergora.interfaces.cli"}),

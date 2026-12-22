@@ -40,8 +40,7 @@ navigation = [
     { en = "Verify and deliver candidates", zh = "验证与交付候选", children = [
       { en = "Registered Candidate Checks", zh = "已登记的候选检查", path = "development/run-and-recover.md" },
       { en = "Verify a Handoff", zh = "验证交接包", path = "development/evidence-and-export.md" },
-      { en = "Project Issues", zh = "项目工单集成", path = "projects/issues.md" },
-      { en = "Candidate Actions", zh = "候选回写动作", path = "projects/candidate-actions.md" },
+      { en = "Read-only Tracker Sources", zh = "只读工单与审查来源", path = "projects/issues.md" },
     ] },
     { en = "Build custom workflows", zh = "构建自定义工作流", children = [
       { en = "Agent Definitions", zh = "Agent 定义库", path = "definitions/agents.md" },

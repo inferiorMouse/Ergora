@@ -19,8 +19,6 @@ import ergora.definitions.skills as skill_assets
 import ergora.improvement.evaluation as evaluation
 import ergora.improvement.memory as memory
 import ergora.improvement.research as research
-import ergora.issues.application as issues
-import ergora.issues.writebacks as issue_writebacks
 import ergora.operations.tools as tools
 from ergora import __version__
 from ergora._paths import DATA_ROOT
@@ -65,46 +63,6 @@ class RegistrationPayload(Payload):
 
 class RegistrationRevisionPayload(Payload):
     revision: int = Field(strict=True, ge=0)
-
-
-class IssueCapturePayload(Payload):
-    revision: int = Field(strict=True, ge=1)
-
-
-class IssueLinkPayload(IssueCapturePayload):
-    snapshot_sha256: str
-    task_id: str
-    creation_sha256: str
-    reason: str
-
-
-class IssueWritebackPreparePayload(IssueCapturePayload):
-    task_id: str
-    run_id: str
-    candidate_sha: str
-
-
-class IssueLabelPreparePayload(IssueWritebackPreparePayload):
-    label_name: str = Field(min_length=1)
-
-
-class IssueCandidateObservePayload(IssueWritebackPreparePayload):
-    base_branch: str
-
-
-class IssueReviewLinkPayload(IssueCandidateObservePayload):
-    review_number: str
-    reason: str
-
-
-class IssueWritebackSendPayload(IssueCapturePayload):
-    confirm: bool = Field(strict=True)
-
-
-class IssueWritebackObservePayload(Payload):
-    comment_id: str | None = None
-    page: int = Field(default=1, strict=True, ge=1, le=10_000)
-    cursor: str | None = None
 
 
 _MAX_REQUEST_BYTES = 4_000_000
@@ -271,73 +229,6 @@ def create_app(home: Path | None = None, *, auth_token: str | None = None,
     def probe_tools(project_id: str, body: DoctorPayload):
         return probe_project_tools(state, state.project(project_id), body.timeout,
                                    allow_private_research=allow_private_research)
-
-    @application.get("/api/projects/{project_id}/issues/{issue_id}")
-    def project_issue(project_id: str, issue_id: str):
-        return issues.show(state, project_id, issue_id)
-
-    @application.post("/api/projects/{project_id}/issues/{issue_id}/snapshots")
-    def capture_project_issue(project_id: str, issue_id: str, body: IssueCapturePayload):
-        return issues.capture(state, project_id, issue_id, body.revision)
-
-    @application.get("/api/projects/{project_id}/issue-snapshots")
-    def saved_project_issues(project_id: str, limit: int = 50, after: str | None = None):
-        return issues.snapshots(state, project_id, limit=limit, after=after)
-
-    @application.get("/api/projects/{project_id}/issue-snapshots/{sha256}")
-    def saved_project_issue(project_id: str, sha256: str):
-        return issues.snapshot(state, project_id, sha256)
-
-    @application.post("/api/projects/{project_id}/issue-links")
-    def link_project_issue(project_id: str, body: IssueLinkPayload):
-        return issues.link_task(state, project_id, body.snapshot_sha256, body.task_id,
-                                body.creation_sha256, body.revision, body.reason)
-
-    @application.get("/api/projects/{project_id}/issue-links")
-    def project_issue_links(project_id: str, snapshot_sha256: str | None = None, task_id: str | None = None,
-                            limit: int = 50, after: str | None = None):
-        return issues.links(state, project_id, snapshot_sha256=snapshot_sha256, task_id=task_id,
-                            limit=limit, after=after)
-
-    @application.post("/api/projects/{project_id}/issue-writebacks")
-    def prepare_issue_writeback(project_id: str, body: IssueWritebackPreparePayload):
-        return issue_writebacks.prepare(state, project_id, body.task_id, body.revision,
-                                        run_id=body.run_id, candidate_sha=body.candidate_sha)
-
-    @application.post("/api/projects/{project_id}/issue-label-writebacks")
-    def prepare_issue_label_writeback(project_id: str, body: IssueLabelPreparePayload):
-        return issue_writebacks.prepare_label(state, project_id, body.task_id, body.revision,
-                                              run_id=body.run_id, candidate_sha=body.candidate_sha,
-                                              label_name=body.label_name)
-
-    @application.post("/api/projects/{project_id}/candidate-observations")
-    def observe_remote_candidate(project_id: str, body: IssueCandidateObservePayload):
-        return issues.remote_candidate(state, project_id, body.task_id, body.revision,
-                                       run_id=body.run_id, candidate_sha=body.candidate_sha,
-                                       base_branch=body.base_branch)
-
-    @application.post("/api/projects/{project_id}/candidate-review-links")
-    def link_candidate_review(project_id: str, body: IssueReviewLinkPayload):
-        return issues.link_review(state, project_id, body.task_id, body.revision,
-                                  run_id=body.run_id, candidate_sha=body.candidate_sha, base_branch=body.base_branch,
-                                  review_number=body.review_number, reason=body.reason)
-
-    @application.get("/api/projects/{project_id}/candidate-review-links/{digest}")
-    def saved_candidate_review(project_id: str, digest: str):
-        return issues.review_link(state, project_id, digest)
-
-    @application.get("/api/projects/{project_id}/issue-writebacks/{digest}")
-    def saved_issue_writeback(project_id: str, digest: str):
-        return issue_writebacks.status(state, project_id, digest)
-
-    @application.post("/api/projects/{project_id}/issue-writebacks/{digest}/send")
-    def send_issue_writeback(project_id: str, digest: str, body: IssueWritebackSendPayload):
-        return issue_writebacks.send(state, project_id, digest, body.revision, confirm=body.confirm)
-
-    @application.post("/api/projects/{project_id}/issue-writebacks/{digest}/observe")
-    def observe_issue_writeback(project_id: str, digest: str, body: IssueWritebackObservePayload):
-        return issue_writebacks.observe(state, project_id, digest,
-                                        comment_id=body.comment_id, page=body.page, cursor=body.cursor)
 
     @application.put("/api/projects/{project_id}/bindings/{layer}")
     def bind(project_id: str, layer: str, body: BindingPayload):

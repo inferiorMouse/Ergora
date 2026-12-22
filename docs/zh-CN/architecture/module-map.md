@@ -15,7 +15,7 @@
 |[graph](../../../src/ergora/graph/)|就绪节点调度、有界 LoopNode 与 STOP 围栏|
 |[improvement](../../../src/ergora/improvement/)|记忆、评估、复盘候选及研究|
 |[interfaces](../../../src/ergora/interfaces/)|CLI 解析、HTTP 路由、TUI 与传输层展示|
-|[issues](../../../src/ergora/issues/)|跟踪系统观测、工单快照与候选回写意图|
+|[issues](../../../src/ergora/issues/)|只读 GitHub/GitLab API 客户端、来源身份校验与 `ergora ops github` 检查|
 |[operations](../../../src/ergora/operations/)|备份、恢复与工具诊断|
 |[review](../../../src/ergora/review/)|审查材料、审查 DAG 与源码包|
 |[runtime](../../../src/ergora/runtime/)|进程监督、预算时钟、GPU 租约与 local/k8s 作业运行器|

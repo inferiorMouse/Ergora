@@ -64,7 +64,7 @@ python3 "/PATH/TO/CURRENT_NATIVE/bootstrap/configure-model.py" \
 |记忆|SQLite|保存、修订、检索与恢复|
 |Skill 候选|手动导入|可信评价与显式采用|
 |资料来源|明确 URL|有界观察、快照与审阅|
-|项目工单|本地手动、GitHub、GitLab|通过 CLI/HTTP 读取来源、冻结快照、显式评论已导出候选；GitHub 可按原生 ID 追加一个已有候选标签|
+|项目工单|本地手动、GitHub、GitLab|本地手动跟踪；同仓 PR/MR 审查材料采集（GitHub/GitLab 均支持 `ergora review collect`）；GitHub 有界只读检查（`ergora ops github`）|
 
 认证沿用各工具自身的登录或环境变量。配置只保存凭据变量名，不在网页填写密钥。各角色分别选择模型。pi 需要指定 `provider/model`。实现与审查默认均使用 Codex。自定义命令通过 stdin 接收 prompt，以 argv 启动，不经 shell 拼接。已安装、已连通、已认证与通过任务验收是彼此独立的状态。
 

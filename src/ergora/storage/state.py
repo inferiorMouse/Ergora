@@ -55,12 +55,14 @@ _TABLES = {
     "source_heads": "(project TEXT,url TEXT,sha TEXT,PRIMARY KEY(project,url))",
     "research_proposals": "(id TEXT PRIMARY KEY,project TEXT,document TEXT)",
     "drafts": "(project TEXT,id TEXT,document TEXT,PRIMARY KEY(project,id))",
-    "issue_snapshots": "(project TEXT NOT NULL, sha TEXT NOT NULL, first_observed_at TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(project,sha))",
-    "issue_task_links": "(project TEXT NOT NULL, snapshot TEXT NOT NULL, task_id TEXT NOT NULL, creation_sha TEXT NOT NULL, sha TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(project,snapshot,task_id,creation_sha), UNIQUE(project,sha))",
-    "issue_writebacks": "(project TEXT NOT NULL, sha TEXT NOT NULL, scope TEXT NOT NULL, document TEXT NOT NULL, attempt TEXT, result TEXT, PRIMARY KEY(project,sha), UNIQUE(project,scope))",
-    "issue_writeback_observations": "(project TEXT NOT NULL, write_sha TEXT NOT NULL, sha TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(project,write_sha,sha))",
-    "candidate_review_links": "(project TEXT NOT NULL, scope TEXT NOT NULL, sha TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(project,scope), UNIQUE(project,sha))",
 }
+_RETIRED_ERG3_TABLES = frozenset({
+    "issue_snapshots",
+    "issue_task_links",
+    "issue_writebacks",
+    "issue_writeback_observations",
+    "candidate_review_links",
+})
 SCHEMA_VERSION = 3
 APPLICATION_ID = 0x45524733  # ASCII 'ERG3', also the connection's writer token
 _CURRENT_HEADER = (SCHEMA_VERSION, APPLICATION_ID)
@@ -278,6 +280,9 @@ def _writer_fences(tables: dict[str, str], token: int) -> dict[str, str]:
 
 
 _EXPECTED_TRIGGERS = _writer_fences(_TABLES, APPLICATION_ID)
+_RETIRED_ERG3_TRIGGERS_BY_TABLE = {
+    table: _writer_fences({table: ""}, APPLICATION_ID) for table in _RETIRED_ERG3_TABLES
+}
 
 
 def _baseline_structure_valid(db: sqlite3.Connection) -> bool:
@@ -289,15 +294,19 @@ def _baseline_structure_valid(db: sqlite3.Connection) -> bool:
         if [tuple(row) for row in db.execute(f'PRAGMA table_xinfo("{table}")')] != expected:
             return False
     index = db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='issue_task_links_target' AND tbl_name='issue_task_links'"
+        "SELECT 1 FROM sqlite_master WHERE type='index' AND name='autopilot_event_kind' AND tbl_name='autopilot_events'"
     ).fetchone()
     if index is None:
         return False
+    expected_triggers = dict(_EXPECTED_TRIGGERS)
+    for table, retired_triggers in _RETIRED_ERG3_TRIGGERS_BY_TABLE.items():
+        if table in definitions:
+            expected_triggers.update(retired_triggers)
     triggers = {
         row[0]: (row[1] or "")
         for row in db.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name GLOB 'ergora_writer_*'")
     }
-    return triggers == _EXPECTED_TRIGGERS
+    return triggers == expected_triggers
 
 
 def _schema_fingerprint(db: sqlite3.Connection) -> str:
@@ -339,7 +348,6 @@ def _init_schema(db: sqlite3.Connection) -> None:
         db.execute(f'CREATE TABLE IF NOT EXISTS "{table}" {declaration}')
     for sql in _EXPECTED_TRIGGERS.values():
         db.execute(sql)
-    db.execute("CREATE INDEX IF NOT EXISTS issue_task_links_target ON issue_task_links(project,task_id,sha)")
     db.execute("CREATE INDEX IF NOT EXISTS autopilot_event_kind ON autopilot_events(run_id,event,seq)")
     if not _baseline_structure_valid(db):
         raise ValueError("Unsupported state table constraints")

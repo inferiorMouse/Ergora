@@ -79,7 +79,7 @@ ergora --help
 
 交互用法请参阅 [交互式 TUI、控制台快捷键与主题](../operations/tui-and-themes.md)。
 
-## 4. 项目与工单
+## 4. 项目与绑定
 
 | 命令 | 用途 | 关键参数 |
 |---|---|---|
@@ -89,18 +89,11 @@ ergora --help
 | `ergora project resume-registration PROJECT --revision REVISION` | 恢复原始发布意图 | `--revision CURRENT_REVISION` |
 | `ergora project list` | 列出项目 | — |
 | `ergora project show PROJECT` | 默认返回保存的配置 `raw` 和生效的绑定 `effective`。可单独输出其中一份文档。代理凭证始终脱敏。 | `--raw` 或 `--effective` |
-| `ergora project bind` | 为指定项目修订号保存类型化工具或工单来源绑定 | `--binding`、`--revision` |
+| `ergora project bind` | 为指定项目修订号保存类型化工具或只读 tracker 绑定 | `--binding`、`--revision` |
 | `ergora project role-bindings` | 查看项目逐角色后端、模型与推理强度矩阵 | `--template` 或 `--preset` |
 | `ergora project bind-roles` | 按修订号与预览摘要原子预览或应用多角色绑定 | `--bindings-file`、`--template` 或 `--preset`、`--set`、`--tool-model`、`--tool-effort`、`--revision`、`--dry-run`、`--preview-sha256` |
-| `ergora project issue show` | 以只读上下文方式读取单条 GitHub 或 GitLab 工单 | 项目 ID、工单编号 |
-| `ergora project issue capture` | 保存一条不可变的内容寻址工单快照 | `--revision` |
-| `ergora project issue snapshots` | 分页查看已保存的快照 | `--limit`, `--after` |
-| `ergora project issue snapshot` | 读取已保存快照 | PROJECT SHA256 |
-| `ergora project issue link-task` | 将快照关联到任务 | `--creation-sha256`, `--revision`, `--reason` |
-| `ergora project issue links` | 分页读取已存关联 | `--snapshot`, `--task`, `--limit`, `--after` |
-| `ergora project issue` | [记录候选操作并对账](../projects/candidate-actions.md) | `candidate-observe`、`review-link`、`review-link-show`、`writeback-prepare`、`writeback-label-prepare`、`writeback-send`、`writeback-status`、`writeback-observe` |
 
-详见 [注册项目](../projects/registration.md) 与 [项目工单](../projects/issues.md)。
+详见 [注册项目](../projects/registration.md) 与 [只读工单与审查来源](../projects/issues.md)。
 
 ## 5. 模板、工作流与组合
 

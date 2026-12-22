@@ -79,7 +79,7 @@ See [Backup and recovery](../operations/backup-recovery.md).
 
 Read [Interactive TUI, Console Shortcuts, and Themes](../operations/tui-and-themes.md) for interactive usage.
 
-## 4. Projects and Issues
+## 4. Projects and Bindings
 
 | Command | Purpose | Key Flags |
 |---|---|---|
@@ -89,18 +89,11 @@ Read [Interactive TUI, Console Shortcuts, and Themes](../operations/tui-and-them
 | `ergora project resume-registration PROJECT --revision REVISION` | Resume the original saved publication intent | `--revision CURRENT_REVISION` |
 | `ergora project list` | List projects | — |
 | `ergora project show PROJECT` | Show stored settings under `raw` and resolved bindings under `effective`. Select either view for its document alone. Proxy credentials stay redacted. | `--raw` or `--effective` |
-| `ergora project bind` | Save a typed tool or issue-tracker binding for one revision | `--binding`, `--revision` |
+| `ergora project bind` | Save a typed tool or read-only tracker binding for one revision | `--binding`, `--revision` |
 | `ergora project role-bindings` | Show per-role backend, model, and effort matrix for a project | `--template` or `--preset` |
 | `ergora project bind-roles` | Preview or atomically apply multi-role bindings by revision and digest | `--bindings-file`, `--template` or `--preset`, `--set`, `--tool-model`, `--tool-effort`, `--revision`, `--dry-run`, `--preview-sha256` |
-| `ergora project issue show` | Read one GitHub or GitLab issue as read-only context | Project ID, issue number |
-| `ergora project issue capture` | Save one immutable content-addressed issue snapshot | `--revision` |
-| `ergora project issue snapshots` | Page through saved snapshots | `--limit`, `--after` |
-| `ergora project issue snapshot` | Read a saved snapshot | PROJECT SHA256 |
-| `ergora project issue link-task` | Link a saved snapshot to a task | `--creation-sha256`, `--revision`, `--reason` |
-| `ergora project issue links` | Page through saved links | `--snapshot`, `--task`, `--limit`, `--after` |
-| `ergora project issue` | [Record and reconcile candidate actions](../projects/candidate-actions.md) | `candidate-observe`, `review-link`, `review-link-show`, `writeback-prepare`, `writeback-label-prepare`, `writeback-send`, `writeback-status`, `writeback-observe` |
 
-Read [Register a project](../projects/registration.md) and [Project issues](../projects/issues.md).
+Read [Register a project](../projects/registration.md) and [Read-only tracker sources](../projects/issues.md).
 
 ## 5. Templates, Workflows, and Composition
 

@@ -45,4 +45,4 @@ Formal development tasks export reviewable changes to a separate local branch ra
 
 - [Register a project](../projects/registration.md)
 - [Back up and restore the local task stack](../operations/backup-recovery.md)
-- [Issue context](../projects/issues.md) · [Candidate actions](../projects/candidate-actions.md)
+- [Read-only tracker sources](../projects/issues.md)

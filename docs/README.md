@@ -25,7 +25,7 @@ English · [简体中文](README.zh-CN.md) · [Project README](../README.md)
 | Explain original evidence | [Write a report](review/evidence-reports.md) | [Read the receipts](reference/contracts.md) |
 | Optimize training | [Choose a specialist](training/specialists.md) | [Hand off a proposal](training/proposals.md) · [Bound rounds and Jobs](training/controllers.md) |
 | Verify a candidate | [Run a registered check](development/run-and-recover.md) | [Verify a handoff offline](development/evidence-and-export.md) |
-| Work with issues | [Capture an issue](projects/issues.md) | [Record candidate actions](projects/candidate-actions.md) |
+| Read tracker sources | [Bind tracker & `ops github`](projects/issues.md) | [Collect PR/MR review material](review/materials.md) |
 | Build a workflow | [Define agents](definitions/agents.md) · [Manage resources](definitions/resources.md) | [Compose and freeze](definitions/workflows/compose.md) · [Invoke a leaf](definitions/workflows/leaf-calls.md) |
 | Change a definition | [Check ports and routing](definitions/workflows/contracts.md) | [Review grants](definitions/workflows/permissions.md) · [Publish a revision](definitions/workflows/revisions.md) |
 | Learn from completed runs | [Choose an improvement](improvement/workflow.md) | [Replay a hypothesis](improvement/retrospectives.md) · [Evaluate a Skill](improvement/skills-and-evaluation.md) |

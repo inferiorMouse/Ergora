@@ -25,7 +25,7 @@
 | 解释原始证据 | [撰写报告](zh-CN/review/evidence-reports.md) | [读取回执](zh-CN/reference/contracts.md) |
 | 优化训练 | [选择专家](zh-CN/training/specialists.md) | [交接提案](zh-CN/training/proposals.md) · [限制轮次与作业](zh-CN/training/controllers.md) |
 | 验证候选 | [执行已登记的检查](zh-CN/development/run-and-recover.md) | [离线验证交接包](zh-CN/development/evidence-and-export.md) |
-| 处理工单 | [保存工单快照](zh-CN/projects/issues.md) | [记录候选操作](zh-CN/projects/candidate-actions.md) |
+| 只读访问工单与 PR/MR | [配置 tracker 与 `ops github`](zh-CN/projects/issues.md) | [采集 PR/MR 审查材料](zh-CN/review/materials.md) |
 | 构建工作流 | [定义 Agent](zh-CN/definitions/agents.md) · [管理资源](zh-CN/definitions/resources.md) | [组合与冻结](zh-CN/definitions/workflows/compose.md) · [调用单叶](zh-CN/definitions/workflows/leaf-calls.md) |
 | 修改定义 | [检查端口与路由](zh-CN/definitions/workflows/contracts.md) | [审核授权](zh-CN/definitions/workflows/permissions.md) · [发布修订](zh-CN/definitions/workflows/revisions.md) |
 | 从已完成的运行中学习 | [选择改进方向](zh-CN/improvement/workflow.md) | [回放验证假设](zh-CN/improvement/retrospectives.md) · [评测 Skill](zh-CN/improvement/skills-and-evaluation.md) |

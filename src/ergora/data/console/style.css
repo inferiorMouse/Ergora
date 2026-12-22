@@ -1010,18 +1010,6 @@ main {
   overflow: auto;
 }
 
-.candidate-observation td,
-.candidate-review td,
-.issue-writeback td {
-  overflow-wrap: anywhere;
-}
-
-.candidate-observation th,
-.candidate-review th,
-.issue-writeback th {
-  white-space: normal;
-}
-
 table {
   width: 100%;
   border-collapse: collapse;
@@ -1488,11 +1476,6 @@ summary {
 .task-context-selection,
 .retrospective-evidence {
   overflow-wrap: anywhere;
-}
-
-.issue-history {
-  max-height: 560px;
-  overflow: auto;
 }
 
 .task-creation-fields {

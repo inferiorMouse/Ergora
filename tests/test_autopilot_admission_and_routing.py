@@ -3559,7 +3559,7 @@ def test_recovery_hints_cover_all_high_signal_boundaries_and_parse_read_only_cli
         for cmd in re.findall(r"`(ergora [^`]+)`", msg):
             tokens = shlex.split(cmd)[1:]
             args = parser.parse_args(tokens)
-            assert args.command in {"doctor", "session", "exp", "agent", "issue", "workflow", "project"}
+            assert args.command in {"doctor", "session", "exp", "agent", "workflow", "project"}
             parsed_commands.append(tokens)
     assert len(parsed_commands) >= 12
 
@@ -3574,7 +3574,6 @@ def test_recovery_hints_cover_all_high_signal_boundaries_and_parse_read_only_cli
     assert "execution_capabilities" in doctor_doc and "blackbox_landlock" in doctor_doc["execution_capabilities"]
     assert doctor_doc["projects_count"] == 0 and not missing_home.exists()
     for argv in (
-        ["--home", str(missing_home), "project", "issue", "writeback-status", "demo", "0" * 64],
         ["--home", str(missing_home), "workflow", "plumbing", "agent", "sessions", "demo", "--intent", "intent-1"],
         ["--home", str(missing_home), "workflow", "plumbing", "agent", "session", "demo", "sess-1"],
         ["--home", str(missing_home), "workflow", "plumbing", "agent", "continuation-receipt", "demo", "sess-1", "--parent", "orig-parent", "--intent", "turn-1"],

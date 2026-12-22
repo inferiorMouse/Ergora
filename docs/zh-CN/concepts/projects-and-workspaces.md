@@ -45,4 +45,4 @@ ergora project add demo-opt --repo "$WORK_DIR/demo-repo"
 
 - [登记项目](../projects/registration.md)
 - [备份与恢复本地任务栈](../operations/backup-recovery.md)
-- [工单上下文](../projects/issues.md) · [候选操作](../projects/candidate-actions.md)
+- [只读工单与审查来源](../projects/issues.md)

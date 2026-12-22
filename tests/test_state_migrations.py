@@ -191,14 +191,107 @@ def test_new_state_has_complete_schema_without_lazy_ddl_or_backup(tmp_path):
         assert db.execute("PRAGMA user_version").fetchone()[0] == storage.SCHEMA_VERSION
         assert db.execute("PRAGMA application_id").fetchone()[0] == storage.APPLICATION_ID
         assert {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} == CURRENT_TABLES
+        assert CURRENT_TABLES.isdisjoint(storage._RETIRED_ERG3_TABLES)
         assert db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='issue_task_links_target' AND tbl_name='issue_task_links'"
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='autopilot_event_kind' AND tbl_name='autopilot_events'"
         ).fetchone() is not None
+        assert db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='issue_task_links_target'"
+        ).fetchone() is None
         triggers = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
         assert triggers == storage._EXPECTED_TRIGGERS.keys()
         assert not any(name.startswith("ergora_writer_v") for name in triggers)
     State(state.root)
     assert not (state.root / "backups").exists()
+
+
+_PRE_B8B_RETIRED_TABLE_DDL = {
+    "issue_snapshots": "(project TEXT NOT NULL, sha TEXT NOT NULL, first_observed_at TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(project,sha))",
+    "issue_task_links": "(project TEXT NOT NULL, snapshot TEXT NOT NULL, task_id TEXT NOT NULL, creation_sha TEXT NOT NULL, sha TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(project,snapshot,task_id,creation_sha), UNIQUE(project,sha))",
+    "issue_writebacks": "(project TEXT NOT NULL, sha TEXT NOT NULL, scope TEXT NOT NULL, document TEXT NOT NULL, attempt TEXT, result TEXT, PRIMARY KEY(project,sha), UNIQUE(project,scope))",
+    "issue_writeback_observations": "(project TEXT NOT NULL, write_sha TEXT NOT NULL, sha TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(project,write_sha,sha))",
+    "candidate_review_links": "(project TEXT NOT NULL, scope TEXT NOT NULL, sha TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(project,scope), UNIQUE(project,sha))",
+}
+
+
+def test_existing_erg3_database_with_retired_issue_tables_opens_and_backs_up_cleanly(tmp_path):
+    """Fresh ERG3 DBs omit the 5 retired issue tables; pre-B8b ERG3 DBs containing them still open and back up."""
+    fresh = State(tmp_path / "fresh-erg3")
+    with fresh.connect() as db:
+        fresh_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert fresh_tables.isdisjoint(_PRE_B8B_RETIRED_TABLE_DDL)
+
+    # Construct a pre-B8b ERG3 database containing all 5 retired tables, their 15 writer triggers, and index.
+    legacy_home = tmp_path / "pre-b8b-erg3"
+    legacy_home.mkdir()
+    all_tables = {**storage._TABLES, **_PRE_B8B_RETIRED_TABLE_DDL}
+    with closing(sqlite3.connect(legacy_home / "ergora.sqlite3")) as db, db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute(f"PRAGMA application_id={storage.APPLICATION_ID}")
+        db.execute(f"PRAGMA user_version={storage.SCHEMA_VERSION}")
+        db.create_function("ergora_writer_schema_version", 0, lambda: storage.APPLICATION_ID, deterministic=True)
+        for table, declaration in all_tables.items():
+            db.execute(f'CREATE TABLE "{table}" {declaration}')
+        for sql in storage._writer_fences(all_tables, storage.APPLICATION_ID).values():
+            db.execute(sql)
+        db.execute("CREATE INDEX issue_task_links_target ON issue_task_links(project,task_id,sha)")
+        db.execute("CREATE INDEX autopilot_event_kind ON autopilot_events(run_id,event,seq)")
+        db.execute("INSERT INTO projects VALUES ('demo', ?)", (json.dumps({"id": "demo", "revision": 1}),))
+        db.execute(
+            "INSERT INTO issue_snapshots VALUES ('demo', ?, '2026-11-11T00:00:00Z', '{}')",
+            ("a" * 64,),
+        )
+
+    # 1. Read-only open works without mutating or failing on the 5 harmless extra tables/triggers.
+    ro = State(legacy_home, read_only=True)
+    assert ro.project("demo") == {"id": "demo", "revision": 1}
+
+    # 2. Writable open works and can transact without triggering migration backups.
+    rw = State(legacy_home)
+    with rw.transaction() as db:
+        db.execute("UPDATE projects SET document=? WHERE id='demo'", (json.dumps({"id": "demo", "revision": 2}),))
+    assert rw.project("demo")["revision"] == 2
+    assert not (legacy_home / "backups").exists()
+
+    # 3. Backup info, create, verify, and restore all succeed cleanly.
+    info = state_backups.info(legacy_home)
+    assert info["supported"] is True and info["database_schema_version"] == storage.SCHEMA_VERSION
+    archive = tmp_path / "pre-b8b-archive"
+    created = state_backups.create(legacy_home, archive, offline=True)
+    assert created["database_schema_version"] == storage.SCHEMA_VERSION
+    verified = state_backups.verify(archive)
+    assert verified["manifest_sha256"] == created["manifest_sha256"]
+    legacy_home.rename(tmp_path / "pre-b8b-moved")
+    state_backups.restore(legacy_home, archive, offline=True)
+    assert State(legacy_home, read_only=True).project("demo")["revision"] == 2
+
+    # 4. Dropping a writer trigger on a present retired table fails closed across open modes and backups.
+    with closing(sqlite3.connect(legacy_home / "ergora.sqlite3")) as db, db:
+        db.execute('DROP TRIGGER "ergora_writer_issue_snapshots_insert"')
+    with pytest.raises(ValueError, match=f"Unsupported database schema {storage.SCHEMA_VERSION}"):
+        State(legacy_home)
+    for read_only in (True, False):
+        existing = State(legacy_home, read_only=read_only, existing_only=True)
+        with pytest.raises(ValueError, match=f"Unsupported database schema {storage.SCHEMA_VERSION}"), existing.connect():
+            pass
+    dropped_info = state_backups.info(legacy_home)
+    assert dropped_info["supported"] is False
+    with pytest.raises(ValueError, match=f"Unsupported state database schema {storage.SCHEMA_VERSION}"):
+        state_backups.create(legacy_home, tmp_path / "dropped-trigger-archive", offline=True)
+
+    # 5. Replacing a retired-table trigger with tampered SQL also fails closed across open modes and backups.
+    with closing(sqlite3.connect(legacy_home / "ergora.sqlite3")) as db, db:
+        db.execute(
+            'CREATE TRIGGER "ergora_writer_issue_snapshots_insert" BEFORE INSERT ON "issue_snapshots" '
+            "WHEN ergora_writer_schema_version() IS NOT 1 BEGIN SELECT RAISE(ABORT, 'tampered'); END"
+        )
+    with pytest.raises(ValueError, match=f"Unsupported database schema {storage.SCHEMA_VERSION}"):
+        State(legacy_home)
+    for read_only in (True, False):
+        existing = State(legacy_home, read_only=read_only, existing_only=True)
+        with pytest.raises(ValueError, match=f"Unsupported database schema {storage.SCHEMA_VERSION}"), existing.connect():
+            pass
+    assert state_backups.info(legacy_home)["supported"] is False
 
 
 @pytest.fixture
@@ -208,6 +301,7 @@ def v2_home(tmp_path):
     home.mkdir()
     tables = {
         **storage._TABLES,
+        **_PRE_B8B_RETIRED_TABLE_DDL,
         "kernel_runs": "(id TEXT PRIMARY KEY, project TEXT, document TEXT)",
         "memory_mirrors": "(project TEXT, endpoint TEXT, id TEXT, revision INTEGER, binding TEXT NOT NULL, PRIMARY KEY(project, endpoint, id))",
     }
@@ -263,7 +357,7 @@ def test_schema_init_preserves_rows_extra_objects_assets_and_restorable_backup(u
         original = list(db.iterdump())
     archive = root.parent / 'pre-init-archive'
     result = state_backups.create(root, archive, offline=True)
-    assert result['database_schema_version'] == 0 and result['candidate_review_links'] == 0
+    assert result['database_schema_version'] == 0
     assert state_backups.verify(archive)['manifest_sha256'] == result['manifest_sha256']
     state = State(root)
     assert state.project("demo") == document
@@ -438,14 +532,7 @@ def _snapshot_dir(directory: Path) -> dict[str, tuple[int, str]]:
 
 
 def _build_legacy_home(tmp_path: Path, version: int, mode: str) -> Path:
-    legacy_v1_tables = [
-        name for name in storage._TABLES
-        if name not in (
-            "issue_snapshots", "issue_task_links", "issue_writebacks",
-            "issue_writeback_observations", "candidate_review_links",
-        )
-    ]
-    tables = legacy_v1_tables if version == 1 else list(storage._TABLES)
+    tables = list(storage._TABLES)
     staging = tmp_path / f"stage-v{version}-{mode}"
     staging.mkdir()
     target = tmp_path / f"legacy-v{version}-{mode}"
@@ -510,9 +597,9 @@ def test_tampered_consolidated_baseline_is_refused(tmp_path, tamper):
     state = State(tmp_path / tamper)
     with closing(sqlite3.connect(state.root / "ergora.sqlite3")) as db, db:
         if tamper == "missing-table":
-            db.execute("DROP TABLE issue_snapshots")
+            db.execute("DROP TABLE drafts")
         elif tamper == "missing-index":
-            db.execute("DROP INDEX issue_task_links_target")
+            db.execute("DROP INDEX autopilot_event_kind")
         else:
             db.execute(
                 'CREATE TRIGGER "ergora_writer_v1_projects_insert" BEFORE INSERT ON "projects" '
@@ -523,36 +610,6 @@ def test_tampered_consolidated_baseline_is_refused(tmp_path, tamper):
     with pytest.raises(ValueError, match=f"Unsupported database schema {storage.SCHEMA_VERSION}"), state.connect():
         pytest.fail("Tampered baseline must not open")
     assert state_backups.info(state.root)["supported"] is False
-
-
-@pytest.mark.parametrize("table", ["issue_snapshots", "issue_writebacks"])
-def test_backup_verify_enforces_issue_and_writeback_integrity(tmp_path, table):
-    state = State(tmp_path / table)
-    with state.connect() as db:
-        db.execute("INSERT INTO projects VALUES (?, ?)", ("demo", '{"id":"demo"}'))
-    archive = tmp_path / f"backup-{table}"
-    state_backups.create(state.root, archive, offline=True)
-    backup_db = archive / "data/ergora.sqlite3"
-    with closing(sqlite3.connect(backup_db)) as db, db:
-        db.create_function("ergora_writer_schema_version", 0, lambda: storage.APPLICATION_ID, deterministic=True)
-        if table == "issue_snapshots":
-            db.execute(
-                "INSERT INTO issue_snapshots VALUES (?, ?, ?, ?)",
-                ("demo", "a" * 64, "2026-12-02T00:00:00+00:00", "{not-json"),
-            )
-        else:
-            db.execute(
-                "INSERT INTO issue_writebacks VALUES (?, ?, ?, ?, ?, ?)",
-                ("missing-project", "b" * 64, "c" * 64, "{}", None, None),
-            )
-    manifest_path = archive / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    raw = backup_db.read_bytes()
-    manifest["files"]["ergora.sqlite3"]["size"] = len(raw)
-    manifest["files"]["ergora.sqlite3"]["sha256"] = hashlib.sha256(raw).hexdigest()
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    with pytest.raises(ValueError):
-        state_backups.verify(archive)
 
 
 def _synthetic_sqlite_page1(*, page_size: int, user_version: int, app_id: int, wal: bool = True) -> bytes:
@@ -745,7 +802,7 @@ def test_schema_fingerprint_cache_invalidates_on_ddl_and_preserves_preopen_guard
 
     # External DDL tampering changes sqlite_schema fingerprint and fails closed.
     with closing(sqlite3.connect(state.root / "ergora.sqlite3")) as raw, raw:
-        raw.execute("DROP INDEX issue_task_links_target")
+        raw.execute("DROP INDEX autopilot_event_kind")
     with pytest.raises(ValueError, match=f"Unsupported database schema {storage.SCHEMA_VERSION}"), reader.connect():
         pytest.fail("Tampered schema must bypass cache and fail closed")
     assert structure_calls == 2

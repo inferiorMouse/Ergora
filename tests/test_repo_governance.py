@@ -1493,7 +1493,6 @@ def test_console_html_declares_obsidian_studio_shell_and_preserves_contract_hook
     required_tabs = (
         "overview",
         "tools",
-        "issues",
         "memory",
         "skills",
         "retrospectives",
@@ -1548,7 +1547,7 @@ def test_docs_concepts_and_zensical_navigation_integrity(monkeypatch: pytest.Mon
     for asset in publication.assets:
         data = pub.read_input(ROOT / "docs" / asset).decode()
         assert not _EXTERNAL_WEB_REF_RE.search(data), asset
-    assert len(publication.pages) == 162
+    assert len(publication.pages) == 160
     for source in publication.pages:
         assert pub.read_input(ROOT / source), source
 

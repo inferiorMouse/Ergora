@@ -1,4 +1,4 @@
-"""Regression tests for autopilot, storage, evidence, and issue-writeback reliability fixes."""
+"""Regression tests for autopilot, storage, and evidence reliability fixes."""
 
 from __future__ import annotations
 

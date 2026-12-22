@@ -679,15 +679,8 @@
       "capabilities": [],
       "operations": {
         "tracker": [
-          "issue.show",
-          "issue.writeback.prepare",
-          "issue.writeback.label-prepare",
-          "issue.writeback.status",
-          "issue.writeback.send",
-          "issue.writeback.observe",
-          "issue.candidate.observe",
-          "issue.review.link",
-          "issue.review.show"
+          "review.collect",
+          "ops.github.readonly"
         ]
       },
       "platforms": [],
@@ -768,7 +761,7 @@
         ],
         "additionalProperties": false
       },
-      "note": "GitHub/GitLab 工单上下文与显式候选评论；只保存凭据变量名。写入需已导出v7候选及精确意图确认；unknown不重发。读取不授予执行权限；更新时间/ETag不是写入CAS。",
+      "note": "只读 GitHub 仓库、工单与 PR 来源配置；仅保存凭据环境变量名，不授予执行权限，不执行远端写入。",
       "installation": null
     },
     "gitlab": {
@@ -780,14 +773,7 @@
       "capabilities": [],
       "operations": {
         "tracker": [
-          "issue.show",
-          "issue.writeback.prepare",
-          "issue.writeback.status",
-          "issue.writeback.send",
-          "issue.writeback.observe",
-          "issue.candidate.observe",
-          "issue.review.link",
-          "issue.review.show"
+          "review.collect"
         ]
       },
       "platforms": [],
@@ -859,7 +845,7 @@
         ],
         "additionalProperties": false
       },
-      "note": "GitHub/GitLab 工单上下文与显式候选评论；只保存凭据变量名。写入需已导出v7候选及精确意图确认；unknown不重发。读取不授予执行权限；更新时间/ETag不是写入CAS。",
+      "note": "只读 GitLab 项目与 MR 来源配置；仅保存凭据环境变量名，不授予执行权限，不执行远端写入。",
       "installation": null
     },
     "antigravity-cli": {

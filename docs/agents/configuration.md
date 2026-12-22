@@ -64,7 +64,7 @@ python3 "/PATH/TO/CURRENT_NATIVE/bootstrap/configure-model.py" \
 |Memory|SQLite|Save, revise, retrieve and restore|
 |Skill candidates|Manual import|Trusted evaluation and explicit adoption|
 |Source material|Explicit URL|Bounded observation, snapshots and review|
-|Project issues|Local manual, GitHub, GitLab|Read sources through CLI/HTTP, freeze snapshots, explicitly comment on exported candidates; GitHub can add one existing candidate label by native ID|
+|Project issues|Local manual, GitHub, GitLab|Local manual tracking; same-repository PR/MR review collection (`ergora review collect` for GitHub and GitLab); bounded read-only GitHub inspection (`ergora ops github`)|
 
 Authenticate using each tool's login or environment variables. Configuration stores only credential variable names; do not enter secrets on the page. Select the model for each role separately. pi requires a `provider/model` ID. Implementation and review default to Codex. Custom commands receive prompts on stdin and start through argv, without shell concatenation. Installed, connected, authenticated and accepted through a task are distinct states.
 

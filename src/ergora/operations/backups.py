@@ -19,8 +19,6 @@ from typing import Any
 import ergora.definitions.agents as agent_definitions
 import ergora.definitions.skills as skill_assets
 import ergora.definitions.workflows as workflow_definitions
-import ergora.issues.application as issues
-import ergora.issues.writebacks as issue_writebacks
 from ergora.configuration import validation as contracts
 from ergora.definitions.bundles import parse_json
 from ergora.storage.assets import (
@@ -606,7 +604,7 @@ def _check_assets(db: sqlite3.Connection, data: Path, original_home: Path) -> di
             if actual != row["sha"]:
                 raise ValueError(f"Source snapshot identity does not match database: {relative}")
             checked["source_snapshots"] += 1
-    return {**checked, **issues.validate_storage(db), **issue_writebacks.validate_storage(db)}
+    return checked
 
 
 def _validate_manifest_document(encoded: bytes) -> tuple[dict, Path]:

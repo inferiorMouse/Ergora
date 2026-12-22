@@ -9,7 +9,7 @@
 | 变更内容 | 首先阅读的所有者与真实消费方 | 章节 |
 | --- | --- | --- |
 | 角色调用哪个模型或 CLI | `configuration.catalog`、`configuration.bindings`、`agents.backend_adapters.registry`；消费方 `agents.attempts.run_admission` / `agents.runs` / `agents.attempts.invocation` | [Agent 与外部来源](#agent-与外部来源) |
-| 工单平台与原始 PR/MR 关联 | `issues.backends`、`issues.identity`；消费方 `issues.application`、`issues.writebacks`、`review.sources` | [Agent 与外部来源](#agent-与外部来源) |
+| 只读工单来源与 PR/MR 采集 | `issues.backends`、`issues.identity`、`issues.remote_readonly`；消费方 `review.sources`、`operations.tools`、`evidence.handoff`、`interfaces.terminal.cluster_cli` | [Agent 与外部来源](#agent-与外部来源) |
 | 角色、专长、嵌套模板、Skill/MCP/上下文 | `definitions.agents`、`definitions.workflows`、`definitions.bundles`、`agents.mcp.scope` / `agents.mcp.view` / `agents.mcp.audit` | [定义与完整资源](#定义与完整资源) |
 | 项目配置、持久化格式或数据库迁移 | `configuration.projects`、`configuration.registrations`、`configuration.validation`、`storage.state` 及对应领域消费方 | [配置与持久化格式](#配置与持久化格式) |
 |图执行、取消与恢复|`graph.kernel`、`agents.tools.workflow_tools`、`execution` 与 `runtime.jobs`|[执行与证据](#执行与证据)|
@@ -29,9 +29,7 @@
 2. 在家族工厂中注册，并在需要时于[组件目录](../../../src/ergora/data/components.json)中声明配置字段、角色能力与平台支持；可选 SDK 仍保留在 extras 或独立工具环境中。`agents`、任务调度、CLI 与页面继续通过共享接口调用，不按新后端名称新增第二条分发分支。
 3. 在既有 [Agent 测试](../../../tests/test_agents.py) 的真实构造与协议接缝处验证变更模式，覆盖真实故障路径而非仅做字面 `argv` 断言。将 `available`、凭据存在性、模式准入、实际调用与业务验收分别记录；不支持的模式必须显式失败。跨后端审查属于偏好策略，回退时必须保留真实原因。
 
-工单来源使用 [IssueBackend](../../../src/ergora/issues/backends.py) 及其家族工厂；[来源身份模块](../../../src/ergora/issues/identity.py)负责 API 基址、仓库命名空间与编号/`iid` 的规范化。原生 ID、仓库局部编号与完整正文不得互换或截断。通过[工单测试接缝](../../../tests/test_project_issues.py)校验分页、漂移、原生响应与可达错误；显式同仓 PR/MR 采集由[审查来源所有者](../../../src/ergora/review/sources.py)负责，用法见[审查材料指南](../review/materials.md)。该路径只读取原生仓库/请求观测与完整本地 Git 对象；分叉仓库（fork）、远端源码搜索、自动评论以及已合并 GitHub PR 采集仍不支持，既有候选关联也不能替代来源采集。
-
-只读采集与外部写入必须分离处理。新增评论或标签操作属于 [issue_writebacks](../../../src/ergora/issues/writebacks.py) 的领域动作契约，必须保留原始 intent/attempt/receipt 与未知状态对账；平台协议细节留在 `IssueBackend`。在缺乏明确写入需求与既有授权时，仅实现本地报告，默认不发评论、不审批、不合并。
+只读工单与 PR/MR 来源使用 [IssueBackend](../../../src/ergora/issues/backends.py) 及其家族工厂；[来源身份模块](../../../src/ergora/issues/identity.py)负责 API 基址、仓库命名空间与编号/`iid` 的规范化，[remote_readonly](../../../src/ergora/issues/remote_readonly.py) 为 `ergora ops github` 提供有界只读 GitHub 检查。原生 ID、仓库局部编号与完整正文不得互换或截断。通过[工单测试接缝](../../../tests/test_project_issues.py)校验原生响应、传输策略与可达错误；显式同仓 PR/MR 采集由[审查来源所有者](../../../src/ergora/review/sources.py)负责，用法见[审查材料指南](../review/materials.md)。该路径只读取原生仓库/请求观测与完整本地 Git 对象；分叉仓库（fork）、远端源码搜索、自动评论、远端写入以及已合并 GitHub PR 采集均不支持。
 
 ## 定义与完整资源
 

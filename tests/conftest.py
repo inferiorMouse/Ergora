@@ -14,7 +14,7 @@ import pytest
 from fixtures.agents_support import (
     make_native_session_case,
 )
-from fixtures.issues_support import candidate_for, make_issue_source, make_remote_candidate, writer_for
+from fixtures.issues_support import make_issue_source, writer_for
 from fixtures.registrations_support import (
     make_reference_installation,
     make_registration,
@@ -78,16 +78,6 @@ def source(tmp_path: Path):
 @pytest.fixture(params=["github", "gitlab"])
 def writer(source, monkeypatch, request):
     return writer_for(source, monkeypatch, request.param)
-
-
-@pytest.fixture
-def candidate(writer, monkeypatch):
-    return candidate_for(writer, monkeypatch)
-
-
-@pytest.fixture
-def remote(candidate, monkeypatch):
-    return make_remote_candidate(candidate, monkeypatch)
 
 
 @pytest.fixture

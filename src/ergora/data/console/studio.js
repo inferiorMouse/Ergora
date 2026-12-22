@@ -7,7 +7,7 @@ import { app } from "./state.js";
 
 const ZONE_TABS = {
   workspace: ["overview", "tools", "memory", "research"],
-  delivery: ["issues", "autopilot"],
+  delivery: ["autopilot"],
   training: ["skills", "retrospectives"],
   definitions: ["definitions"],
 };
@@ -17,7 +17,6 @@ const TAB_LABELS = {
   tools: ["⌘", "工具绑定", "workspace"],
   memory: ["▤", "长期记忆", "workspace"],
   research: ["◎", "资料观察", "workspace"],
-  issues: ["▧", "工单来源", "delivery"],
   autopilot: ["✦", "Autopilot 自动驾驶", "delivery"],
   skills: ["◇", "Skill 演进", "training"],
   retrospectives: ["↻", "复盘改进", "training"],
