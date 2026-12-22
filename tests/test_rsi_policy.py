@@ -11,6 +11,7 @@ import pytest
 from fixtures import autopilot_support as persistence
 
 from ergora.autopilot import handoff
+from ergora.autopilot.coordination import distillation
 from ergora.autopilot.inputs import _sources
 from ergora.autopilot.prompts import _task_context, _tasks
 from ergora.improvement import evaluation
@@ -591,8 +592,8 @@ def test_engine_distills_terminal_failure_without_attaching_it_to_blind_review(b
 
     assert "recalled_lessons" not in run["initial_context"]
     if not configured:
-        assert engine.distill_terminal_lessons(state, run["run_id"], send=no_send)["status"] == "recorded"
-    assert engine.distill_terminal_lessons(state, run["run_id"], send=no_send)["status"] == "no-new-lesson"
+        assert distillation.distill_terminal_lessons(state, run["run_id"], send=no_send)["status"] == "recorded"
+    assert distillation.distill_terminal_lessons(state, run["run_id"], send=no_send)["status"] == "no-new-lesson"
     next_run = engine.start_run(state, raw_config=run["config"], options=engine.StartOptions(auto_advance=False))
     recalled = _eligible_lessons(state, next_run)
     assert recalled["handles"] and "recalled_lessons" not in next_run["initial_context"]
@@ -732,7 +733,7 @@ def test_retry_committed_after_recheck_fences_lesson_writes(base, monkeypatch, b
         return {"tokens": 5, "response": {"evidence_sha256": request["evidence_sha256"], "selected_fact": "failure_signature"}}
 
     monkeypatch.setattr(observer_input, "lesson_evidence", read_then_retry)
-    assert engine.distill_terminal_lessons(state, run["run_id"], budget=budget, send=send) == {"status": "no-new-lesson", "reason": "snapshot-drift"}
+    assert distillation.distill_terminal_lessons(state, run["run_id"], budget=budget, send=send) == {"status": "no-new-lesson", "reason": "snapshot-drift"}
     assert not memory.list_active_local(state, "demo")
     markers = list(state.root.rglob("lesson-*.json"))
     if boundary == "synthesized-insert":
@@ -817,7 +818,7 @@ def test_mixed_backend_recall_matches_routes_but_stays_out_of_both_reviewers(bas
     assert run["status"] == "failed"
     scope = run["initial_context"]["repo_scope"]
     assert "backend" not in scope["applicability"]
-    recorded = engine.distill_terminal_lessons(state, run["run_id"])["card"]
+    recorded = distillation.distill_terminal_lessons(state, run["run_id"])["card"]
     failure = memory.lesson_from_markdown(recorded["text"], recorded["source"])
     assert failure is not None
     assert failure["repo_scope"]["applicability"]["backend"] == "codex"
@@ -918,7 +919,7 @@ def test_timed_out_run_distills_deterministic_lesson_outside_blind_admission(bas
     assert signal["signature"] == "timed_out_before_first_event/inactivity"
 
     # Auto-distillation already recorded the deterministic lesson with zero LLM calls; repeat is a no-op.
-    assert engine.distill_terminal_lessons(
+    assert distillation.distill_terminal_lessons(
         state, run["run_id"], send=lambda _: pytest.fail("timeout distillation must not call LLM")
     ) == {"status": "no-new-lesson", "reason": "duplicate"}
     active = memory.list_active_local(state, "demo")
@@ -967,12 +968,12 @@ def test_timed_out_run_distills_deterministic_lesson_outside_blind_admission(bas
     assert crash_ev["verified"] is True and crash_ev["metered_tokens"] is None, crash_ev
     assert crash_ev["signals"][0]["ambiguous"] is True
     assert crash_ev["signals"][0]["signature"].endswith("/process_exit")
-    assert engine.distill_terminal_lessons(state, crash_run["run_id"]) == {"status": "no-new-lesson", "reason": "synthesis-required"}
+    assert distillation.distill_terminal_lessons(state, crash_run["run_id"]) == {"status": "no-new-lesson", "reason": "synthesis-required"}
 
 
 def test_zero_token_telemetry_eligibility_and_distill_budget_cross_platform(tmp_path):
     from ergora.agents.backend_adapters.antigravity import AntigravityBackend
-    from ergora.autopilot.coordination import engine, observer_input
+    from ergora.autopilot.coordination import observer_input
     from ergora.improvement import lessons
 
     attempt_id = "attempt-zero-token-1"
@@ -1053,7 +1054,7 @@ def test_zero_token_telemetry_eligibility_and_distill_budget_cross_platform(tmp_
     ):
         assert lessons.allows_zero_token_failure(status, [sig]) is False
 
-    budget = engine._default_distill_budget({"wall_seconds": 0.5, "metered_tokens": 0})
+    budget = distillation._default_distill_budget({"wall_seconds": 0.5, "metered_tokens": 0})
     assert budget.wall_cap == 180.0 and budget.tokens == 65_536
 
 
@@ -1064,8 +1065,6 @@ def test_zero_token_telemetry_eligibility_and_distill_budget_cross_platform(tmp_
 def test_distillation_inactivity_respects_effort_and_effective_wall(monkeypatch, effort, grant, wall, idle):
     from types import SimpleNamespace
 
-    from ergora.autopilot.coordination import engine
-
     def invoke(binding, role, prompt, cwd, output, timeout, schema, **options):
         assert binding["reasoning_effort"] == effort and role == "reviewer" and options["mode"] == "text-only"
         assert timeout == wall and options["deadline"] == 42 + wall and options["inactivity_timeout"] == idle
@@ -1074,9 +1073,9 @@ def test_distillation_inactivity_respects_effort_and_effective_wall(monkeypatch,
         result.write_text(json.dumps({"artifacts": {"response": json.dumps({"selected_fact": None})}}))
         return {"status": "succeeded", "result": str(result), "telemetry": {"total_tokens": 20}}
 
-    monkeypatch.setattr(engine, "time", SimpleNamespace(monotonic=lambda: 42))
-    monkeypatch.setattr(engine.agent_invocation, "invoke", invoke)
-    send = engine._build_distill_sender("codex", model="gpt-6.3-astra", effort=effort)
+    monkeypatch.setattr(distillation, "time", SimpleNamespace(monotonic=lambda: 42))
+    monkeypatch.setattr(distillation.agent_invocation, "invoke", invoke)
+    send = distillation._build_distill_sender("codex", model="gpt-6.3-astra", effort=effort)
     assert send({"timeout_seconds": grant}) == {"tokens": 20, "response": {"selected_fact": None}}
 
 
@@ -1085,7 +1084,6 @@ def test_distill_cli_opt_in_backend_synthesizes_ambiguous_process_exit(base, mon
     import json
 
     from ergora.agents.attempts import invocation
-    from ergora.autopilot.coordination import engine
     from ergora.improvement import memory
     from ergora.interfaces import cli
 
@@ -1103,11 +1101,11 @@ def test_distill_cli_opt_in_backend_synthesizes_ambiguous_process_exit(base, mon
     assert cli.main(["--home", str(state.root), "run", "distill", run["run_id"], "--model", "gpt-6.2-sol"]) != 0
     assert "require --backend" in capsys.readouterr().err
     with pytest.raises(ValueError, match="Cannot combine explicit send"):
-        engine.distill_terminal_lessons(
+        distillation.distill_terminal_lessons(
             state,
             run["run_id"],
             send=lambda _: {},
-            synthesis=engine.DistillSynthesisOptions(backend="codex"),
+            synthesis=distillation.DistillSynthesisOptions(backend="codex"),
         )
 
     # Opt-in --backend invokes read-only text-only synthesis and records the lesson.
@@ -1146,8 +1144,8 @@ def test_distill_cli_opt_in_backend_synthesizes_ambiguous_process_exit(base, mon
 
     # Second call sees the already-recorded lesson and spends zero tokens.
     monkeypatch.setattr(invocation, "invoke", lambda *a, **kw: pytest.fail("duplicate distill must not invoke backend"))
-    assert engine.distill_terminal_lessons(
-        state, run["run_id"], synthesis=engine.DistillSynthesisOptions(backend="codex", model="gpt-6.2-sol")
+    assert distillation.distill_terminal_lessons(
+        state, run["run_id"], synthesis=distillation.DistillSynthesisOptions(backend="codex", model="gpt-6.2-sol")
     ) == {"status": "no-new-lesson", "reason": "duplicate"}
 
 
@@ -1325,7 +1323,7 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=Fals
 def test_distill_workspace_resolution_from_original_review(base, monkeypatch, workflow, diagnosis):
     import hashlib
 
-    from ergora.autopilot.coordination import engine, observer_input
+    from ergora.autopilot.coordination import observer_input
     from ergora.improvement import lessons, memory
 
     state, run, baseline, head = _workspace_run(base, monkeypatch, workflow, incomplete=diagnosis is None)
@@ -1363,7 +1361,7 @@ def test_distill_workspace_resolution_from_original_review(base, monkeypatch, wo
     assert f"{diagnosis} -> Verified non-collective abort on real callers" in card["text"]
     recalled = lessons.recall_lessons(state, "demo", repo_scope=run["initial_context"]["repo_scope"])
     assert [h["category"] for h in recalled["handles"]] == ["verified_resolution"]
-    assert engine.distill_terminal_lessons(state, run_id) == {"status": "no-new-lesson", "reason": "duplicate"}
+    assert distillation.distill_terminal_lessons(state, run_id) == {"status": "no-new-lesson", "reason": "duplicate"}
 
     stored["leaves"].reverse()
     persistence.replace_document(directory, stored)
@@ -1476,12 +1474,12 @@ def test_verified_resolution_uses_shared_troubleshooting_writer(base, monkeypatc
 @pytest.mark.skipif(os.name == "nt", reason="Executable provider fixture")
 @pytest.mark.parametrize("failed", [True, False])
 def test_missing_provider_metering_has_a_specific_reason(base, monkeypatch, failed):
-    from ergora.autopilot.coordination import engine, observer_input
+    from ergora.autopilot.coordination import observer_input
 
     state, run, snapshot = _terminal_review(base, monkeypatch, failed=failed, metered=False)
     evidence = observer_input.lesson_evidence(state, "demo", run["run_id"], snapshot)
     assert evidence["reason"] == "missing-metering"
-    assert engine.distill_terminal_lessons(state, run["run_id"]) == {"status": "no-new-lesson", "reason": "missing-metering"}
+    assert distillation.distill_terminal_lessons(state, run["run_id"]) == {"status": "no-new-lesson", "reason": "missing-metering"}
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
@@ -1499,7 +1497,7 @@ def test_resolution_without_host_acceptance_never_enters_recall(base, monkeypatc
     evidence = observer_input.lesson_evidence(state, "demo", run_id, run["admission"]["coverage"]["root_digest"])
     assert evidence["verified"] and not evidence["signals"] and evidence["reason"] == "host-acceptance-not-configured"
     expected = {"status": "no-new-lesson", "reason": "host-acceptance-not-configured"}
-    assert engine.distill_terminal_lessons(state, run_id, send=lambda _: pytest.fail("unexpected synthesis")) == expected
+    assert distillation.distill_terminal_lessons(state, run_id, send=lambda _: pytest.fail("unexpected synthesis")) == expected
     assert cli.main(["--home", str(state.root), "run", "distill", run_id]) == 0
     assert json.loads(capsys.readouterr().out) == expected
     assert not list(state.root.rglob("lesson-*.json"))
@@ -1515,7 +1513,6 @@ def test_resolution_without_host_acceptance_never_enters_recall(base, monkeypatc
     ({"change": None}, "no-change"), ({"change": "empty"}, "no-change"), ({"change": "revert"}, "no-change"),
 ])
 def test_resolution_requires_both_approvals_and_a_committed_change(base, monkeypatch, options, reason):
-    from ergora.autopilot.coordination import engine
     from ergora.improvement import memory
 
     state, run, baseline, head = _workspace_run(base, monkeypatch, "dev-loop", **options)
@@ -1524,7 +1521,7 @@ def test_resolution_requires_both_approvals_and_a_committed_change(base, monkeyp
         assert head != baseline and receipt["commits_since_baseline"]
         assert receipt["change_metrics"]["cumulative"]["files"] == 0 and receipt["acceptance_check"]["passed"]
     assert not memory.records(state, "demo")
-    assert engine.distill_terminal_lessons(state, run["run_id"]) == {"status": "no-new-lesson", "reason": reason}
+    assert distillation.distill_terminal_lessons(state, run["run_id"]) == {"status": "no-new-lesson", "reason": reason}
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")

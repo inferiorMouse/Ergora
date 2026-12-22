@@ -2,22 +2,16 @@
 
 from __future__ import annotations
 
-import json
-import math
-import time
 import uuid
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, suppress
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Unpack
 
-import ergora.agents.attempts.invocation as agent_invocation
 import ergora.agents.mcp.scope as mcp_scope
 import ergora.configuration.routing as configuration_routing
-import ergora.definitions.agents as agent_definitions
-import ergora.definitions.skills as skill_definitions
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents.backend_adapters import registry as backends
 from ergora.agents.workflows import graph_bindings
@@ -28,7 +22,7 @@ from ergora.autopilot.coordination import (
     _review_planning,
     _scheduler,
     _session_projection,
-    observer_input,
+    distillation,
 )
 from ergora.autopilot.inputs import _admission, _grants, _provenance, _snapshots, _sources, _views
 from ergora.autopilot.policy import _isolation_hints, benchmark, profiles, slice_metrics
@@ -81,14 +75,13 @@ from ergora.evidence import surface_facts
 from ergora.evidence.mcp_cleanup import require_same_git_repository
 from ergora.execution.capabilities import acceptance_capability, execution_capability_matrix
 from ergora.graph.kernel import RoundPlan, root_input_port
-from ergora.improvement import lessons, observer_budget
+from ergora.improvement import lessons
 from ergora.review import findings, hotspot_tool, packets, preflight, tiering
 from ergora.runtime import landlock
 from ergora.storage.assets import (
     canonical_json_bytes,
     canonical_sha256,
     fsync_directory,
-    read_regular_bytes,
     without_publication_recovery,
     write_immutable_record,
 )
@@ -130,7 +123,6 @@ __all__ = [
     "bind_start_options",
     "comparison_arm_digests",
     "decide_run",
-    "distill_terminal_lessons",
     "format_event_line",
     "incumbent_at",
     "inspect_run",
@@ -956,6 +948,8 @@ def _prepare_start_admission(
     definition = root_doc["definition"]
     grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
     previewed = workflow_definitions.preview(state.root, root_id, root_version, grant)
+    if previewed["instances"][0].get("completion", {}).get("continue_after_failure"):
+        raise ValueError("Autopilot cannot honor continue_after_failure; run via `ergora workflow plumbing run`")
     declared_leaves = _scheduler.extract_leaves(previewed)
     bundled = next((item for item in preset_map.values() if previewed["root"] in item["workflows"]), {})
     if preset_id and preset_id != bundled.get("id"):
@@ -995,7 +989,9 @@ def _prepare_start_admission(
     stub_run["leaves"] = effective_leaves
     _bind_revision_target(admission_meta, config, bundled.get("revise_from", slots.revision_target if slots else None), effective_leaves)
     _admission.validate_loop_controls(stub_run, effective_leaves)
-    profiles.bind_workflow_budget(config, kind, default_concurrency=_review_concurrency(stub_run, previewed))
+    admission_meta["default_max_rounds_exceeds_one"] = profiles.bind_workflow_budget(
+        config, kind, default_concurrency=_review_concurrency(stub_run, previewed),
+    )
     benchmark_grant = config.get("loop", {}).get("benchmark")
     _check_review_inputs(stub_run, opts)
     frozen = frozen or _freeze_start_context(config, project, stub_run, opts, artifacts)
@@ -1048,7 +1044,7 @@ def _prepare_start_admission(
         for path in leaf["permissions"]["read"]
     )
     skill_diagnostics, mandatory_skills, optional_skills = _admission.skill_attachment_requirements(state.root, previewed, routes)
-    skill_diagnostics.extend(skill_definitions.skill_hints(
+    skill_diagnostics.extend(_project_skills.skill_hints(
         bundled.get("id"), initial_context, effective_leaves, config.get("leaf_skills", {}),
     ))
     admission = _admission.admission_report(
@@ -1415,161 +1411,11 @@ def start_run(
         staging.close()
 
 
-_DISTILL_MIN_WALL_SECONDS = 180.0
-_DISTILL_MAX_WALL_SECONDS = 300.0
-_DISTILL_MIN_TOKENS = 65_536
-_DISTILL_MAX_TOKENS = 262_144
-
-
-def _decode_synthesis_response(raw: Any) -> dict[str, Any]:
-    if not isinstance(raw, str):
-        raise ValueError("Synthesis backend returned non-string artifacts.response")
-    text = raw.strip()
-    if text.startswith("```"):
-        lines = text.splitlines()
-        if len(lines) >= 2 and lines[-1].strip() == "```":
-            text = "\n".join(lines[1:-1]).strip()
-    parsed = json.loads(text)
-    if not isinstance(parsed, dict):
-        raise ValueError("Synthesis backend artifacts.response must be a JSON object")
-    return parsed
-
-
-def _metered_synthesis_tokens(document: dict[str, Any]) -> int:
-    telemetry = document.get("telemetry")
-    if isinstance(telemetry, dict) and type(telemetry.get("total_tokens")) is int and telemetry["total_tokens"] > 0:
-        return int(telemetry["total_tokens"])
-    raise ValueError("Synthesis backend returned no positive metered token count")
-
-
-def _build_distill_sender(
-    backend: str,
-    *,
-    model: str | None = None,
-    effort: str | None = None,
-    codex_config: Path | str | None = None,
-) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    binding: dict[str, Any] = {"tool": backend}
-    if model is not None:
-        binding["model"] = model
-    if effort is not None:
-        binding = configuration_routing.apply_tool_effort(binding, effort)
-    agent_invocation.validate_binding("reviewer", binding, formal=True)
-    schema = agent_definitions.result_schema(["response"], False)
-    resolved_codex = Path(codex_config).expanduser() if codex_config is not None else None
-
-    def send(request: dict[str, Any]) -> dict[str, Any]:
-        payload = canonical_json_bytes(request).decode("utf-8")
-        prompt = (
-            "You are performing a read-only 2-pass lesson distillation on a verified Ergora terminal signal.\n"
-            "Follow request.passes strictly against the observation JSON below without assuming unverified causes.\n"
-            "Set artifacts.response to ONLY one raw JSON object (no prose, no markdown fences) with exact keys:\n"
-            '{"evidence_sha256": "<exact request.evidence_sha256>", "selected_fact": "<category>" or null}\n'
-            "Use null for selected_fact unless the evidence unambiguously supports the requested category.\n\n"
-            f"Observation JSON:\n{payload}\n"
-        )
-        raw_timeout = request["timeout_seconds"]
-        if not isinstance(raw_timeout, int | float) or isinstance(raw_timeout, bool) or not math.isfinite(raw_timeout) or raw_timeout <= 0:
-            raise ValueError("Retrospective wall or cost cap exhausted")
-        timeout = min(_DISTILL_MAX_WALL_SECONDS, float(raw_timeout))
-        deadline = time.monotonic() + timeout
-        inactivity = timeout if effort == "persistent" else min(180.0, timeout)
-        with TemporaryDirectory(prefix="ergora-distill-") as tmp:
-            root = Path(tmp)
-            cwd = root / "cwd"
-            cwd.mkdir(mode=0o700)
-            output = root / "out"
-            doc = agent_invocation.invoke(
-                binding,
-                "reviewer",
-                prompt,
-                cwd,
-                output,
-                timeout,
-                schema,
-                codex_config=resolved_codex,
-                mode="text-only",
-                deadline=deadline,
-                inactivity_timeout=inactivity,
-            )
-            if doc.get("status") != "succeeded" or not isinstance(doc.get("result"), str):
-                raise RuntimeError(f"Synthesis backend failed: {doc.get('error') or doc.get('status')}")
-            result = json.loads(read_regular_bytes(Path(doc["result"]), max_bytes=262_144).decode("utf-8"))
-            response = _decode_synthesis_response((result.get("artifacts") or {}).get("response"))
-            return {"tokens": _metered_synthesis_tokens(doc), "response": response}
-
-    return send
-
-
-@dataclass(frozen=True)
-class DistillSynthesisOptions:
-    """Opt-in read-only backend routing for synthesizing an ambiguous terminal signal."""
-
-    backend: str
-    model: str | None = None
-    effort: str | None = None
-    codex_config: Path | str | None = None
-
-
-def _default_distill_budget(evidence: dict[str, Any]) -> observer_budget.ObserverBudget:
-    raw_wall = evidence.get("wall_seconds")
-    wall = (
-        float(raw_wall)
-        if isinstance(raw_wall, int | float) and not isinstance(raw_wall, bool)
-        else _DISTILL_MIN_WALL_SECONDS
-    )
-    seconds = min(_DISTILL_MAX_WALL_SECONDS, max(_DISTILL_MIN_WALL_SECONDS, wall))
-    raw_tokens = evidence.get("metered_tokens")
-    observed_tokens = int(raw_tokens) if type(raw_tokens) is int and raw_tokens > 0 else _DISTILL_MIN_TOKENS
-    tokens = min(_DISTILL_MAX_TOKENS, max(_DISTILL_MIN_TOKENS, observed_tokens))
-    return observer_budget.ObserverBudget(time.monotonic() + seconds, tokens, seconds)
-
-
-def distill_terminal_lessons(
-    state: State,
-    run_id: str,
-    *,
-    send=None,
-    budget=None,
-    synthesis: DistillSynthesisOptions | None = None,
-) -> dict:
-    """Read the committed terminal evidence and recheck its identity before saving a local lesson."""
-    if synthesis is not None and send is not None:
-        raise ValueError("Cannot combine explicit send transport with synthesis options")
-    sender = (
-        _build_distill_sender(
-            synthesis.backend,
-            model=synthesis.model,
-            effort=synthesis.effort,
-            codex_config=synthesis.codex_config,
-        )
-        if synthesis is not None
-        else send
-    )
-    _, run = _store.load_run_projection(state, run_id)
-    snapshot = run["admission"]["coverage"]["root_digest"]
-
-    def evidence():
-        return observer_input.lesson_evidence(state, run["project"], run_id, snapshot)
-
-    current_evidence = evidence()
-    effective_budget = budget
-    if sender is not None and effective_budget is None and synthesis is not None:
-        effective_budget = _default_distill_budget(current_evidence)
-    return lessons.distill_lessons(
-        state,
-        current_evidence,
-        send=sender,
-        budget=effective_budget,
-        recheck=evidence,
-    )
-
-
 def _after_transition(state: State, run: dict) -> dict:
     if run["status"] == "completed" and "council_round" in run.get("admission", {}):
         run["design_dossier"] = _dossier.inspect(state, run, publish=True)
     if run["status"] in ("completed", "failed") and run["config"].get("distill_lessons"):
-        distill_terminal_lessons(state, run["run_id"])
+        distillation.distill_terminal_lessons(state, run["run_id"])
     if advisory := slice_metrics.status_advisory(run):
         run["compaction_advisory"] = advisory
     return run

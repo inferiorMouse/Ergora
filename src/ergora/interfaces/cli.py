@@ -938,7 +938,8 @@ def _handle_project(args) -> int:
 
 
 def _handle_issue(args) -> int:
-    state = State(args.home)
+    read_only = args.operation in {"show", "snapshot", "snapshots", "links", "review-link-show", "writeback-status"}
+    state = State(args.home, read_only=read_only)
     operations = {
         "show": lambda: issues.show(state, args.project, args.issue_id),
         "capture": lambda: issues.capture(state, args.project, args.issue_id, args.revision),
@@ -1190,7 +1191,8 @@ def _handle_agent_definition(args):
 
 
 def _handle_agent(args) -> int:
-    state = State(args.home)
+    read_only = args.operation in {"sessions", "session", "continuation-receipt", "runs", "output"}
+    state = State(args.home, read_only=read_only)
     operations = {
         "sessions": lambda: session_records.sessions(state, args.project, after=args.after, limit=args.limit, intent_id=args.intent),
         "session": lambda: session_records.inspect_session(state, args.project, args.id, after=args.after, limit=args.limit),

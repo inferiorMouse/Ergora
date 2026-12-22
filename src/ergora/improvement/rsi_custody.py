@@ -6,6 +6,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import sys
@@ -107,13 +108,34 @@ def _encode(value):
     return data
 
 
+def _custody_hint(
+    optimization_id: str | None = None,
+    *,
+    revision: int | None = None,
+    include_receipt: bool = True,
+) -> str:
+    oid = shlex.quote(optimization_id) if isinstance(optimization_id, str) and optimization_id else "ID"
+    parts = [
+        f"Inspect `ergora exp decisions` and `ergora exp history --id {oid}`.",
+        "Compare the current owner and digest.",
+    ]
+    if include_receipt and type(revision) is int:
+        parts.append(
+            f"If a sealed verification receipt exists, inspect it with `ergora exp receipt --id {oid} --expected-revision {revision}`."
+        )
+    return " ".join(parts)
+
+
 def _load(db, oid, revision=...):
     row = db.execute("SELECT document FROM optimizations WHERE id=? AND id GLOB 'rsi:v1:*'", (oid,)).fetchone()
     if not row:
-        raise ValueError("Unknown optimization")
+        raise ValueError("Unknown optimization. Inspect `ergora exp decisions` to list current optimization IDs.")
     doc = json.loads(row[0])
     if revision is not ... and (type(revision) is not int or revision != doc["revision"]):
-        raise ValueError("Stale optimization revision")
+        raise ValueError(
+            "Stale optimization revision. "
+            f"{_custody_hint(doc.get('id') or oid, revision=doc.get('revision'), include_receipt='verification_blob' in doc)}"
+        )
     return doc
 
 
@@ -145,7 +167,7 @@ def _save(db, doc, status, **fields):
     changed = db.execute("""UPDATE optimizations SET document=? WHERE id=? AND project=?
         AND json_extract(document,'$.revision')=?""", (encoded, doc["id"], doc["project"], doc["revision"]))
     if changed.rowcount != 1:
-        raise ValueError("Stale optimization revision")
+        raise ValueError(f"Stale optimization revision. {_custody_hint(doc.get('id'), include_receipt=False)}")
     _archive(db, result, encoded)
     return result
 
@@ -327,7 +349,12 @@ def reconcile_optimization(state, *, optimization_id, expected_revision, resolut
     if resolution not in ("abort", "retry"):
         raise ValueError("Expected abort or retry")
     if state.read_only:
-        raise ValueError("Cannot reconcile on read-only state")
+        oid = shlex.quote(optimization_id) if isinstance(optimization_id, str) and optimization_id else "ID"
+        raise ValueError(
+            "Cannot reconcile on read-only state. "
+            f"Inspect `ergora exp decisions` and `ergora exp history --id {oid}` first, then retry "
+            "reconciliation against a writable Ergora home only if verification was interrupted."
+        )
     reader = State(state.root, read_only=True)
 
     def recoverable():
@@ -689,7 +716,7 @@ def verification_receipt(state, *, optimization_id, expected_revision):
     """Recover the signed handoff after losing the verifier output."""
     doc = state.read_query(lambda db: _load(db, optimization_id, expected_revision))
     if "verification_blob" not in doc:
-        raise ValueError("No sealed verification receipt")
+        raise ValueError(f"No sealed verification receipt. {_custody_hint(doc.get('id') or optimization_id, include_receipt=False)}")
     _, signed = _authenticate(state, doc, doc["candidate_digest"])
     return signed
 
@@ -709,13 +736,19 @@ def _require_head(db, doc):
     head = _head(db, doc)
     if (doc["status"] not in _ACTIVE or not head
             or any(head.get(k) != doc.get(k) for k in ("id", "revision", "selected_digest", "previous_optimization_id"))):
-        raise ValueError("Expected an active adoption, candidate may have been superseded")
+        raise ValueError(
+            "Expected an active adoption, candidate may have been superseded. "
+            f"{_custody_hint(doc.get('id'), revision=doc.get('revision'), include_receipt='verification_blob' in doc)}"
+        )
 
 
 def _approve(state, db, doc, activation):
     head = _head(db, doc)
     if head and head["selected_digest"] != doc["incumbent_digest"]:
-        raise ValueError("Incumbent changed since proposal")
+        raise ValueError(
+            "Incumbent changed since proposal. "
+            f"{_custody_hint(doc.get('id'), revision=doc.get('revision'), include_receipt='verification_blob' in doc)}"
+        )
     previous = head if head and head["status"] in _ACTIVE else None
     _allowed(state, db, doc["project"], doc["hypothesis_key"], doc["causal_discriminator"])
     return _save(db, doc, "adopted", selected_digest=doc["candidate_digest"], operator_approved=True, adopted_at=now(),

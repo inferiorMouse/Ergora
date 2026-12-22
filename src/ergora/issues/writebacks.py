@@ -1,8 +1,10 @@
 """Explicit candidate writebacks; native observations never replace a send receipt."""
 
 import json
+import shlex
 import string
 from abc import ABC, abstractmethod
+from typing import Any
 
 import ergora.configuration.projects as projects
 import ergora.issues.backends as issue_backends
@@ -220,9 +222,25 @@ def _record(row) -> dict:
                 or not result['received_at']):
             raise ValueError('Issue writeback result has no matching original attempt')
         action.match(intent, result['native'])
-    return {'project': row['project'], 'intent_sha256': row['sha'], 'intent': intent,
-            'status': 'acknowledged' if result is not None else 'unknown' if attempt is not None else 'prepared',
-            'attempt': attempt, 'result': result}
+    record_status = 'acknowledged' if result is not None else 'unknown' if attempt is not None else 'prepared'
+    record: dict[str, Any] = {
+        'project': row['project'],
+        'intent_sha256': row['sha'],
+        'intent': intent,
+        'status': record_status,
+        'attempt': attempt,
+        'result': result,
+    }
+    if record_status == 'unknown':
+        proj_q = shlex.quote(row['project'])
+        sha_q = shlex.quote(row['sha'])
+        record['recovery_hint'] = (
+            f'The request may have landed. Inspect offline state first with '
+            f'`ergora project issue writeback-status {proj_q} {sha_q}`. '
+            'Running writeback-observe queries the tracker and saves a new observation record, '
+            'and cannot acknowledge an unknown attempt. Do not prepare a replacement.'
+        )
+    return record
 
 
 def _load(db, project_id: str, digest: str) -> dict:

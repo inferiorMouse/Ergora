@@ -969,9 +969,11 @@ sys.exit("Sibling cancellation watchdog expired")
         decision = engine.DecisionOptions(expected_decision_id=run["pending_decision"]["decision_id"], clock=start.clock)
         run = engine.decide_run(state, rid, "retry", decision)
         assert run["pending_decision"]["kind"] == "budget_exhausted"
-        assert run["node_states"][_LEAF]["timeout_reason"] == "wall_timeout"
-        pending = run["node_states"]["root/sibling"]
-        assert pending["status"] == "pending" and pending["last_run_id"] is None
+        assert run["pending_decision"]["node"] is None
+        assert run["pending_decision"]["reason"] == "batch_wall_timeout"
+        for node_path in (_LEAF, "root/sibling"):
+            pending = run["node_states"][node_path]
+            assert pending["status"] == "pending" and pending["last_run_id"] is None
     for status in ("awaiting_decision", "aborted"):
         projection = observer_input.read_incident_projection(state, rid)
         assert projection["status"] == status and projection["completeness"] == "verified"
@@ -1247,3 +1249,126 @@ def test_acceptance_command_alone_detects_non_convergence(writer_workflow, monke
     metrics = _exp(state, capsys, "assess", "--id", adoption)
     assert metrics["eligible_exposures"] == metrics["pending_exposures"] == 1
     assert metrics["verified_completions"] == 0 and metrics["new_failure_classes"] == ["quality_non_convergence"]
+
+
+def test_operator_tightened_stays_frozen_when_preset_defaults_change_on_readback(lab, capsys, monkeypatch):
+    from ergora.autopilot.policy import profiles
+    from ergora.autopilot.settlement import _pauses
+
+    state, reviewer, _ = lab
+    _loop(lab)
+    tightened = _run(state, "Reject patch", workflow="loop", budget={"max_rounds": 1}, accept=False)
+    assert tightened["admission"]["default_max_rounds_exceeds_one"] is True
+    assert experience.show_run(state, tightened["run_id"])["incidents"][0]["operator_tightened"] is True
+
+    # Even if today's preset defaults change to max_rounds=1, historical readback preserves operator_tightened=True.
+    real_defaults = profiles._workflow_defaults
+    monkeypatch.setattr(profiles, "_workflow_defaults", lambda kind: {**real_defaults(kind), "max_rounds": 1})
+    view = observer_input.read_incident_projection(state, tightened["run_id"])
+    assert view["outcome"]["operator_tightened"] is True
+    shown = experience.show_run(state, tightened["run_id"])
+    assert shown["incidents"][0]["operator_tightened"] is True
+    groups = _exp(state, capsys, "failures", "--project", "demo")["clusters"]
+    group, = [g for g in groups if g["taxonomy"] == "quality_non_convergence"]
+    assert group["operator_tightened"] is True and group["actionable"] is False
+
+    # Conversely, a run admitted with default max_rounds=1 stays operator_tightened=False if defaults later exceed 1.
+    monkeypatch.setattr(profiles, "_workflow_defaults", real_defaults)
+    wf.imported(lab, wf.definition("single-review", [wf.leaf("audit", reviewer)]))
+    review_run = _run(state, "Reject patch", workflow="single-review", budget={"max_rounds": 1}, accept=False)
+    # Explicitly freeze as a single-round default (e.g., review-leaves preset) and verify catalog drift cannot flip it.
+    review_run["admission"]["default_max_rounds_exceeds_one"] = False
+    monkeypatch.setattr(profiles, "_workflow_defaults", lambda kind: {**real_defaults(kind), "max_rounds": 6})
+    facts = _pauses.quality_facts(review_run, review_run["acceptance_report"], review_run["leaves"])
+    assert facts["operator_tightened"] is False
+
+    # Legacy settled run lacking default_max_rounds_exceeds_one recovers historical operator_tightened from its
+    # corroborated final_acceptance checkpoint instead of recalculating from today's preset catalog.
+    with state.transaction() as db:
+        db.execute(
+            "UPDATE autopilot_runs SET document=json_remove(document, '$.admission.default_max_rounds_exceeds_one') WHERE run_id=?",
+            (tightened["run_id"],),
+        )
+    monkeypatch.setattr(profiles, "_workflow_defaults", lambda kind: {**real_defaults(kind), "max_rounds": 1})
+    legacy_view = observer_input.read_incident_projection(state, tightened["run_id"])
+    assert legacy_view["completeness"] == "verified"
+    assert legacy_view["outcome"]["operator_tightened"] is True
+    legacy_shown = experience.show_run(state, tightened["run_id"])
+    assert legacy_shown["incidents"][0]["operator_tightened"] is True
+    legacy_groups = _exp(state, capsys, "failures", "--project", "demo")["clusters"]
+    legacy_group, = [g for g in legacy_groups if g["taxonomy"] == "quality_non_convergence"]
+    assert legacy_group["operator_tightened"] is True and legacy_group["actionable"] is False
+
+    # If a legacy settled run has neither the frozen admission key nor a corroborated checkpoint boolean,
+    # readback preserves three-valued operator_tightened=None and NEVER turns unknown history actionable.
+    from ergora.autopilot.coordination import _incident_projection
+    from ergora.improvement import incident_clusters
+
+    legacy_facts = _pauses.quality_facts(
+        {**tightened, "admission": {k: v for k, v in tightened["admission"].items() if k != "default_max_rounds_exceeds_one"}},
+        tightened["acceptance_report"],
+        tightened["leaves"],
+        allow_catalog_fallback=False,
+    )
+    assert legacy_facts["operator_tightened"] is None
+    assert _incident_projection._corroborated_legacy_tightened(tightened, legacy_facts, False, []) is None
+
+    # Create a second one-round rejected run and strip BOTH admission key AND checkpoint operator_tightened
+    # on BOTH runs; neither show_run nor exp failures may coerce unknown to False or mark the cluster actionable!
+    monkeypatch.setattr(profiles, "_workflow_defaults", real_defaults)
+    tightened2 = _run(state, "Reject patch second", workflow="loop", budget={"max_rounds": 1}, accept=False)
+    for rid in (tightened["run_id"], tightened2["run_id"]):
+        with state.transaction() as db:
+            db.execute(
+                "UPDATE autopilot_runs SET document=json_remove(document, '$.admission.default_max_rounds_exceeds_one') WHERE run_id=?",
+                (rid,),
+            )
+            db.execute(
+                """UPDATE autopilot_events
+                   SET document=json_remove(document, '$.details.operator_tightened')
+                   WHERE run_id=? AND event='checkpoint_waiting'""",
+                (rid,),
+            )
+
+    monkeypatch.setattr(profiles, "_workflow_defaults", lambda kind: {**real_defaults(kind), "max_rounds": 1})
+    for rid in (tightened["run_id"], tightened2["run_id"]):
+        unknown_proj = observer_input.read_incident_projection(state, rid)
+        assert unknown_proj["completeness"] == "verified"
+        assert unknown_proj["outcome"]["operator_tightened"] is None
+        assert unknown_proj["outcome"]["operator_tightened_status"] == "unavailable"
+        unknown_shown = experience.show_run(state, rid)
+        assert [i for i in unknown_shown["incidents"] if i["taxonomy"] == "quality_non_convergence"] == []
+
+    unknown_clusters = _exp(state, capsys, "failures", "--project", "demo")["clusters"]
+    assert all(
+        not (g["taxonomy"] == "quality_non_convergence" and g["actionable"])
+        for g in unknown_clusters
+    )
+
+    # Direct three-valued cluster reduction: None is never coerced to False or counted toward actionable=True.
+    base_item = {
+        "taxonomy": "quality_non_convergence",
+        "node": None,
+        "signature": "non_convergence:loop:max_rounds:root/review",
+        "failure_kind": "max_rounds",
+        "project": "demo",
+        "workflow_id": "loop",
+        "workflow_version": "1",
+        "workflow_root_digest": "0" * 64,
+        "workflow_unattributed": False,
+    }
+    both_unknown, = incident_clusters.clusters(
+        [("r1", [{**base_item, "operator_tightened": None}]), ("r2", [{**base_item, "operator_tightened": None}])],
+        "signature",
+    )
+    assert both_unknown["operator_tightened"] is None and both_unknown["actionable"] is False
+    one_known_one_unknown, = incident_clusters.clusters(
+        [("r1", [{**base_item, "operator_tightened": False}]), ("r2", [{**base_item, "operator_tightened": None}])],
+        "signature",
+    )
+    assert one_known_one_unknown["operator_tightened"] is None and one_known_one_unknown["actionable"] is False
+    both_known_false, = incident_clusters.clusters(
+        [("r1", [{**base_item, "operator_tightened": False}]), ("r2", [{**base_item, "operator_tightened": False}])],
+        "signature",
+    )
+    assert both_known_false["operator_tightened"] is False and both_known_false["actionable"] is True

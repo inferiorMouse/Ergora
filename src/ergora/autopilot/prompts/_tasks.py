@@ -184,7 +184,7 @@ def _retry_diagnostic_line(run: dict[str, Any], leaf: dict[str, Any]) -> str | N
 def _compact_retry_line(run, leaf):
     active = _active_retry_context(run, leaf)
     if active is None or active[1] == "unknown":
-        raise workflow_definitions.PromptCapacityError("Cannot bind compact retry to a previous attempt")
+        raise _routing.LeafPromptCapacityError(leaf["path"], "Cannot bind compact retry to a previous attempt")
     context, previous, reason = active
     kind = context.get("failure_kind") or "failed"
     diagnostic = context.get("failure_diagnostic") or {}
@@ -198,7 +198,7 @@ def _compact_retry_line(run, leaf):
             detail += f" at {diagnostic['line']}:{diagnostic['column']}"
     line = prefix + detail
     if len(_task_context._task_bytes(["", _RETRY_DIAGNOSTIC_HEADING, line])) > 256 or len(line.splitlines()) != 1:
-        raise workflow_definitions.PromptCapacityError("Invalid or oversized retry identity")
+        raise _routing.LeafPromptCapacityError(leaf["path"], "Invalid or oversized retry identity")
     return line
 
 
@@ -600,8 +600,11 @@ def _fit_leaf_task(
             detail = " including the protected Experiment Ledger"
         if any(_projections.binding_note(note) for note in _projections.dispatch_notes(candidate_run, leaf)):
             detail += " including binding guidance or unresolved blockers"
-        raise workflow_definitions.PromptCapacityError(
+        raise _routing.LeafPromptCapacityError(
+            path,
             f"Autopilot leaf {path} cannot fit its complete prompt{detail} "
-            f"(compiled {actual_bytes} UTF-8 bytes > {eff_limit} limit, shortfall {max(0, actual_bytes - eff_limit)} bytes): {error}"
+            f"(compiled {actual_bytes} UTF-8 bytes > {eff_limit} limit, shortfall {max(0, actual_bytes - eff_limit)} bytes): {error}",
+            measured_bytes=actual_bytes,
+            limit_bytes=eff_limit,
         ) from error
     return _with_factual_tail_digest(candidate_run, leaf, task)

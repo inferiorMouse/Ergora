@@ -366,6 +366,14 @@ def diagnostic_pending(ctx, run, path):
         return True
 
 
+def should_pause_after_leaf(ctx: ExecContext, run: dict[str, Any], path: str) -> bool:
+    """Pause the round after a writer, verified triage, or pending diagnostic stop settles."""
+    if (run["admission"].get("trial_roles") or {}).get("writer") == path:
+        # Settle the sprint before the DAG can reserve a downstream reviewer.
+        return True
+    return (path == tiering.TRIAGE_LEAF and _completion.triage_ready(run)) or diagnostic_pending(ctx, run, path)
+
+
 def diagnostic_exit(ctx, run):
     """Called after draining the live window and on recovery before any new reservation."""
     policy = run.get("admission", {}).get("stop_on")

@@ -308,8 +308,11 @@ def verify_trial_workspace(workspace: Path, context: dict, expected_head: str) -
     dirs = verify_worktree_git_dirs(workspace)
     if _verify_rollback_head_ref(dirs) != context["workspace_branch"]:
         raise ValueError("Workspace branch changed since admission")
-    if _verified_real_git_head(workspace, dirs, label="Workspace HEAD") != expected_head:
-        raise ValueError("Workspace HEAD differs from the expected trial commit")
+    actual_head = _verified_real_git_head(workspace, dirs, label="Workspace HEAD")
+    if actual_head != expected_head:
+        raise ValueError(
+            f"Workspace HEAD differs from the expected trial commit (expected {expected_head}, observed {actual_head})"
+        )
     _check_workspace_clean(workspace, dirs, purpose="trial verification")
     return identity
 

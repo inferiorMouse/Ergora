@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import time
 import uuid
 from collections.abc import Sequence
@@ -49,7 +50,6 @@ from ergora.definitions.graph_contracts import fixed_check_review, is_readonly_a
 from ergora.definitions.workflows import PromptCapacityError
 from ergora.evidence import agent_sources
 from ergora.graph import kernel
-from ergora.review import tiering
 from ergora.storage import assets
 from ergora.storage.assets import canonical_sha256, is_link
 from ergora.storage.state import State, now
@@ -946,12 +946,13 @@ def _reset_aborted_siblings_for_reconciliation(
 class _BackfillRejection:
     """Pre-dispatch rejection encountered while sibling leaves in the window are still in flight."""
 
-    leaf: dict[str, Any]
+    leaf: dict[str, Any] | None
     status: str
     error: str
     timeout_reason: str | None = None
     flow_map_block: dict[str, Any] | None = None
     headroom: _control_flow.InsufficientHeadroom | None = None
+    remaining_wall_seconds: float | None = None
 
 
 def _flow_map_block_record(error: BaseException) -> dict[str, Any] | None:
@@ -973,28 +974,46 @@ class _WindowResult:
     backfill_rejection: _BackfillRejection | None = None
 
 
-def _match_rejected_leaf(candidates: list[dict[str, Any]], error_text: str) -> dict[str, Any]:
-    for leaf in candidates:
-        prefixes = (f"Autopilot leaf {leaf['path']} ", f"Autopilot leaf {leaf['path']}:")
-        if error_text.startswith(prefixes):
-            return leaf
-    for leaf in candidates:
-        if leaf["path"] in error_text:
-            return leaf
-    return candidates[0]
+_LEAF_REJECTIONS = (
+    FlowMapBlockError,
+    PromptCapacityError,
+    LeafAdmissionRejectionError,
+    _control_flow.InsufficientHeadroom,
+    _control_flow.WallBudgetExhausted,
+)
 
 
-_LEAF_REJECTIONS = (FlowMapBlockError, PromptCapacityError, LeafAdmissionRejectionError, _control_flow.InsufficientHeadroom)
-
-
-def _admission_rejection(candidates: list[dict], error: ValueError) -> _BackfillRejection:
+def _admission_rejection(candidates: list[dict[str, Any]], error: ValueError) -> _BackfillRejection | None:
+    by_path = {item["path"]: item for item in candidates}
     if isinstance(error, _control_flow.InsufficientHeadroom):
-        return _BackfillRejection(error.leaf, "budget_exhausted", str(error), headroom=error)
-    if isinstance(error, LeafAdmissionRejectionError):
-        leaf = next(item for item in candidates if item["path"] == error.leaf_path)
-    else:
-        leaf = _match_rejected_leaf(candidates, str(error))
-    return _BackfillRejection(leaf=leaf, status="failed", error=str(error), flow_map_block=_flow_map_block_record(error))
+        leaf_path = error.leaf.get("path") if isinstance(error.leaf, dict) else None
+        leaf = by_path.get(leaf_path) if isinstance(leaf_path, str) else None
+        if leaf is None:
+            return None
+        return _BackfillRejection(leaf, "budget_exhausted", str(error), headroom=error)
+    if isinstance(error, _control_flow.WallBudgetExhausted):
+        leaf_path = error.leaf.get("path") if isinstance(error.leaf, dict) else None
+        if leaf_path is not None:
+            leaf = by_path.get(leaf_path)
+            if leaf is None:
+                return None
+            return _BackfillRejection(
+                leaf, "budget_exhausted", str(error), timeout_reason="wall_timeout",
+                remaining_wall_seconds=error.remaining_wall_seconds,
+            )
+        return _BackfillRejection(
+            None, "budget_exhausted", str(error), timeout_reason="wall_timeout",
+            remaining_wall_seconds=error.remaining_wall_seconds,
+        )
+    leaf_path = getattr(error, "leaf_path", None)
+    if not isinstance(leaf_path, str) or leaf_path not in by_path:
+        return None
+    return _BackfillRejection(
+        leaf=by_path[leaf_path],
+        status="failed",
+        error=str(error),
+        flow_map_block=_flow_map_block_record(error),
+    )
 
 
 def _record_pre_dispatch_failure_locked(
@@ -1004,8 +1023,12 @@ def _record_pre_dispatch_failure_locked(
 ) -> dict[str, Any]:
     if rejection.headroom:
         return _pauses.pause_for_headroom(ctx, run, rejection.headroom)
-    leaf = rejection.leaf
     err = rejection.error[:MAX_SUMMARY_CHARS]
+    leaf = rejection.leaf
+    if leaf is None:
+        return _pauses.pause_for_batch_wall_timeout(
+            ctx, run, err, remaining_wall_seconds=rejection.remaining_wall_seconds,
+        )
     if rejection.status == "needs_reconciliation":
         return _settlement.record_reconciliation(ctx, run, leaf["path"], err)
     nstate = run["node_states"][leaf["path"]]
@@ -1142,6 +1165,18 @@ def _expected_trial_head(run: dict, writer: str) -> str | None:
     return run.get("working_incumbent_head")
 
 
+def _head_mismatch_message(run_id: str, reason: str, expected_head: str | None = None) -> str:
+    run_id_q = shlex.quote(run_id)
+    detail = reason
+    if expected_head and expected_head not in detail:
+        detail = f"{detail} (expected {expected_head})"
+    return (
+        f"{detail}. Preserve the worktree and original attempt. "
+        f"Run `ergora session next {run_id_q} --json` to inspect run state, "
+        "and verify the expected commit above before continuing. Do not reset HEAD or relaunch."
+    )
+
+
 def _prepare_batch_locked(
     ctx,
     run,
@@ -1152,22 +1187,46 @@ def _prepare_batch_locked(
 ):
     if not batch:
         return [], None
-    if ((slots := trial_slots(run)) and batch[0]["path"] == slots.writer
-            and (workspace_snapshot is None or workspace_snapshot[1] != _expected_trial_head(run, slots.writer))):
-        return [], _BackfillRejection(batch[0], "needs_reconciliation", "Workspace HEAD differs from the working incumbent")
+    if (slots := trial_slots(run)) and batch[0]["path"] == slots.writer:
+        expected_trial = _expected_trial_head(run, slots.writer)
+        if workspace_snapshot is None or workspace_snapshot[1] != expected_trial:
+            return [], _BackfillRejection(
+                batch[0],
+                "needs_reconciliation",
+                _head_mismatch_message(
+                    str(run.get("run_id") or "RUN_ID"),
+                    "Workspace HEAD differs from the working incumbent",
+                    expected_head=expected_trial,
+                ),
+            )
     if ((paused_head := _external_wait.expected_paused_head(run, batch[0]["path"])) is not None
             and (workspace_snapshot is None or workspace_snapshot[1] != paused_head)):
-        return [], _BackfillRejection(batch[0], "needs_reconciliation", "Workspace HEAD differs from the expected paused commit")
+        return [], _BackfillRejection(
+            batch[0],
+            "needs_reconciliation",
+            _head_mismatch_message(
+                str(run.get("run_id") or "RUN_ID"),
+                "Workspace HEAD differs from the expected paused commit",
+                expected_head=paused_head,
+            ),
+        )
     dispatch_ctx = replace(ctx, workspace_snapshot=workspace_snapshot) if workspace_snapshot is not None else ctx
     try:
         tickets = _dispatch.prepare_tickets_locked(
             dispatch_ctx, run, batch, verify_leaves=verify_dispatch_leaves, window_started=window_started,
         )
     except _LEAF_REJECTIONS as error:
-        return [], _admission_rejection(batch, error)
+        rejection = _admission_rejection(batch, error)
+        if rejection is None:
+            raise
+        return [], rejection
     if tickets is None:
-        return [], _BackfillRejection(batch[0], "budget_exhausted", "Autopilot execution wall_seconds budget exhausted",
-                                      timeout_reason="wall_timeout")
+        return [], _BackfillRejection(
+            batch[0] if len(batch) == 1 else None,
+            "budget_exhausted",
+            "Autopilot execution wall_seconds budget exhausted",
+            timeout_reason="wall_timeout",
+        )
     return tickets, None
 
 
@@ -1404,10 +1463,7 @@ def _commit_effects(ctx, run, path, outcome):
         if _isolated_failure(run, path, outcome):
             return kernel.NodeEffects(blocked=[path])
         return kernel.NodeEffects(blocked=[path], control=kernel.RoundControl("failed", outcome.summary, path))
-    if (run["admission"].get("trial_roles") or {}).get("writer") == path:
-        # Settle the sprint before the DAG can reserve a downstream reviewer.
-        return kernel.NodeEffects(control=kernel.RoundControl("paused"))
-    if (path == tiering.TRIAGE_LEAF and _completion.triage_ready(run)) or _settlement.diagnostic_pending(ctx, run, path):
+    if _settlement.should_pause_after_leaf(ctx, run, path):
         return kernel.NodeEffects(control=kernel.RoundControl("paused"))
     return kernel.NodeEffects({path: {}})
 
@@ -1648,9 +1704,14 @@ class _RoundWindow:
             raise verify_err
         if error := lock_err or verify_err:
             status = "needs_reconciliation" if verify_err else "failed"
-            self.rejection = _BackfillRejection(ws_leaf, status, str(error))
+            message = (
+                _head_mismatch_message(self.run_id, str(verify_err), expected_head=self._expected_head if self._trial else None)
+                if verify_err is not None
+                else str(error)
+            )
+            self.rejection = _BackfillRejection(ws_leaf, status, message)
             return None, None, None, False, kernel.Reservation(
-                effects=kernel.NodeEffects(control=kernel.RoundControl("failed", str(error), ws_leaf["path"])),
+                effects=kernel.NodeEffects(control=kernel.RoundControl("failed", message, ws_leaf["path"])),
             )
         if from_preheld:
             self._preheld_ws = None
@@ -1859,7 +1920,13 @@ def _validate_retryable_run_fast_locked(
     if run["status"] != "failed":
         raise ValueError(f"Cannot retry failed leaves for run {run_id}: status is {run['status']!r}, expected 'failed'")
     if _store.active_in_flight_list(run) or run.get("reconciliation") is not None:
-        raise ValueError("Cannot retry failed leaves while unreconciled or in-flight attempts exist")
+        run_id_q = shlex.quote(run_id)
+        raise ValueError(
+            "Cannot retry failed leaves while unreconciled or in-flight attempts exist. "
+            f"Preserve the worktree and original attempt. Run `ergora session next {run_id_q} --json` "
+            "to inspect run state, and check the recorded reconciliation details before continuing. "
+            "Do not reset HEAD or relaunch."
+        )
     if "owner_clock" in run or _store.read_stop_reason(ctx.run_dir, run) is not None:
         raise ValueError("Cannot retry failed leaves on an owner-receipts or stopped run")
     retryable, completed = kernel.RoundPlan(run["leaves"]).retry_selection(run["node_states"])

@@ -175,17 +175,36 @@ def _final_acceptance_reason_and_options(
     return reason, _with_extend_option(options, run, at_max=at_max)
 
 
-def quality_facts(run, report, leaves):
+def quality_facts(
+    run,
+    report,
+    leaves,
+    *,
+    historical_tightened: bool | None = None,
+    allow_catalog_fallback: bool = True,
+):
     workflow = run["workflow"]
-    kind = profiles._workflow_budget_kind(workflow["id"], workflow.get("version"))
     maximum = run["config"]["budget"]["max_rounds"]
+    frozen_default = (run.get("admission") or {}).get("default_max_rounds_exceeds_one")
+    operator_tightened: bool | None
+    if maximum != 1:
+        operator_tightened = False
+    elif type(frozen_default) is bool:
+        operator_tightened = frozen_default
+    elif type(historical_tightened) is bool:
+        operator_tightened = historical_tightened
+    elif allow_catalog_fallback:
+        kind = profiles._workflow_budget_kind(workflow["id"], workflow.get("version"))
+        operator_tightened = (profiles._workflow_defaults(kind)["max_rounds"] or 1) > 1
+    else:
+        operator_tightened = None
     rejected = {row["node"] for row in report["review_verdicts"]
                 if row["review_requirement"] == "required" and row["verdict"] == "request-changes"}
     producer = (any(leaf["role"] != "reviewer" for leaf in leaves)
                 and _acceptance._has_revision_producer(run, leaves, report))
     return {"has_revision_producer": producer, "workflow_id": workflow["id"],
             "loop_stop_reason": run.get("loop_stop_reason"), "max_rounds": maximum,
-            "operator_tightened": maximum == 1 and (profiles._workflow_defaults(kind)["max_rounds"] or 1) > 1,
+            "operator_tightened": operator_tightened,
             "acceptance_command_passed": (report.get("acceptance_command") or {}).get("passed"),
             "rejected_reviewers": sorted(leaf["path"] for leaf in leaves if leaf["short_path"] in rejected)}
 
@@ -417,6 +436,57 @@ def pause_for_headroom(ctx, run, error):
     run["pending_decision"].update(error.details)
     changes[-1][1].update(error.details)
     return _store.save_run_state(ctx.run_dir, run, changes=changes, on_event=ctx.on_event)
+
+
+def pause_for_batch_wall_timeout(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    error: str,
+    *,
+    remaining_wall_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Pause the round on a batch-wide wall timeout without fabricating a failure on any single leaf."""
+    run["status"] = "awaiting_decision"
+    run["stop_reason"] = f"Batch budget_exhausted: {error}"
+    run["finished_at"] = None
+    if _can_extend_budget(run, kind="budget_exhausted"):
+        summary = f"{run['stop_reason']}. Use 'decide <run_id> extend --wall-seconds N' to continue or abort."
+        options = ["extend", "abort"]
+    else:
+        summary = f"{run['stop_reason']}. Further work requires a fresh wall grant."
+        options = ["abort"]
+    expires_epoch, expires_iso = _checkpoints.checkpoint_expiry(run, ctx.clock)
+    decision_id = _checkpoints.new_decision_id(run, "batch", "before")
+    details: dict[str, Any] = {"reason": "batch_wall_timeout"}
+    if remaining_wall_seconds is not None:
+        details["remaining_wall_seconds"] = remaining_wall_seconds
+    pending: dict[str, Any] = {
+        "decision_id": decision_id,
+        "kind": "budget_exhausted",
+        "node": None,
+        "short_node": "batch",
+        "phase": "before",
+        "round": run["round"],
+        "role": "operator",
+        "summary": summary,
+        "options": options,
+        "expires_at": expires_iso,
+        "expires_at_epoch": expires_epoch,
+        **details,
+    }
+    run["pending_decision"] = pending
+    event = {
+        "kind": "budget_exhausted",
+        "node": None,
+        "short_node": "batch",
+        "phase": "before",
+        "round": run["round"],
+        "decision_id": decision_id,
+        "options": options,
+        "summary": summary,
+        **details,
+    }
+    return _store.save_run_state(ctx.run_dir, run, changes=[("checkpoint_waiting", event)], on_event=ctx.on_event)
 
 def pause_challenge(ctx: ExecContext, run: dict, path: str, card: dict) -> tuple[str, dict]:
     """Use the same card-bound decision ID and expiry as every other operator pause."""

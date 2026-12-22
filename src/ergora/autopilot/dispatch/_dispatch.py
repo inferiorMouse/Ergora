@@ -281,7 +281,7 @@ def prepare_tickets_locked(
     if not run.get("prepared_reservation"):
         _control_flow.check_headroom(run, leaves, remaining)
     if remaining < 1.0:
-        return None
+        raise _control_flow.WallBudgetExhausted(remaining, leaf=leaves[0] if len(leaves) == 1 else None)
     owner_recorded = "owner_clock" in run
     if owner_recorded:
         _invocation._require_owner_dispatch(ctx, run)
@@ -307,13 +307,38 @@ def prepare_tickets_locked(
             run_admission.check_restricted_permissions(leaf["permissions"], mode, leaf=leaf)
     if owner_recorded and run.get("prepared_reservation"):
         return _recover_reservation_locked(ctx, run, leaves)
+    initial_input_seq = int(run.get("input_seq", 0))
     bindings = _tickets.bind_tickets(run, ctx.run_dir, leaves, manifest)
     _control_flow.check_headroom(run, leaves, _tickets.remaining_wall_seconds(run, ctx, window_started))
     tasks = _staging._compile_leaf_tasks(ctx, run, leaves, (composition, bindings), window_started)
     staged = _staging._stage_prepared_inputs(ctx, run, tasks, manifest, window_started)
     if staged is None:
         return None
-    prepared_items, wall_deadline, staged_evidence = staged
-    tickets = _tickets._book_prepared_tickets(ctx, run, prepared_items, wall_deadline, bindings)
+    prepared_items, wall_deadline, staged_evidence, staged_input_bindings = staged
+    try:
+        tickets = _tickets._book_prepared_tickets(ctx, run, prepared_items, wall_deadline, bindings)
+    except BaseException:
+        try:
+            _, persisted = _store.load_run_projection(ctx.state, run["run_id"])
+        except Exception:
+            persisted = None
+        if isinstance(persisted, dict):
+            preserved = {
+                str(item.get("agent_run_id"))
+                for item in (
+                    *((persisted.get("prepared_reservation") or {}).get("attempts") or ()),
+                    *_store.active_in_flight_list(persisted),
+                )
+                if isinstance(item, dict) and item.get("agent_run_id")
+            }
+            _staging._cleanup_unbooked_resources(
+                ctx.run_dir,
+                prepared_items,
+                run,
+                initial_input_seq,
+                staged_input_bindings=staged_input_bindings,
+                preserve_attempts=preserved,
+            )
+        raise
     _emit_surface_observations(ctx, run, composition, prepared_items, staged_evidence)
     return tickets

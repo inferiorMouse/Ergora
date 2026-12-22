@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import shlex
 import sqlite3
 import subprocess
 import time
@@ -337,13 +338,29 @@ def _lookup(op, runner, attempts, interval):
     return None
 
 
+def _measurement_reconcile_hint(op: dict[str, Any]) -> str:
+    run_id_q = shlex.quote(str(op["run_id"]))
+    if op.get("provider") == "pinned_local_verifier":
+        return (
+            "A measurement must be reconciled with its original sprint and verifier. "
+            f"Inspect run state with `ergora session next {run_id_q} --json` (inspection only) "
+            f"and check the original local attempt {op['attempt_id']!r} and verifier cleanup records "
+            "(reconcile before retrying; never auto-resend)."
+        )
+    return (
+        "A measurement must be reconciled with its original sprint and verifier. "
+        f"Inspect the external job queue for operation_key {op['operation_key']!r} and inspect run state "
+        f"with `ergora session next {run_id_q} --json` (inspection only; reconcile before retrying, never auto-resend)."
+    )
+
+
 def reconcile_external_operation(state: State, op_id: str, runner, *, lookup_attempts=3,
                                  lookup_interval_seconds=0.05) -> dict:
     """Recover by key or by UID. A missing reply never authorizes a new send."""
     with state.connect() as db:
         op = _read(db, op_id)
     if op["op_id"] == op["operation_key"]:
-        raise ValueError("A measurement must be reconciled with its original sprint and verifier")
+        raise ValueError(_measurement_reconcile_hint(op))
     if op["state"] == WAITING:
         handle = _lookup(op, runner, lookup_attempts, lookup_interval_seconds)
         with state.transaction() as db:
@@ -676,7 +693,7 @@ def resolve_external_operation(state: State, op_id: str, *, action: Literal["att
     with state.transaction() as db:
         op = _read(db, op_id)
         if op["op_id"] == op["operation_key"]:
-            raise ValueError("A measurement must be reconciled with its original sprint and verifier")
+            raise ValueError(_measurement_reconcile_hint(op))
         agent_wait = is_agent_external_wait(op)
         if action == "complete":
             if not agent_wait:

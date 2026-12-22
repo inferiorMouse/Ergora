@@ -720,11 +720,17 @@ def build_acceptance_policy(
     )
 
 
+_ABI_MISMATCH_GUIDANCE = (
+    "Run `ergora doctor` to inspect kernel execution_capabilities, upgrade the kernel, "
+    "or select a compatible isolation/acceptance profile."
+)
+
+
 def _enforce_ruleset(policy: LandlockPolicy, probe: LandlockProbe) -> dict[str, Any]:
     if (probe.abi_version or 0) < policy.min_abi:
         raise RuntimeError(
             f"Requested Landlock policy requires ABI >= {policy.min_abi}, "
-            f"but kernel provides ABI v{probe.abi_version}"
+            f"but kernel provides ABI v{probe.abi_version}. {_ABI_MISMATCH_GUIDANCE}"
         )
     required_set = set(policy.required_paths)
     if policy.workspace is not None:
@@ -822,7 +828,7 @@ def _check_acceptance_prerequisites(min_abi: int, excluded_roots: Sequence[str |
     probe = probe_landlock()
     if not probe.supported or (probe.abi_version or 0) < min_abi:
         abi = probe.abi_version if probe.supported else None
-        return f"sandbox_unavailable: requires Linux Landlock ABI >= {min_abi} (detected={abi})"
+        return f"sandbox_unavailable: requires Linux Landlock ABI >= {min_abi} (detected={abi}). {_ABI_MISMATCH_GUIDANCE}"
     machine = platform.machine().lower()
     if machine not in _SECCOMP_ARCH_SPEC:
         return f"sandbox_unavailable: acceptance seccomp-BPF unsupported on architecture {machine!r}"

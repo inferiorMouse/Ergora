@@ -306,3 +306,41 @@ def test_comments_pagination_never_follows_untrusted_links_and_rejects_wrong_iss
     writer.on_read = original
     with pytest.raises(ValueError, match='different issue target'):
         backend.read_comment('7', 9001, '71')
+
+
+def test_unknown_writeback_emits_recovery_hint_without_altering_prepared_or_acknowledged(candidate, capsys):
+    import re
+    import shlex
+
+    prepared = issue_writebacks.status(candidate.state, 'demo', candidate.digest)
+    assert prepared['status'] == 'prepared' and 'recovery_hint' not in prepared
+
+    original = candidate.on_write
+
+    def unconfirmed():
+        original()
+        candidate.declared_length = len(candidate.raw) + 20
+
+    candidate.on_write = unconfirmed
+    unknown = issue_writebacks.send(candidate.state, 'demo', candidate.digest, candidate.revision, confirm=True)
+    assert unknown['status'] == 'unknown'
+    hint = unknown['recovery_hint']
+    assert 'writeback-status' in hint and 'writeback-observe' in hint and 'Do not prepare a replacement' in hint
+    assert 'saves a new observation' in hint
+    assert issue_writebacks.status(candidate.state, 'demo', candidate.digest)['recovery_hint'] == hint
+
+    # Only zero-write `writeback-status` is suggested as a runnable command, and running it leaves DB byte-identical.
+    parser = cli.parser()
+    cmds = re.findall(r'`(ergora [^`]+)`', hint)
+    assert len(cmds) == 1
+    tokens = shlex.split(cmds[0])[1:]
+    args = parser.parse_args(tokens)
+    assert args.command == 'issue' and args.operation == 'writeback-status'
+
+    db_path = candidate.state.root / 'ergora.sqlite3'
+    before_bytes = db_path.read_bytes()
+    calls_before = len(candidate.calls)
+    assert cli.main(['--home', str(candidate.state.root), *tokens]) == 0
+    emitted = json.loads(capsys.readouterr().out)
+    assert emitted['status'] == 'unknown' and emitted['recovery_hint'] == hint
+    assert db_path.read_bytes() == before_bytes and len(candidate.calls) == calls_before

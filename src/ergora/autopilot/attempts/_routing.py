@@ -42,6 +42,35 @@ class LeafAdmissionRejectionError(ValueError):
         super().__init__(f"Autopilot leaf {leaf_path} {reason}")
 
 
+class LeafPromptCapacityError(workflow_definitions.PromptCapacityError):
+    """A prompt capacity error explicitly attributed to one consumer leaf."""
+
+    def __init__(
+        self,
+        leaf_path: str,
+        message: str,
+        *,
+        measured_bytes: int | None = None,
+        limit_bytes: int | None = None,
+    ) -> None:
+        super().__init__(message, measured_bytes=measured_bytes, limit_bytes=limit_bytes)
+        self.leaf_path = leaf_path
+
+
+def bind_leaf_capacity_error(
+    leaf_path: str, error: workflow_definitions.PromptCapacityError,
+) -> LeafPromptCapacityError:
+    """Attach consumer-leaf attribution to an unbound PromptCapacityError while preserving byte counts."""
+    if isinstance(error, LeafPromptCapacityError) and error.leaf_path == leaf_path:
+        return error
+    return LeafPromptCapacityError(
+        leaf_path,
+        str(error),
+        measured_bytes=error.measured_bytes,
+        limit_bytes=error.limit_bytes,
+    )
+
+
 def _selected_route(run: dict[str, Any], path: str) -> dict[str, Any] | None:
     routes = (run.get("admission") or {}).get("routes", ())
     return next((route for route in routes if isinstance(route, dict) and route.get("path") == path), None)
@@ -98,7 +127,7 @@ def _compiled_prompt_bytes(composition: dict[str, Any], path: str, task: LeafTas
         )
     except workflow_definitions.PromptCapacityError as error:
         if error.measured_bytes is None:
-            raise
+            raise bind_leaf_capacity_error(path, error) from error
         return error.measured_bytes
     return request["prompt_bytes"]
 
@@ -227,21 +256,30 @@ def _check_compiled_prompt_capacity(
     task, limit = task_limit
     if (run.get("admission") or {}).get("packet_diff_delivery", {}).get(path, {}).get("route") == "inline":
         limit = min(limit, _effective_compiled_limit(run, path, run_dir=run_dir))
-    request, _ = workflow_definitions.compile_input(
-        composition,
-        path,
-        task.content,
-        limit,
-        shared_task_bytes=task.shared_size, compact_sources=task.compact_sources,
-        inlined_evidence=_agent_receipts.inlined_packet_diff(run, path),
-    )
+    try:
+        request, _ = workflow_definitions.compile_input(
+            composition,
+            path,
+            task.content,
+            limit,
+            shared_task_bytes=task.shared_size, compact_sources=task.compact_sources,
+            inlined_evidence=_agent_receipts.inlined_packet_diff(run, path),
+        )
+    except workflow_definitions.PromptCapacityError as error:
+        raise bind_leaf_capacity_error(path, error) from error
     tool = _effective_leaf_tool(run, path, run_dir=run_dir)
     if tool is not None:
         adapter = agent_backends.for_binding({"tool": tool})
+        mode = _agent_receipts.effective_leaf_mode(run["config"], path, run=run)
         try:
-            adapter.check_prompt_size(_agent_receipts.effective_leaf_mode(run["config"], path, run=run), request["prompt_bytes"])
+            adapter.check_prompt_size(mode, request["prompt_bytes"])
         except ValueError as error:
-            raise workflow_definitions.PromptCapacityError(str(error)) from error
+            raise LeafPromptCapacityError(
+                path,
+                str(error),
+                measured_bytes=request["prompt_bytes"],
+                limit_bytes=adapter.max_prompt_bytes(mode),
+            ) from error
 
 
 def validate_codex_routing(config: dict[str, Any], routes: list[dict[str, Any]]) -> None:

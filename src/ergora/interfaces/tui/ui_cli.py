@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -23,7 +24,7 @@ from ergora.interfaces.presentation.keybindings import (
 from ergora.interfaces.tui.tui import MODE_ORDER, TuiLaunchConfig, run_tui
 from ergora.operations import tools
 from ergora.stdio import emit_json
-from ergora.storage.state import State
+from ergora.storage.state import State, resolve_home
 
 _OPTIONAL_EXTRAS: tuple[tuple[str, str], ...] = (
     ("prompt_toolkit", "prompt_toolkit"),
@@ -142,25 +143,36 @@ def launch_default_tui(home: Path | None = None) -> int:
 def handle_doctor(args: Any) -> int:
     if (args.probe or args.timeout is not None) and not args.project:
         raise ValueError("--probe and --timeout require --project")
-    state = State(args.home)
+    root = resolve_home(args.home)
     extras = {name: importlib.util.find_spec(mod) is not None for name, mod in _OPTIONAL_EXTRAS}
-    registered = projects.list_projects(state)
-    active = args.project or (registered[0]["id"] if len(registered) == 1 else None)
     if args.project is not None:
+        state = State(args.home, read_only=True)
+        registered = projects.list_projects(state)
+        active = args.project
         checks = tools.doctor(state, args.project, probe=args.probe, timeout=5 if args.timeout is None else args.timeout)
-    else:
+        runs_count = run_inspection.recent_run_count(state, active)
+    elif os.path.lexists(root / "ergora.sqlite3"):
+        state = State(args.home, read_only=True)
+        registered = projects.list_projects(state)
+        active = registered[0]["id"] if len(registered) == 1 else None
         checks = {"execution_capabilities": execution_capability_matrix()}
+        runs_count = run_inspection.recent_run_count(state, active) if active else 0
+    else:
+        registered = []
+        active = None
+        checks = {"execution_capabilities": execution_capability_matrix()}
+        runs_count = 0
     payload = {
         "version": __version__,
         "python": sys.version.split()[0],
         "platform": sys.platform,
-        "state_directory": str(state.root),
+        "state_directory": str(root),
         "projects_count": len(registered),
-        "keybindings_path": str(keybindings_path(state.root)),
+        "keybindings_path": str(keybindings_path(root)),
         "optional_extras": extras,
         "active_project": active,
         "projects": [{"id": p["id"], "repo": p["repo"]} for p in registered],
-        "runs_count": run_inspection.recent_run_count(state, active) if active else 0,
+        "runs_count": runs_count,
         "theme": "obsidian",
         **checks,
     }

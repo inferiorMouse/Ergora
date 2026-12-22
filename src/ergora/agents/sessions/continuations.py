@@ -1,5 +1,6 @@
 """Verify session continuation ancestry and inspect original dispatch receipts."""
 
+import shlex
 import uuid
 from pathlib import Path
 
@@ -160,23 +161,75 @@ class _SessionSlotTimeout(TimeoutError):
     """The selected continuation expired before admission."""
 
 
-def _continuation_parent(state, project_id, session_id, parent_run_id, ident):
+def _verified_recorded_parent(
+    state: State,
+    project_id: str,
+    session_id: str,
+    ident: str,
+    intent_id: str | None,
+    valid_parents: set[str],
+) -> str | None:
+    if not isinstance(intent_id, str) or not intent_id:
+        return None
+    folder = agent_sources.turn_folder(state, ident)
+    try:
+        request = agent_sources.packet(folder, 'request.json')
+    except (OSError, ValueError):
+        return None
+    if not isinstance(request, dict) or request.get('project') != project_id or request.get('run_id') != ident:
+        return None
+    session, submitted = request.get('session'), request.get('submitted')
+    if not isinstance(session, dict) or not isinstance(submitted, dict):
+        return None
+    parent = session.get('parent_run')
+    if (
+        session.get('id') != session_id
+        or not isinstance(parent, str)
+        or parent not in valid_parents
+        or submitted.get('parent_run') != parent
+        or submitted.get('intent_id') != intent_id
+    ):
+        return None
+    return parent
+
+
+def _continuation_parent(state, project_id, session_id, parent_run_id, ident, *, intent_id: str | None = None):
     turns = session_records._session_turns(state, project_id, session_id)
     if len(turns) >= session_records._MAX_SESSION_TURNS:
         raise ValueError(f'This session reached its {session_records._MAX_SESSION_TURNS}-turn limit; no new turn was reserved')
     latest = turns[-1]
     root = turns[0]
+    valid_parents = {t['id'] for t in turns if isinstance(t, dict) and isinstance(t.get('id'), str) and t['id']}
     context = session_records._read_session_context(state, root)
     context_digest = root['context_digest']
     session_records._validate_session_authority(state, context)
+    proj_q = shlex.quote(project_id)
+    sess_q = shlex.quote(session_id)
     try:
         agent_sources.turn_folder(state, ident).lstat()
     except FileNotFoundError:
         pass
     else:
-        raise ValueError('Original continuation evidence has no verified reservation; read its continuation receipt')
+        verified_parent = _verified_recorded_parent(state, project_id, session_id, ident, intent_id, valid_parents)
+        if verified_parent is not None and isinstance(intent_id, str) and intent_id:
+            lookup = (
+                f'`ergora workflow plumbing agent session {proj_q} {sess_q}` '
+                f'or `ergora workflow plumbing agent continuation-receipt {proj_q} {sess_q} '
+                f'--parent {shlex.quote(verified_parent)} --intent {shlex.quote(intent_id)}`'
+            )
+        else:
+            lookup = f'`ergora workflow plumbing agent session {proj_q} {sess_q}`'
+        raise ValueError(
+            'Original continuation evidence has no verified reservation; read its continuation receipt. '
+            f'Look up the session with {lookup}. '
+            'Wait for confirmed cleanup before another turn.'
+        )
     if (latest['id'] != parent_run_id or latest.get('status') in ('unknown', 'reserved', 'running')
             or latest.get('execution_stopped') is not True
             or not latest.get('native_session', {}).get('id')):
-        raise ValueError('Select the latest stopped turn with its saved native UUID; consumed or unknown parents cannot be dispatched')
+        raise ValueError(
+            'Select the latest stopped turn with its saved native UUID; consumed or unknown parents cannot be dispatched. '
+            f'Look up the session history with `ergora workflow plumbing agent session {proj_q} {sess_q}`. '
+            'Wait for confirmed cleanup before another turn.'
+        )
     return latest, len(turns), context, context_digest

@@ -3159,3 +3159,989 @@ def test_contextual_skill_hints_reach_admission_without_attachment(tmp_path, wor
     hints = [d["message"] for d in run["admission"]["diagnostics"] if d["code"] == "leaf_skill_recommended"]
     assert sorted(item.split("=")[-1].removesuffix(".") for item in hints) == expected
     assert not run["config"].get("leaf_skills")
+
+
+def test_typed_leaf_attribution_rejects_text_guessing_and_unbound_batch_errors(tmp_path, monkeypatch):
+    from ergora.autopilot.attempts import _routing
+    from ergora.autopilot.coordination import _scheduler
+    from ergora.autopilot.dispatch import _dispatch
+    from ergora.autopilot.policy import _control_flow, _types
+    from ergora.autopilot.prompts import _feedback, _staging
+
+    assert not hasattr(_scheduler, "_match_rejected_leaf")
+    candidates = [
+        {"path": "root/review", "short_path": "review", "role": "reviewer"},
+        {"path": "root/review-extra", "short_path": "review-extra", "role": "reviewer"},
+    ]
+    ctx = _types.ExecContext(State(tmp_path / "home"), tmp_path / "run")
+
+    # 1. Second leaf whose path has the first leaf's path as a prefix.
+    cap_err = _routing.LeafPromptCapacityError(
+        "root/review-extra",
+        "Autopilot leaf root/review-extra cannot fit",
+        measured_bytes=2048,
+        limit_bytes=1024,
+    )
+    assert isinstance(cap_err, workflow_definitions.PromptCapacityError)
+    assert cap_err.measured_bytes == 2048 and cap_err.limit_bytes == 1024
+    monkeypatch.setattr(_dispatch, "prepare_tickets_locked", lambda *a, **kw: (_ for _ in ()).throw(cap_err))
+    tickets, rejection = _scheduler._prepare_batch_locked(ctx, {"run_id": "r1"}, candidates, None)
+    assert tickets == [] and rejection is not None and rejection.leaf["path"] == "root/review-extra"
+
+    # 2. Error text mentions ONLY the upstream producer (which happens to be first candidate), not consumer.
+    producer_meta = {"instance": "root/review", "run_id": "up-1", "input_digest": "a" * 64, "result_sha256": "b" * 64}
+    fm_err = _feedback.FlowMapBlockError(
+        "upstream root/review produced invalid flow map",
+        reason="missing-flow-map",
+        producer=producer_meta,
+        leaf_path="root/review-extra",
+    )
+    monkeypatch.setattr(_dispatch, "prepare_tickets_locked", lambda *a, **kw: (_ for _ in ()).throw(fm_err))
+    tickets, rejection = _scheduler._prepare_batch_locked(ctx, {"run_id": "r1"}, candidates, None)
+    assert tickets == [] and rejection is not None
+    assert rejection.leaf["path"] == "root/review-extra"
+    assert rejection.flow_map_block == {"reason": "missing-flow-map", "producer": producer_meta}
+
+    # 3. Translated / non-English error text with zero path substring still binds exact consumer leaf.
+    zh_err = _routing.LeafPromptCapacityError("root/review-extra", "提示词超出上限", measured_bytes=4096, limit_bytes=1024)
+    monkeypatch.setattr(_dispatch, "prepare_tickets_locked", lambda *a, **kw: (_ for _ in ()).throw(zh_err))
+    tickets, rejection = _scheduler._prepare_batch_locked(ctx, {"run_id": "r1"}, candidates, None)
+    assert tickets == [] and rejection is not None and rejection.leaf["path"] == "root/review-extra"
+
+    # 4. Unbound batch errors and non-member leaf paths fail admission cleanly without inventing a leaf.
+    for unbound in (
+        workflow_definitions.PromptCapacityError("Autopilot leaf root/review exceeded limit"),
+        _feedback.FlowMapBlockError("Autopilot leaf root/review blocked", reason="unverified-producer", leaf_path=None),
+        _routing.LeafAdmissionRejectionError("root/outside-batch", "cannot verify upstream"),
+        _control_flow.InsufficientHeadroom({"path": "root/outside-batch"}, 60, 10),
+    ):
+        monkeypatch.setattr(_dispatch, "prepare_tickets_locked", lambda *a, exc=unbound, **kw: (_ for _ in ()).throw(exc))
+        with pytest.raises(type(unbound)) as raised:
+            _scheduler._prepare_batch_locked(ctx, {"run_id": "r1"}, candidates, None)
+        assert raised.value is unbound
+
+    # 5. Frozen FlowMap binding check attaches consumer leaf_path.
+    with pytest.raises(_feedback.FlowMapBlockError) as frozen_exc:
+        _feedback._verify_frozen_flow_map_bindings(
+            {"instances": [{"path": "root/review", "kind": "agent"}]},
+            [{"path": "root/review", "required_flow_map": "plan", "flow_map_producer": "root/upstream"}],
+        )
+    assert frozen_exc.value.leaf_path == "root/review"
+
+    # 6. Staging boundary binds consumer leaf_path on unbound PromptCapacityError and cleans up staged dirs.
+    run_dir = tmp_path / "stage-run"
+    run_dir.mkdir()
+    stage_ctx = _types.ExecContext(State(tmp_path / "stage-home"), run_dir)
+    stage_run = {
+        "run_id": "stage-1",
+        "round": 1,
+        "input_seq": 3,
+        "manifest_digest": "0" * 64,
+        "execution_elapsed_seconds": 0.0,
+        "config": {"budget": {"max_prompt_bytes": 1024, "wall_seconds": 600}, "mode": "text-only"},
+        "admission": {"routes": []},
+        "initial_context": {},
+        "node_states": {"root/review": {}, "root/review-extra": {}},
+    }
+    monkeypatch.setattr(
+        workflow_definitions,
+        "stage_manifest_input",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            workflow_definitions.PromptCapacityError("raw overflow", measured_bytes=2048, limit_bytes=1024)
+        ),
+    )
+    with pytest.raises(_routing.LeafPromptCapacityError) as stage_exc:
+        _staging._stage_prepared_inputs(
+            stage_ctx,
+            stage_run,
+            [(candidates[1], _routing.LeafTask(b"task", None), None, "a" * 32, None)],
+            {"composition": {"instances": []}},
+            None,
+        )
+    assert stage_exc.value.leaf_path == "root/review-extra"
+    assert stage_exc.value.measured_bytes == 2048 and stage_exc.value.limit_bytes == 1024
+    assert stage_run["input_seq"] == 3
+    inputs_dir = run_dir / "inputs"
+    assert not inputs_dir.exists() or list(inputs_dir.iterdir()) == []
+
+
+def test_concurrent_backfill_attributes_bound_rejection_to_exact_consumer_leaf(tmp_path, monkeypatch):
+    import threading
+
+    from ergora.autopilot.attempts import _routing
+    from ergora.autopilot.prompts import _tasks
+
+    state, _ = _make_project(tmp_path)
+    reviewer = workflow_ref(agent_definitions.import_bundle(state, EXAMPLES / "agents/architecture-reviewer"), "agent")
+    doc = workflow_definition(
+        "prefix-backfill",
+        [
+            workflow_leaf("seed", reviewer),
+            {**workflow_leaf("review", reviewer), "depends_on": ["seed"]},
+            {**workflow_leaf("review-extra", reviewer), "depends_on": ["seed"]},
+            workflow_leaf("hold", reviewer),
+        ],
+    )
+    doc["limits"]["concurrency"] = 3
+    workflow_definitions.import_bundle(state, write_bundle(tmp_path / "workflow", doc))
+
+    hold_entered = threading.Event()
+    release_hold = threading.Event()
+    real_fit = _tasks._fit_leaf_task
+
+    def fail_second_prefix_leaf(run, composition, leaf, context, *, run_dir=None):
+        if leaf["path"] == "root/review-extra":
+            release_hold.set()
+            raise _routing.LeafPromptCapacityError(
+                "root/review-extra",
+                "超限：来自上游 root/seed 的输入过大",
+                measured_bytes=9999,
+                limit_bytes=1024,
+            )
+        return real_fit(run, composition, leaf, context, run_dir=run_dir)
+
+    def runner(request):
+        if request["leaf"]["path"] == "root/hold":
+            hold_entered.set()
+            release_hold.wait(timeout=5.0)
+        elif request["leaf"]["path"] == "root/seed":
+            hold_entered.wait(timeout=5.0)
+        return {"status": "succeeded", "summary": "ok", "artifacts": {"response": "ok", "decision": "approve"}}
+
+    monkeypatch.setattr(_tasks, "_fit_leaf_task", fail_second_prefix_leaf)
+    result = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo-proj",
+            "workflow": doc["id"],
+            "goal": "Backfill attribution test",
+            "mode": "text-only",
+            "budget": {"max_concurrency": 3, "max_rounds": 1},
+        },
+        options=engine.StartOptions(leaf_runner=runner),
+    )
+    assert result["status"] == "failed"
+    assert result["node_states"]["root/seed"]["status"] == "completed"
+    assert result["node_states"]["root/hold"]["status"] == "completed"
+    assert result["node_states"]["root/review"]["status"] == "pending"
+    assert result["node_states"]["root/review-extra"]["status"] == "failed"
+    assert "超限" in (result["node_states"]["root/review-extra"]["summary"] or "")
+
+
+def test_recovery_hints_cover_all_high_signal_boundaries_and_parse_read_only_cli(tmp_path, monkeypatch, capsys):
+    import re
+    import shlex
+    from types import SimpleNamespace
+
+    from ergora.agents.sessions import continuations, session_dispatch
+    from ergora.autopilot.coordination import _scheduler
+    from ergora.autopilot.policy import _types
+    from ergora.autopilot.state import _measurements, external_ops
+    from ergora.autopilot.workspace.execution import rollback as ws_rollback
+    from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
+    from ergora.improvement import rsi_custody
+    from ergora.interfaces import cli
+    from ergora.runtime import landlock
+
+    collected_messages: list[str] = []
+
+    # 1. Landlock ABI mismatch (both enforcement AND preflight probe paths).
+    probe = SimpleNamespace(supported=True, abi_version=2, handled_access_fs=0)
+    policy = SimpleNamespace(min_abi=4)
+    with pytest.raises(RuntimeError, match="ergora doctor") as abi_exc:
+        landlock._enforce_ruleset(policy, probe)  # type: ignore[arg-type]
+    collected_messages.append(str(abi_exc.value))
+
+    monkeypatch.setattr(landlock, "probe_landlock", lambda: probe)
+    monkeypatch.setattr(landlock, "validate_acceptance_launcher_runtime", lambda roots: (True, None))
+    ok, preflight_msg = ws_sandbox.probe_acceptance_host_sandbox(tmp_path, profile="strict_acceptance")
+    assert not ok and preflight_msg is not None
+    assert "requires Linux Landlock ABI >= 4" in preflight_msg and "ergora doctor" in preflight_msg
+    collected_messages.append(preflight_msg)
+
+    # 2. Scheduler unreconciled retry & changed HEAD (including real commit on probe path).
+    state = State(tmp_path / "home")
+    ctx = _types.ExecContext(state, tmp_path / "run")
+    bad_retry_run = {
+        "run_id": "run-abc123",
+        "status": "failed",
+        "reconciliation": {"node": "root/write"},
+        "in_flight_leaves": [],
+    }
+    with pytest.raises(ValueError, match="ergora session next") as retry_exc:
+        _scheduler._validate_retryable_run_fast_locked(ctx, bad_retry_run)
+    assert "Do not reset HEAD or relaunch" in str(retry_exc.value)
+    collected_messages.append(str(retry_exc.value))
+
+    writer_leaf = {"path": "root/write", "short_path": "write"}
+    head_run = {
+        "run_id": "run-abc123",
+        "round": 1,
+        "working_incumbent_head": "1" * 40,
+        "node_states": {"root/write": {}},
+        "leaves": [writer_leaf],
+    }
+    monkeypatch.setattr(_scheduler, "trial_slots", lambda r: SimpleNamespace(writer="root/write"))
+    _, head_rej = _scheduler._prepare_batch_locked(
+        ctx, head_run, [writer_leaf], None, workspace_snapshot=({}, "2" * 40),
+    )
+    assert head_rej is not None
+    assert "1" * 40 in head_rej.error and "ergora session next" in head_rej.error and "Do not reset HEAD or relaunch" in head_rej.error
+    collected_messages.append(head_rej.error)
+
+    monkeypatch.setattr(_scheduler, "trial_slots", lambda r: None)
+    monkeypatch.setattr(_scheduler._external_wait, "expected_paused_head", lambda r, p: "1" * 40)
+    _, paused_rej = _scheduler._prepare_batch_locked(
+        ctx, head_run, [writer_leaf], None, workspace_snapshot=({}, "2" * 40),
+    )
+    assert paused_rej is not None
+    assert "1" * 40 in paused_rej.error and "ergora session next" in paused_rej.error and "Do not reset HEAD or relaunch" in paused_rej.error
+    collected_messages.append(paused_rej.error)
+
+    # Real workspace commit mismatch on early rollback.verify_trial_workspace & _external_wait.verify_paused_workspace_head.
+    repo = tmp_path / "ws-repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True)
+    (repo / "a.txt").write_text("v1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], check=True)
+    head1 = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    ws_ident = _scheduler.ws_identity.workspace_identity(repo)
+    ws_branch = ws_rollback.workspace_branch(repo)
+    (repo / "a.txt").write_text("v2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "commit", "-qam", "advance"], check=True)
+    with pytest.raises(ValueError, match=head1) as trial_ws_exc:
+        ws_rollback.verify_trial_workspace(repo, {"workspace_identity": ws_ident, "workspace_branch": ws_branch}, head1)
+    assert "Workspace HEAD differs from the expected trial commit" in str(trial_ws_exc.value)
+    with pytest.raises(_scheduler._external_wait.PausedHeadMismatchError, match=head1):
+        _scheduler._external_wait.verify_paused_workspace_head(repo, ws_ident, head1, skip=False)
+
+    # 3. Missing collector (exact PATH.py:SYMBOL format) & local vs remote measurement hints.
+    with pytest.raises(ValueError, match=r"/ABS/PATH\.py:SYMBOL") as provider_exc:
+        _measurements._provider(ctx, "xiyun", run_id="run-abc123")
+    assert "inspection only" in str(provider_exc.value)
+    collected_messages.append(str(provider_exc.value))
+
+    ticket = SimpleNamespace(agent_run_id="b" * 32)
+    with pytest.raises(ValueError, match="external job queue") as recover_remote_exc:
+        _measurements.recover_inputs(
+            ctx,
+            {"run_id": "run-abc123", "pending_measurement": {"attempt_id": "a" * 32, "op_id": "op-key-1", "provider": "xiyun"}},
+            ticket,  # type: ignore[arg-type]
+            {},
+            lambda: False,
+        )
+    assert "run stop" not in str(recover_remote_exc.value) and "inspection only" in str(recover_remote_exc.value)
+    collected_messages.append(str(recover_remote_exc.value))
+
+    with pytest.raises(ValueError, match="original local attempt") as recover_local_exc:
+        _measurements.recover_inputs(
+            ctx,
+            {"run_id": "run-abc123", "pending_measurement": {"attempt_id": "a" * 32, "op_id": "op-local-1", "provider": "pinned_local_verifier"}},
+            ticket,  # type: ignore[arg-type]
+            {},
+            lambda: False,
+        )
+    assert "external job queue" not in str(recover_local_exc.value) and "verifier cleanup records" in str(recover_local_exc.value)
+    assert "Inspect run state with `ergora session next" in str(recover_local_exc.value)
+    collected_messages.append(str(recover_local_exc.value))
+
+    fake_remote_op = {
+        "op_id": "op-key-1", "operation_key": "op-key-1", "run_id": "run-abc123",
+        "attempt_id": "a" * 32, "provider": "xiyun", "state": external_ops.WAITING,
+    }
+    monkeypatch.setattr(external_ops, "_read", lambda db, oid: fake_remote_op)
+    with pytest.raises(ValueError, match="inspection only") as ext_reconcile_exc:
+        external_ops.reconcile_external_operation(state, "op-key-1", object())
+    assert "run stop" not in str(ext_reconcile_exc.value)
+    collected_messages.append(str(ext_reconcile_exc.value))
+
+    fake_local_op = {**fake_remote_op, "provider": "pinned_local_verifier"}
+    monkeypatch.setattr(external_ops, "_read", lambda db, oid: fake_local_op)
+    with pytest.raises(ValueError, match="original local attempt") as ext_resolve_exc:
+        external_ops.resolve_external_operation(state, "op-key-1", action="abandon")
+    assert "external job queue" not in str(ext_resolve_exc.value)
+    assert "Inspect run state with `ergora session next" in str(ext_resolve_exc.value)
+    collected_messages.append(str(ext_resolve_exc.value))
+
+    # 4. RSI custody: strictly parseable read-only commands; no bare `exp reconcile`, no `exp receipt` when unsealed.
+    oid = "rsi:v1:" + "0" * 64
+    ro_state = State(state.root, read_only=True)
+    with pytest.raises(ValueError, match="ergora exp decisions") as ro_exc:
+        rsi_custody.reconcile_optimization(ro_state, optimization_id=oid, expected_revision=1, resolution="abort")
+    assert "`ergora exp reconcile" not in str(ro_exc.value)
+    collected_messages.append(str(ro_exc.value))
+
+    with pytest.raises(ValueError, match="ergora exp decisions") as unk_exc:
+        rsi_custody.verification_receipt(state, optimization_id=oid, expected_revision=1)
+    collected_messages.append(str(unk_exc.value))
+
+    # Seed an unsealed optimization and a sealed optimization to verify stale-revision & missing-receipt hints.
+    unsealed_oid = "rsi:v1:" + "1" * 64
+    sealed_oid = "rsi:v1:" + "2" * 64
+    with state.transaction() as db:
+        db.execute("INSERT INTO optimizations VALUES (?,?,?)", (unsealed_oid, "demo", json.dumps({"id": unsealed_oid, "revision": 3})))
+        db.execute(
+            "INSERT INTO optimizations VALUES (?,?,?)",
+            (sealed_oid, "demo", json.dumps({"id": sealed_oid, "revision": 5, "verification_blob": "a" * 64})),
+        )
+    with pytest.raises(ValueError, match="No sealed verification receipt") as no_seal_exc:
+        rsi_custody.verification_receipt(state, optimization_id=unsealed_oid, expected_revision=3)
+    assert "exp receipt" not in str(no_seal_exc.value) and "exp reconcile" not in str(no_seal_exc.value)
+    collected_messages.append(str(no_seal_exc.value))
+
+    with pytest.raises(ValueError, match="Stale optimization revision") as stale_unsealed_exc:
+        rsi_custody.verification_receipt(state, optimization_id=unsealed_oid, expected_revision=1)
+    assert "exp receipt" not in str(stale_unsealed_exc.value) and "exp reconcile" not in str(stale_unsealed_exc.value)
+    collected_messages.append(str(stale_unsealed_exc.value))
+
+    with pytest.raises(ValueError, match="Stale optimization revision") as stale_sealed_exc:
+        rsi_custody.verification_receipt(state, optimization_id=sealed_oid, expected_revision=1)
+    assert f"ergora exp receipt --id {sealed_oid} --expected-revision 5" in str(stale_sealed_exc.value)
+    assert "exp reconcile" not in str(stale_sealed_exc.value)
+    collected_messages.append(str(stale_sealed_exc.value))
+
+    # 5. Session dispatch & continuation hints: saved/cross-checked original parent & shell-safe placeholders.
+    def fake_find_run(st, proj, ident):
+        if ident == "orig-parent":
+            return {"id": "orig-parent", "session": {"id": "sess-1"}}
+        return {
+            "submitted": {"parent_run": "orig-parent", "intent_id": "turn-1", "different": True},
+            "session": {"id": "sess-1", "parent_run": "orig-parent"},
+        }
+
+    monkeypatch.setattr(session_dispatch.agent_sources, "find_run", fake_find_run)
+    with pytest.raises(ValueError, match="ergora workflow plumbing agent sessions") as birth_exc:
+        session_dispatch._start_session(
+            state, "demo", "implementer", "hello", 60, None, False, None, "intent-1", 1, None,
+        )
+    collected_messages.append(str(birth_exc.value))
+
+    with pytest.raises(ValueError, match="--parent orig-parent") as cont_exc:
+        session_dispatch.continue_session(
+            state, "demo", "sess-1", "wrong-new-parent", "next", expected_revision=1, intent_id="turn-1",
+        )
+    assert "wrong-new-parent" not in str(cont_exc.value)
+    collected_messages.append(str(cont_exc.value))
+
+    # Mismatched session.parent_run vs submitted.parent_run falls back to `agent session PROJECT SESSION`.
+    def mismatched_find_run(st, proj, ident):
+        if ident == "orig-parent":
+            return {"id": "orig-parent", "session": {"id": "sess-1"}}
+        return {
+            "submitted": {"parent_run": "orig-parent", "intent_id": "turn-1", "different": True},
+            "session": {"id": "sess-1", "parent_run": "other-parent"},
+        }
+
+    monkeypatch.setattr(session_dispatch.agent_sources, "find_run", mismatched_find_run)
+    with pytest.raises(ValueError, match="ergora workflow plumbing agent session demo sess-1") as mismatch_exc:
+        session_dispatch.continue_session(
+            state, "demo", "sess-1", "wrong-new-parent", "next", expected_revision=1, intent_id="turn-1",
+        )
+    assert "continuation-receipt" not in str(mismatch_exc.value)
+    collected_messages.append(str(mismatch_exc.value))
+
+    monkeypatch.setattr(continuations.session_records, "_session_turns", lambda *a, **kw: [{"id": "latest-turn", "context_digest": "0" * 64}])
+    monkeypatch.setattr(continuations.session_records, "_read_session_context", lambda *a, **kw: {})
+    monkeypatch.setattr(continuations.session_records, "_validate_session_authority", lambda *a, **kw: None)
+    with pytest.raises(ValueError, match="ergora workflow plumbing agent session") as parent_exc:
+        continuations._continuation_parent(state, "demo", "sess-1", "parent-1", "0" * 32, intent_id="turn-1")
+    assert "<intent>" not in str(parent_exc.value)
+    collected_messages.append(str(parent_exc.value))
+
+    # Parse every backticked `ergora ...` command emitted in the hints through the real CLI parser (no placeholder rewrites needed!).
+    parser = cli.parser()
+    parsed_commands: list[list[str]] = []
+    for msg in collected_messages:
+        assert "<intent>" not in msg and "<id>" not in msg and "<rev>" not in msg and "<run_id>" not in msg
+        for cmd in re.findall(r"`(ergora [^`]+)`", msg):
+            tokens = shlex.split(cmd)[1:]
+            args = parser.parse_args(tokens)
+            assert args.command in {"doctor", "session", "exp", "agent", "issue", "workflow", "project"}
+            parsed_commands.append(tokens)
+    assert len(parsed_commands) >= 12
+
+    # Concrete read-only verification against a MISSING disposable home: zero files (.schema.lock / ergora.sqlite3) created!
+    from ergora.storage import urls as storage_urls
+
+    monkeypatch.setattr(storage_urls, "open_http", lambda *a, **kw: pytest.fail("read-only hint command attempted HTTP"))
+    monkeypatch.setattr(storage_urls, "direct_https", lambda *a, **kw: pytest.fail("read-only hint command attempted HTTPS"))
+    missing_home = tmp_path / "missing-home"
+    assert cli.main(["--home", str(missing_home), "doctor", "--json"]) == 0
+    doctor_doc = json.loads(capsys.readouterr().out)
+    assert "execution_capabilities" in doctor_doc and "blackbox_landlock" in doctor_doc["execution_capabilities"]
+    assert doctor_doc["projects_count"] == 0 and not missing_home.exists()
+    for argv in (
+        ["--home", str(missing_home), "project", "issue", "writeback-status", "demo", "0" * 64],
+        ["--home", str(missing_home), "workflow", "plumbing", "agent", "sessions", "demo", "--intent", "intent-1"],
+        ["--home", str(missing_home), "workflow", "plumbing", "agent", "session", "demo", "sess-1"],
+        ["--home", str(missing_home), "workflow", "plumbing", "agent", "continuation-receipt", "demo", "sess-1", "--parent", "orig-parent", "--intent", "turn-1"],
+    ):
+        assert cli.main(argv) != 0
+        capsys.readouterr()
+        assert not missing_home.exists(), f"Read-only lookup {argv} created {missing_home}"
+
+    # Read-only suggested CLI commands on an existing home leave the database file byte-identical.
+    db_file = state.root / "ergora.sqlite3"
+    before_bytes = db_file.read_bytes()
+    assert cli.main(["--home", str(state.root), "exp", "decisions", "--json"]) == 0
+    decisions = json.loads(capsys.readouterr().out)["decisions"]
+    assert len(decisions) == 2
+    assert db_file.read_bytes() == before_bytes
+
+
+def test_b6_decouplings_boundaries_and_pause_order(tmp_path, monkeypatch):
+    from ergora.autopilot.coordination import _scheduler, distillation
+    from ergora.autopilot.policy import _types
+    from ergora.autopilot.settlement import _settlement
+    from ergora.definitions import skills
+    from ergora.review import ledger, tiering
+
+    assert not hasattr(skills, "skill_hints")
+    assert not hasattr(ledger, "parse_adjudication_cli_args")
+    assert not hasattr(engine, "distill_terminal_lessons")
+    assert hasattr(distillation, "distill_terminal_lessons")
+
+    # continue_after_failure is refused immediately after preview, before staging/council.
+    state, _ = _make_project(tmp_path)
+    reviewer = workflow_ref(agent_definitions.import_bundle(state, EXAMPLES / "agents/architecture-reviewer"), "agent")
+    doc = workflow_definition("early-refusal", [workflow_leaf("first", reviewer)])
+    doc["completion"] = {"continue_after_failure": ["first"], "optional_outputs": []}
+    workflow_definitions.import_bundle(state, write_bundle(tmp_path / "workflow", doc))
+    monkeypatch.setattr(engine, "_freeze_start_context", lambda *a, **kw: pytest.fail("must refuse before staging"))
+    with pytest.raises(ValueError, match="continue_after_failure"):
+        engine.start_run(state, raw_config={"project": "demo-proj", "workflow": doc["id"], "goal": "Review"},
+                         options=engine.StartOptions(auto_advance=False))
+
+    # _settlement.should_pause_after_leaf preserves writer -> verified triage -> diagnostic short-circuit order.
+    ctx = _types.ExecContext(state, tmp_path / "run")
+    diag_calls: list[str] = []
+    monkeypatch.setattr(_settlement, "diagnostic_pending", lambda c, r, p: (diag_calls.append(p), True)[1])
+    monkeypatch.setattr(_settlement._completion, "triage_ready", lambda r: True)
+
+    writer_run = {"admission": {"trial_roles": {"writer": "root/write"}}}
+    assert _settlement.should_pause_after_leaf(ctx, writer_run, "root/write") is True
+    assert diag_calls == []
+
+    triage_run = {"admission": {}}
+    assert _settlement.should_pause_after_leaf(ctx, triage_run, tiering.TRIAGE_LEAF) is True
+    assert diag_calls == []
+
+    assert _settlement.should_pause_after_leaf(ctx, triage_run, "root/diag") is True
+    assert diag_calls == ["root/diag"]
+
+    # _scheduler._commit_effects delegates pause policy without importing tiering.
+    assert not hasattr(_scheduler, "tiering")
+
+
+def test_tool_consumer_translates_upstream_receipt_failure_instead_of_stalling_run(tmp_path, monkeypatch):
+    from fixtures import autopilot_support
+
+    from ergora.autopilot.attempts import _agent_receipts, _routing, tool_nodes
+    from ergora.runtime.process import processes
+
+    state = State(tmp_path / "home")
+    reviewer = workflow_ref(agent_definitions.import_bundle(state, EXAMPLES / "agents/architecture-reviewer"), "agent")
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    doc = autopilot_support.install_job_workflow((state, reviewer, stage), "local", agents=True)
+    # Pause after root/plan so we can tamper its saved native result before root/measure stages.
+
+    def fake_codex(argv, _cwd, output, _timeout, stdin, *_args, **_kwargs):
+        result = {"summary": "plan ok", "decision": "approve", "artifacts": {"response": "plan ok"}}
+        Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(result), encoding="utf-8")
+        output.mkdir(parents=True, exist_ok=True)
+        return {"status": "succeeded", "returncode": 0, "output": str(output)}
+
+    monkeypatch.setattr(processes, "run", fake_codex)
+    launched_jobs: list[dict] = []
+    monkeypatch.setattr(tool_nodes, "execute", lambda *a, **kw: (launched_jobs.append({"args": a}), None)[1])
+
+    paused = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo",
+            "workflow": doc["id"],
+            "goal": "Mixed agent -> tool -> agent receipt verification",
+            "mode": "text-only",
+            "checkpoints": {"root/plan": {"mode": "human", "when": "after"}},
+            "inputs": {"extra": {"request": {"command": [sys.executable, "-c", "print('ok')"], "timeout_seconds": 10}}},
+        },
+        options=engine.StartOptions(allowed_tools=("job.local",)),
+    )
+    assert paused["status"] == "awaiting_decision"
+    plan_rid = paused["node_states"]["root/plan"]["last_run_id"]
+    assert plan_rid
+
+    # Approve the checkpoint without advancing, then tamper root/plan's saved result file on disk.
+    approved = engine.decide_run(
+        state,
+        paused["run_id"],
+        "approve",
+        engine.DecisionOptions(expected_decision_id=paused["pending_decision"]["decision_id"], auto_advance=False),
+    )
+    assert approved["status"] == "running"
+    result_file = state.root / "runs" / plan_rid / "result.json"
+    result_file.chmod(0o600)
+    with result_file.open("a", encoding="utf-8") as fh:
+        fh.write("\n")
+
+    advanced = engine.advance_run(state, paused["run_id"])
+    assert advanced["status"] == "failed"
+    assert advanced["node_states"]["root/plan"]["status"] == "completed"
+    assert advanced["node_states"]["root/measure"]["status"] == "failed"
+    assert "root/plan" in (advanced["node_states"]["root/measure"]["summary"] or "")
+    assert launched_jobs == []
+
+    # Previous-round benchmark successor verification failure also translates to a consumer-bound rejection.
+    monkeypatch.setattr(tool_nodes, "selection", lambda r, leaf: {"capability": "job.local"})
+    monkeypatch.setattr(tool_nodes.benchmark, "run_slots", lambda r: ({"path": "root/measure"}, {}, {}))
+    monkeypatch.setattr(tool_nodes.benchmark, "read_round", lambda d, r, n: {"round": 1, "sources": {}, "next_candidate": "c"})
+    monkeypatch.setattr(
+        _agent_receipts,
+        "verify_benchmark_successor",
+        lambda *a, **kw: (_ for _ in ()).throw(_agent_receipts.ReceiptVerificationError("root/review", "tampered")),
+    )
+    with pytest.raises(_routing.LeafAdmissionRejectionError) as bench_exc:
+        tool_nodes.request(
+            state,
+            {"run_id": "r1", "round": 2, "config": {"loop": {"benchmark": {}}}, "admission": {}},
+            {"path": "root/measure", "capability": "job.local", "depends_on": []},
+            "op-1",
+        )
+    assert bench_exc.value.leaf_path == "root/measure" and "root/review" in str(bench_exc.value)
+
+
+def test_prebooking_cleanup_removes_unbooked_drop_and_staged_dirs_and_preserves_durable_reservations(tmp_path, monkeypatch):
+    from ergora.autopilot.attempts import _routing
+    from ergora.autopilot.policy import _types
+    from ergora.autopilot.prompts import _staging, _tasks, _tickets
+    from ergora.autopilot.workspace.execution import drops as ws_drops
+
+    state, repo = _make_project(tmp_path)
+    run_dir = tmp_path / "run-cleanup"
+    run_dir.mkdir()
+    ctx = _types.ExecContext(state, run_dir)
+    writer_leaf = {
+        "path": "root/write",
+        "short_path": "write",
+        "role": "implementer",
+        "readonly_safe": False,
+        "depends_on": [],
+        "permissions": {"read": ["workspace"], "write": ["workspace"], "shell": False, "network": []},
+    }
+    from ergora.autopilot.workspace.git import identity as ws_identity
+    run = {
+        "run_id": "cleanup-run",
+        "project": "demo-proj",
+        "round": 1,
+        "input_seq": 0,
+        "manifest_digest": "0" * 64,
+        "execution_elapsed_seconds": 0.0,
+        "config": {
+            "workspace_dir": str(repo),
+            "mode": "text-only",
+            "budget": {"max_prompt_bytes": 1024, "wall_seconds": 600},
+        },
+        "admission": {"routes": []},
+        "initial_context": {"workspace_identity": ws_identity.workspace_identity(repo)},
+        "leaves": [writer_leaf],
+        "node_states": {"root/write": {}},
+    }
+
+    # 1. Prompt overflow after create_round_evidence_dir cleans up the workspace-evidence drop dir.
+    monkeypatch.setattr(_staging._continuations, "prepare", lambda *a, **kw: None)
+    monkeypatch.setattr(_staging._upstream, "format_upstream_evidence", lambda *a, **kw: ([], [], {}, [], []))
+    monkeypatch.setattr(_staging._task_context, "freeze_actor_context", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        _tasks,
+        "_fit_leaf_task",
+        lambda *a, **kw: (_ for _ in ()).throw(_routing.LeafPromptCapacityError("root/write", "too big")),
+    )
+    binding = _tickets.TicketBinding({}, {})
+    with pytest.raises(_routing.LeafPromptCapacityError):
+        _staging._compile_leaf_tasks(ctx, run, [writer_leaf], ({"instances": []}, {"root/write": binding}), None)
+    ev_root = run_dir / "workspace-evidence"
+    assert not ev_root.exists() or list(ev_root.iterdir()) == []
+
+    # 2. Pre-booking cleanup removes unreserved staged + drop dirs, preserves durably reserved attempts,
+    #    and leaves any renamed/replaced directory with a mismatched (st_dev, st_ino) completely untouched.
+    staged_dir = run_dir / "inputs" / "s0001-r0001-write"
+    staged_dir.mkdir(parents=True)
+    staged_binding = _staging._pin_dir_identity(staged_dir)
+    assert staged_binding is not None
+    drop_dir, drop_meta = ws_drops.create_round_evidence_dir(run_dir, 1, "a" * 32, exclusive=True)
+    staged_keep = run_dir / "inputs" / "s0002-r0001-keep"
+    staged_keep.mkdir(parents=True)
+    staged_keep_binding = _staging._pin_dir_identity(staged_keep)
+    assert staged_keep_binding is not None
+    drop_keep, drop_keep_meta = ws_drops.create_round_evidence_dir(run_dir, 1, "b" * 32, exclusive=True)
+    run["input_seq"] = 2
+    items = [
+        (writer_leaf, staged_dir, _routing.LeafTask(b"", None), {}, "a" * 32, [], [], (drop_dir, drop_meta)),
+        (writer_leaf, staged_keep, _routing.LeafTask(b"", None), {}, "b" * 32, [], [], (drop_keep, drop_keep_meta)),
+    ]
+    bindings_map = {"a" * 32: staged_binding, "b" * 32: staged_keep_binding}
+    _staging._cleanup_unbooked_resources(
+        run_dir, items, run, 0, staged_input_bindings=bindings_map, preserve_attempts={"b" * 32},
+    )
+    assert not staged_dir.exists() and not drop_dir.exists()
+    assert staged_keep.exists() and drop_keep.exists()
+    assert run["input_seq"] == 2
+    _staging._cleanup_unbooked_resources(run_dir, [items[1]], run, 0, staged_input_bindings=bindings_map)
+    assert not staged_keep.exists() and not drop_keep.exists() and run["input_seq"] == 0
+
+    # 3. Replacing both staged input dir and drop dir with unrelated directories before booking rejection
+    #    preserves BOTH replacement directories and their sentinel files via verified (st_dev, st_ino) cleanup.
+    staged_orig = run_dir / "inputs" / "s0003-r0001-replaced"
+    staged_orig.mkdir(parents=True)
+    orig_staged_binding = _staging._pin_dir_identity(staged_orig)
+    assert orig_staged_binding is not None
+    drop_orig, drop_orig_meta = ws_drops.create_round_evidence_dir(run_dir, 1, "c" * 32, exclusive=True)
+    moved_staged = run_dir / "moved-staged"
+    moved_drop = run_dir / "moved-drop"
+    staged_orig.rename(moved_staged)
+    drop_orig.rename(moved_drop)
+    staged_orig.mkdir()
+    (staged_orig / "sentinel.txt").write_text("keep-staged", encoding="utf-8")
+    drop_orig.mkdir()
+    (drop_orig / "sentinel.txt").write_text("keep-drop", encoding="utf-8")
+    replaced_items = [
+        (writer_leaf, staged_orig, _routing.LeafTask(b"", None), {}, "c" * 32, [], [], (drop_orig, drop_orig_meta)),
+    ]
+    _staging._cleanup_unbooked_resources(
+        run_dir, replaced_items, run, 0, staged_input_bindings={"c" * 32: orig_staged_binding},
+    )
+    assert (staged_orig / "sentinel.txt").read_text(encoding="utf-8") == "keep-staged"
+    assert (drop_orig / "sentinel.txt").read_text(encoding="utf-8") == "keep-drop"
+
+    # 4. Inode is captured BEFORE rename/publication in stage_manifest_input:
+    #    (a) swapping immediately after rename_exclusive before stage_manifest_input returns preserves replacement;
+    #    (b) parent fsync failure after rename_exclusive still cleans up the published unbooked input dir.
+    monkeypatch.undo()
+    reviewer = workflow_ref(agent_definitions.import_bundle(state, EXAMPLES / "agents/architecture-reviewer"), "agent")
+    doc = workflow_definition("stage-race", [workflow_leaf("check", reviewer)])
+    workflow_definitions.import_bundle(state, write_bundle(tmp_path / "wf-stage-race", doc))
+    started = engine.start_run(
+        state,
+        raw_config={"project": "demo-proj", "workflow": doc["id"], "goal": "Stage race", "mode": "text-only"},
+        options=engine.StartOptions(auto_advance=False),
+    )
+    race_run_dir = state.root / "autopilot" / "runs" / started["run_id"]
+    race_ctx = _types.ExecContext(state, race_run_dir)
+    manifest = workflow_definitions.inspect_manifest(race_run_dir / "manifest", material=True, include_inventory=True)
+    race_leaf = started["leaves"][0]
+    race_bindings = _tickets.bind_tickets(started, race_run_dir, [race_leaf], manifest)
+    race_tasks = _staging._compile_leaf_tasks(race_ctx, started, [race_leaf], (manifest["composition"], race_bindings), None)
+
+    real_publish = workflow_definitions.publish_directory
+    swapped_path: list[Path] = []
+
+    def publish_then_swap(staged_src: Path, dest: Path) -> None:
+        real_publish(staged_src, dest)
+        if dest.parent.name == "inputs":
+            moved = dest.with_name(dest.name + ".moved")
+            dest.rename(moved)
+            dest.mkdir()
+            (dest / "sentinel.txt").write_text("replaced-before-return", encoding="utf-8")
+            swapped_path.append(dest)
+
+    monkeypatch.setattr(workflow_definitions, "publish_directory", publish_then_swap)
+    staged_res = _staging._stage_prepared_inputs(race_ctx, started, race_tasks, manifest, None)
+    assert staged_res is not None and len(swapped_path) == 1
+    prep_items, _, _, prep_bindings = staged_res
+    _staging._cleanup_unbooked_resources(race_run_dir, prep_items, started, 0, staged_input_bindings=prep_bindings)
+    assert (swapped_path[0] / "sentinel.txt").read_text(encoding="utf-8") == "replaced-before-return"
+
+    fsync_dest: list[Path] = []
+
+    def publish_then_fail_fsync(staged_src: Path, dest: Path) -> None:
+        real_publish(staged_src, dest)
+        if dest.parent.name == "inputs":
+            fsync_dest.append(dest)
+            raise OSError("simulated parent fsync failure")
+
+    monkeypatch.setattr(workflow_definitions, "publish_directory", publish_then_fail_fsync)
+    with pytest.raises(OSError, match="simulated parent fsync failure"):
+        _staging._stage_prepared_inputs(race_ctx, started, race_tasks, manifest, None)
+    assert len(fsync_dest) == 1 and not fsync_dest[0].exists()
+
+
+def test_wall_exhaustion_preserves_blocked_consumer_and_keeps_batch_timeout_unbound(tmp_path, monkeypatch):
+    from ergora.autopilot.dispatch import _dispatch
+
+    state, _ = _make_project(tmp_path)
+    reviewer = workflow_ref(agent_definitions.import_bundle(state, EXAMPLES / "agents/architecture-reviewer"), "agent")
+    doc = workflow_definition(
+        "wall-batch",
+        [workflow_leaf("a", reviewer), workflow_leaf("a-extra", reviewer), workflow_leaf("b", reviewer)],
+    )
+    doc["limits"]["concurrency"] = 3
+    workflow_definitions.import_bundle(state, write_bundle(tmp_path / "workflow", doc))
+
+    # Case 1: Clock crosses wall limit right after staging root/a and root/a-extra, just before root/b.
+    tick = [1000.0]
+    real_stage = _dispatch.workflow_definitions.stage_manifest_input
+
+    def stage_crossing_before_b(manifest, path, *args, **kwargs):
+        out = real_stage(manifest, path, *args, **kwargs)
+        if path == "root/a-extra":
+            tick[0] = 1011.0
+        return out
+
+    monkeypatch.setattr(_dispatch.workflow_definitions, "stage_manifest_input", stage_crossing_before_b)
+    res_b = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo-proj",
+            "workflow": doc["id"],
+            "goal": "Wall timeout before root/b",
+            "mode": "text-only",
+            "budget": {"wall_seconds": 10, "max_concurrency": 3, "max_rounds": 1},
+        },
+        options=engine.StartOptions(
+            leaf_runner=lambda req: {"status": "succeeded", "summary": "ok", "artifacts": {"response": "ok", "decision": "approve"}},
+            clock=lambda: tick[0],
+        ),
+    )
+    assert res_b["status"] == "awaiting_decision"
+    assert res_b["pending_decision"]["kind"] == "budget_exhausted"
+    assert res_b["pending_decision"]["node"] == "root/b"
+    assert res_b["node_states"]["root/a"]["status"] == "pending"
+    assert res_b["node_states"]["root/a-extra"]["status"] == "pending"
+    assert res_b["node_states"]["root/b"]["timeout_reason"] == "wall_timeout"
+    assert res_b["execution_elapsed_seconds"] == 11.0
+    assert res_b["input_seq"] == 0
+
+    # Case 2: Clock crosses wall limit AFTER staging all 3 leaves (unbound batch-wide timeout).
+    tick2 = [2000.0]
+
+    def stage_crossing_after_all(manifest, path, *args, **kwargs):
+        out = real_stage(manifest, path, *args, **kwargs)
+        if path == "root/b":
+            tick2[0] = 2011.0
+        return out
+
+    monkeypatch.setattr(_dispatch.workflow_definitions, "stage_manifest_input", stage_crossing_after_all)
+    res_batch = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo-proj",
+            "workflow": doc["id"],
+            "goal": "Batch-wide wall timeout",
+            "mode": "text-only",
+            "auto_accept": True,
+            "budget": {"wall_seconds": 10, "max_concurrency": 3, "max_rounds": 1},
+        },
+        options=engine.StartOptions(
+            leaf_runner=lambda req: {"status": "succeeded", "summary": "ok", "artifacts": {"response": "ok", "decision": "approve"}},
+            clock=lambda: tick2[0],
+        ),
+    )
+    assert res_batch["status"] == "awaiting_decision"
+    assert res_batch["pending_decision"]["kind"] == "budget_exhausted"
+    assert res_batch["pending_decision"]["node"] is None
+    assert res_batch["pending_decision"]["reason"] == "batch_wall_timeout"
+    assert all(res_batch["node_states"][p]["status"] == "pending" for p in ("root/a", "root/a-extra", "root/b"))
+    assert res_batch["execution_elapsed_seconds"] == 11.0
+    assert res_batch["input_seq"] == 0
+
+    # Zero-launch first-batch wall-timeout pause projects completeness='verified' with a verified incident.
+    from ergora.autopilot.coordination import observer_input
+    from ergora.operations import experience
+
+    batch_proj = observer_input.read_incident_projection(state, res_batch["run_id"])
+    assert batch_proj["completeness"] == "verified"
+    assert len(batch_proj["outcome"]["batch_wall_timeouts"]) == 1
+    shown_batch = experience.show_run(state, res_batch["run_id"])
+    assert shown_batch["completeness"] == "verified"
+    batch_inc, = [item for item in shown_batch["incidents"] if item["taxonomy"] == "budget_exhausted"]
+    assert batch_inc["verified"] is True and batch_inc["node"] is None
+
+    # Extending the batch-wide wall timeout cleanly resumes and completes all 3 leaves.
+    monkeypatch.setattr(_dispatch.workflow_definitions, "stage_manifest_input", real_stage)
+    resumed = engine.decide_run(
+        state,
+        res_batch["run_id"],
+        "extend",
+        engine.DecisionOptions(
+            expected_decision_id=res_batch["pending_decision"]["decision_id"],
+            wall_seconds=60,
+            leaf_runner=lambda req: {"status": "succeeded", "result": {"summary": "ok", "verdict": "approve"}},
+            clock=lambda: tick2[0],
+        ),
+    )
+    assert resumed["status"] == "completed"
+    assert all(resumed["node_states"][p]["status"] == "completed" for p in ("root/a", "root/a-extra", "root/b"))
+
+    # Case 3: Tampered batch_wall_timeout event fails corroboration even when an earlier leaf completed!
+    from ergora.runtime.process import processes
+
+    def fake_native_codex(argv, _cwd, output, _timeout, stdin, *_args, **_kwargs):
+        result = {"summary": "seed ok", "decision": "approve", "artifacts": {"response": "seed ok"}}
+        Path(argv[argv.index("--output-last-message") + 1]).write_text(json.dumps(result), encoding="utf-8")
+        output.mkdir(parents=True, exist_ok=True)
+        return {"status": "succeeded", "returncode": 0, "output": str(output)}
+
+    monkeypatch.setattr(processes, "run", fake_native_codex)
+    doc_pred = workflow_definition(
+        "wall-pred",
+        [
+            workflow_leaf("seed", reviewer),
+            {**workflow_leaf("left", reviewer), "depends_on": ["seed"]},
+            {**workflow_leaf("right", reviewer), "depends_on": ["seed"]},
+        ],
+    )
+    doc_pred["limits"]["concurrency"] = 2
+    workflow_definitions.import_bundle(state, write_bundle(tmp_path / "workflow-pred", doc_pred))
+    tick3 = [3000.0]
+
+    def stage_crossing_after_pred(manifest, path, *args, **kwargs):
+        out = real_stage(manifest, path, *args, **kwargs)
+        if path == "root/right":
+            tick3[0] = 3011.0
+        return out
+
+    monkeypatch.setattr(_dispatch.workflow_definitions, "stage_manifest_input", stage_crossing_after_pred)
+    res_pred = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo-proj",
+            "workflow": doc_pred["id"],
+            "goal": "Completed predecessor then batch wall timeout",
+            "mode": "text-only",
+            "budget": {"wall_seconds": 10, "max_concurrency": 2, "max_rounds": 1},
+        },
+        options=engine.StartOptions(clock=lambda: tick3[0]),
+    )
+    assert res_pred["status"] == "awaiting_decision"
+    assert res_pred["node_states"]["root/seed"]["status"] == "completed"
+    assert res_pred["pending_decision"]["reason"] == "batch_wall_timeout"
+    pred_shown = experience.show_run(state, res_pred["run_id"])
+    assert pred_shown["completeness"] == "verified"
+    assert any(i["taxonomy"] == "budget_exhausted" and i["verified"] is True for i in pred_shown["incidents"])
+
+    # Tamper decision_id="wrong" in autopilot_events -> batch pause must NOT stay verified!
+    with state.transaction() as db:
+        db.execute(
+            """UPDATE autopilot_events
+               SET document=json_set(document, '$.details.decision_id', 'wrong')
+               WHERE run_id=? AND event='checkpoint_waiting'""",
+            (res_pred["run_id"],),
+        )
+    tampered_id = experience.show_run(state, res_pred["run_id"])
+    assert tampered_id["completeness"] == "verified"
+    assert all(
+        i["verified"] is False for i in tampered_id["incidents"] if i["taxonomy"] == "budget_exhausted"
+    )
+
+    # Restore decision_id and tamper remaining_wall_seconds=500 -> must NOT verify either!
+    real_dec_id = res_pred["pending_decision"]["decision_id"]
+    with state.transaction() as db:
+        db.execute(
+            """UPDATE autopilot_events
+               SET document=json_set(document, '$.details.decision_id', ?, '$.details.remaining_wall_seconds', 500)
+               WHERE run_id=? AND event='checkpoint_waiting'""",
+            (real_dec_id, res_pred["run_id"]),
+        )
+    tampered_rem = experience.show_run(state, res_pred["run_id"])
+    assert all(
+        i["verified"] is False for i in tampered_rem["incidents"] if i["taxonomy"] == "budget_exhausted"
+    )
+
+
+def test_interrupted_unreserved_continuation_hint_uses_verified_original_parent_not_latest_turn(tmp_path, monkeypatch, capsys):
+    import re
+    import shlex
+
+    from ergora.agents.sessions import continuations
+    from ergora.evidence import agent_sources
+    from ergora.interfaces import cli
+    from ergora.storage import assets
+
+    state, _ = _make_project(tmp_path)
+    root_id = "1" * 32
+    turn2_id = "2" * 32
+    interrupted_intent = "interrupted-turn"
+    interrupted_id = continuations.continuation_run_id(root_id, interrupted_intent)
+
+    # Seed root turn + a subsequent completed turn2 (latest) in the same session.
+    root_doc = {
+        "id": root_id,
+        "kind": "native-agent-run",
+        "project": "demo-proj",
+        "status": "succeeded",
+        "execution_stopped": True,
+        "context_digest": "0" * 64,
+        "native_session": {"id": "native-uuid-1"},
+        "session": {"id": root_id, "parent_run": None, "ordinal": 0},
+    }
+    turn2_doc = {
+        "id": turn2_id,
+        "kind": "native-agent-run",
+        "project": "demo-proj",
+        "status": "succeeded",
+        "execution_stopped": True,
+        "context_digest": "0" * 64,
+        "native_session": {"id": "native-uuid-1"},
+        "session": {"id": root_id, "parent_run": root_id, "ordinal": 1},
+        "submitted": {"parent_run": root_id, "intent_id": "completed-turn"},
+    }
+    with state.transaction() as db:
+        db.execute("INSERT INTO agent_runs VALUES (?,?,?)", (root_id, "demo-proj", json.dumps(root_doc)))
+        db.execute("INSERT INTO agent_runs VALUES (?,?,?)", (turn2_id, "demo-proj", json.dumps(turn2_doc)))
+
+    # Publish request.json for the interrupted continuation under parent=root_id WITHOUT saving a reservation.
+    folder = agent_sources.turn_folder(state, interrupted_id)
+    folder.mkdir(parents=True)
+    request_doc = {
+        "project": "demo-proj",
+        "run_id": interrupted_id,
+        "session": {"id": root_id, "parent_run": root_id, "ordinal": 1},
+        "submitted": {"parent_run": root_id, "intent_id": interrupted_intent},
+    }
+    assets.write_atomic_bytes(folder / "request.json", json.dumps(request_doc).encode("utf-8"), mode=0o600)
+
+    monkeypatch.setattr(continuations.session_records, "_session_turns", lambda *a, **kw: [root_doc, turn2_doc])
+    monkeypatch.setattr(continuations.session_records, "_read_session_context", lambda *a, **kw: {})
+    monkeypatch.setattr(continuations.session_records, "_validate_session_authority", lambda *a, **kw: None)
+
+    with pytest.raises(ValueError) as exc_info:
+        continuations._continuation_parent(
+            state, "demo-proj", root_id, turn2_id, interrupted_id, intent_id=interrupted_intent,
+        )
+    msg = str(exc_info.value)
+    assert f"--parent {root_id}" in msg and turn2_id not in msg
+    cmds = [shlex.split(cmd)[1:] for cmd in re.findall(r"`(ergora [^`]+)`", msg)]
+    receipt_cmd = next(tokens for tokens in cmds if "continuation-receipt" in tokens)
+    assert cli.main(["--home", str(state.root), *receipt_cmd]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["dispatch"] == "incomplete" and receipt["parent_run_id"] == root_id
+
+    # If both saved parents match an invalid parent not in the session chain, do NOT emit continuation-receipt.
+    bad_parent_doc = {
+        "project": "demo-proj",
+        "run_id": interrupted_id,
+        "session": {"id": root_id, "parent_run": "invalid parent", "ordinal": 1},
+        "submitted": {"parent_run": "invalid parent", "intent_id": interrupted_intent},
+    }
+    assets.write_atomic_bytes(folder / "request.json", json.dumps(bad_parent_doc).encode("utf-8"), mode=0o600)
+    with pytest.raises(ValueError) as bad_parent_exc:
+        continuations._continuation_parent(
+            state, "demo-proj", root_id, turn2_id, interrupted_id, intent_id=interrupted_intent,
+        )
+    bad_parent_msg = str(bad_parent_exc.value)
+    assert "continuation-receipt" not in bad_parent_msg and "invalid parent" not in bad_parent_msg
+    assert f"ergora workflow plumbing agent session demo-proj {root_id}" in bad_parent_msg
+
+    # If request.json is corrupt or missing, do NOT guess turn2_id; offer only `agent session PROJECT SESSION`.
+    (folder / "request.json").unlink()
+    with pytest.raises(ValueError) as no_req_exc:
+        continuations._continuation_parent(
+            state, "demo-proj", root_id, turn2_id, interrupted_id, intent_id=interrupted_intent,
+        )
+    no_req_msg = str(no_req_exc.value)
+    assert "continuation-receipt" not in no_req_msg and turn2_id not in no_req_msg
+    assert f"ergora workflow plumbing agent session demo-proj {root_id}" in no_req_msg

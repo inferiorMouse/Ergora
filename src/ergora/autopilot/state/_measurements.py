@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import asdict
@@ -24,10 +25,16 @@ class MeasurementRequestRejected(ValueError):
     """Raised before reservation/debit when a writer measure_request violates host role sequencing."""
 
 
-def _provider(ctx: ExecContext, provider: str):
+def _provider(ctx: ExecContext, provider: str, *, run_id: str | None = None):
     client = ctx.measurement_provider
     if client is None or client.provider != provider:
-        raise ValueError(f"No authorized host collector for {provider}")
+        target = shlex.quote(run_id) if isinstance(run_id, str) and run_id else "RUN_ID"
+        raise ValueError(
+            f"No authorized host collector for {provider}. "
+            "Pass --measurement-provider /ABS/PATH.py:SYMBOL (outside the workspace, with optional "
+            "--measurement-provider-config /ABS/PATH.json), or inspect required flags with "
+            f"`ergora session next {target} --json` (read-only inspection only)."
+        )
     return client
 
 
@@ -142,7 +149,7 @@ def reserve(ctx: ExecContext, ticket: DispatchTicket, request: dict) -> tuple[di
         if not grant or not ticket.measurement_enabled:
             raise ValueError("measure_request lacks an admitted measurement_contract")
         if grant["provider"] != "pinned_local_verifier":
-            _provider(ctx, grant["provider"])
+            _provider(ctx, grant["provider"], run_id=ticket.run_id)
         # Persist the active writer debit even if this driver dies immediately after inserting the intent.
         now = measure_tick(ctx.clock)
         if ticket.window_deadline is None or now >= ticket.window_deadline:
@@ -201,7 +208,7 @@ def _readback(ctx: ExecContext, op: dict, contract: dict, stop_requested: Callab
             raise ValueError("Missing original measurement readback")
         receipt, bound = _measurement_history.authenticate(ctx.state, contract, witness["measurement_ref"])
         return acceptance.seal_verifier_inputs(ctx.run_dir, admitted_contract=bound, host_receipt=receipt)
-    result = _provider(ctx, op["provider"]).collect(handle, stop_requested=stop_requested)
+    result = _provider(ctx, op["provider"], run_id=op.get("run_id")).collect(handle, stop_requested=stop_requested)
     if result is None:
         raise MeasurementPending("Waiting for host measurement readback")
     if (not isinstance(result, dict) or not isinstance(result.get("receipt"), dict)
@@ -230,7 +237,7 @@ def submit(ctx: ExecContext, ticket: DispatchTicket, request: dict, stop_request
         # The independently supervised sandboxed attempt is the local operation.
         handle = JobHandle(op["provider"], ticket.run_id, "measurement", ticket.agent_run_id)
     else:
-        handle = _provider(ctx, op["provider"]).submit(op["operation_key"], decode_record(canonical_json_bytes(contract)), config)
+        handle = _provider(ctx, op["provider"], run_id=ticket.run_id).submit(op["operation_key"], decode_record(canonical_json_bytes(contract)), config)
     op = external_ops.bind_external_handle(ctx.state, op["op_id"], external_handle=handle, fencing_epoch=op["fencing_epoch"])
     if op["provider"] == "pinned_local_verifier":
         return acceptance.seal_verifier_inputs(ctx.run_dir, admitted_contract=contract)
@@ -244,9 +251,15 @@ def _original_operation(ctx: ExecContext, run: dict) -> dict:
             or op["provider"] != pending["provider"] or op["request_digest"] != pending["request_sha256"]):
         raise ValueError("Measurement differs from original operation")
     if op["state"] == external_ops.WAITING and op["provider"] != "pinned_local_verifier":
-        handle = _provider(ctx, op["provider"]).lookup(op["operation_key"])
+        handle = _provider(ctx, op["provider"], run_id=run.get("run_id")).lookup(op["operation_key"])
         if handle is None:
-            raise ValueError("Uncertain send, no original measurement handle found")
+            run_id_q = shlex.quote(str(run.get("run_id") or "RUN_ID"))
+            raise ValueError(
+                f"Uncertain send, no original measurement handle found for operation_key {op['operation_key']!r}. "
+                f"Inspect the external job queue for operation_key {op['operation_key']!r} and inspect run state "
+                f"with `ergora session next {run_id_q} --json` (inspection only; reconcile the original external "
+                "operation before retrying, never auto-resend)."
+            )
         op = external_ops.bind_external_handle(ctx.state, op["op_id"], external_handle=handle, fencing_epoch=op["fencing_epoch"])
     return op
 
@@ -265,7 +278,7 @@ def _stop_remote(ctx: ExecContext, run: dict, op: dict) -> str:
                 return "succeeded"
     # A fatal observation may precede release. Obtain teardown proof separately
     # from the original provider without replacing that immutable observation.
-    reply = _provider(ctx, op["provider"]).cancel(handle)
+    reply = _provider(ctx, op["provider"], run_id=run.get("run_id")).cancel(handle)
     if (not isinstance(reply, dict) or reply.get("handle") != asdict(handle)
             or reply.get("operation_key") != op["operation_key"] or reply.get("state") not in external_ops.SETTLED
             or reply.get("cleanup_confirmed") is not True):
@@ -311,7 +324,19 @@ def recover_inputs(ctx: ExecContext, run: dict, ticket: DispatchTicket, request:
     """Recover a remote handle by the original operation key. Never issue a second submit."""
     pending = run["pending_measurement"]
     if pending["attempt_id"] != ticket.agent_run_id or pending["provider"] == "pinned_local_verifier":
-        raise ValueError("Uncertain measurement requires reconciliation of its original attempt")
+        run_id_q = shlex.quote(str(run.get("run_id") or "RUN_ID"))
+        if pending["provider"] == "pinned_local_verifier":
+            raise ValueError(
+                "Uncertain measurement requires reconciliation of its original attempt. "
+                f"Inspect run state with `ergora session next {run_id_q} --json` (inspection only) "
+                f"and check the original local attempt {pending['attempt_id']!r} and verifier cleanup records "
+                "(reconcile before retrying; never auto-resend)."
+            )
+        raise ValueError(
+            "Uncertain measurement requires reconciliation of its original attempt. "
+            f"Inspect the external job queue for operation_key {pending['op_id']!r} and inspect run state "
+            f"with `ergora session next {run_id_q} --json` (inspection only; reconcile before retrying, never auto-resend)."
+        )
     contract = decode_record(blobs.get_blob(ctx.state, pending["contract_ref"]))
     grant = active_contract(run)
     due = run.get("remeasurement_due")

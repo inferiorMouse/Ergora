@@ -64,11 +64,19 @@ def extract_flow_map_identities(initial_context: dict[str, Any]) -> tuple[dict[s
 
 
 class FlowMapBlockError(flow_map.FlowMapBlocked):
-    """Autopilot pre-dispatch FlowMap block preserving canonical reason and producer metadata."""
+    """Autopilot pre-dispatch FlowMap block preserving canonical reason, producer metadata, and consumer leaf."""
 
-    def __init__(self, message: str, *, reason: str, producer: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        producer: dict[str, Any] | None = None,
+        leaf_path: str | None = None,
+    ) -> None:
         super().__init__(message, producer)
         self.reason = reason
+        self.leaf_path = leaf_path
 
 
 def _validate_required_flow_map_response(
@@ -104,6 +112,7 @@ def _validate_required_flow_map_response(
             f"from {producer_leaf['path']} (Run {run_label})",
             reason=reason,
             producer=producer,
+            leaf_path=leaf["path"],
         ) from error
 
 
@@ -119,6 +128,7 @@ def _check_required_flow_map_producer(run: dict[str, Any], leaf: dict[str, Any],
             "but no upstream FlowMap producer leaf exists in its depends_on graph",
             reason="unverified-producer",
             producer=None,
+            leaf_path=leaf["path"],
         )
     pstate = run["node_states"].get(producer)
     if pstate is None or pstate.get("status") != "completed":
@@ -126,6 +136,7 @@ def _check_required_flow_map_producer(run: dict[str, Any], leaf: dict[str, Any],
             f"Autopilot leaf {leaf['path']} requires completed FlowMap producer {producer}",
             reason="unverified-producer",
             producer=None,
+            leaf_path=leaf["path"],
         )
     return producer
 
@@ -307,6 +318,7 @@ def _verify_frozen_flow_map_bindings(composition: dict[str, Any], leaves: list[d
             raise FlowMapBlockError(
                 f"Autopilot leaf {path} is not an Agent leaf in the frozen manifest",
                 reason="unverified-producer",
+                leaf_path=path,
             )
         frozen_port = frozen_leaf.get("required_flow_map")
         frozen_producer = producers.get(path)
@@ -315,4 +327,5 @@ def _verify_frozen_flow_map_bindings(composition: dict[str, Any], leaves: list[d
                 f"Autopilot leaf {path} FlowMap binding differs from the frozen manifest "
                 f"(expected port {frozen_port!r}, producer {frozen_producer!r})",
                 reason="unverified-producer",
+                leaf_path=path,
             )

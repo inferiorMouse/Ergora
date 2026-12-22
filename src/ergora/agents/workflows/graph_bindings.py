@@ -358,8 +358,6 @@ def bind_round_options(composition, inputs, options: RoundOptions, *, native: tu
         raise ValueError("Native round admission requires the selected state and project")
     state, project = native
     if options.route == "autopilot":
-        if nodes[0].get("completion", {}).get("continue_after_failure"):
-            raise ValueError("Autopilot cannot honor continue_after_failure; run via `ergora workflow plumbing run`")
         tools = workflow_tools.admit_tools(state, project, composition, inputs, options.allowed_tools,
                                           review_packet=options.review_packet, include_request=True)
         routes, pins = _autopilot_bindings(project, leaves, options)

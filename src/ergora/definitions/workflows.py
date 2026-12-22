@@ -9,6 +9,7 @@ import re
 import shutil
 import stat
 import tempfile
+from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from copy import deepcopy
 from dataclasses import dataclass
@@ -35,6 +36,7 @@ from ergora.storage.assets import (
     inventory_tree,
     open_windows_nofollow_fd,
     parse_json,
+    pinned_directory,
     publish_directory,
     read_regular_bytes,
     read_regular_with_stat,
@@ -2673,7 +2675,8 @@ def _copy_definitions(root: Path, composition: dict, staged: Path, leaf_skill_ro
 
 
 def _prepare_bundle(root: Path | None, composition: dict, destination: Path, documents: dict[str, bytes], inspector, *,
-                    leaf_skill_root: Path | None = None) -> dict:
+                    leaf_skill_root: Path | None = None,
+                    on_staged: Callable[[dict[str, Any]], None] | None = None) -> dict:
     """Publish precisely the graph's referenced assets and format-specific materials once."""
     destination = destination.expanduser().absolute()
     if destination.exists() or destination.is_symlink():
@@ -2703,6 +2706,15 @@ def _prepare_bundle(root: Path | None, composition: dict, destination: Path, doc
             raise ValueError("Composition bundle destination appeared; it was not replaced")
         if root is None or "manifest.json" in documents:
             fsync_tree(staged)
+        if on_staged is not None:
+            resolved_dest = destination.parent.resolve() / destination.name
+            ident: dict[str, Any] = {"path": str(resolved_dest)}
+            with pinned_directory(staged) as fd:
+                if os.name == "posix" and fd is not None:
+                    st = os.fstat(fd)
+                    ident["st_dev"] = st.st_dev
+                    ident["st_ino"] = st.st_ino
+            on_staged(ident)
         publish_directory(staged, destination)
     return {**verified, "path": str(destination)}
 
@@ -2785,7 +2797,9 @@ def prepare_input_from_manifest(source: Path, instance: str, task: bytes, destin
 
 def stage_manifest_input(checked: dict, instance: str, task: bytes, destination: Path, max_prompt_bytes: int, *,
                          manifest_digest: str | None = None, leaf_envelope: dict | None = None,
-                         inventory_root: Path | None = None, **options: Unpack[_InputOptions]) -> dict:
+                         inventory_root: Path | None = None,
+                         on_staged: Callable[[dict[str, Any]], None] | None = None,
+                         **options: Unpack[_InputOptions]) -> dict:
     """Stage from inspect_manifest's material and independently verify the prepared input before publication."""
     if manifest_digest is not None and checked["digest"] != manifest_digest:
         raise ValueError("Composition manifest differs from the explicitly selected digest")
@@ -2814,8 +2828,9 @@ def stage_manifest_input(checked: dict, instance: str, task: bytes, destination:
         documents = {name: raw for name, raw in documents.items() if not name.startswith("assets/")}
         documents["request.json"] = _encoded(request)
         return _prepare_bundle(None, composition, destination, documents,
-                               partial(_inspect_snapshot, leaf_input=True, material=False, inventory_root=owner))
-    return _prepare_bundle(root, composition, destination, documents, inspect_input)
+                               partial(_inspect_snapshot, leaf_input=True, material=False, inventory_root=owner),
+                               on_staged=on_staged)
+    return _prepare_bundle(root, composition, destination, documents, inspect_input, on_staged=on_staged)
 
 
 def export_input(source: Path, destination: Path) -> dict:

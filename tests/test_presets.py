@@ -1583,12 +1583,12 @@ def test_report_checks_explicit_summary_without_echoing_credentials(secret):
     ("engineering-review", "post_training/ppo.py", "root/correctness", "ergora-posttraining-reviewer"),
 ])
 def test_contextual_skills_are_suggestions_only(preset, goal, path, skill):
-    from ergora.definitions import skills
+    from ergora.autopilot.prompts import _project_skills
 
     leaves = [{"path": path}]
     context = {"review_packet": {"changed_paths": [goal]}} if goal.endswith(".py") else {"goal": goal}
-    hint, = skills.skill_hints(preset, context, leaves, {})
+    hint, = _project_skills.skill_hints(preset, context, leaves, {})
     assert hint["severity"] == "info" and f"--leaf-skill {path}={skill}" in hint["message"]
-    assert not skills.skill_hints(preset, context, leaves, {path: [skill]})
-    assert not skills.skill_hints(preset, context, [], {})
-    assert not skills.skill_hints("engineering-review", {"goal": "review docs"}, leaves, {})
+    assert not _project_skills.skill_hints(preset, context, leaves, {path: [skill]})
+    assert not _project_skills.skill_hints(preset, context, [], {})
+    assert not _project_skills.skill_hints("engineering-review", {"goal": "review docs"}, leaves, {})

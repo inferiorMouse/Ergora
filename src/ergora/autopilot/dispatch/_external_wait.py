@@ -119,7 +119,10 @@ def verify_paused_workspace_head(
     ws_ident = ws_identity.verify_workspace_identity(workspace_dir, expected_identity, check_git_root=True)
     curr_head = ws_identity.git_head(workspace_dir)
     if curr_head is None or curr_head != expected_paused:
-        raise PausedHeadMismatchError("Workspace HEAD differs from the expected paused commit")
+        raise PausedHeadMismatchError(
+            f"Workspace HEAD differs from the expected paused commit "
+            f"(expected {expected_paused}, observed {curr_head or 'unknown'})"
+        )
     return ws_ident, curr_head
 
 

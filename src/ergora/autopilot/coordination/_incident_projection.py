@@ -1,5 +1,6 @@
 """Read immutable round and attempt evidence without advancing an Autopilot run."""
 
+import math
 import os
 from collections import Counter
 from pathlib import Path
@@ -275,7 +276,72 @@ def project_indexed_skills(result, state, run, receipts, interrupted):
                 result["indexed_skills_unread"].setdefault(path, {})[name] = entry["digest"]
 
 
-def _outcome(directory, run, leaves, receipts, result, review):
+def _legacy_decision_id(run: dict[str, Any]) -> str | None:
+    pending = run.get("pending_decision")
+    if (
+        run.get("status") == "awaiting_acceptance"
+        and isinstance(pending, dict)
+        and pending.get("kind") == "final_acceptance"
+        and pending.get("round") == run["round"]
+        and isinstance(pending.get("decision_id"), str)
+    ):
+        return pending["decision_id"]
+    history = run.get("decision_history")
+    if isinstance(history, list):
+        for entry in reversed(history):
+            if (
+                isinstance(entry, dict)
+                and entry.get("node") == "final_accept"
+                and entry.get("phase") == "after"
+                and entry.get("round") == run["round"]
+                and isinstance(entry.get("decision_id"), str)
+            ):
+                return entry["decision_id"]
+    return None
+
+
+def _corroborated_legacy_tightened(
+    run: dict[str, Any],
+    base_facts: dict[str, Any],
+    all_reviews_approved: bool | None,
+    events: list[dict[str, Any]] | None,
+) -> bool | None:
+    """Recover the historical operator_tightened bool for settled legacy runs lacking the frozen admission key."""
+    if not events or base_facts.get("max_rounds") != 1:
+        return None
+    decision_id = _legacy_decision_id(run)
+    if decision_id is None:
+        return None
+    check_keys = (
+        "workflow_id",
+        "loop_stop_reason",
+        "has_revision_producer",
+        "max_rounds",
+        "rejected_reviewers",
+        "acceptance_command_passed",
+    )
+    recovered: set[bool] = set()
+    for event in events:
+        if event.get("event") != "checkpoint_waiting":
+            continue
+        d = event.get("details")
+        if (
+            not isinstance(d, dict)
+            or d.get("kind") != "final_acceptance"
+            or d.get("round") != run["round"]
+            or d.get("decision_id") != decision_id
+            or type(d.get("operator_tightened")) is not bool
+        ):
+            continue
+        if any(k not in d or d[k] != base_facts[k] for k in check_keys):
+            continue
+        if all_reviews_approved is not None and d.get("all_reviews_approved") != all_reviews_approved:
+            continue
+        recovered.add(d["operator_tightened"])
+    return next(iter(recovered)) if len(recovered) == 1 else None
+
+
+def _outcome(directory, run, leaves, receipts, result, review, *, events=None):
     outcome = result["outcome"]
     outcome.update(loop_stop_reason=run.get("loop_stop_reason"), rounds_used=run["round"],
                    max_rounds=run["config"]["budget"]["max_rounds"], elapsed_seconds=run["execution_elapsed_seconds"])
@@ -300,7 +366,14 @@ def _outcome(directory, run, leaves, receipts, result, review):
             contract_gap = error
         _provenance.verify_report_review_provenance(directory, run, report, final)
         _completion.verify_completed_acceptance_command(directory, run, leaves=leaves, safe_run_id=run["run_id"])
-    facts = _pauses.quality_facts(run, report, leaves)
+    all_approved = _completion.review_outcome(rows).approved if verdicts else None
+    facts = _pauses.quality_facts(run, report, leaves, allow_catalog_fallback=False)
+    if facts["operator_tightened"] is None:
+        historical = _corroborated_legacy_tightened(run, facts, all_approved, events)
+        if historical is not None:
+            facts = _pauses.quality_facts(
+                run, report, leaves, historical_tightened=historical, allow_catalog_fallback=False,
+            )
     if (facts["workflow_id"] != outcome["workflow_id"] or report["round"] != run["round"]
             or report["max_rounds"] != facts["max_rounds"] or report["manifest_digest"] != run["manifest_digest"]):
         raise ValueError("Review outcome differs from the frozen run")
@@ -312,8 +385,9 @@ def _outcome(directory, run, leaves, receipts, result, review):
         if review is not None and run["status"] == "awaiting_acceptance":
             review.contract_gap = True
         raise contract_gap
-    outcome.update(**facts, all_reviews_approved=_completion.review_outcome(rows).approved if verdicts else None,
-                   verdicts=verdicts or None)
+    outcome.update(**facts, all_reviews_approved=all_approved, verdicts=verdicts or None)
+    if facts["operator_tightened"] is None:
+        outcome["operator_tightened_status"] = "unavailable"
     if history := report.get("review_ledger"):
         decisions = _completion.carried_adjudications(directory, run, history["rounds"])
         items = ledger.latest(history["rounds"], decisions).values()
@@ -411,9 +485,16 @@ def _verify_attempts(state, directory, run, result, readers, review):
     _attempts(result, receipts, failures, leaves)
     for row in result["skill_digests"].values():
         result["artifact_ids"].update({digest: name for name, digest in row.items()})
-    if (result["attempts"] and len(result["attempts"]) == sum(node["attempts"] for node in run["node_states"].values())
-            and all(item.get("verified") for item in result["attempts"])):
-        _outcome(directory, run, leaves, receipts, result, review)
+    total_attempts = sum(node["attempts"] for node in run["node_states"].values())
+    batch_pauses = _verified_batch_wall_timeouts(run, events)
+    if batch_pauses:
+        result["outcome"]["batch_wall_timeouts"] = batch_pauses
+    if (
+        len(result["attempts"]) == total_attempts
+        and all(item.get("verified") for item in result["attempts"])
+        and (bool(result["attempts"]) or (total_attempts == 0 and bool(batch_pauses)))
+    ):
+        _outcome(directory, run, leaves, receipts, result, review, events=events)
         result["completeness"] = "verified"
 
 
@@ -571,6 +652,93 @@ def _matches_refusal(run, path, end):
             and (end["status"] != "failed" or run["status"] == "failed"))
 
 
+def _valid_remaining_wall(value: Any) -> bool:
+    return (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and 0.0 <= float(value) < 1.0
+    )
+
+
+def _wall_exhausted_for_run(run: dict[str, Any]) -> bool:
+    wall = (run.get("config") or {}).get("budget", {}).get("wall_seconds")
+    elapsed = run.get("execution_elapsed_seconds")
+    if (
+        not isinstance(wall, int | float)
+        or isinstance(wall, bool)
+        or not isinstance(elapsed, int | float)
+        or isinstance(elapsed, bool)
+        or not math.isfinite(wall)
+        or not math.isfinite(elapsed)
+    ):
+        return False
+    return float(wall) - float(elapsed) < 1.0
+
+
+def _corroborated_batch_wall_timeout(run: dict[str, Any], details: Any) -> bool:
+    if (
+        not isinstance(details, dict)
+        or details.get("kind") != "budget_exhausted"
+        or details.get("node") is not None
+        or details.get("phase") != "before"
+        or details.get("reason") != "batch_wall_timeout"
+        or not isinstance(details.get("decision_id"), str)
+        or type(details.get("round")) is not int
+    ):
+        return False
+    if "remaining_wall_seconds" in details and not _valid_remaining_wall(details["remaining_wall_seconds"]):
+        return False
+    decision_id = details["decision_id"]
+    pending = run.get("pending_decision")
+    if (
+        run.get("status") == "awaiting_decision"
+        and isinstance(pending, dict)
+        and pending.get("decision_id") == decision_id
+        and pending.get("kind") == "budget_exhausted"
+        and pending.get("node") is None
+        and pending.get("phase") == "before"
+        and pending.get("round") == details["round"]
+        and pending.get("reason") == "batch_wall_timeout"
+        and pending.get("remaining_wall_seconds") == details.get("remaining_wall_seconds")
+    ):
+        return _wall_exhausted_for_run(run)
+    history = run.get("decision_history")
+    if isinstance(history, list):
+        for entry in history:
+            if (
+                not isinstance(entry, dict)
+                or entry.get("decision_id") != decision_id
+                or entry.get("node") is not None
+                or entry.get("phase") != "before"
+                or entry.get("round") != details["round"]
+            ):
+                continue
+            if entry.get("action") == "abort":
+                return _wall_exhausted_for_run(run)
+            if entry.get("action") == "extend" and entry.get("wall_seconds") is not None:
+                return True
+    return False
+
+
+def _verified_batch_wall_timeouts(run: dict[str, Any], events: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    if not events:
+        return []
+    verified: list[dict[str, Any]] = []
+    for event in events:
+        if event.get("event") != "checkpoint_waiting":
+            continue
+        details = event.get("details")
+        if isinstance(details, dict) and _corroborated_batch_wall_timeout(run, details):
+            verified.append({
+                "seq": event["seq"],
+                "round": details["round"],
+                "decision_id": details["decision_id"],
+                "remaining_wall_seconds": details.get("remaining_wall_seconds"),
+            })
+    return verified
+
+
 def _matches_pause(run, details):
     if run["status"] == "aborted":
         decision = run["decision_history"][-1]
@@ -580,6 +748,8 @@ def _matches_pause(run, details):
         matches = decision["kind"] == details["kind"]
     if not matches or any(details[key] != decision[key] for key in ("decision_id", "node", "round", "phase")):
         return False
+    if details["kind"] == "budget_exhausted" and details.get("node") is None:
+        return _corroborated_batch_wall_timeout(run, details)
     target = run["node_states"][details["node"]]
     if details["kind"] == "node_checkpoint":
         gate = _checkpoints.gate_for_leaf(run, details["node"])

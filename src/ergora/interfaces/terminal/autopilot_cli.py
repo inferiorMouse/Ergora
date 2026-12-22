@@ -7,13 +7,14 @@ import re
 import shlex
 import sys
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any
 
 from ergora.autopilot import handoff, supervisor
-from ergora.autopilot.coordination import engine
+from ergora.autopilot.coordination import distillation, engine
 from ergora.autopilot.policy import profiles, slice_metrics
 from ergora.definitions.workflows import presets_by_id
 from ergora.interfaces.terminal import measurement_provider
@@ -1151,6 +1152,21 @@ def _handle_note(state: State, args: Any) -> int:
     return _emit_run(args, run)
 
 
+def parse_adjudication_cli_args(raw_specs: Sequence[str] | None, file_path: Path | None) -> list[dict] | None:
+    if not raw_specs and file_path is None:
+        return None
+    try:
+        items = [parse_json(raw, "--adjudicate", finite=True, bounded=True) for raw in raw_specs or ()]
+        if file_path is not None:
+            data = parse_json(read_raw(file_path, limit=65_536).decode(), "--adjudicate-file", finite=True, bounded=True)
+            if not isinstance(data, list):
+                raise ValueError("--adjudicate-file requires a JSON array of objects")
+            items.extend(data)
+    except RecursionError as error:
+        raise ValueError("Finding adjudication JSON exceeds nesting limit") from error
+    return list(ledger.adjudication_selectors(items))
+
+
 def _handle_decide(state: State, args: Any) -> int:
     on_event = _build_stream_callback(bool(getattr(args, "stream", False)), str(getattr(args, "stream_format", "human")))
     raw_carryover = getattr(args, "carryover_blocker", None)
@@ -1170,7 +1186,7 @@ def _handle_decide(state: State, args: Any) -> int:
             fallback_backend=getattr(args, "fallback_backend", None),
             fallback_model=getattr(args, "fallback_model", None),
             slice_budget_waiver=getattr(args, "waive_slice_budget", None),
-            finding_adjudications=ledger.parse_adjudication_cli_args(args.adjudicate, args.adjudicate_file),
+            finding_adjudications=parse_adjudication_cli_args(args.adjudicate, args.adjudicate_file),
         ),
         carryover_blockers=list(raw_carryover) if raw_carryover else None,
     )
@@ -1185,7 +1201,7 @@ def _handle_distill(state: State, args: Any) -> int:
     if backend is None and any(value is not None for value in (model, effort, codex_config)):
         raise ValueError("--model, --effort, and --codex-config require --backend")
     synthesis = (
-        engine.DistillSynthesisOptions(
+        distillation.DistillSynthesisOptions(
             backend=backend,
             model=model,
             effort=effort,
@@ -1194,7 +1210,7 @@ def _handle_distill(state: State, args: Any) -> int:
         if backend is not None
         else None
     )
-    return _emit_json(engine.distill_terminal_lessons(state, args.run_id, synthesis=synthesis))
+    return _emit_json(distillation.distill_terminal_lessons(state, args.run_id, synthesis=synthesis))
 
 
 def _handle_runs(state: State, args: Any) -> int:

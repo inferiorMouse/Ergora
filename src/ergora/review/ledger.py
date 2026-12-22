@@ -5,12 +5,10 @@ import json
 import re
 from collections import Counter, defaultdict
 from collections.abc import Sequence
-from pathlib import Path
 
 from ergora._paths import DATA_ROOT
 from ergora.configuration import validation
 from ergora.identity import canonical_json_bytes, canonical_sha256
-from ergora.storage.assets import parse_json, read_raw
 
 RESPONSE_SCHEMA = json.loads((DATA_ROOT / "schemas/engineering-review-response.json").read_bytes())
 MAX_DISPOSITIONS: int = RESPONSE_SCHEMA["properties"]["dispositions"]["maxItems"]
@@ -108,21 +106,6 @@ def normalize_adjudications(items: Sequence[dict]) -> tuple[dict[str, str], ...]
     if len({row["finding_id"] for row in rows}) != len(rows):
         raise ValueError("Duplicate finding_id in adjudications")
     return tuple(sorted(rows, key=lambda row: row["finding_id"]))
-
-
-def parse_adjudication_cli_args(raw_specs: Sequence[str] | None, file_path: Path | None) -> list[dict] | None:
-    if not raw_specs and file_path is None:
-        return None
-    try:
-        items = [parse_json(raw, "--adjudicate", finite=True, bounded=True) for raw in raw_specs or ()]
-        if file_path is not None:
-            data = parse_json(read_raw(file_path, limit=65_536).decode(), "--adjudicate-file", finite=True, bounded=True)
-            if not isinstance(data, list):
-                raise ValueError("--adjudicate-file requires a JSON array of objects")
-            items.extend(data)
-    except RecursionError as error:
-        raise ValueError("Finding adjudication JSON exceeds nesting limit") from error
-    return list(adjudication_selectors(items))
 
 
 def _check_target(states: dict[str, dict], fid: str) -> None:

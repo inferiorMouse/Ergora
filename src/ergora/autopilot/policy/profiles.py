@@ -395,9 +395,14 @@ def _normalize_budget(raw: Any, *, budget_kind: str | None, default_concurrency:
     }
 
 
-def bind_workflow_budget(config: dict, kind: str, default_concurrency: int = DEFAULT_MAX_CONCURRENCY) -> None:
-    """Apply the admitted runtime defaults without replacing explicit selections."""
+def bind_workflow_budget(config: dict, kind: str | None, default_concurrency: int = DEFAULT_MAX_CONCURRENCY) -> bool:
+    """Apply the admitted runtime defaults without replacing explicit selections.
+
+    Returns whether the admitted runtime's default max_rounds exceeds one so admission can freeze
+    that historical fact rather than recomputing it from future preset defaults on readback.
+    """
     config["budget"] = _normalize_budget(declared_budget(config["budget"]), budget_kind=kind, default_concurrency=default_concurrency)
+    return (_workflow_defaults(kind)["max_rounds"] or 1) > 1
 
 
 def antigravity_fixed_effort(model: str | None) -> str | None:

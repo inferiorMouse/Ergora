@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ergora.agents.tools import job_tool, workflow_tools
-from ergora.autopilot.attempts import _agent_receipts
+from ergora.autopilot.attempts import _agent_receipts, _routing
 from ergora.autopilot.policy import _isolation_hints, benchmark
 from ergora.autopilot.policy._types import DispatchTicket, LeafOutcome
 from ergora.autopilot.state import _owner_receipts, _store, external_ops
@@ -138,7 +138,13 @@ def _round_request(state, run, leaf, operation_id, *, cancel_dispatch):
         if previous:
             # A sent job has its own original dispatch and provider identity for STOP.
             if cancel_dispatch is None:
-                _agent_receipts.verify_benchmark_successor(state, run, previous)
+                try:
+                    _agent_receipts.verify_benchmark_successor(state, run, previous)
+                except _agent_receipts.ReceiptVerificationError as error:
+                    raise _routing.LeafAdmissionRejectionError(
+                        leaf["path"],
+                        f"cannot verify previous-round benchmark evidence from {error.leaf_path}: {error}",
+                    ) from error
             extra["selection"] = previous["sources"]
             extra["round_sha256"] = canonical_sha256(previous)
         parameters = benchmark.data_argument(rule, previous)

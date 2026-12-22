@@ -80,16 +80,21 @@ def _non_convergence(event):
     if d.get("has_revision_producer") is not True or not (exhausted or d.get("acceptance_command_passed") is False):
         return None
     signature = f"non_convergence:{d['workflow_id']}:{reason or 'acceptance_failed'}:{','.join(rejected) or 'acceptance_command'}"
+    raw_tightened = d.get("operator_tightened")
+    tightened = raw_tightened if type(raw_tightened) is bool else None
     return {"seq": event["seq"], "round": d["round"], "node": None, "attempt": None,
             "failure_kind": reason or "acceptance_failed", "signature": signature,
-            "taxonomy": "quality_non_convergence", "operator_tightened": d.get("operator_tightened") is True}
+            "taxonomy": "quality_non_convergence", "operator_tightened": tightened}
 
 
 def matches_outcome(event, outcome):
     d = event["details"]
     keys = ("workflow_id", "loop_stop_reason", "has_revision_producer", "max_rounds", "rejected_reviewers",
             "operator_tightened", "acceptance_command_passed")
-    return (outcome.get("rounds_used") == d.get("round") and all(k in outcome and outcome[k] == d.get(k) for k in keys)
+    return (outcome.get("rounds_used") == d.get("round")
+            and type(outcome.get("operator_tightened")) is bool
+            and type(d.get("operator_tightened")) is bool
+            and all(k in outcome and outcome[k] == d.get(k) for k in keys)
             and (outcome.get("all_reviews_approved") is None or outcome["all_reviews_approved"] == d["all_reviews_approved"]))
 
 
@@ -126,8 +131,32 @@ def evidence_reference(rid, kind, key, digest):
     return {"ref_id": canonical_sha256([rid, kind, key, digest]), "kind": kind, "key": key, "sha256": digest}
 
 
-def corroborated(item, attempts, complete):
+def corroborated(item, attempts, complete, *, event=None, outcome=None):
     if item["attempt"] is None:
+        details = event.get("details") if isinstance(event, dict) else None
+        if (
+            isinstance(event, dict)
+            and event.get("event") == "checkpoint_waiting"
+            and isinstance(details, dict)
+            and details.get("kind") == "budget_exhausted"
+            and details.get("node") is None
+            and (details.get("reason") == "batch_wall_timeout" or details.get("phase") == "before")
+        ):
+            if (
+                not isinstance(outcome, dict)
+                or details.get("phase") != "before"
+                or details.get("reason") != "batch_wall_timeout"
+            ):
+                return False
+            pauses = outcome.get("batch_wall_timeouts") or ()
+            return complete and any(
+                isinstance(p, dict)
+                and p.get("seq") == event.get("seq")
+                and p.get("round") == details.get("round")
+                and p.get("decision_id") == details.get("decision_id")
+                and p.get("remaining_wall_seconds") == details.get("remaining_wall_seconds")
+                for p in pauses
+            )
         return complete
     attempt = attempts.get(item["attempt"], {})
     return (attempt.get("verified") is True and attempt.get("node") == item["node"]
@@ -217,6 +246,7 @@ def clusters(events, group_by):
     if group_by not in GROUPINGS:
         raise ValueError("Invalid failure grouping")
     groups = {}
+    untightened_runs: dict[str, set[str]] = {}
     for rid, stream in events:
         for item in stream:
             tag = item["taxonomy"]
@@ -226,13 +256,24 @@ def clusters(events, group_by):
                                "taxonomy": tag, "node": item["node"], group_by: item[group_by], "run_ids": [],
                                **{k: item.get(k) for k in ("project", *WORKFLOW_FIELDS[:-1])},
                                "workflow_unattributed": item.get("workflow_unattributed", True)}
+                untightened_runs[key] = set()
             group = groups[key]
             if rid not in group["run_ids"]:
                 group["run_ids"].append(rid)
-            if item.get("operator_tightened"):
-                group["operator_tightened"] = True
+            if "operator_tightened" in item:
+                tightened = item["operator_tightened"]
+                if tightened is True:
+                    group["operator_tightened"] = True
+                elif tightened is None:
+                    if group.get("operator_tightened") is not True:
+                        group["operator_tightened"] = None
+                else:
+                    if "operator_tightened" not in group:
+                        group["operator_tightened"] = False
+                    untightened_runs[key].add(rid)
             count = group["distinct_runs"] = len(group["run_ids"])
-            group["actionable"] = _actionable(tag, count) and not group.get("operator_tightened")
+            eligible = len(untightened_runs[key]) if tag in ("quality_non_convergence", "budget_exhausted") else count
+            group["actionable"] = _actionable(tag, eligible) and group.get("operator_tightened") is not True
     return list(groups.values())
 
 
@@ -303,12 +344,12 @@ def _read_failure(db, packet, group, run, deadline):
     def verify_attempt(event, item):
         if item and item["taxonomy"] == "quality_non_convergence":
             return True if matches_outcome(event, run["outcome"]) else None
-        return corroborated(item, run["attempts"], True) if item else None
+        return corroborated(item, run["attempts"], True, event=event, outcome=run.get("outcome")) if item else None
 
     _, stream = next(indexed(db, [rid], deadline, observe=verify_attempt))
     failure = next((item for item in stream if item["node"] == group["node"] and item["signature"] == group["signature"]), None)
     if (not failure or failure["seq"] != seq or not failure["verified"]
-            or failure["taxonomy"] != group["taxonomy"] or failure["operator_tightened"]):
+            or failure["taxonomy"] != group["taxonomy"] or failure["operator_tightened"] is not False):
         raise ValueError("Failure absent from original events")
     raw = db.execute("SELECT document FROM autopilot_events WHERE run_id=? AND seq=?", (rid, seq)).fetchone()[0]
     event = json.loads(raw)
@@ -410,7 +451,7 @@ def _outcome(db, rid, deadline, projection):
     def observe(event, item):
         if item and item["taxonomy"] == "quality_non_convergence":
             return True if matches_outcome(event, projection.get("outcome", {})) else None
-        return True if item and corroborated(item, attempts, True) else None
+        return True if item and corroborated(item, attempts, True, event=event, outcome=projection.get("outcome")) else None
 
     _, stream = next(indexed(db, [rid], deadline, observe=observe))
     return list(stream)

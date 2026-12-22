@@ -1,9 +1,11 @@
 """Choose automatic project Skills once, before sealing the run's complete manifest."""
 
+import re
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 
 from ergora.autopilot.attempts import _agent_receipts
 from ergora.autopilot.inputs import _admission
@@ -21,6 +23,77 @@ _EAGER_BYTES = 16384
 def validate_targets(config: dict, leaves: list[dict]) -> None:
     agents = {leaf["path"] for leaf in leaves if "capability" not in leaf}
     skill_material.validate_leaf_targets(config.get("leaf_skills", {}), agents)
+
+
+_SKILL_HINT_RULES: dict[str, tuple[dict[str, str], ...]] = {
+    "ergora-design-council": (
+        {
+            "path": "root/composition",
+            "skill": "ergora-design-rfc-review",
+            "reason": "Review design alternatives and interface changes",
+        },
+    ),
+    "evidence-report": (
+        {
+            "pattern": r"optimi[sz]|throughput|latency|profiling|benchmark|优化|吞吐",
+            "path": "root/author",
+            "skill": "ergora-optimization-report",
+            "reason": "Compare optimization trials and evidence",
+        },
+    ),
+    "engineering-review": (
+        {
+            "pattern": r"\brfcs?\b|design proposal|设计评审",
+            "paired_path": "root/structure-and-quality",
+            "path": "root/architecture",
+            "skill": "ergora-design-rfc-review",
+            "reason": "Review the RFC against its callers",
+        },
+        {
+            "pattern": r"pre[ -]?train|预训练",
+            "paired_path": "root/correctness-and-tests",
+            "path": "root/correctness",
+            "skill": "ergora-pretraining-reviewer",
+            "reason": "Check pretraining updates and recovery",
+        },
+        {
+            "pattern": r"post[ -]?train|fine[ -]?tun|\b(?:sft|rlhf|dpo|ppo|grpo|rollouts?)\b|后训练|微调",
+            "paired_path": "root/correctness-and-tests",
+            "path": "root/correctness",
+            "skill": "ergora-posttraining-reviewer",
+            "reason": "Check posttraining objectives and sampling",
+        },
+    ),
+}
+
+
+def skill_hints(preset: str | None, context: dict[str, Any], leaves: list[dict[str, Any]], selections: dict[str, Any]) -> list[dict[str, str]]:
+    """Suggest relevant bundled Skills without changing the frozen selection or reviewer obligations."""
+    rules = _SKILL_HINT_RULES.get(preset or "", ())
+    if not rules:
+        return []
+    paths = {leaf["path"] for leaf in leaves}
+    paired = "root/correctness-and-tests" in paths
+    text = " ".join(filter(None, [
+        context.get("goal"),
+        context.get("task_text"),
+        (context.get("task_file") or {}).get("text"),
+        *context.get("review_packet", {}).get("changed_paths", []),
+    ])).lower().replace("_", " ")
+    hints: list[dict[str, str]] = []
+    for rule in rules:
+        pattern = rule.get("pattern")
+        if pattern is not None and not re.search(pattern, text):
+            continue
+        path = rule["paired_path"] if paired and "paired_path" in rule else rule["path"]
+        skill = rule["skill"]
+        if path in paths and skill not in selections.get(path, ()):
+            hints.append({
+                "code": "leaf_skill_recommended",
+                "severity": "info",
+                "message": f"{rule['reason']}. Consider --leaf-skill {path}={skill}.",
+            })
+    return hints
 
 
 def _priority(head: dict) -> tuple[int, str]:

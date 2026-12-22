@@ -41,6 +41,15 @@ class InsufficientHeadroom(ValueError):
                         "remaining_wall_seconds": remaining}
 
 
+class WallBudgetExhausted(ValueError):
+    """Wall budget exhausted before dispatch, carrying the blocked consumer when known."""
+
+    def __init__(self, remaining: float, *, leaf: dict | None = None) -> None:
+        super().__init__("Autopilot execution wall_seconds budget exhausted")
+        self.leaf = leaf
+        self.remaining_wall_seconds = remaining
+
+
 def check_headroom(run, leaves, remaining):
     budget = run["config"]["budget"]
     floor = budget.get("min_leaf_start_seconds", 0)

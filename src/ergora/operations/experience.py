@@ -384,7 +384,11 @@ def _incidents(events, options, attempts, refs, projected, dispatches):
             refs.append(incident_clusters.evidence_reference(event["run_id"], "event", event["seq"], canonical_sha256(event)))
         if item and item["taxonomy"] == "quality_non_convergence":
             return complete if incident_clusters.matches_outcome(event, projected.get("outcome", {})) else None
-        return incident_clusters.corroborated(item, attempts, complete) if item else None
+        return (
+            incident_clusters.corroborated(item, attempts, complete, event=event, outcome=projected.get("outcome"))
+            if item
+            else None
+        )
 
     return list(incident_clusters.failures(events, observe=observe))
 

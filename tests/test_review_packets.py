@@ -1759,20 +1759,22 @@ def test_adjudication_targets_and_duplicate_replay():
 
 
 def test_adjudication_cli_combines_bounded_inputs_and_canonicalizes(tmp_path):
+    from ergora.interfaces.terminal import autopilot_cli
+
     path = tmp_path / "items.json"
     path.write_text(json.dumps([_ADJ]))
     another = {**_ADJ, "finding_id": "b" * 64, "actor": " auditor ", "reason": " line one\nline two "}
-    assert ledger.parse_adjudication_cli_args([json.dumps(another)], path) == [
+    assert autopilot_cli.parse_adjudication_cli_args([json.dumps(another)], path) == [
         {**_ADJ, "actor": "operator"}, {**another, "actor": "auditor", "reason": "line one\nline two"}]
     with pytest.raises(ValueError, match="Duplicate finding_id"):
-        ledger.parse_adjudication_cli_args([json.dumps(_ADJ)], path)
+        autopilot_cli.parse_adjudication_cli_args([json.dumps(_ADJ)], path)
     for raw, error in [("{", "Expecting"), ("{}", "finding_id"), ("[]", "object"),
                        ('{"a":0,"a":1}', "Duplicate JSON key"), ('{"a":NaN}', "Non-finite")]:
         with pytest.raises(ValueError, match=error):
-            ledger.parse_adjudication_cli_args([raw], None)
+            autopilot_cli.parse_adjudication_cli_args([raw], None)
     path.write_bytes(b" " * 65_537)
     with pytest.raises(ValueError, match="read capacity"):
-        ledger.parse_adjudication_cli_args(None, path)
+        autopilot_cli.parse_adjudication_cli_args(None, path)
 
 
 def _brief_context(rounds, adjudications=()):
@@ -2135,22 +2137,26 @@ def test_colocation_never_self_clusters_same_leaf_and_unifies_heterogeneous_anch
     ({"adjudication_group_id": "forged"}, "unknown fields"),
 ])
 def test_group_selector_cli_rejects_ambiguous_membership(updates, error):
+    from ergora.interfaces.terminal import autopilot_cli
+
     spec = {"disposition": "dismissed", "reason": "Caller checks input", "evidence_ref": "caller.py:3",
             "finding_ids": ["a" * 64, "b" * 64]}
     with pytest.raises(ValueError, match=error):
-        ledger.parse_adjudication_cli_args([json.dumps({**spec, **updates})], None)
+        autopilot_cli.parse_adjudication_cli_args([json.dumps({**spec, **updates})], None)
 
 
 def test_selector_limit_includes_every_expanded_target(tmp_path):
+    from ergora.interfaces.terminal import autopilot_cli
+
     names = [f"{number:064x}" for number in range(64)]
     group = {"finding_ids": names[::-1], "disposition": "accepted-risk", "reason": "Bounded", "evidence_ref": "test"}
     file = tmp_path / "groups.json"
     file.write_text(json.dumps([group]))
-    assert ledger.parse_adjudication_cli_args(None, file) == [{**group, "finding_ids": names, "actor": "operator"}]
+    assert autopilot_cli.parse_adjudication_cli_args(None, file) == [{**group, "finding_ids": names, "actor": "operator"}]
     with pytest.raises(ValueError, match="64 expanded"):
-        ledger.parse_adjudication_cli_args([json.dumps(_ADJ)], file)
+        autopilot_cli.parse_adjudication_cli_args([json.dumps(_ADJ)], file)
     with pytest.raises(ValueError, match="Duplicate"):
-        ledger.parse_adjudication_cli_args([json.dumps({**group, "finding_ids": names[:2]})], file)
+        autopilot_cli.parse_adjudication_cli_args([json.dumps({**group, "finding_ids": names[:2]})], file)
     with pytest.raises(ValueError, match="Unknown"):
         ledger.adjudication_selectors([{**_ADJ, "cluster_id": "rc-" + "0" * 16}])
     with pytest.raises(ValueError, match="Unknown"):

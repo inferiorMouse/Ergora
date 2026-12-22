@@ -2291,7 +2291,7 @@ def test_every_bundled_skill_has_a_preset_or_discovery_route():
                 for resource in json.loads(path.read_bytes())["resources"]:
                     if resource["kind"] == "skill" and not (path.parent / resource["path"]).exists():
                         bound.add(Path(resource["path"]).name)
-    routers = ("review/tiering.py", "definitions/skills.py",
+    routers = ("review/tiering.py", "autopilot/prompts/_project_skills.py",
                "autopilot/policy/slice_metrics.py", "interfaces/terminal/exp_cli.py")
     advertised = {skill for router in routers for node in ast.walk(ast.parse((SRC_DIR / router).read_bytes()))
                   if isinstance(node, ast.Constant) and isinstance(node.value, str)

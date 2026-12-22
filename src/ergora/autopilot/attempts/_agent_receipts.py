@@ -819,4 +819,7 @@ def verify_benchmark_successor(state, run, previous):
         if (original.dispatch_round != number or original.receipt["result_sha256"] != previous["sources"][leaf["path"]]
                 or benchmark_response(original).get("candidate") != previous["next_candidate"]
                 or (leaf is review and original.receipt["verdict"] != "approve")):
-            raise ValueError("Benchmark successor differs from its original design or required review")
+            raise ReceiptVerificationError(
+                leaf["path"],
+                "Benchmark successor differs from its original design or required review",
+            )

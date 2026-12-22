@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 import ergora.agents.mcp.resources as mcp_resources
-import ergora.definitions.workflows as workflow_definitions
 from ergora.autopilot.attempts import _agent_receipts, _routing
 from ergora.autopilot.inputs import _grants, _patches, _views
 from ergora.autopilot.policy import benchmark
@@ -146,10 +145,13 @@ def _raise_upstream_capacity_error(
     effective_limit = _routing._effective_compiled_limit(run, leaf["path"], run_dir=run_dir)
     shortfall = actual_bytes - effective_limit
     backend_detail = _routing._backend_overflow_detail(run, leaf["path"], actual_bytes, run_dir=run_dir)
-    raise workflow_definitions.PromptCapacityError(
+    raise _routing.LeafPromptCapacityError(
+        leaf["path"],
         f"Autopilot leaf {leaf['path']} cannot fit its complete prompt and exceeds its {effective_limit} byte "
         f"prompt limit with upstream evidence from {producer_path} (Run {run_id}): "
-        f"compiled {actual_bytes} UTF-8 bytes > {effective_limit} limit (shortfall {shortfall} bytes){backend_detail}"
+        f"compiled {actual_bytes} UTF-8 bytes > {effective_limit} limit (shortfall {shortfall} bytes){backend_detail}",
+        measured_bytes=actual_bytes,
+        limit_bytes=effective_limit,
     )
 
 
@@ -432,6 +434,7 @@ def format_upstream_evidence(
             f"Autopilot leaf {leaf['path']} omits required FlowMap producer {required_flow_producer} from depends_on",
             reason="unverified-producer",
             producer=None,
+            leaf_path=leaf["path"],
         )
     entries: list[_UpstreamEntry] = []
     references: list[dict[str, str]] = []
@@ -457,6 +460,7 @@ def format_upstream_evidence(
             f"Autopilot leaf {leaf['path']} did not verify required FlowMap producer {required_flow_producer}",
             reason="unverified-producer",
             producer=None,
+            leaf_path=leaf["path"],
         )
     if projection.mode in _projections._BLIND_PROJECTION_MODES:
         if "benchmark" in (run.get("config", {}).get("loop") or {}):

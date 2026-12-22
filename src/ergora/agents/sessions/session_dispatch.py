@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -46,7 +47,11 @@ def _start_session(state, project_id, role, prompt, timeout, skill_names, recall
     existing = agent_sources.find_run(state, project_id, ident)
     if existing is not None:
         if existing['submitted'] != submitted:
-            raise ValueError('Session intent was already consumed by a different request')
+            raise ValueError(
+                'Session intent was already consumed by a different request. '
+                f'Look up the original birth with `ergora workflow plumbing agent sessions {shlex.quote(project_id)} '
+                f'--intent {shlex.quote(intent)}`. Wait for confirmed cleanup before another turn.'
+            )
         return session_records._observe_session_run(state, existing)
     state.root.joinpath('runs').mkdir(exist_ok=True, mode=0o700)
     with file_lock(state.root / 'runs' / (ident + '.session.lock'), blocking=False) as lock:
@@ -117,7 +122,41 @@ def continue_session(state: State, project_id: str, session_id: str, parent_run_
         existing = agent_sources.find_run(state, project_id, ident)
         if existing is not None:
             if existing['submitted'] != submitted or existing['session']['id'] != session_id:
-                raise ValueError('Turn intent was already consumed by a different request')
+                existing_session = existing.get('session')
+                existing_submitted = existing.get('submitted')
+                recorded_session = existing_session.get('id') if isinstance(existing_session, dict) else None
+                recorded_parent = existing_session.get('parent_run') if isinstance(existing_session, dict) else None
+                submitted_parent = existing_submitted.get('parent_run') if isinstance(existing_submitted, dict) else None
+                recorded_intent = existing_submitted.get('intent_id') if isinstance(existing_submitted, dict) else None
+                parent_doc = (
+                    agent_sources.find_run(state, project_id, recorded_parent)
+                    if isinstance(recorded_parent, str) and recorded_parent
+                    else None
+                )
+                parent_session = parent_doc.get('session') if isinstance(parent_doc, dict) else None
+                if (
+                    recorded_session == session_id
+                    and isinstance(recorded_parent, str)
+                    and recorded_parent
+                    and submitted_parent == recorded_parent
+                    and recorded_intent == intent_id
+                    and isinstance(parent_session, dict)
+                    and parent_session.get('id') == session_id
+                ):
+                    lookup = (
+                        f'`ergora workflow plumbing agent continuation-receipt {shlex.quote(project_id)} '
+                        f'{shlex.quote(session_id)} --parent {shlex.quote(recorded_parent)} --intent {shlex.quote(intent_id)}`'
+                    )
+                else:
+                    lookup = (
+                        f'`ergora workflow plumbing agent session {shlex.quote(project_id)} '
+                        f'{shlex.quote(session_id)}`'
+                    )
+                raise ValueError(
+                    'Turn intent was already consumed by a different request. '
+                    f'Look up the original continuation with {lookup}. '
+                    'Wait for confirmed cleanup before another turn.'
+                )
             return session_records._observe_session_run(state, existing)
 
     observed = observe_existing()
@@ -128,7 +167,12 @@ def continue_session(state: State, project_id: str, session_id: str, parent_run_
         clock = budget_clock.authorize(timeout)
         parent = agent_sources.find_run(state, project_id, parent_run_id)
         if parent is None or parent.get('session', {}).get('id') != session_id:
-            raise ValueError('Wait requires a recorded parent from the selected session')
+            raise ValueError(
+                'Wait requires a recorded parent from the selected session. '
+                f'Look up the session history with `ergora workflow plumbing agent session {shlex.quote(project_id)} '
+                f'{shlex.quote(session_id)}` or `ergora workflow plumbing agent sessions {shlex.quote(project_id)}`. '
+                'Wait for confirmed cleanup before another turn.'
+            )
 
     lock_path = state.root / 'runs' / (session_id + '.session.lock')
     with ExitStack() as resources:
@@ -149,7 +193,7 @@ def continue_session(state: State, project_id: str, session_id: str, parent_run_
         if observed is not None:
             return observed
         latest, ordinal, context, context_digest = continuations._continuation_parent(
-            state, project_id, session_id, parent_run_id, ident)
+            state, project_id, session_id, parent_run_id, ident, intent_id=intent_id)
         return _reserve_session_turn(state, project_id, session_id, latest, ident, ordinal, prompt, timeout,
                                      clock or budget_clock.authorize(timeout), context, context_digest,
                                      submitted, lock, check_admission_deadline=wait_for_slot)
