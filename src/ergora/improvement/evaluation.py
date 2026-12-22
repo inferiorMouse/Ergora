@@ -30,6 +30,7 @@ from ergora.evidence import agent_sources
 from ergora.graph import kernel
 from ergora.improvement import retrospectives
 from ergora.improvement import template_forge_eval as forge
+from ergora.improvement._scorer_fingerprint import canonical_module_ast_sha256
 from ergora.review import findings, tiering
 from ergora.runtime.process import processes
 from ergora.storage import assets, git, git_repository
@@ -626,7 +627,7 @@ def _frozen_suite(path: Path, digest: str | None) -> tuple[str, dict]:
 
 
 def workflow_evaluator_sha256() -> str:
-    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    return canonical_module_ast_sha256(Path(__file__))
 
 
 def workflow_suite(path: Path, digest: str | None = None) -> tuple[str, dict]:
@@ -1730,30 +1731,6 @@ def _ablation_index(archive: Path, archive_sha256: str) -> dict:
     if hashlib.sha256(raw).hexdigest() != archive_sha256:
         raise ValueError("Ablation archive SHA-256 mismatch")
     return parse_json(raw.decode(), "Ablation archive", finite=True, bounded=True)
-
-
-def verify_promotion_archive(suite: Path, archive: Path, archive_sha256: str, certificate: dict) -> dict:
-    """Check the original evidence chain without issuing a new verdict under today's code."""
-    index = _ablation_index(archive, archive_sha256)
-    _, spec = _frozen_suite(suite, index["suite_sha256"])
-    if (index["evaluator_sha256"] != spec["evaluator_sha256"]
-            or any(index[key] != certificate[key] for key in ("suite_sha256", "evaluator_sha256", "oracle_sha256"))):
-        raise ValueError("Archive differs from the certified suite, evaluator or oracle")
-    comparisons = {}
-    for label, arm in index["arms"].items():
-        directory = check_input_path(archive.parent / label, archive.parent)
-        _trial_manifest(directory / "manifest", arm)
-        for sample in ("replay", "repeat") if "repeat_sha256" in arm else ("replay",):
-            replay = {"path": directory / sample / "result.json", "ref": arm[sample + "_sha256"]}
-            for case_dir, row, observation in _confirmed_cases(replay, spec, arm["root"]["digest"], arm["manifest_sha256"]):
-                if "host_checks" in observation.get("host_observation", {}):
-                    receipt = observation["host_observation"]["host_checks"][forge.COUNTERFACTUAL_CHECK]
-                    raw = read_raw(case_dir / "counterfactual.json", 16_777_216)
-                    if (hashlib.sha256(raw).hexdigest() != receipt["archive_sha256"]
-                            or row["counterfactual"]["archive_sha256"] != receipt["archive_sha256"]):
-                        raise ValueError("Historical counterfactual archive authentication failed")
-                    comparisons.setdefault(label, {}).setdefault(sample, {})[row["id"]] = row["counterfactual"]
-    return comparisons
 
 
 def ablation_report(suite: Path, archive: Path, archive_sha256: str) -> dict:

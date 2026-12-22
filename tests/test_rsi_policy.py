@@ -197,9 +197,7 @@ def test_workflow_ratchet_uses_frozen_equivalence_and_pareto_ties(delta, promote
                                     "swapped", "repo-leak", "lineage-leak", "port-leak", "wrong-lineage", "unpinned-model",
                                     "extra-quality-port", "mixed-quality-ports"])
 def test_paired_suite_admission(tmp_path, defect):
-    import hashlib
     import json
-    from pathlib import Path
 
     from ergora.improvement import evaluation
 
@@ -239,7 +237,7 @@ def test_paired_suite_admission(tmp_path, defect):
     suite = tmp_path / "suite.json"
     spec = dict(format="workflow-replay", cases=cases, pairs=pairs, score_tolerance=0, latency_tolerance_seconds=3,
                 model_revision="" if defect == "unpinned-model" else "model-1", reasoning_mode="fixed", effort="high",
-                max_leaf_tokens=100, evaluator_sha256=hashlib.sha256(Path(evaluation.__file__).read_bytes()).hexdigest())
+                max_leaf_tokens=100, evaluator_sha256=evaluation.workflow_evaluator_sha256())
     suite.write_text(json.dumps(spec))
     if defect == "none":
         assert evaluation.workflow_suite(suite)[1] == spec

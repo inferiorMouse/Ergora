@@ -1358,7 +1358,7 @@ def observer_run(tmp_path, monkeypatch, request, supported_headless_preflight):
     answer = {"artifacts": {"response": "design retained 42" if has_job else "valid"}}
     spec = {"format": "workflow-replay", "workflow": installed["id"], "editable_text": ["instructions.md"],
             "optional_nodes": optional_nodes, **_REPLAY_IDENTITY,
-            "evaluator_sha256": hashlib.sha256(Path(evaluation.__file__).read_bytes()).hexdigest(),
+            "evaluator_sha256": evaluation.workflow_evaluator_sha256(),
             "replay_endpoint": "https://replay.invalid/model", "max_leaf_tokens": 100, "score_tolerance": 0, "latency_tolerance_seconds": 30,
             "cases": [{"id": s, "lineage": s, "split": s, "input": {"repo": s, "task": s},
                        "required": {"result": result}, "quality": {"answer": answer}}
@@ -1914,3 +1914,101 @@ def test_unmigrated_skill_head_defaults_to_index_on_admission(skill_project):
     assert skipped["names"] == ["test-skill"]
     with pytest.raises(ValueError, match="Unknown project:"):
         skill_assets.deactivate(state, "missing", "test-skill")
+
+
+def test_workflow_evaluator_ast_fingerprint_invariance_and_tamper_resistance(tmp_path, monkeypatch):
+    import re
+
+    from ergora.improvement import _scorer_fingerprint
+    from ergora.improvement._scorer_fingerprint import canonical_module_ast_sha256
+
+    digest = evaluation.workflow_evaluator_sha256()
+    assert re.fullmatch(r"[0-9a-f]{64}", digest)
+    assert not hasattr(evaluation, "verify_promotion_archive")
+
+    source = Path(evaluation.__file__).read_text(encoding="utf-8")
+    cosmetic_source = source
+    for old, new in (
+        (
+            '"""Frozen evaluation inputs and candidate-bound evidence, independent of generators."""',
+            '"""Updated module docstring with extra explanation."""\n\n# Harmless top-level comment\n',
+        ),
+        (
+            '    """Pin the complete public benchmark, scorer implementation and comparison policy."""',
+            '    """Rewritten function docstring.\n\n    With extra lines.\n    """\n    # Inline comment inside workflow_suite',
+        ),
+        (
+            '    """A missing host capability can be supplied before the one-shot replay reservation."""',
+            '    """Rewritten class-only docstring."""',
+        ),
+        (
+            '    return {key: spec[key] for key in _DEPLOYMENT}',
+            '    return {\n        key: spec[key]\n        for key in _DEPLOYMENT\n    }',
+        ),
+    ):
+        assert old in cosmetic_source
+        cosmetic_source = cosmetic_source.replace(old, new, 1)
+    assert cosmetic_source != source
+    cosmetic = tmp_path / "evaluation_cosmetic.py"
+    cosmetic.write_text(cosmetic_source, encoding="utf-8")
+    assert canonical_module_ast_sha256(cosmetic) == digest
+
+    # Top-level executable tampering (conditional redefinition or set mutation) changes the digest.
+    for name, mutated in (
+        ("conditional_override", source + '\nif True:\n    def _objective_results(arm, spec):\n        yield "review_fault", True\n'),
+        ("set_mutation", source + '\n_WORKLOADS.add("tampered")\n'),
+        ("operator_change", source.replace('if spec["score_tolerance"] > 1:', 'if spec["score_tolerance"] >= 1:', 1)),
+        ("threshold_change", source.replace("if len(files) >= 500:", "if len(files) >= 501:", 1)),
+        ("skill_holdout_change", source.replace('averages["candidate"]["holdout"] < averages["baseline"]["holdout"]',
+                                                'averages["candidate"]["holdout"] <= averages["baseline"]["holdout"]', 1)),
+        ("import_alias_swap", source.replace("from ergora.improvement import template_forge_eval as forge",
+                                             "from ergora.improvement import retrospectives as forge", 1)),
+    ):
+        assert mutated != source, name
+        candidate = tmp_path / f"evaluation_{name}.py"
+        candidate.write_text(mutated, encoding="utf-8")
+        assert canonical_module_ast_sha256(candidate) != digest, name
+
+    # Execution order of top-level statements is preserved.
+    order_a = tmp_path / "order_a.py"
+    order_b = tmp_path / "order_b.py"
+    order_a.write_text("X = 1\nY = X\nX = 2\ndef score():\n    return Y\n", encoding="utf-8")
+    order_b.write_text("X = 1\nX = 2\nY = X\ndef score():\n    return Y\n", encoding="utf-8")
+    assert canonical_module_ast_sha256(order_a) != canonical_module_ast_sha256(order_b)
+
+    # PEP 263 source encoding declarations, UTF-8 BOM, and lone surrogates match Python's parser.
+    enc_utf8 = tmp_path / "enc_utf8.py"
+    enc_latin1 = tmp_path / "enc_latin1.py"
+    enc_bom = tmp_path / "enc_bom.py"
+    raw_accent = "approuv\xc3\xa9".encode("latin-1")
+    enc_utf8.write_bytes(b"# coding: utf-8\nLABEL = '" + raw_accent + b"'\n")
+    enc_latin1.write_bytes(b"# coding: latin-1\nLABEL = '" + raw_accent + b"'\n")
+    enc_bom.write_bytes(b"\xef\xbb\xbfLABEL = 'approuv\xc3\xa9'\n")
+    assert canonical_module_ast_sha256(enc_utf8) != canonical_module_ast_sha256(enc_latin1)
+    assert canonical_module_ast_sha256(enc_utf8) == canonical_module_ast_sha256(enc_bom)
+
+    surrogate = tmp_path / "surrogate.py"
+    escaped_backslash = tmp_path / "escaped_backslash.py"
+    surrogate.write_bytes(b'TOKEN = "\\ud800"\n')
+    escaped_backslash.write_bytes(b'TOKEN = "\\\\ud800"\n')
+    assert canonical_module_ast_sha256(surrogate) != canonical_module_ast_sha256(escaped_backslash)
+
+    # Self-inclusion: cosmetic edits to _scorer_fingerprint.py keep the digest, logic edits change it.
+    fp_source = Path(_scorer_fingerprint.__file__).read_text(encoding="utf-8")
+    fp_cosmetic = tmp_path / "fp_cosmetic.py"
+    fp_cosmetic_text = fp_source.replace(
+        '"""Cross-version, order-preserving executable AST fingerprints for host scorers."""',
+        '"""Reworded fingerprinter docstring."""\n# Comment\n',
+        1,
+    )
+    assert fp_cosmetic_text != fp_source
+    fp_cosmetic.write_text(fp_cosmetic_text, encoding="utf-8")
+    monkeypatch.setattr(_scorer_fingerprint, "__file__", str(fp_cosmetic))
+    assert evaluation.workflow_evaluator_sha256() == digest
+
+    fp_mutated = tmp_path / "fp_mutated.py"
+    fp_mutated_text = fp_source.replace('"ast-v1"', '"ast-v2"', 1)
+    assert fp_mutated_text != fp_source
+    fp_mutated.write_text(fp_mutated_text, encoding="utf-8")
+    monkeypatch.setattr(_scorer_fingerprint, "__file__", str(fp_mutated))
+    assert evaluation.workflow_evaluator_sha256() != digest

@@ -36,7 +36,7 @@ _PROPOSED = {"path": "instructions.md", "before": "Perform the old step.", "afte
 
 def _suite(workflow, **options):
     return {"format": "workflow-replay", "workflow": workflow, "editable_text": ["instructions.md"], "optional_nodes": {},
-            "evaluator_sha256": sha256_bytes(Path(evaluation.__file__).read_bytes()),
+            "evaluator_sha256": evaluation.workflow_evaluator_sha256(),
             **_PINS, **_POLICY, "replay_endpoint": "https://inference.invalid/model",
             "cases": [{"id": name, "lineage": name, "split": name, "input": {"repo": name, "task": name},
                        "required": {"result": {"decision": "approve"}}, "quality": {"answer": {"artifacts": {"response": "ok"}}}}
@@ -418,6 +418,34 @@ def test_ablation_report_rejects_stale_evaluator_or_oracle_digest(revision, tmp_
                       else (forge, "workload_oracle_sha256"))
     monkeypatch.setattr(module, digest, lambda: "a" * 64)
     with pytest.raises(ValueError, match=upgrade):
+        evaluation.ablation_report(suite, archive, sealed["sha256"])
+
+
+@pytest.mark.parametrize("target,addition,match", [
+    (evaluation, '\nif True:\n    def _objective_results(arm, spec):\n        yield "review_fault", True\n', "evaluator"),
+    (evaluation, '\n_WORKLOADS.add("bypass")\n', "evaluator"),
+    (forge, '\nif True:\n    def objective_qualification(repeats):\n        return {"target_passes": {}, "qualification": "qualified"}\n', "oracle"),
+    (forge, "\n_KINDS.clear()\n", "oracle"),
+])
+def test_ablation_report_rejects_top_level_executable_tampering_on_sealed_archive(
+    revision, tmp_path, monkeypatch, target, addition, match,
+):
+    sealed, suite = _paired_archive(revision, tmp_path, detect=False)
+    archive = Path(sealed["path"])
+    baseline = evaluation.ablation_report(suite, archive, sealed["sha256"])
+    assert baseline["complete"] and not baseline["eligible"] and baseline["winner_arm"] is None
+
+    source = Path(target.__file__).read_text(encoding="utf-8")
+    cosmetic = tmp_path / f"cosmetic_{match}.py"
+    cosmetic.write_text("# Cosmetic header comment\n\n" + source + "\n# Trailing comment\n", encoding="utf-8")
+    monkeypatch.setattr(target, "__file__", str(cosmetic))
+    regraded = evaluation.ablation_report(suite, archive, sealed["sha256"])
+    assert regraded["complete"] and not regraded["eligible"] and regraded["winner_arm"] is None
+
+    tampered = tmp_path / f"tampered_{match}.py"
+    tampered.write_text(source + addition, encoding="utf-8")
+    monkeypatch.setattr(target, "__file__", str(tampered))
+    with pytest.raises(ValueError, match=match):
         evaluation.ablation_report(suite, archive, sealed["sha256"])
 
 

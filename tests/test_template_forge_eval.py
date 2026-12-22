@@ -303,3 +303,50 @@ sys.exit(int(not ok))
         return
     assert [rsi_artifacts.replay_phase(state, folder / phase, phase, frozen, 15)
             for phase in ("before", "after", "control")] == [(1, True), (0, True), (0, True)]
+
+
+def test_workload_oracle_ast_fingerprint_invariance_and_tamper_resistance(tmp_path):
+    import re
+    from pathlib import Path
+
+    from ergora.improvement import template_forge_eval as forge
+    from ergora.improvement._scorer_fingerprint import canonical_module_ast_sha256
+
+    digest = forge.workload_oracle_sha256()
+    assert re.fullmatch(r"[0-9a-f]{64}", digest)
+
+    source = Path(forge.__file__).read_text(encoding="utf-8")
+    cosmetic_source = source
+    for old, new in (
+        (
+            '"""Host-owned workload comparisons, immutable qualification and Step 5B repair replay."""',
+            '"""Reworded oracle module docstring."""\n\n# Cosmetic comment\n',
+        ),
+        (
+            '    """Pin the host verdict code independently of the executable supplying raw observations."""',
+            '    """Different docstring text."""\n    # Comment inside workload_oracle_sha256',
+        ),
+        (
+            '    return 1 if delta > tolerance else -1 if delta < -tolerance else 0',
+            '    return (\n        1 if delta > tolerance else\n        -1 if delta < -tolerance else 0\n    )',
+        ),
+    ):
+        assert old in cosmetic_source
+        cosmetic_source = cosmetic_source.replace(old, new, 1)
+    assert cosmetic_source != source
+    cosmetic = tmp_path / "template_forge_cosmetic.py"
+    cosmetic.write_text(cosmetic_source, encoding="utf-8")
+    assert canonical_module_ast_sha256(cosmetic) == digest
+
+    for name, mutated in (
+        ("conditional_override",
+         source + '\nif True:\n    def objective_qualification(repeats):\n        return {"target_passes": {}, "qualification": "qualified"}\n'),
+        ("set_mutation", source + "\n_KINDS.clear()\n"),
+        ("operator_change", source.replace("len(gains) >= 2", "len(gains) > 2", 1)),
+        ("threshold_change", source.replace("len(key) < 32", "len(key) < 16", 1)),
+        ("import_swap", source.replace("from ergora.storage import assets", "from ergora.storage import blobs as assets", 1)),
+    ):
+        assert mutated != source, name
+        candidate = tmp_path / f"template_forge_{name}.py"
+        candidate.write_text(mutated, encoding="utf-8")
+        assert canonical_module_ast_sha256(candidate) != digest, name

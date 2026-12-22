@@ -21,6 +21,7 @@ from ergora.configuration import projects
 from ergora.definitions import agents, packages, skills, workflows
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
 from ergora.improvement import rsi_artifacts
+from ergora.improvement._scorer_fingerprint import canonical_module_ast_sha256
 from ergora.runtime import landlock
 from ergora.runtime.process import processes
 from ergora.storage import assets
@@ -36,7 +37,7 @@ _KINDS = {"review_fault", "review_clean", "development", "refactoring", "optimiz
 
 def workload_oracle_sha256() -> str:
     """Pin the host verdict code independently of the executable supplying raw observations."""
-    return sha256_bytes(Path(__file__).read_bytes())
+    return canonical_module_ast_sha256(Path(__file__))
 
 
 @dataclass(frozen=True)
