@@ -6,11 +6,11 @@
 
 **用于代码审查、训练优化提案和候选检查的多智能体工作流。**
 
-Ergora 将项目目标、角色、允许的变更、可信检查与独立审查绑定到原始执行证据。每个项目保留自己的 Git 仓库和工单命名空间。
+Ergora 将项目目标、角色、允许的变更、可信检查与独立审查绑定到原始执行证据。每个项目保留自己的 Git 仓库及可选的只读 tracker 绑定。
 
-通过 CLI 和本地控制台管理定义、工作流运行及其回执。[文档](docs/README.zh-CN.md) · [当前实现](docs/zh-CN/PLAN.md)
+通过 CLI、终端驾驶舱（`ergora ui terminal`）和本地 Web 控制台（`ergora ui web`）管理定义、工作流运行及其回执。[文档](docs/README.zh-CN.md) · [当前实现](docs/zh-CN/PLAN.md)
 
-从[八个内置预设](docs/zh-CN/definitions/workflows/compose.md#使用内置领域组合)中选择工作流，或自行组合。独立图与带检查点的 Autopilot 共用执行引擎。[框架导览](docs/zh-CN/architecture/framework-tour.md)从冻结定义追踪到原始回执。
+从[九个内置预设](docs/zh-CN/definitions/workflows/compose.md#使用内置领域组合)中选择工作流，或自行组合。独立图与带检查点的 Autopilot 共用执行引擎。[框架导览](docs/zh-CN/architecture/framework-tour.md)从冻结定义追踪到原始回执。
 
 ## 快速开始
 
@@ -41,11 +41,12 @@ ergora --help
 |---|---|
 |定义专家或嵌套工作流|[Agent 定义](docs/zh-CN/definitions/agents.md)和[工作流组合](docs/zh-CN/definitions/workflows/compose.md)|
 |采集和审查精确 PR/MR 材料|[审查材料](docs/zh-CN/review/materials.md)，然后[明确调用审查者并汇总](docs/zh-CN/review/invoke-and-aggregate.md)|
-|设计和测量训练优化方案|[专家提案](docs/zh-CN/training/proposals.md) · [基准作业](docs/zh-CN/operations/autopilot.md)|
+|设计和测量训练或推理优化方案|[专家提案](docs/zh-CN/training/proposals.md) · [Autopilot 与内置预设](docs/zh-CN/operations/autopilot.md)|
+|在终端驾驶舱操控运行并只读检查 GitHub|[交互式 TUI 与建议卡片](docs/zh-CN/operations/tui-and-themes.md) · [只读 tracker 与 `ops github`](docs/zh-CN/projects/issues.md)|
 |运行有界轮次并检查指标目标|[工作流控制器](docs/zh-CN/training/controllers.md)|
 |根据原始证据撰写报告|[证据报告](docs/zh-CN/review/evidence-reports.md)|
-|将复盘用于后续任务|[改进工作流](docs/zh-CN/improvement/workflow.md)|
-|迁移或恢复本地任务栈|[联合备份与恢复](docs/zh-CN/operations/backup-recovery.md)|
+|审计遥测、轨迹与复盘改进|[改进工作流](docs/zh-CN/improvement/workflow.md)|
+|迁移、升级或恢复本地任务栈|[联合备份与恢复](docs/zh-CN/operations/backup-recovery.md) · [升级指南](docs/zh-CN/install/upgrades.md)|
 
 运行图之前，先[配置并认证所选后端](docs/zh-CN/agents/configuration.md)、[登记已提交的业务仓库和可信检查](docs/zh-CN/projects/registration.md)，并冻结所选工作流清单。后端原生登录和可选自定义 API provider 配置沿各自实际支持的路径进行；Ergora 不会登录或复制账号状态。
 

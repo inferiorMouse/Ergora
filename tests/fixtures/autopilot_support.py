@@ -305,7 +305,7 @@ def require_operator_ingestion(monkeypatch):
 
 def workspace_reply(
     request, reply, *, read=True, omit_last_byte=False, omit_evidence=False, usage=None,
-    list_workspace=False, prelude: str = "", repo_path: str = "model.py", selected_submission: bytes | None = None,
+    list_workspace=False, prelude: str = "", repo_path: str | None = "model.py", selected_submission: bytes | None = None,
     operator_spans: tuple[tuple[int, int], ...] | None = None,
 ):
     scope_path = Path(request.task_mcp["args"][-3]) if request.task_mcp else None
@@ -320,7 +320,7 @@ def workspace_reply(
         req_uris = [
             *(uri for uri in scope_doc["files"] if uri.startswith("operator-evidence/")),
             *scope_doc.get("external_artifacts", ()),
-            *([f"repo/{repo_path}"] if request.mode == "task-mcp" and "repo_view" in scope_doc else []),
+            *([f"repo/{repo_path}"] if repo_path and request.mode == "task-mcp" and "repo_view" in scope_doc else []),
         ]
     reads = [{"path": uri} for uri in req_uris if not (omit_evidence and uri.startswith("workspace/evidence-"))]
     if omit_last_byte:

@@ -101,7 +101,7 @@ ergora --help
 |---|---|---|
 | `ergora run` | 管理自动驾驶运行与人工检查点 | `start`、`advance`、`status`、`list`、`show`、`events`、`decide`、`pause`、`stop`、`resolve`、`profile`、`distill`、`init`、`checkpoint`、`note`、`handoff` |
 | `ergora run init` | 将起始 YAML 写到标准输出或新文件 | `--workflow PRESET`、`--out FILE` |
-| `ergora run start CONFIG` | 启动带检查点的工作流。加 `--no-advance` 可先冻结，暂不推进。 | `--workspace-dir`、`--leaf-skill` |
+| `ergora run start CONFIG` | 启动带检查点的工作流。加 `--no-advance` 可先冻结暂不推进；加 `--preview` 只读检查授权与 Linux Landlock ABI 诊断且不创建/改写状态。 | `--workspace-dir`、`--leaf-skill`、`--preview`、`--no-advance` |
 | `ergora run advance RUN_ID` | 在剩余预算内继续原运行 | `--retry-failed`、`--stream` |
 | `ergora run list` | 列出运行记录 | `--project PROJECT` |
 | `ergora run show RUN_ID` | 读取核验后的运行记录，输出 JSON | — |
@@ -190,7 +190,7 @@ ergora exp trajectories --project demo --window 5 --json --html ./search-path.ht
 
 `ergora session next RUN_ID` 完全只读，按同一快照同时核对 `fencing_epoch` 与 `latest_seq`，直接绑定既有 Autopilot 运行 ID，不创建新会话 ID、新 SQLite 表或新数据库模式版本（保持 `SCHEMA_VERSION = 3`）；它会把可直接执行的 `action_commands` 与需要人工参数的 `input_required_actions` 分离，分别核算实时运行时间/工具时钟、活跃冲刺与测量次数余额，且不在门禁摘要中透出自由文本诊断。如需在分离 Git 工作树中构建可复现 wheel 并完成本地或 SSH 核验部署（`UV_LINK_MODE=copy`、`MULTI_NLINK=0`、隔离 `python -I` 下的 `site-packages` 来源与 wheel `RECORD` 校验、`ergora doctor` 及向可写 `--home` 动态安装预设），请参阅[升级指南](../install/upgrades.md)并使用纯标准库脚本 `scripts/ci/release_deploy.py`（`--build` 需 `git` 与 Python `build`/`setuptools`/`wheel`；`--install-local` 与 `--ssh` 需 `uv`、可写状态目录及 OpenSSH SFTP 模式 `scp`/`ssh`）。
 
-`exp telemetry` 按提供方的 `cache_included_in_input` 语义统一归算 `input_tokens` / `total_input_tokens`、`uncached_input_tokens`、`cached_input_tokens` 与 `cache_write_tokens`，并在 `wall_s` 中计入 `awaiting_acceptance` 运行已完成的执行耗时。`exp audit` 和 `exp failures` 显示命令失败特征（含 GPU OOM 与集合通信错误）、提供方最终拒绝类别和对应尝试的 `stdout.txt` 行号；`exp audit` 同时按叶子统计 `compaction_events` 上下文压缩次数，并为未终结运行输出 `active_runs` 活体快照。`compaction_events` 取决于提供方埋点：Pi 上报 `compaction_end`，Claude Code 上报 `system/compact_boundary`，而 `codex exec --json`（v0.177.3）不输出 JSON 压缩事件，因此在 Codex 上显示 `0` 表示压缩事件不可观测，而非保证零压缩。若冻结输入无法重建，`reconstruction_warnings` 会统计受影响的尝试次数。通过独立核验的遥测数据仍可用于只读观察。缺失的测量值显示为 `null`。分支未执行或回执不完整都可能导致授权缺少使用记录。如果报告显示 `truncated: true`，请缩小查询范围。
+`exp telemetry` 按提供方的 `cache_included_in_input` 语义统一归算 `input_tokens` / `total_input_tokens`、`uncached_input_tokens`、`cached_input_tokens` 与 `cache_write_tokens`，在 `wall_s` 中计入 `awaiting_acceptance` 运行已完成的执行耗时，基于精确区间代数拆解耗时组成（`agent_active_s`、`tool_active_s`、`external_wait_s`、`unattributed_overhead_s`），并输出四象限防 Goodhart 遥测分诊，避免仅因命中率低而误删低频关键安全/恢复 Skill。`exp audit` 和 `exp failures` 显示命令失败特征（含 GPU OOM 与集合通信错误）、提供方最终拒绝类别和对应尝试的 `stdout.txt` 行号；`exp audit` 同时按叶子统计 `compaction_events` 上下文压缩次数，并为未终结运行输出 `active_runs` 活体快照。`compaction_events` 取决于提供方埋点：Pi 上报 `compaction_end`，Claude Code 上报 `system/compact_boundary`，而 `codex exec --json`（v0.177.3）不输出 JSON 压缩事件，因此在 Codex 上显示 `0` 表示压缩事件不可观测，而非保证零压缩。若冻结输入无法重建，`reconstruction_warnings` 会统计受影响的尝试次数。通过独立核验的遥测数据仍可用于只读观察。缺失的测量值显示为 `null`。分支未执行或回执不完整都可能导致授权缺少使用记录。如果报告显示 `truncated: true`，请缩小查询范围。
 
 ## 9. 实验反馈与核验
 

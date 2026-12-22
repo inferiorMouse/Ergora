@@ -43,6 +43,7 @@ ergora workflow export kernel-delivery 1.0.0 ./shared-kernel-delivery
 | `ergora-design-council` | `ergora-design-council` | [独立设计提案](../../operations/autopilot.md#可选设计评议) |
 | `training-optimization-loop` | `ergora-training-optimization-loop` | 工作区实验与独立审查 |
 | `training-optimization-fork` | `ergora-training-optimization-fork` | 盲提案、校准与审查 |
+| `inference-optimization-loop` | `ergora-inference-optimization-loop` | 在冻结 SLO 与模态质量门禁下的推理服务优化闭环 |
 | `dev-loop` | `ergora-dev-loop` | 开发闭环 |
 | `troubleshoot-loop` | `ergora-troubleshoot-loop` | 先诊断再开发 |
 

@@ -43,6 +43,7 @@ Run `ergora workflow presets` to retrieve the exact roots and versions in your i
 | `ergora-design-council` | `ergora-design-council` | [Independent design proposals](../../operations/autopilot.md#optional-design-council) |
 | `training-optimization-loop` | `ergora-training-optimization-loop` | Workspace experiment and independent review |
 | `training-optimization-fork` | `ergora-training-optimization-fork` | Blind proposal, calibration and review |
+| `inference-optimization-loop` | `ergora-inference-optimization-loop` | Inference serving optimization under frozen SLO and modality quality gates |
 | `dev-loop` | `ergora-dev-loop` | Development |
 | `troubleshoot-loop` | `ergora-troubleshoot-loop` | Diagnosis before development |
 

@@ -10,6 +10,7 @@
 | 实现并审查已明确的改动 | `dev-loop` | 可写工作区、可观察的验收条件，以及可选的 [`inputs.acceptance_checklist`](autopilot.md#宿主冻结的验收清单) |
 | 修改前先诊断故障 | `troubleshoot-loop` | 最小复现步骤和原始失败日志 |
 | 比较训练优化方案 | `training-optimization-loop` | 固定负载、质量下限、测量方法和资源预算 |
+| 在 SLO 门禁下优化推理服务 | `inference-optimization-loop` | 冻结的推理负载、时延/吞吐 SLO、模态质量下限和测量契约 |
 
 用 `ergora workflow presets` 核对安装版本。将[安装回执](../definitions/workflows/compose.md)与运行配置一起保存。
 

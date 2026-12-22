@@ -999,10 +999,10 @@ def test_tui_backend_and_model_commands(tmp_path):
     assert noop.status == "ok" and "remains at rev.3" in noop.output
     assert state.project("demo")["revision"] == 3
 
-    model_view = session.handle_line("/model")
-    assert model_view.status == "ok" and "claude-sonnet-4-6" in model_view.output
-    model_set = session.handle_line("/model gemini-2.5-pro")
-    assert model_set.status == "ok" and session.model == "gemini-2.5-pro"
+    backend_view = session.handle_line("/backend")
+    assert backend_view.status == "ok" and "claude-sonnet-4-6" in backend_view.output
+    retired_model = session.handle_line("/model")
+    assert retired_model.status == "error" and "Unknown command" in retired_model.output
 
 
 def test_effort_catalog_single_source_and_explicit_binding_clear(tmp_path):

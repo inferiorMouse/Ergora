@@ -6,11 +6,11 @@ English · [简体中文](README.zh-CN.md)
 
 **Multi-agent workflows for repository review, training proposals and candidate checks.**
 
-Ergora connects project goals, roles, permitted changes, trusted checks and independent review to original execution evidence. Each project keeps its Git repository and issue namespace.
+Ergora connects project goals, roles, permitted changes, trusted checks and independent review to original execution evidence. Each project keeps its Git repository and optional read-only tracker binding.
 
-The CLI and local console manage definitions, workflow runs and their receipts. [Documentation](docs/README.md) · [Current implementation](docs/PLAN.md)
+The CLI, terminal cockpit (`ergora ui terminal`), and local web console (`ergora ui web`) manage definitions, workflow runs and their receipts. [Documentation](docs/README.md) · [Current implementation](docs/PLAN.md)
 
-Choose from [eight bundled workflows](docs/definitions/workflows/compose.md#use-bundled-domain-compositions) or compose your own. Standalone graphs and checkpointed Autopilot runs share an execution engine. The [framework tour](docs/architecture/framework-tour.md) traces a run from frozen definitions to original receipts.
+Choose from [nine bundled workflows](docs/definitions/workflows/compose.md#use-bundled-domain-compositions) or compose your own. Standalone graphs and checkpointed Autopilot runs share an execution engine. The [framework tour](docs/architecture/framework-tour.md) traces a run from frozen definitions to original receipts.
 
 ## Quick start
 
@@ -41,11 +41,12 @@ The `control` (default), `development` and `research` profiles install the web c
 |---|---|
 |Define specialists or a nested workflow|[Agent definitions](docs/definitions/agents.md) and [workflow composition](docs/definitions/workflows/compose.md)|
 |Collect and review exact PR/MR material|[Review material](docs/review/materials.md), then [explicit reviewers and aggregation](docs/review/invoke-and-aggregate.md)|
-|Design and measure a training optimization|[Specialist proposals](docs/training/proposals.md) · [Benchmark Jobs](docs/operations/autopilot.md)|
+|Design and measure a training or inference optimization|[Specialist proposals](docs/training/proposals.md) · [Autopilot & presets](docs/operations/autopilot.md)|
+|Operate a run from the terminal cockpit|[Interactive TUI & advisory cards](docs/operations/tui-and-themes.md) · [Read-only GitHub inspection](docs/projects/issues.md)|
 |Run bounded rounds and check the metric target|[Workflow controllers](docs/training/controllers.md)|
 |Write a report from original evidence|[Evidence reports](docs/review/evidence-reports.md)|
-|Use a retrospective in a later task|[Improvement workflow](docs/improvement/workflow.md)|
-|Move or recover the local task stack|[Joint backup and recovery](docs/operations/backup-recovery.md)|
+|Audit telemetry, trajectories, and retrospectives|[Improvement workflow](docs/improvement/workflow.md)|
+|Move, upgrade, or recover the local task stack|[Joint backup and recovery](docs/operations/backup-recovery.md) · [Upgrades](docs/install/upgrades.md)|
 
 Before running a graph, [configure and authenticate the selected backend](docs/agents/configuration.md), [register a committed business repository and trusted checks](docs/projects/registration.md), and freeze the selected workflow manifest. Native backend login and optional custom API-provider configuration follow their actual supported paths; Ergora does not log in or copy account state.
 

@@ -3186,7 +3186,7 @@ def test_typed_leaf_attribution_rejects_text_guessing_and_unbound_batch_errors(t
     assert cap_err.measured_bytes == 2048 and cap_err.limit_bytes == 1024
     monkeypatch.setattr(_dispatch, "prepare_tickets_locked", lambda *a, **kw: (_ for _ in ()).throw(cap_err))
     tickets, rejection = _scheduler._prepare_batch_locked(ctx, {"run_id": "r1"}, candidates, None)
-    assert tickets == [] and rejection is not None and rejection.leaf["path"] == "root/review-extra"
+    assert tickets == [] and rejection is not None and rejection.leaf is not None and rejection.leaf["path"] == "root/review-extra"
 
     # 2. Error text mentions ONLY the upstream producer (which happens to be first candidate), not consumer.
     producer_meta = {"instance": "root/review", "run_id": "up-1", "input_digest": "a" * 64, "result_sha256": "b" * 64}
@@ -3198,7 +3198,7 @@ def test_typed_leaf_attribution_rejects_text_guessing_and_unbound_batch_errors(t
     )
     monkeypatch.setattr(_dispatch, "prepare_tickets_locked", lambda *a, **kw: (_ for _ in ()).throw(fm_err))
     tickets, rejection = _scheduler._prepare_batch_locked(ctx, {"run_id": "r1"}, candidates, None)
-    assert tickets == [] and rejection is not None
+    assert tickets == [] and rejection is not None and rejection.leaf is not None
     assert rejection.leaf["path"] == "root/review-extra"
     assert rejection.flow_map_block == {"reason": "missing-flow-map", "producer": producer_meta}
 
@@ -3206,7 +3206,7 @@ def test_typed_leaf_attribution_rejects_text_guessing_and_unbound_batch_errors(t
     zh_err = _routing.LeafPromptCapacityError("root/review-extra", "提示词超出上限", measured_bytes=4096, limit_bytes=1024)
     monkeypatch.setattr(_dispatch, "prepare_tickets_locked", lambda *a, **kw: (_ for _ in ()).throw(zh_err))
     tickets, rejection = _scheduler._prepare_batch_locked(ctx, {"run_id": "r1"}, candidates, None)
-    assert tickets == [] and rejection is not None and rejection.leaf["path"] == "root/review-extra"
+    assert tickets == [] and rejection is not None and rejection.leaf is not None and rejection.leaf["path"] == "root/review-extra"
 
     # 4. Unbound batch errors and non-member leaf paths fail admission cleanly without inventing a leaf.
     for unbound in (

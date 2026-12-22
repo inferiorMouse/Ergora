@@ -29,3 +29,15 @@ For a new project, follow the [getting started](../getting-started.md) to regist
 To continue a historical Development Task, follow the [joint backup guide](../operations/backup-recovery.md) to restore the control home, external CONFIG/STATE, compatible application and business Git/worktrees on the same platform at their original absolute paths. Then check the original task/run, candidate, approvals and external jobs. `ergora ops state backup` covers only the control home; creating a new project or running register again does not restore the original run identity. Acceptance of a local rollback with matching application/state also does not establish recovery of an active workflow across machines. Install Windows and WSL2 separately; do not share an SQLite database being written to or copy a venv between them.
 
 After changing the service's control home, fully reload the page before reading the current project and original operation records. Existing page forms have no guarantee of continued use across a server restart; browser cache stores selections and cannot replace server-side intents and receipts.
+
+## Reproducible wheel builds and offline SSH rollouts
+
+Use the stdlib-only helper `scripts/ci/release_deploy.py` to build a bit-reproducible wheel from a clean detached Git worktree and verify copy-mode (`UV_LINK_MODE=copy`, `MULTI_NLINK=0`) local or SSH deployments:
+
+```bash
+python3 scripts/ci/release_deploy.py --build --install-local
+python3 scripts/ci/release_deploy.py --wheel ./dist/ergora-*.whl \
+  --ssh operator@example-host --remote-offline --remote-no-deps
+```
+
+Pass `--remote-offline` (`UV_OFFLINE=1`), `--remote-no-deps` (paired with post-install `uv pip check`), and optionally `--remote-uv-cache-dir PATH` when upgrading air-gapped or intranet hosts with pre-installed dependencies or a local wheel cache.

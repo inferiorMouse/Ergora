@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 from fixtures import autopilot_support as support
@@ -1379,7 +1380,7 @@ def test_r2_p2_stable_graph_id_route_node_join_and_staged_evidence_reuse(tmp_pat
         _agent_receipts, "scoped_evidence",
         lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("scoped_evidence must not be recomputed")),
     )
-    ctx = SimpleNamespace(state=state)
+    ctx: Any = SimpleNamespace(state=state)
     fake_run = {"project": "demo", "run_id": "r1", "round": 1, "workflow": {"id": "wf", "version": "1.0.0"}, "manifest_digest": "a" * 64}
     fake_items = [
         ({"path": _WRITER, "role": "implementer"}, tmp_path, _routing.LeafTask(b"task", None),

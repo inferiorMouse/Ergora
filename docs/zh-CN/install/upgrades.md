@@ -29,3 +29,15 @@ ergora ops state verify-backup "$HOME/ergora-backups/snapshot-001"
 若需续接历史正式任务，按[联合备份与恢复](../operations/backup-recovery.md)在同平台原绝对路径恢复控制目录、外部 CONFIG/STATE、兼容应用与业务 Git/worktree，再核对原任务/运行、候选、批准与外部作业。`ergora ops state backup` 仅覆盖控制目录，新建项目或重新登记无法恢复原运行身份。本地匹配应用与状态的回退验收也不证明跨机器恢复活动工作流。Windows 与 WSL2 须分别安装，切勿在活跃写入期间共享 SQLite 数据库或互拷 venv。
 
 更换服务的控制目录后，请完整刷新页面再读取当前项目与原操作记录。已有页面表单不保证跨服务端重启继续有效；浏览器缓存仅保存选择项，不能替代服务端意图与回执。
+
+## 可复现 wheel 构建与离线 SSH 升级
+
+使用纯标准库脚本 `scripts/ci/release_deploy.py` 可从干净的分离 Git 工作树构建按位可复现 wheel，并完成复制模式（`UV_LINK_MODE=copy`、`MULTI_NLINK=0`）的本地或 SSH 核验部署：
+
+```bash
+python3 scripts/ci/release_deploy.py --build --install-local
+python3 scripts/ci/release_deploy.py --wheel ./dist/ergora-*.whl \
+  --ssh operator@example-host --remote-offline --remote-no-deps
+```
+
+升级断网或内网主机时，可按需附加 `--remote-offline`（设置 `UV_OFFLINE=1`）、`--remote-no-deps`（安装后自动执行 `uv pip check` 校验依赖完整性）以及 `--remote-uv-cache-dir PATH`（复用远端离线 wheel 缓存）。

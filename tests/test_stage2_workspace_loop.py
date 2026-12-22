@@ -540,8 +540,9 @@ def test_cli_workspace_dir_and_note_relay_plus_supervisor_note(
     assert updated["feedback_notes"][-1]["note"] == "Allow global batch relaxation."
 
     session = supervisor.open_session(state, supervisor.OpenSessionOptions(run_id=run_id))
-    turn = supervisor.handle_message(state, session["session_id"], "指令 保持纯BF16无量化")
-    assert turn["intent"] == "note"
+    projected = supervisor.project_bound_run(state, session["session_id"])
+    assert projected is not None and projected["projection"]["run_id"] == run_id
+    engine.append_note(state, run_id, "保持纯BF16无量化")
     inspected = engine.inspect_run(state, run_id)
     assert inspected["feedback_notes"][-1]["note"] == "保持纯BF16无量化"
 

@@ -868,8 +868,6 @@ def test_pre_policy_executor_grant_and_new_admission(campaign):
     ("diagnostic", "diagnostic"), ("discard", "diagnostic", "discard"),
 ])
 def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, capsys, monkeypatch):
-    from ergora.autopilot import supervisor
-
     state, repo, config = campaign
     baseline = git(repo, "rev-parse", "HEAD")
     config.update(budget={"max_rounds": len(sequence)}, measurement_contract=measurement_contract())
@@ -908,7 +906,7 @@ def test_stagnation_is_observational_and_resets_on_advance(campaign, sequence, c
         advisory = run["stagnation_advisory"]
         assert run["measurement_cohort"]["comparable_non_improvements"] == misses
         assert advisory["advisory_only"] and notices[0]["key"] == advisory["key"]
-        assert advisory["cohort_id"] in supervisor._format_run_summary(run)[0]
+        assert advisory["cohort_id"] == run["measurement_cohort"]["cohort_id"]
         assert cli.main(["--home", str(state.root), "run", "status", run["run_id"], "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["stagnation_advisory"] == advisory
     else:

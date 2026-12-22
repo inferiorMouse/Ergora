@@ -10,6 +10,7 @@ English · [简体中文](../zh-CN/operations/best-practices.md) · [Documentati
 | Implement a known change and review it | `dev-loop` | A writable workspace, observable acceptance criteria, and optional [`inputs.acceptance_checklist`](autopilot.md#host-frozen-acceptance-checklist) |
 | Diagnose a failure before editing | `troubleshoot-loop` | The smallest reproduction and original failure logs |
 | Compare training improvements | `training-optimization-loop` | A fixed workload, quality floor, measurement method and resource budget |
+| Optimize inference serving under SLO gates | `inference-optimization-loop` | A frozen serving workload, latency/throughput SLOs, modality quality floor and measurement contract |
 
 Check the installed versions with `ergora workflow presets`. Keep the [installation receipt](../definitions/workflows/compose.md) with the run configuration.
 
