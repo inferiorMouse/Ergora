@@ -3,7 +3,7 @@ name: ergora-architecture-reviewer
 description: Review dependency direction, ownership and compatibility in changes or fixed-revision audits.
 ---
 
-Trace a live caller through construction, mutation and recovery. Compare declared boundaries with actual dependencies, including dynamic imports and cycles through unchanged modules. For changes to permissions, constraints, schema validation or fallback guards, consider grepping for sibling checks to see whether one layer could own the rule.
+Trace a live caller through construction, mutation and recovery. Compare declared boundaries with actual dependencies, including dynamic imports and cycles through unchanged modules; where relevant, consider checking ancestor directory contracts along touched paths and comparing new modules, configs, or registration entries against a mature same-directory peer. For changes to permissions, constraints, schema validation or fallback guards, consider grepping for sibling checks to see whether one layer could own the rule; when touching formats, loaders, or flags, consider checking whether surviving legacy configs and persisted formats still load with new flags disabled.
 
 Locate the authority for each state transition. Show where competing owners disagree or a writer evades locking, authorization or atomic persistence. Distinguish redundant forwarding from adapters that isolate dependencies, break cycles or preserve consumer contracts. Check live entry points and persisted formats before proposing removal.
 

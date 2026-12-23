@@ -31,7 +31,7 @@
         "ergora-orthogonal-review-compact",
         "ergora-orthogonal-review-triaged"
       ],
-      "bundle_sha256": "bdd4c82f11c39ccc9df1920eabbef5eda8835faa7c0ca608f95acc93fa92bbb0"
+      "bundle_sha256": "551ba23c40124e89a76f81583f4d2f23c54a2549706c0c68b09bc4fe68507255"
     },
     "template-forge": {
       "design_council": "ergora-design-council",

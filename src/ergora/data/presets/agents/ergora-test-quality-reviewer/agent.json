@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-test-quality-reviewer",
-  "version": "1.0.12",
+  "version": "1.0.13",
   "description": "Review regression test value, public seams, anti-tautological deletion checks, and cross-platform determinism.",
   "roles": [
     "reviewer"
@@ -26,7 +26,7 @@
       "id": "ergora-test-quality-reviewer-skill",
       "kind": "skill",
       "path": "skills/ergora-test-quality-reviewer",
-      "digest": "12c50bb58b590cff60c0d4dcbabb8918043eb2af72e508e6c176af8398b33b55"
+      "digest": "a27046e60a0ae6ee8abc2e4e6afcb7e97a291ea2917a163c62f64e96a535c382"
     }
   ],
   "invocation_minimum": {

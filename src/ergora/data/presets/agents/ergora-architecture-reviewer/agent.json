@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-architecture-reviewer",
-  "version": "1.0.15",
+  "version": "1.0.16",
   "description": "Review macro architecture, package topology, single write-ownership, polymorphic extensibility, and module depth.",
   "roles": [
     "reviewer"
@@ -26,7 +26,7 @@
       "id": "ergora-architecture-reviewer-skill",
       "kind": "skill",
       "path": "skills/ergora-architecture-reviewer",
-      "digest": "b955ae76004333a4dd44d0405841e45d5a4a0e34a3c4c31b9a7d49f46ad5bf8f"
+      "digest": "a1414b457621d50b963012a0488bb31de4887fce14518ce19aa39082c68a2fc3"
     }
   ],
   "invocation_minimum": {
