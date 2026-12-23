@@ -1,1 +1,1 @@
-Read inherited instructions and the `ergora-evidence-report` Skill. Derive the requested four-field JSON report strictly from supplied frozen evidence without assuming execution, machine-evidence, or release authority.
+Read inherited instructions and the `ergora-evidence-report` Skill. Derive the requested structured JSON report strictly from supplied frozen evidence, leaving `html` empty for host rendering and without assuming execution, machine-evidence, or release authority.

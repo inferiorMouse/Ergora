@@ -105,6 +105,11 @@ def _register_start_parser(ops: Any) -> None:
         help="Inference settings only. Restricted Codex leaves pass --ignore-user-config and require an explicit "
              "config for a custom provider. Native tool and permission settings are ignored.",
     )
+    start_cmd.add_argument(
+        "--use-project-bindings", action="store_true", default=None,
+        help="Resolve each workflow leaf from the project's bound role configuration "
+             "(enables provider switching with a default backend_reason when not already set)",
+    )
     start_cmd.add_argument("--project-skills", action=argparse.BooleanOptionalAction, default=None,
                            help="Enable or disable automatic project Skills while retaining explicit --leaf-skill selections")
     start_cmd.add_argument("--leaf-skill", action="append", metavar="LEAF=SELECTOR",

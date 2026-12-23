@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import sqlite3
 import sys
 import threading
 from collections.abc import Sequence
@@ -16,6 +17,7 @@ from typing import Any
 from ergora.autopilot import handoff, supervisor
 from ergora.autopilot.coordination import distillation, engine
 from ergora.autopilot.policy import profiles, slice_metrics
+from ergora.configuration import projects
 from ergora.definitions.workflows import presets_by_id
 from ergora.interfaces.terminal import measurement_provider
 from ergora.interfaces.terminal.exp_cli import maybe_emit_advisory
@@ -850,11 +852,44 @@ def _build_stream_callback(enabled: bool, stream_format: str) -> engine.EventCal
     return _emit_progress
 
 
+_VALID_PROJECT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+
+
+def _detect_cwd_project(home: Path | None) -> str:
+    try:
+        cwd = Path.cwd().resolve()
+        state = State(resolve_home(home), read_only=True, existing_only=True)
+        registered = projects.list_projects(state)
+    except (OSError, ValueError, sqlite3.Error):
+        return "demo"
+    matches: list[tuple[int, str]] = []
+    for item in registered:
+        if not isinstance(item, dict):
+            continue
+        project_id = item.get("id")
+        repo_raw = item.get("repo")
+        if not isinstance(project_id, str) or not _VALID_PROJECT_ID_RE.fullmatch(project_id):
+            continue
+        if not isinstance(repo_raw, str) or not repo_raw:
+            continue
+        try:
+            repo = Path(repo_raw).resolve()
+        except OSError:
+            continue
+        if cwd == repo or cwd.is_relative_to(repo):
+            matches.append((-len(repo.parts), project_id))
+    if not matches:
+        return "demo"
+    matches.sort()
+    return matches[0][1]
+
+
 def _handle_init(args: Any) -> int:
     presets = presets_by_id()
     if args.workflow not in presets:
         raise ValueError(f"Unknown workflow preset {args.workflow!r}. Available presets: {', '.join(sorted(presets))}")
-    config = f"project: demo\nworkflow: {args.workflow}\ngoal: Describe the outcome to achieve\n"
+    project_id = _detect_cwd_project(getattr(args, "home", None))
+    config = f"project: {project_id}\nworkflow: {args.workflow}\ngoal: Describe the outcome to achieve\n"
     if args.out is None:
         _write_stdout(config, end="")
     else:
@@ -1024,7 +1059,7 @@ def _handle_start(state: State, args: Any) -> int:
     if not on_event:
         on_event = partial(_before_author, human=human)
     overrides = {key: getattr(args, key, None) for key in ("goal", "mode", "wall_seconds", "max_concurrency",
-                                                            "max_rounds", "review_packet", "preflight", "prior_review", "repo_view", "owner_receipts", "swap_review_models", "project_skills",
+                                                            "max_rounds", "review_packet", "preflight", "prior_review", "repo_view", "owner_receipts", "swap_review_models", "use_project_bindings", "project_skills",
                                                             "workspace_dir", "codex_config", *tiering.REVIEW_OPTIONS)}
     acceptance_args = getattr(args, "acceptance_arg", None)
     acceptance_iso = getattr(args, "acceptance_isolation", None)

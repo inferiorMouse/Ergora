@@ -204,16 +204,27 @@ def _apply_budget_start_overrides(merged: dict[str, Any], options: StartOptions)
             merged["budget"][attr] = value
 
 
-def _apply_start_overrides(config: dict[str, Any], options: StartOptions) -> dict[str, Any]:
-    merged = _copy_config_for_overrides(config, options)
+def _apply_routing_start_overrides(merged: dict[str, Any], options: StartOptions) -> None:
     overrides = {key: value for key in ("swap_review_models", *tiering.REVIEW_OPTIONS)
                  if (value := getattr(options, key)) is not None}
-    if overrides:
-        raw = merged.get("routing")
-        routing = {} if raw is None else raw
-        if not isinstance(routing, dict):
-            raise ValueError("Autopilot routing must be a mapping")
-        merged["routing"] = {**routing, **overrides}
+    if not overrides and options.use_project_bindings is not True:
+        return
+    raw = merged.get("routing")
+    routing = {} if raw is None else raw
+    if not isinstance(routing, dict):
+        raise ValueError("Autopilot routing must be a mapping")
+    if options.use_project_bindings is True:
+        overrides["use_project_bindings"] = True
+        if not routing.get("allow_provider_switch"):
+            overrides["allow_provider_switch"] = True
+        if not (isinstance(routing.get("backend_reason"), str) and routing["backend_reason"].strip()):
+            overrides["backend_reason"] = "Operator requested project bindings via --use-project-bindings"
+    merged["routing"] = {**routing, **overrides}
+
+
+def _apply_start_overrides(config: dict[str, Any], options: StartOptions) -> dict[str, Any]:
+    merged = _copy_config_for_overrides(config, options)
+    _apply_routing_start_overrides(merged, options)
     if options.project_skills is not None:
         merged["project_skills"] = options.project_skills
     if options.goal is not None:

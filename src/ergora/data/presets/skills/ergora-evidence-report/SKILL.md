@@ -1,6 +1,6 @@
 ---
 name: ergora-evidence-report
-description: Turn supplied evidence into source-linked Markdown and optional offline HTML.
+description: Turn supplied evidence into source-linked Markdown, structured KPIs/charts, and host-rendered offline HTML.
 ---
 
 ## Establish scope
@@ -13,15 +13,54 @@ Cite source and field, section, function, or known line beside each claim. Separ
 
 For measurements give baseline/candidate, workload/config/environment, units, paired raw samples, count/window, uncertainty, and quality checks. Timing alone proves neither correctness nor causality.
 
-Recompute headline metrics from immutable originals. Withhold unsupported claims when ranks, windows, units or identities conflict. Apply audience redaction to every field (`summary`, `markdown`, `html`, `sources`, `limitations`), including paths and source IDs.
+Recompute headline metrics from immutable originals. Withhold unsupported claims when ranks, windows, units or identities conflict. Apply audience redaction to every field (`summary`, `markdown`, `html`, `kpis`, `charts`, `sources`, `limitations`), including paths and source IDs.
 
-## Optional HTML
+## Host-rendered HTML and structured visuals
 
-Always populate `markdown` and keep `html` as `""` unless the operator explicitly requests HTML. Then supply an attribute-free HTML body fragment with matching numbers, findings, sources and limits. Use headings, paragraphs, lists, tables, code and native details with summaries. Escape source text and cite sources by plain text ID. Omit document tags, styles, links, assets, SVG, scripts and forms. The host supplies the complete offline page, styling and restrictive CSP.
+Do not hand-write duplicate HTML. Leave `html` as `""` (or omit `html`). The host deterministically renders the complete, spacious, strict-CSP offline HTML page—including dynamic title, clickable table of contents, aligned tables, KPI cards, inline vector SVG charts, and Sources/Limitations appendices—directly from `markdown` plus optional `kpis` and `charts`.
+
+Keep prose scannable and low-density: short paragraphs (at most 3 sentences), clean Markdown tables (at most 6 columns with `---:` right-aligned numeric columns), and concise bullet lists.
+
+When quantitative evidence supports visual summaries, include optional `kpis` and `charts` fields whose numbers match `markdown` verbatim:
+
+- `kpis` (optional array, max 16 items; prefer 3-4 executive cards): objects with required `label` and `value` strings, plus optional `delta` string and `tone` (`"neutral"`, `"positive"`, `"warning"`, or `"negative"`).
+- `charts` (optional array, max 12 charts, max 32 items each): objects with required `kind` (`"bar"`, `"comparison"`, `"stacked_bar"`, or `"line"`), `title` string, optional `subtitle`, `unit`, `primary_label`, `secondary_label` strings, and non-empty `items` array of `{label, value, secondary_value?, note?, tone?}` where numeric values are finite numbers. For `stacked_bar`, item values must be non-negative with a positive sum (rendered as a 100% timeline bar plus legend). For `comparison`, either pair `value` (baseline) with `secondary_value` (candidate) or provide labeled single-value bars. For `line`, provide ordered progression points.
+
+Example structured visuals:
+
+```json
+"kpis": [
+  {"label": "Step Time", "value": "142.5 ms", "delta": "-24.3% vs baseline", "tone": "positive"},
+  {"label": "Peak Memory", "value": "68.2 GiB", "delta": "-4.1 GiB", "tone": "positive"}
+],
+"charts": [
+  {
+    "kind": "stacked_bar",
+    "title": "Single-Step Timeline Share",
+    "unit": "ms",
+    "items": [
+      {"label": "GPU Compute", "value": 98.4, "tone": "positive"},
+      {"label": "Exposed Comm", "value": 29.6, "tone": "warning"},
+      {"label": "Host / Dataloader", "value": 14.5, "tone": "negative"}
+    ]
+  },
+  {
+    "kind": "comparison",
+    "title": "Matched Baseline vs Candidate",
+    "unit": "ms",
+    "primary_label": "Baseline",
+    "secondary_label": "Candidate",
+    "items": [
+      {"label": "Forward", "value": 64.0, "secondary_value": 49.2, "tone": "positive"},
+      {"label": "Backward", "value": 108.5, "secondary_value": 81.1, "tone": "positive"}
+    ]
+  }
+]
+```
 
 ## Response
 
-Give answer and coverage in `summary`. Encode an unfenced JSON object as a string in `artifacts.response` with `markdown`, `html` (`""` by default), `sources` (objects with string fields `id`, `reference`, `identity`, and `coverage`), and `limitations` (strings naming gaps or exact scope).
+Give answer and coverage in `summary`. Encode an unfenced JSON object as a string in `artifacts.response` with required fields `markdown`, `sources` (objects with string fields `id`, `reference`, `identity`, and `coverage`), and `limitations` (strings naming gaps or exact scope), plus optional `html` (keep as `""`), `kpis`, and `charts`.
 
 Serialize the report as JSON, then JSON-encode that string for `artifacts.response`. In every string, including Markdown, escape newlines as `\n`, quotes as `\"`, backslashes as `\\` and other control characters with JSON escapes. For example, the inner field `"markdown":"# Results\nSee \"A\""` becomes `\"markdown\":\"# Results\\nSee \\\"A\\\"\"` inside the outer string.
 

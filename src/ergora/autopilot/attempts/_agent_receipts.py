@@ -166,7 +166,11 @@ def retryable_response(run: dict, leaf: dict, failure: dict) -> bool:
     if kind == evidence_report.INVALID_EVIDENCE_REPORT and evidence_report.is_evidence_report_leaf(leaf):
         return reason in (
             "invalid_json", "missing_or_empty", "markdown_fence", "expected_four_fields", "expected_nonempty_string",
-            "expected_fragment_or_empty_string", "expected_list", "expected_four_nonempty_strings", "expected_nonempty_strings",
+            "expected_fragment_or_empty_string", "expected_list", "expected_nonempty_list",
+            "expected_four_nonempty_strings", "expected_nonempty_strings",
+            "exceeds_max_items", "invalid_kpi", "invalid_chart", "invalid_chart_item",
+            "invalid_chart_kind", "invalid_tone", "expected_finite_number",
+            "expected_nonnegative_number", "expected_positive_total",
         )
     if kind == INVALID_TRIAL_FEEDBACK and (slots := trial_slots(run)) and leaf["path"] == slots.reviewer:
         return reason in ("invalid_json", "missing_or_empty", "not_a_json_object", "invalid_fields", "invalid_type", "invalid_item_type")

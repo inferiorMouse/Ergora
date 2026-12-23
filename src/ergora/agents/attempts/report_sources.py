@@ -97,5 +97,4 @@ def project_observation(state: State, observed: dict) -> None:
         return
     run.update(metadata)
     result.update(metadata)
-    if payload["html"]:
-        result["report_html"] = payload["html"]
+    result["report_html"] = payload["html"]
