@@ -176,16 +176,16 @@ Autopilot 的 `start`、`advance`、`status` 与 `decide` 默认输出 JSON。�
 |---|---|
 | `ergora exp telemetry` | 按工作流和输入规模比较完成率、耗时、令牌用量、重试次数及五类被动遥测面（`surfaces`）。 |
 | `ergora exp audit` | 查找集中出现的工具错误、各种运行状态下的权限拒绝、未观察到使用记录的授权和不完整的回执。 |
-| `ergora exp trajectories` | 按运行 ID 查看探索路径谱系、备选方案、被拒候选、外部等待、预算扣减、审查落地结果与遥测覆盖率，并支持 `--html FILE` 静态导出。 |
+| `ergora exp trajectories` | 按运行 ID 查看探索路径谱系、备选方案、被拒候选、外部等待、预算扣减、审查落地结果与遥测覆盖率。 |
 | `ergora session next RUN_ID` | 针对指定运行只读投影当前围栏、阶段、允许动作、待审批门禁、原操作、剩余授权与安全 `next_command`（支持 `--json`）。 |
 
-三条 `ergora exp` 报告命令都只读取已有状态，不启动任务，也不改变权限。先用 `--project PROJECT` 和 `--workflow ID` 筛选，再按最近更新时间选取运行记录。用 `--window N` 或其别名 `--limit N` 指定运行次数（1–1000，默认 50）。可重复传入 `--extra-home PATH`，把其他已有目录中的运行合并到同一窗口。同一项目下相同的运行 ID 只统计一次，采用最近更新的副本。默认输出 YAML，脚本可用 `--json`。为 `ergora exp trajectories` 传入 `--html FILE`（可单独使用或与 `--json` 并用）时，会将有界探索路径投影按严格无脚本内容安全策略（`default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'`）原子导出为完全转义的离线静态 HTML 面板：拒绝符号链接目标或符号链接父目录（POSIX 下通过目录描述符固定替换），在结果受字节上限截断或子列表截断时显式标注部分窗口，且始终保持 `execution_authorized=false`。
+三条 `ergora exp` 报告命令都只读取已有状态，不启动任务，也不改变权限。先用 `--project PROJECT` 和 `--workflow ID` 筛选，再按最近更新时间选取运行记录。用 `--window N` 或其别名 `--limit N` 指定运行次数（1–1000，默认 50）。可重复传入 `--extra-home PATH`，把其他已有目录中的运行合并到同一窗口。同一项目下相同的运行 ID 只统计一次，采用最近更新的副本。默认输出 YAML，脚本可用 `--json`。
 
 ```bash
 ergora session next RUN_ID --json
 ergora exp telemetry --project demo --workflow ergora-dev-loop --window 30 --json
 ergora exp audit --project demo --limit 10
-ergora exp trajectories --project demo --window 5 --json --html ./search-path.html
+ergora exp trajectories --project demo --window 5 --json
 ```
 
 `ergora session next RUN_ID` 完全只读，按同一快照同时核对 `fencing_epoch` 与 `latest_seq`，直接绑定既有 Autopilot 运行 ID，不创建新会话 ID、新 SQLite 表或新数据库模式版本（保持 `SCHEMA_VERSION = 3`）；它会把可直接执行的 `action_commands` 与需要人工参数的 `input_required_actions` 分离，分别核算实时运行时间/工具时钟、活跃冲刺与测量次数余额，且不在门禁摘要中透出自由文本诊断。如需在分离 Git 工作树中构建可复现 wheel 并完成本地或 SSH 核验部署（`UV_LINK_MODE=copy`、`MULTI_NLINK=0`、隔离 `python -I` 下的 `site-packages` 来源与 wheel `RECORD` 校验、`ergora doctor` 及向可写 `--home` 动态安装预设），请参阅[升级指南](../install/upgrades.md)并使用纯标准库脚本 `scripts/ci/release_deploy.py`（`--build` 需 `git` 与 Python `build`/`setuptools`/`wheel`；`--install-local` 与 `--ssh` 需 `uv`、可写状态目录及 OpenSSH SFTP 模式 `scp`/`ssh`）。

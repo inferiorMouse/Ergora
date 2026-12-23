@@ -1,4 +1,4 @@
-"""Tests for run-bound `ergora session next`, Search-Path trajectory HTML export, HTTP/Console UI, and release_deploy.py."""
+"""Tests for run-bound `ergora session next`, Search-Path trajectory projection, HTTP/Console UI, and release_deploy.py."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ import sqlite3
 import subprocess
 import sys
 import time
-from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -625,11 +624,11 @@ def test_session_next_unclipped_ops_real_complete_reconciliation_and_remote_prov
 
 
 # ---------------------------------------------------------------------------
-# 2. Search-Path Identity, Landing, HTML Truncation, Missingness & POSIX dir_fd (P1 #2, #7-#10, P2 #2)
+# 2. Search-Path Identity, Landing & Missingness (P1 #2, #7-#8, P2 #2)
 # ---------------------------------------------------------------------------
 
 
-def test_trajectory_view_search_path_and_html_export_xss_csp_atomic(tmp_path: Path, capsys):
+def test_trajectory_view_search_path_cli_and_static_html_guards(tmp_path: Path, capsys):
     state = State(tmp_path / "state")
     xss_script = "<script>alert(1)</script>"
     xss_attr = '"><img src=x onerror=alert(2)>'
@@ -786,71 +785,17 @@ def test_trajectory_view_search_path_and_html_export_xss_csp_atomic(tmp_path: Pa
     assert sp["surface_coverage"]["missingness"]["has_missing_data"] is True
     assert "compaction_unknown" in sp["surface_coverage"]["missingness"]["reasons"]
 
-    # CLI export with --html and --json
-    html_out = tmp_path / "dash" / "trajectories.html"
-    assert (
-        cli.main(
-            ["--home", str(state.root), "exp", "trajectories", "--project", "demo", "--json", "--html", str(html_out)]
-        )
-        == 0
-    )
+    # CLI output in JSON and YAML modes preserves the structured Search-Path projection
+    assert cli.main(["--home", str(state.root), "exp", "trajectories", "--project", "demo", "--json"]) == 0
     cli_res = json.loads(capsys.readouterr().out)
-    assert Path(cli_res["html_path"]) == html_out.resolve()
-    rendered = html_out.read_text(encoding="utf-8")
+    assert cli_res["execution_authorized"] is False
+    assert [t["run_id"] for t in cli_res["trajectories"]] == [run_id]
+    assert cli_res["trajectories"][0]["search_path"]["lineage"]["parent_round"] == 1
 
-    expected_csp = (
-        '<meta http-equiv="Content-Security-Policy" '
-        'content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:; base-uri \'none\'; form-action \'none\'">'
-    )
-    assert expected_csp in rendered
-
-    class _SafetyParser(HTMLParser):
-        def __init__(self) -> None:
-            super().__init__()
-            self.tags: list[str] = []
-            self.event_attrs: list[tuple[str, str]] = []
-
-        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-            self.tags.append(tag.lower())
-            for name, _value in attrs:
-                if name.lower().startswith("on"):
-                    self.event_attrs.append((tag.lower(), name.lower()))
-
-    parser = _SafetyParser()
-    parser.feed(rendered)
-    assert not (set(parser.tags) & {"script", "img", "iframe", "form", "object", "embed"})
-    assert not parser.event_attrs
-    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered
-    assert "&quot;&gt;&lt;img src=x onerror=alert(2)&gt;" in rendered
-
-    # Standalone YAML + --html works too
-    html_out_2 = tmp_path / "dash" / "trajectories-yaml.html"
-    assert (
-        cli.main(["--home", str(state.root), "exp", "trajectories", "--project", "demo", "--html", str(html_out_2)])
-        == 0
-    )
+    assert cli.main(["--home", str(state.root), "exp", "trajectories", "--project", "demo"]) == 0
     yaml_res = yaml.safe_load(capsys.readouterr().out)
-    assert Path(yaml_res["html_path"]) == html_out_2.resolve()
-
-    # Overwriting existing regular file leaves zero temp files
-    rsi_observability.write_static_html(html_out, rendered)
-    assert sorted(p.name for p in html_out.parent.iterdir()) == ["trajectories-yaml.html", "trajectories.html"]
-
-    # Symlink target and symlinked parent directory are rejected fail-closed
-    real_target = tmp_path / "real.txt"
-    real_target.write_text("keep", encoding="utf-8")
-    symlink_target = tmp_path / "escape.html"
-    symlink_target.symlink_to(real_target)
-    with pytest.raises(ValueError, match="symlink"):
-        rsi_observability.write_static_html(symlink_target, rendered)
-    assert real_target.read_text(encoding="utf-8") == "keep"
-
-    real_dir = tmp_path / "real-dir"
-    real_dir.mkdir()
-    symlink_dir = tmp_path / "link-dir"
-    symlink_dir.symlink_to(real_dir)
-    with pytest.raises(ValueError, match="symlink"):
-        rsi_observability.write_static_html(symlink_dir / "out.html", rendered)
+    assert yaml_res["execution_authorized"] is False
+    assert [t["run_id"] for t in yaml_res["trajectories"]] == [run_id]
 
     # render_static_html_document blocks </style> injection and invalid CSP
     with pytest.raises(ValueError, match="</style>"):
@@ -861,7 +806,7 @@ def test_trajectory_view_search_path_and_html_export_xss_csp_atomic(tmp_path: Pa
         evidence_report.render_static_html_document("Title", "<p>ok</p>", csp='default-src "none"')
 
 
-def test_search_path_landing_semantics_html_truncation_and_dir_fd_parent_rename(tmp_path: Path, monkeypatch):
+def test_search_path_landing_semantics_and_external_ops_unavailable(tmp_path: Path, monkeypatch):
     # P1 #8: Distinguish completion, acceptance, review approval, and landing!
     base_snap = {"status": "completed"}
     run_with_reviewer = {
@@ -900,68 +845,6 @@ def test_search_path_landing_semantics_html_truncation_and_dir_fd_parent_rename(
     monkeypatch.setattr(state, "read_query", lambda _fn: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
     ext_err = rsi_observability._external_ops_for_run(state, "0000000000000001")
     assert ext_err["status"] == "unavailable" and ext_err["total"] is None
-
-    # P1 #9: Partial/truncated HTML dashboard discloses partial window and oversized-first-row omission!
-    partial_html = rsi_observability.render_trajectories_html(
-        {
-            "execution_authorized": False,
-            "truncated": True,
-            "window_coverage": {"window_limit": 50, "matched_runs": 50, "returned_runs": 2, "truncated": True},
-            "trajectories": [
-                {
-                    "run_id": "r1",
-                    "project": "p",
-                    "workflow_id": "w",
-                    "status": "completed",
-                    "retries": 0,
-                    "search_path": {},
-                },
-                {
-                    "run_id": "r2",
-                    "project": "p",
-                    "workflow_id": "w",
-                    "status": "completed",
-                    "retries": 1,
-                    "search_path": {},
-                },
-            ],
-        }
-    )
-    assert "Partial window: displaying 2 of 50 matching runs" in partial_html
-    assert "Runs (Displayed)" in partial_html
-
-    omitted_first_html = rsi_observability.render_trajectories_html(
-        {
-            "execution_authorized": False,
-            "truncated": True,
-            "window_coverage": {"window_limit": 50, "matched_runs": 1, "returned_runs": 0, "truncated": True},
-            "trajectories": [],
-        }
-    )
-    assert "No matching trajectories in window." not in omitted_first_html
-    assert "exceeded the output size limit" in omitted_first_html
-
-    # P1 #10: Controlled parent-directory rename during POSIX write_static_html lands in ORIGINAL pinned inode!
-    if sys.platform != "win32":
-        orig_parent = tmp_path / "export-parent"
-        moved_parent = tmp_path / "export-parent-moved"
-        decoy_parent = tmp_path / "export-decoy"
-        orig_parent.mkdir()
-        decoy_parent.mkdir()
-
-        def rename_parent_mid_write() -> None:
-            orig_parent.rename(moved_parent)
-            orig_parent.symlink_to(decoy_parent)
-
-        rsi_observability.write_static_html(
-            orig_parent / "dashboard.html",
-            "<!doctype html><html><body>pinned</body></html>",
-            on_staged=rename_parent_mid_write,
-        )
-        assert (moved_parent / "dashboard.html").read_text(
-            encoding="utf-8"
-        ) == "<!doctype html><html><body>pinned</body></html>"
-        assert not (decoy_parent / "dashboard.html").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -1623,7 +1506,7 @@ def test_session_next_r2_provider_contract_slice_waiver_failed_distill_and_live_
     assert idle_bal["sprint_budget"]["active_remaining_seconds"] == pytest.approx(499.5, abs=0.01)
 
 
-def test_r2_external_ops_single_snapshot_and_html_unknown_waits(tmp_path: Path, monkeypatch):
+def test_r2_external_ops_single_snapshot(tmp_path: Path, monkeypatch):
     state = State(tmp_path / "state")
     run_id = _seed_trajectory_run(
         state,
@@ -1687,60 +1570,6 @@ def test_r2_external_ops_single_snapshot_and_html_unknown_waits(tmp_path: Path, 
     assert ops_snap["total"] == 1
     assert ops_snap["active_count"] == 1
     assert len(ops_snap["active"]) == 1
-
-    # R2 P1 #6b: HTML summary preserves unknown wait counts explicitly instead of rendering 0!
-    all_unknown_html = rsi_observability.render_trajectories_html(
-        {
-            "trajectories": [
-                {
-                    "run_id": "run-unavail-1",
-                    "project": "demo",
-                    "status": "running",
-                    "search_path": {
-                        "waits": {
-                            "status": "unavailable",
-                            "open_external_operations_total": None,
-                            "open_external_operations": [],
-                        }
-                    },
-                }
-            ]
-        }
-    )
-    assert "0 / unknown" in all_unknown_html
-    assert "unavailable for 1 run(s)" in all_unknown_html
-
-    mixed_html = rsi_observability.render_trajectories_html(
-        {
-            "trajectories": [
-                {
-                    "run_id": "run-known-1",
-                    "project": "demo",
-                    "status": "running",
-                    "search_path": {
-                        "waits": {
-                            "status": "available",
-                            "open_external_operations_total": 2,
-                            "open_external_operations": [],
-                        }
-                    },
-                },
-                {
-                    "run_id": "run-unavail-2",
-                    "project": "demo",
-                    "status": "running",
-                    "search_path": {
-                        "waits": {
-                            "status": "unavailable",
-                            "open_external_operations_total": None,
-                            "open_external_operations": [],
-                        }
-                    },
-                },
-            ]
-        }
-    )
-    assert "0 / 2 (+1 unknown)" in mixed_html
 
 
 def test_r2_candidate_history_clean_skip_shot_rejections_and_diagnostic_only_landing():
