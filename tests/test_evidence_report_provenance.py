@@ -165,7 +165,10 @@ def test_report_retry_keeps_schema_location_across_transport_interruption(tmp_pa
 def test_unsupported_rank_claim_is_structurally_valid_and_unverified():
     payload = {"markdown": "All 32 ranks passed.", "html": "", "sources": [], "limitations": []}
     document = report_document(**payload)
-    assert evidence_report.validate_evidence_report_document(document) == payload
+    validated = evidence_report.validate_evidence_report_document(document)
+    assert validated["markdown"] == payload["markdown"]
+    assert validated["sources"] == [] and validated["limitations"] == []
+    assert validated["html"].startswith("<!doctype html>") and "All 32 ranks passed." in validated["html"]
     for report in (document, payload):
         assert evidence_report.assess_report_sources(report, frozen_sources=[]) == {
             "resolved_sources": [], "unresolved_sources": [], "evidentiary_status": "unverified",
@@ -365,6 +368,8 @@ def test_report_replays_only_its_original_authorized_sources(tmp_path, monkeypat
     cold = State(state.root, read_only=True)
     inspected = run_inspection.inspect_run(cold, "demo", row["agent_run_id"])
     assert inspected["result"]["document"] == reply
+    assert inspected["result"]["report_html"].startswith("<!doctype html>")
+    assert inspected["result"]["report_html"] == evidence_report.validate_evidence_report_document(reply)["html"]
     receipt = _agent_receipts.verify_agent_leaf(cold, run, run["leaves"][0]).receipt
     replay = engine.inspect_run(cold, run["run_id"])
     for record in (inspected["result"], inspected["run"], receipt, *replay["acceptance_report"]["leaf_results"]):

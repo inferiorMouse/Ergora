@@ -353,7 +353,8 @@ def _register_project_parser(commands) -> None:
     bind = operations.add_parser("bind", help="Set a project tool binding at the specified revision")
     bind.add_argument("id")
     bind.add_argument("layer")
-    bind.add_argument("--binding", type=Path, required=True, help="JSON tool binding")
+    bind.add_argument("--binding", required=True, metavar="JSON_OR_PATH",
+                      help="JSON tool binding file path or inline JSON object string")
     bind.add_argument("--revision", type=int, required=True)
     role_matrix = operations.add_parser("role-bindings", help="Inspect agent role backend/model matrix")
     role_matrix.add_argument("id")
@@ -716,6 +717,18 @@ def _read_utf8_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
+def _read_utf8_json_or_inline(value: str | Path, option: str = "--binding"):
+    if isinstance(value, Path):
+        return _read_utf8_json(value)
+    stripped = value.lstrip("\ufeff")
+    if stripped.lstrip().startswith("{"):
+        parsed = definition_bundles.parse_json(stripped, option, finite=True, bounded=True)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"{option} inline JSON must be a JSON object")
+        return parsed
+    return _read_utf8_json(Path(value))
+
+
 def _handle_review(args) -> int:
     output = review_cli.handle_review(args)
     if isinstance(output, str):
@@ -847,7 +860,9 @@ def _handle_project(args) -> int:
         "register": lambda: registrations.register(state, _read_utf8_json(args.definition), args.revision),
         "registration": lambda: registrations.status(state, args.id),
         "resume-registration": lambda: registrations.resume(state, args.id, args.revision),
-        "bind": lambda: projects.bind(state, args.id, args.layer, _read_utf8_json(args.binding), args.revision),
+        "bind": lambda: projects.bind(
+            state, args.id, args.layer, _read_utf8_json_or_inline(args.binding, "--binding"), args.revision,
+        ),
         "role-bindings": lambda: routing_cli.role_matrix(state, args),
         "bind-roles": lambda: routing_cli.bind_roles(state, args, _read_utf8_json),
     }

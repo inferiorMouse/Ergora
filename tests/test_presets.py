@@ -1241,10 +1241,17 @@ assert 'nh3' not in sys.modules and 'justhtml' not in sys.modules
     subprocess.run([source_interpreter, "-I", "-B", "-c", script, REPORT_RESPONSE], check=True)
 
 
-def test_report_accepts_markdown_without_rendering_html():
+def test_report_renders_markdown_to_html_when_author_leaves_html_empty():
     source = {"id": "A", "reference": "paper", "identity": "not supplied", "coverage": "abstract"}
     doc = report_document(sources=[source], limitations=["Abstract only"])
-    assert evidence_report.validate_evidence_report_document(doc) == json.loads(doc["artifacts"]["response"])
+    expected = json.loads(doc["artifacts"]["response"])
+    validated = evidence_report.validate_evidence_report_document(doc)
+    for key in ("markdown", "sources", "limitations"):
+        assert validated[key] == expected[key]
+    assert validated["html"].startswith("<!doctype html>")
+    assert "Results" in validated["html"]
+    assert "Abstract only" in validated["html"]
+    assert "paper" in validated["html"]
 
 
 def test_report_renders_deterministic_offline_html_without_changing_the_author_response():

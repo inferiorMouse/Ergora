@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
+import math
 import re
 from collections.abc import Iterable, Mapping
 from html import escape, unescape
 from typing import Any
 
+from ergora.definitions import _report_html
 from ergora.definitions.agents import MAX_RESULT_BYTES, SUMMARY_FIELDS, response_text
 from ergora.definitions.graph_contracts import EVIDENCE_REPORT_CONTRACT
 from ergora.identity import git_oid, nonblank_text, sha256
@@ -18,6 +18,20 @@ from ergora.storage.assets import parse_json
 INVALID_EVIDENCE_REPORT = "invalid_evidence_report"
 PROVENANCE_FIELDS = ("evidentiary_status", "resolved_sources", "unresolved_sources")
 _SOURCE_FIELDS = {"id", "reference", "identity", "coverage"}
+_REQUIRED_FIELDS = frozenset({"markdown", "sources", "limitations"})
+_OPTIONAL_FIELDS = frozenset({"html", "kpis", "charts"})
+_ALLOWED_FIELDS = _REQUIRED_FIELDS | _OPTIONAL_FIELDS
+VALID_TONES = frozenset({"neutral", "positive", "warning", "negative"})
+VALID_CHART_KINDS = frozenset({"bar", "comparison", "stacked_bar", "line"})
+MAX_KPIS = 16
+MAX_CHARTS = 12
+MAX_CHART_ITEMS = 32
+_KPI_REQUIRED = frozenset({"label", "value"})
+_KPI_ALLOWED = frozenset({"label", "value", "delta", "tone"})
+_CHART_REQUIRED = frozenset({"kind", "title", "items"})
+_CHART_ALLOWED = frozenset({"kind", "title", "subtitle", "unit", "items", "primary_label", "secondary_label"})
+_CHART_ITEM_REQUIRED = frozenset({"label", "value"})
+_CHART_ITEM_ALLOWED = frozenset({"label", "value", "secondary_value", "note", "tone"})
 
 
 class InvalidEvidenceReportError(ValueError):
@@ -123,10 +137,7 @@ _REPORT_TAGS = {
     "table", "caption", "thead", "tbody", "tfoot", "tr", "th", "td", "details", "summary", "section", "div", "span",
 }
 _REPORT_MARKUP = re.compile(r"</?(?:" + "|".join(sorted(_REPORT_TAGS)) + r")\s*/?>", re.I | re.ASCII)
-_REPORT_STYLE = """body{max-width:72rem;margin:auto;padding:1rem;font:1rem/1.5 system-ui,sans-serif;overflow-wrap:anywhere}
-pre{white-space:pre-wrap}table{display:block;overflow-x:auto;border-collapse:collapse}
-th,td{border:1px solid #888;padding:.4rem;text-align:left}summary{cursor:pointer}
-@media print{table{display:table;overflow:visible}tr,pre{break-inside:avoid}}"""
+_REPORT_STYLE = _report_html.REPORT_CSS
 STATIC_HTML_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"
 _CLOSING_STYLE_RE = re.compile(r"</\s*style", re.I)
 
@@ -158,7 +169,13 @@ def render_static_html_document(
 </head><body><main>{body_html}</main></body></html>"""
 
 
-def _render_html(fragment: str, public: bool) -> str:
+def _render_html(
+    fragment: str,
+    public: bool,
+    *,
+    kpis: Iterable[Mapping[str, Any]] = (),
+    charts: Iterable[Mapping[str, Any]] = (),
+) -> str:
     """Only the host supplies document structure, policy and styles."""
     import nh3
 
@@ -175,16 +192,33 @@ def _render_html(fragment: str, public: bool) -> str:
     # Reject unsupported author markup rather than silently deleting reported evidence.
     if not text.strip() or "<" in _REPORT_MARKUP.sub("", fragment) or "\x00" in fragment:
         raise InvalidEvidenceReportError("html", "expected_passive_fragment")
-    digest = base64.b64encode(hashlib.sha256(_REPORT_STYLE.encode()).digest()).decode("ascii")
-    return render_static_html_document(
-        "Evidence report",
-        body,
-        csp=f"default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'sha256-{digest}'",
+    title = _report_html.extract_title_from_html(body)
+    extra_parts = [
+        _report_html.render_kpis(list(kpis)),
+        _report_html.render_charts(list(charts)),
+    ]
+    full_body = body + "".join(part for part in extra_parts if part)
+    return render_static_html_document(title, full_body, csp=_report_html.REPORT_STYLE_CSP)
+
+
+def _render_markdown_document(payload: Mapping[str, Any]) -> str:
+    """Deterministically render a full offline HTML page from Markdown and structured visuals."""
+    title, body = _report_html.render_markdown_report_body(
+        payload["markdown"],
+        sources=payload["sources"],
+        limitations=payload["limitations"],
+        kpis=payload.get("kpis", ()),
+        charts=payload.get("charts", ()),
     )
+    return render_static_html_document(title, body, csp=_report_html.REPORT_STYLE_CSP)
 
 
 def _nonempty(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
+
+
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def _payload(document: dict[str, Any]) -> dict[str, Any]:
@@ -210,7 +244,7 @@ def _payload(document: dict[str, Any]) -> dict[str, Any]:
         raise InvalidEvidenceReportError(field, "invalid_json", line=error.lineno, column=error.colno) from None
     except (ValueError, RecursionError):
         raise InvalidEvidenceReportError(field, "invalid_json") from None
-    if not isinstance(payload, dict) or set(payload) != {"markdown", "html", "sources", "limitations"}:
+    if not isinstance(payload, dict) or not set(payload) >= _REQUIRED_FIELDS or (set(payload) - _ALLOWED_FIELDS):
         raise InvalidEvidenceReportError(field, "expected_four_fields")
     return payload
 
@@ -227,6 +261,18 @@ def _check_text(field: str, value: str, public: bool) -> None:
         raise InvalidEvidenceReportError(field, "leaked_secret")
     if public and _PRIVATE_PATH.search(value):
         raise InvalidEvidenceReportError(field, "private_path_in_public_report")
+    if field != "html" and "\x00" in value:
+        raise InvalidEvidenceReportError(field, "invalid_control_char")
+
+
+def _check_optional_text(field: str, value: Any, public: bool) -> None:
+    if not isinstance(value, str):
+        raise InvalidEvidenceReportError(field, "expected_nonempty_string")
+    if value == "":
+        return
+    if not value.strip():
+        raise InvalidEvidenceReportError(field, "expected_nonempty_string")
+    _check_text(field, value, public)
 
 
 def _check_sources(sources: Any, public: bool) -> None:
@@ -239,34 +285,127 @@ def _check_sources(sources: Any, public: bool) -> None:
             _check_text(f"sources[{index}].{key}", value, public)
 
 
+def _check_kpis(kpis: Any, public: bool) -> None:
+    if not isinstance(kpis, list):
+        raise InvalidEvidenceReportError("kpis", "expected_list")
+    if len(kpis) > MAX_KPIS:
+        raise InvalidEvidenceReportError("kpis", "exceeds_max_items", limit=MAX_KPIS, actual=len(kpis))
+    for index, item in enumerate(kpis):
+        if not isinstance(item, dict) or not set(item) >= _KPI_REQUIRED or (set(item) - _KPI_ALLOWED):
+            raise InvalidEvidenceReportError(f"kpis[{index}]", "invalid_kpi")
+        for key in ("label", "value"):
+            if not _nonempty(item[key]):
+                raise InvalidEvidenceReportError(f"kpis[{index}].{key}", "expected_nonempty_string")
+            _check_text(f"kpis[{index}].{key}", item[key], public)
+        if "delta" in item:
+            _check_optional_text(f"kpis[{index}].delta", item["delta"], public)
+        if "tone" in item and (not isinstance(item["tone"], str) or item["tone"] not in VALID_TONES):
+            raise InvalidEvidenceReportError(f"kpis[{index}].tone", "invalid_tone")
+
+
+def _check_chart_item(prefix: str, kind: str, entry: Any, public: bool) -> float:
+    if not isinstance(entry, dict) or not set(entry) >= _CHART_ITEM_REQUIRED or (set(entry) - _CHART_ITEM_ALLOWED):
+        raise InvalidEvidenceReportError(prefix, "invalid_chart_item")
+    if not _nonempty(entry["label"]):
+        raise InvalidEvidenceReportError(f"{prefix}.label", "expected_nonempty_string")
+    _check_text(f"{prefix}.label", entry["label"], public)
+    value = entry["value"]
+    if not _is_finite_number(value):
+        raise InvalidEvidenceReportError(f"{prefix}.value", "expected_finite_number")
+    if kind == "stacked_bar" and value < 0:
+        raise InvalidEvidenceReportError(f"{prefix}.value", "expected_nonnegative_number")
+    if "secondary_value" in entry and not _is_finite_number(entry["secondary_value"]):
+        raise InvalidEvidenceReportError(f"{prefix}.secondary_value", "expected_finite_number")
+    if "note" in entry:
+        _check_optional_text(f"{prefix}.note", entry["note"], public)
+    if "tone" in entry and (not isinstance(entry["tone"], str) or entry["tone"] not in VALID_TONES):
+        raise InvalidEvidenceReportError(f"{prefix}.tone", "invalid_tone")
+    return float(value)
+
+
+def _check_single_chart(index: int, chart: Any, public: bool) -> None:
+    prefix = f"charts[{index}]"
+    if not isinstance(chart, dict) or not set(chart) >= _CHART_REQUIRED or (set(chart) - _CHART_ALLOWED):
+        raise InvalidEvidenceReportError(prefix, "invalid_chart")
+    kind = chart["kind"]
+    if not isinstance(kind, str) or kind not in VALID_CHART_KINDS:
+        raise InvalidEvidenceReportError(f"{prefix}.kind", "invalid_chart_kind")
+    if not _nonempty(chart["title"]):
+        raise InvalidEvidenceReportError(f"{prefix}.title", "expected_nonempty_string")
+    _check_text(f"{prefix}.title", chart["title"], public)
+    for opt_key in ("subtitle", "unit", "primary_label", "secondary_label"):
+        if opt_key in chart:
+            _check_optional_text(f"{prefix}.{opt_key}", chart[opt_key], public)
+    items = chart["items"]
+    if not isinstance(items, list) or not items:
+        raise InvalidEvidenceReportError(f"{prefix}.items", "expected_nonempty_list")
+    if len(items) > MAX_CHART_ITEMS:
+        raise InvalidEvidenceReportError(f"{prefix}.items", "exceeds_max_items", limit=MAX_CHART_ITEMS, actual=len(items))
+    stacked_total = sum(_check_chart_item(f"{prefix}.items[{j}]", kind, entry, public) for j, entry in enumerate(items))
+    if kind == "stacked_bar" and stacked_total <= 0:
+        raise InvalidEvidenceReportError(f"{prefix}.items", "expected_positive_total")
+
+
+def _check_charts(charts: Any, public: bool) -> None:
+    if not isinstance(charts, list):
+        raise InvalidEvidenceReportError("charts", "expected_list")
+    if len(charts) > MAX_CHARTS:
+        raise InvalidEvidenceReportError("charts", "exceeds_max_items", limit=MAX_CHARTS, actual=len(charts))
+    for index, chart in enumerate(charts):
+        _check_single_chart(index, chart, public)
+
+
+def _check_summaries(
+    document: dict[str, Any],
+    summary: str | None,
+    extra_summaries: Iterable[str | tuple[str, str]],
+    public: bool,
+) -> None:
+    if isinstance(summary, str):
+        _check_text("summary", summary, public)
+    for key in SUMMARY_FIELDS:
+        value = document.get(key)
+        if isinstance(value, str) and value:
+            _check_text(key, value, public)
+    for item in extra_summaries:
+        field, text = ("summary", item) if isinstance(item, str) else item
+        _check_text(field, text, public)
+
+
+def _check_limitations(limitations: Any, public: bool) -> None:
+    if not isinstance(limitations, list) or not all(map(_nonempty, limitations)):
+        raise InvalidEvidenceReportError("limitations", "expected_nonempty_strings")
+    for index, text in enumerate(limitations):
+        _check_text(f"limitations[{index}]", text, public)
+
+
 def validate_evidence_report_document(
     document: dict[str, Any], *, summary: str | None = None,
     extra_summaries: Iterable[str | tuple[str, str]] = (), public_audience: bool = False,
 ) -> dict[str, Any]:
-    if isinstance(summary, str):
-        _check_text("summary", summary, public_audience)
-    for key in SUMMARY_FIELDS:
-        value = document.get(key)
-        if isinstance(value, str) and value:
-            _check_text(key, value, public_audience)
-    for item in extra_summaries:
-        field, text = ("summary", item) if isinstance(item, str) else item
-        _check_text(field, text, public_audience)
+    _check_summaries(document, summary, extra_summaries, public_audience)
     payload = _payload(document)
     if not _nonempty(payload["markdown"]):
         raise InvalidEvidenceReportError("markdown", "expected_nonempty_string")
     _check_text("markdown", payload["markdown"], public_audience)
-    html = payload["html"]
-    if html != "":
-        if not _nonempty(html):
-            raise InvalidEvidenceReportError("html", "expected_fragment_or_empty_string")
-        payload["html"] = _render_html(html, public_audience)
     _check_sources(payload["sources"], public_audience)
-    limitations = payload["limitations"]
-    if not isinstance(limitations, list) or not all(map(_nonempty, limitations)):
-        raise InvalidEvidenceReportError("limitations", "expected_nonempty_strings")
-    for index, text in enumerate(limitations):
-        _check_text(f"limitations[{index}]", text, public_audience)
+    _check_limitations(payload["limitations"], public_audience)
+    if "kpis" in payload:
+        _check_kpis(payload["kpis"], public_audience)
+    if "charts" in payload:
+        _check_charts(payload["charts"], public_audience)
+    html = payload.get("html", "")
+    if not isinstance(html, str) or (html != "" and not _nonempty(html)):
+        raise InvalidEvidenceReportError("html", "expected_fragment_or_empty_string")
+    if html != "":
+        payload["html"] = _render_html(
+            html,
+            public_audience,
+            kpis=payload.get("kpis", ()),
+            charts=payload.get("charts", ()),
+        )
+    else:
+        payload["html"] = _render_markdown_document(payload)
     return payload
 
 

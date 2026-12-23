@@ -118,6 +118,7 @@ class StartOptions:
     triage_prepass: str | None = None
     re_review_mode: str | None = None
     swap_review_models: bool | None = None
+    use_project_bindings: bool | None = None
     repo_view: str | None = None
     allowed_tools: tuple[str, ...] = ()
     owner_receipts: bool = False
