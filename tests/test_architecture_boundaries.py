@@ -50,7 +50,11 @@ def test_responsibility_packages_have_no_initialization_side_effects(module_path
     for module, path in module_paths.items():
         if module != "ergora" and path.name == "__init__.py":
             body = ast.parse(path.read_text(encoding="utf-8"), filename=str(path)).body
-            if module != "ergora.runtime.jobs":
+            facade_modules = {
+                "ergora.runtime.jobs": {"contract", "registry"},
+                "ergora.primitives": {"board", "gate", "ledger", "measure"},
+            }
+            if module not in facade_modules:
                 assert not body, module
                 continue
             *imports, exports = body
@@ -58,7 +62,7 @@ def test_responsibility_packages_have_no_initialization_side_effects(module_path
             for node in imports:
                 assert isinstance(node, ast.ImportFrom)
                 assert resolve_name("." * node.level + (node.module or ""), module) in {
-                    "ergora.runtime.jobs.contract", "ergora.runtime.jobs.registry",
+                    f"{module}.{source}" for source in facade_modules[module]
                 }
                 assert all(alias.name != "*" and alias.asname is None for alias in node.names)
                 imported_names.update(alias.name for alias in node.names)
