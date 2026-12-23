@@ -10,10 +10,8 @@ import json
 import math
 import sqlite3
 from collections import Counter, defaultdict
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
 from statistics import median
 from typing import Any
 
@@ -804,25 +802,6 @@ def run_trajectory(state: State, run_id: str) -> dict[str, Any]:
         raise engine.AutopilotNotFoundError(f"Unknown Autopilot run: {run_id}")
     row, _, _, _, _ = observed
     return {"execution_authorized": False, "trajectory": row}
-
-
-def render_trajectories_html(
-    payload: dict[str, Any],
-    *,
-    title: str = "Ergora Search-Path Trajectory Dashboard",
-) -> str:
-    """Render a self-contained strict-CSP static escaped HTML dashboard for trajectory_view()."""
-    return _search_path.render_trajectories_html(payload, title=title)
-
-
-def write_static_html(
-    path: Path | str,
-    html_content: str,
-    *,
-    on_staged: Callable[[], None] | None = None,
-) -> Path:
-    """Atomically write static HTML anchored to the pinned directory descriptor on POSIX."""
-    return _search_path.write_static_html(path, html_content, on_staged=on_staged)
 
 
 @assets.without_publication_recovery()

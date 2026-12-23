@@ -176,16 +176,16 @@ Read [Review materials](../review/materials.md) and [Improvement workflow](../im
 |---|---|
 | `ergora exp telemetry` | Compare completion rates, elapsed time, token use, retries and automatic passive five-surface telemetry (`surfaces`) by workflow and input size. |
 | `ergora exp audit` | Find tool error bursts, permission denials across run statuses, grants with no observed use and incomplete receipts. |
-| `ergora exp trajectories` | Follow individual runs, including successes, with Search-Path lineage, alternatives, rejected candidates, waits, debits, review/landing outcomes, surface coverage and optional `--html FILE` static export. |
+| `ergora exp trajectories` | Follow individual runs, including successes, with Search-Path lineage, alternatives, rejected candidates, waits, debits, review/landing outcomes and surface coverage. |
 | `ergora session next RUN_ID` | Project live run fence, phase, permitted actions, pending gate, original operation, remaining grants and safe `next_command` (read-only; supports `--json`). |
 
-All three `ergora exp` report commands read existing state without starting work or changing permissions. Filter with `--project PROJECT` and `--workflow ID` before selecting the most recently updated runs. Set the run count with `--window N` or its alias `--limit N` (1–1000, default 50). Repeat `--extra-home PATH` to include other existing homes in the same window. Each project and run ID counts once, using the most recently updated copy. The default output is YAML. Use `--json` for scripts. Pass `--html FILE` to `ergora exp trajectories` (alone or with `--json`) to atomically export the bounded Search-Path projection into a self-contained static escaped HTML dashboard under a strict script-free Content Security Policy (`default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'`); exports reject symlink targets or symlinked parent directories (using directory-descriptor-pinned replacement on POSIX), disclose partial/truncated windows when the bounded API clips rows or sub-lists, and carry `execution_authorized=false`.
+All three `ergora exp` report commands read existing state without starting work or changing permissions. Filter with `--project PROJECT` and `--workflow ID` before selecting the most recently updated runs. Set the run count with `--window N` or its alias `--limit N` (1–1000, default 50). Repeat `--extra-home PATH` to include other existing homes in the same window. Each project and run ID counts once, using the most recently updated copy. The default output is YAML. Use `--json` for scripts.
 
 ```bash
 ergora session next RUN_ID --json
 ergora exp telemetry --project demo --workflow ergora-dev-loop --window 30 --json
 ergora exp audit --project demo --limit 10
-ergora exp trajectories --project demo --window 5 --json --html ./search-path.html
+ergora exp trajectories --project demo --window 5 --json
 ```
 
 `ergora session next RUN_ID` is strictly read-only, snapshot-checked against both `fencing_epoch` and `latest_seq`, and bound to the existing Autopilot run ID without creating a new session ID, SQLite table, or schema version (`SCHEMA_VERSION = 3`). It separates directly executable `action_commands` from `input_required_actions`, accounts for live wall/tool-clock, active sprint, and shot grants, and omits free-text gate diagnostics from gate summaries. For reproducible wheel builds and verified local or SSH rollouts (`UV_LINK_MODE=copy`, `MULTI_NLINK=0`, isolated `python -I` site-packages origin and wheel `RECORD` checks, `ergora doctor`, and dynamic preset installation into a writable `--home`), see the [upgrade guide](../install/upgrades.md) and the stdlib-only helper `scripts/ci/release_deploy.py` (`--build` requires `git` and Python `build`/`setuptools`/`wheel`; `--install-local` and `--ssh` require `uv`, a writable state home, and OpenSSH SFTP `scp`/`ssh` for remote staging).

@@ -6,7 +6,7 @@ import base64
 import hashlib
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, Unpack
+from typing import TYPE_CHECKING
 
 from ergora.storage.assets import canonical_sha256 as sha
 from ergora.storage.assets import check_input_path, decode_record, manifest_digest, read_raw, relative_input_path
@@ -161,25 +161,6 @@ def creation(state: State, project_id: str, task_id: str) -> dict:
             **({"amendment": records.record["definition"]["amendment"]} if "amendment" in records.record["definition"] else {})}
 
 
-def show(state: State, project_id: str, task_id: str) -> dict:
-    project = state.project(project_id)
-    records = CandidateRecords(project, state.root, task_id)
-    request = records.spec["request"]
-    file_digest = {}
-    for key, filename in (("spec_file_sha256", "task.spec.json"), ("agent_bindings_file_sha256", "agent-bindings.json")):
-        raw = read_raw(check_input_path(records.root / "tasks" / task_id / filename, records.root), 4 * 1_048_576)
-        if sha(decode_record(raw)) != sha(records.files[filename]):
-            raise ValueError("Original task file changed during readback: " + filename)
-        file_digest[key] = hashlib.sha256(raw).hexdigest()
-    document = records.files["task.spec.json"]
-    return {"project": project_id, "project_revision": project["revision"], "task_id": task_id,
-            "task_type": request["task_type"], "goal": request["input"]["goal"][:200], "tracker": request["tracker"],
-            "runtime_status": "not_queried", "request_sha256": records.spec["request_sha256"],
-            "profile_sha256": records.spec["profile_sha256"], "spec": records.spec, "frozen_project": records.files["project.json"],
-            "agent_bindings": records.files["agent-bindings.json"], **file_digest,
-            **({"admission_envelope": document} if "legacy_spec" in document else {})}
-
-
 def export_records(project: dict, home: Path, task_id: str) -> tuple[dict, dict]:
     repo = Path(project["repo"])
     git = GitMaterials(repo)
@@ -216,43 +197,3 @@ def export_records(project: dict, home: Path, task_id: str) -> tuple[dict, dict]
 
 def export_status(state: State, project_id: str, task_id: str) -> dict:
     return export_records(state.project(project_id), state.root, task_id)[0]
-
-
-class ExportSelection(TypedDict):
-    run_id: str
-    candidate_sha: str
-    base_branch: str
-
-
-def inspect_export(state: State, project_id: str, task_id: str, **selection: Unpack[ExportSelection]) -> dict:
-    from ergora.storage.state import now
-
-    allowed = ExportSelection.__required_keys__ | ExportSelection.__optional_keys__
-    if not ExportSelection.__required_keys__ <= selection.keys() <= allowed:
-        raise TypeError("Export inspection requires run_id, candidate_sha and base_branch")
-    candidate_sha = selection["candidate_sha"]
-    base_branch = selection["base_branch"]
-    project = state.project(project_id)
-    exported, _ = export_records(project, state.root, task_id)
-    if (exported["run_id"], exported["candidate_sha"]) != (selection["run_id"], candidate_sha):
-        raise ValueError("Candidate inspection must pin the original exported run and candidate")
-    repo = GitMaterials(Path(project["repo"]))
-    branch = exported["branch"]
-    for name in (base_branch, branch):
-        if repo.read("check-ref-format", "--branch", name).decode().rstrip("\n") != name:
-            raise ValueError("Invalid export branch")
-    base = show(state, project_id, task_id)["spec"]["request"]["repository"]["base_sha"]
-    if any(repo.read("cat-file", "-t", oid).strip() != b"commit" for oid in (base, candidate_sha)):
-        raise ValueError("Candidate inspection requires the original base and candidate commits")
-    refs = repo.read("for-each-ref", "--format=%(refname) %(objectname) %(symref)", "refs/heads/" + branch)
-    current = None
-    for row in refs.decode().splitlines():
-        refname, oid, symref = row.split(" ", 2)
-        if refname == "refs/heads/" + branch:
-            if symref:
-                raise ValueError("Export branch is symbolic")
-            current = oid
-    return {"export": exported, "base_sha": base, "candidate_sha": candidate_sha, "branch": branch,
-            "current_branch_sha": current, "branch_matches_candidate": None if current is None else current == candidate_sha,
-            "base_branch": base_branch, "objects_verified_as_commits": True, "observed_at": now(),
-            "coverage": "Current local objects and one ref only; no fetch, ref write or workflow lookup"}

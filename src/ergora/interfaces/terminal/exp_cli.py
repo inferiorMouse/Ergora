@@ -83,9 +83,6 @@ def register_exp_parser(commands):
         view.add_argument("--workflow", help="Filter by workflow ID before selecting the run window")
         view.add_argument("--window", "--limit", dest="window_runs", metavar="N", type=int, default=50,
                           help="Inspect the N most recently updated matching runs (1 to 1000, default %(default)s)")
-        if name == "trajectories":
-            view.add_argument("--html", metavar="FILE", type=Path,
-                              help="Atomically export a static escaped HTML Search-Path dashboard to FILE")
 
     diff = action("diff", "Compare two run snapshots")
     diff.add_argument("run_a", help="First run ID")
@@ -214,7 +211,7 @@ def _document(path):
 
 
 def _options(args):
-    options = {k: v for k, v in vars(args).items() if k not in {"home", "command", "operation", "group", "json", "out", "strict", "html"}}
+    options = {k: v for k, v in vars(args).items() if k not in {"home", "command", "operation", "group", "json", "out", "strict"}}
     if args.operation == "show":
         options["summarize_sources"] = not args.json
     for key in ("packet", "policy", "verification_receipt", "ledger", "plan", "observation", "adjudication"):
@@ -313,10 +310,6 @@ def handle_exp(args):
         raise ValueError(f"Invalid experiment document: {error}") from error
     except sqlite3.Error as error:
         raise ValueError(f"Cannot access experiment evidence: {error}") from error
-    if args.operation == "trajectories" and getattr(args, "html", None) is not None:
-        html_doc = rsi_observability.render_trajectories_html(result)
-        written = rsi_observability.write_static_html(args.html, html_doc)
-        result = {**result, "html_path": str(written)}
     output = b"" if args.json or args.operation in _RECEIPTS else yaml.safe_dump(result, allow_unicode=True, sort_keys=False).encode("utf-8")
     if not output or len(output) > MAX_OUTPUT_BYTES:
         encoded = canonical_json_bytes(result)
