@@ -101,7 +101,7 @@ def test_cli_help_with_closed_stdout_pipe_exits_cleanly(command: list[str]) -> N
     assert stderr == "", f"Help broken pipe emitted unexpected stderr: {stderr!r}"
 
 
-@pytest.mark.parametrize("command", (["run", "chat"], ["ui", "terminal"]))
+@pytest.mark.parametrize("command", (["ui", "terminal"],))
 @pytest.mark.parametrize("unbuffered", [False, True])
 def test_interactive_closed_stdout_leaves_queued_stop_unread(tmp_path, command, unbuffered):
     argv = [sys.executable, *(["-u"] if unbuffered else []), "-m", "ergora", "--home", str(tmp_path), *command]

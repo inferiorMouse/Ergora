@@ -32,6 +32,7 @@ import ergora.interfaces.terminal.autopilot_cli as autopilot_cli
 import ergora.interfaces.terminal.cluster_cli as cluster_cli
 import ergora.interfaces.terminal.exp_cli as exp_cli
 import ergora.interfaces.terminal.leaf_cli as leaf_cli
+import ergora.interfaces.terminal.prim_cli as prim_cli
 import ergora.interfaces.terminal.review_cli as review_cli
 import ergora.interfaces.terminal.routing_cli as routing_cli
 import ergora.interfaces.terminal.session_cli as session_cli
@@ -703,6 +704,7 @@ def parser() -> argparse.ArgumentParser:
         cluster_cli.register_cluster_parser, cluster_cli.register_github_parser, _register_aggregate_evidence,
     ))
     exp_cli.register_exp_parser(commands)
+    prim_cli.register_prim_parser(commands)
     session_cli.register_session_parser(commands)
     ui_cli.register_doctor_parser(commands)
     return result
@@ -1204,6 +1206,7 @@ _COMMAND_HANDLERS = {
     "run": autopilot_cli.handle_autopilot,
     "cluster": cluster_cli.handle_cluster,
     "exp": exp_cli.handle_exp,
+    "prim": lambda args: args.func(args),
     "session": session_cli.handle_session,
     "github": cluster_cli.handle_github,
     "gpu-pool": cluster_cli.handle_gpu_pool,
