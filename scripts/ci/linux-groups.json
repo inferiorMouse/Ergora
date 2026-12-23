@@ -88,6 +88,7 @@
       "tests/test_job_runners.py",
       "tests/test_pi_backend.py",
       "tests/test_presets.py",
+      "tests/test_primitives.py",
       "tests/test_processes.py",
       "tests/test_projects_tools.py",
       "tests/test_property_invariants.py",
