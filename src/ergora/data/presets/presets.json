@@ -64,7 +64,7 @@
       "workflows": [
         "ergora-training-optimization-loop"
       ],
-      "bundle_sha256": "175dd4881ae2a32fa263644665d60494d2d50554124c2b91a7c82a56b7ccbc7e",
+      "bundle_sha256": "25796423a111bc8eac0e4e2f4f3b7589b2729983334978f3f0f36a779ebc142c",
       "leaf_projections": {
         "root/review": "reviewer_factual_manifest"
       }
@@ -87,7 +87,7 @@
       "workflows": [
         "ergora-training-optimization-fork"
       ],
-      "bundle_sha256": "f0748546f899a4710bd092c25fbb70c0f784a8c2fe8dcc6abe7ec26a10eefa61",
+      "bundle_sha256": "9b5706937ee4db89150a21473819225ba9b7430123decc3492a2852a9bc42a47",
       "trial_roles": {
         "writer": "root/calibrate",
         "reviewer": "root/review"
@@ -109,7 +109,7 @@
       "workflows": [
         "ergora-inference-optimization-loop"
       ],
-      "bundle_sha256": "6a4ed4d0b6f3c1c68558b7ad213d7607f69d69cdb2afdb5929cf5e10e20d7d1e",
+      "bundle_sha256": "519fd2903c5c05bea93724d79730efe85de527829840125748c9bdc99a15b060",
       "leaf_projections": {
         "root/review": "reviewer_factual_manifest"
       }

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-inference-executor",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Investigate inference serving bottlenecks, implement candidate changes and collect comparable serving observations within a granted workspace.",
   "roles": [
     "implementer"
@@ -29,7 +29,7 @@
       "id": "ergora-inference-executor-skill",
       "kind": "skill",
       "path": "skills/ergora-inference-executor",
-      "digest": "e9b7b89b964d4f7c9f0dd552ab84aeb6e308399e1a993ff500afb27d5c1e3e79"
+      "digest": "b3a67a98cbf5ec236b36dc2150d490886c5eab336d910efe8558d9576aa3417c"
     },
     {
       "id": "ergora-workspace-navigation-skill",
@@ -41,7 +41,7 @@
       "id": "ergora-optimization-evidence-skill",
       "kind": "skill",
       "path": "skills/ergora-optimization-evidence",
-      "digest": "2d3cd18a69235b06c77eddd2d2952fd43fae3aad6cbb6bf02d1367f6e13ccc9d"
+      "digest": "3846a2e6ac55cf91e26019b449df5bbb0ac1d020bab2036a7484bc875ef0eb85"
     }
   ],
   "invocation_minimum": {

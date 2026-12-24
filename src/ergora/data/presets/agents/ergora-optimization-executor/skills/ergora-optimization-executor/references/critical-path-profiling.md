@@ -8,7 +8,7 @@
 - **Coincident vs. blocking communication**: Visible collective or copy spans running alongside compute are coincident work until a dependency (wait/sync/empty compute stream) proves they block the critical path.
 - **"100% busy" mirages**:
   - Long collective kernels or 100% CPU polling threads usually indicate an **upstream straggler rank** or exposed communication, not compute saturation. Align per-rank step markers to isolate the earliest lagging rank.
-  - Microsecond gaps between short GPU kernels with busy CPU launch calls = **host-launch bound** (favor fusion, regional compile, or CUDA Graphs). Back-to-back GPU kernels with low Tensor Core utilization and high HBM bandwidth = **memory-bandwidth bound** (favor fusion or logit chunking).
+  - Microsecond gaps between short GPU kernels with busy CPU launch calls = **host-launch bound** (favor explicit fusion, host-overhead removal, or CUDA Graphs). Back-to-back GPU kernels with low Tensor Core utilization and high HBM bandwidth = **memory-bandwidth bound** (favor fusion or logit chunking).
 
 ## Measurement Hygiene & Anti-Distortion Traps
 

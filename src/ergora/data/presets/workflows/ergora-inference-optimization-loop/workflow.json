@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-inference-optimization-loop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Optimize inference serving in one workspace under frozen SLO and modality quality gates, with independent review of measured milestones and delivery.",
   "resources": [
     {
@@ -49,8 +49,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-inference-executor",
-        "version": "1.0.0",
-        "digest": "99ca8c5b29ed83367248266cfa6d40cf8af98d2903c8cda35bbd4b19f3777460"
+        "version": "1.0.1",
+        "digest": "98e7ef6d3c4aaef2422735c0b2f33539175c6643063b3929dec7605bee25e238"
       },
       "role": "implementer",
       "depends_on": [],
@@ -78,8 +78,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-measurement-reviewer",
-        "version": "2.0.22",
-        "digest": "10ca435bfcf00217f764cbde577c2ee4bba6309c2d6d81fc1186f123537bf3de"
+        "version": "2.0.23",
+        "digest": "32f732f08c9c37cd9fc3caedb7ef7b52960226912fd144f881792bef986f6796"
       },
       "role": "reviewer",
       "depends_on": [

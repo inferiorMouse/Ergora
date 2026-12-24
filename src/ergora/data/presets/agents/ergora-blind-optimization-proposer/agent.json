@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-blind-optimization-proposer",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Propose a clean-slate architectural or paradigm optimization alternative from a stripped Problem Brief without incumbent knobs, workspace files, or prior receipts.",
   "roles": [
     "experiment-planner",
@@ -22,7 +22,7 @@
       "id": "ergora-blind-optimization-proposer-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "7deb7dc7d674ae16f289c782c469a002cf614dc3b01c5780b08e5cb0109c5521"
+      "sha256": "9f00682d745e4d5536d66eb31482806c2a42a568fc89e89e488b20709bd24efd"
     }
   ],
   "invocation_minimum": {

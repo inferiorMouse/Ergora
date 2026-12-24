@@ -4,17 +4,29 @@ Lead in 2-3 sentences with the best supported result, matched delta versus basel
 
 <!-- Emit structured `kpis` (3-4 cards) and `charts` (`stacked_bar`, `comparison`, `bar`, `line`) in the outer JSON payload while keeping `html` as `""`. -->
 
-## 1. Executive KPIs, Frozen Config & Invariants
+## 1. Executive KPIs, Hard Invariants & Config Deltas
 
-Summarize the frozen experimental contract in <= 3 sentences and one compact table (<= 6 columns).
+Summarize the experimental contract in <= 3 sentences, separating immutable problem invariants and production-reality gates from challengeable baseline defaults and declared candidate changes.
 
-| Parameter | Frozen Value | Invariant / Scope | Source |
+### 1a. Irreducible Hard Invariants & Production-Reality Gates
+
+| Invariant / Gate | Contracted Value | Verification Status / Scope | Source |
 | :--- | :--- | :--- | :--- |
-| Hardware & Topology | | Exact GPU count, interconnect | |
-| Workload & Precision | | Model, global batch, seq len, dtype | |
-| Parallelism & Schedule | | DP / TP / PP / EP / CP layout | |
+| Hardware & Topology Budget | | Exact GPU count, interconnect | |
+| Workload & Useful Work | | Model, global batch, seq len, data/seeds | |
 | Scoring Window & Warmup | | Warmup steps, measured window, rank agg | |
-| Parity & Quality Gate | | Loss/grad/eval tolerance & check ID | |
+| Parity & Quality Gate | | Loss/grad/eval or modality oracle check ID | |
+| Production-Reality Gates | | Checkpoint save/resume, eval, real data (or unverified disclosure) | |
+
+### 1b. Baseline Starting Defaults & Candidate Changes
+
+| Dimension | Baseline Default | Candidate Value | Declared Rationale / Impact | Source |
+| :--- | :--- | :--- | :--- | :--- |
+| Runtime & Container Image | | | | |
+| Precision & Algorithmic Recipe | | | | |
+| Parallelism & Schedule | | | | |
+| Memory, Recompute & Kernel Path | | | | |
+| Data / IO / Caching Policy | | | | |
 
 ## 2. Matched Baseline vs Candidate
 

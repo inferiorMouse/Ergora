@@ -9,11 +9,19 @@ optional_references:
   - references/context-parallel-and-packing.md
   - references/moe-routing-and-dispatch.md
   - references/comm-compute-overlap.md
-  - references/kernels-compile-and-graphs.md
+  - references/kernels-dispatch-and-graphs.md
   - references/precision-and-optimizers.md
   - references/data-and-multimodal-pipelines.md
   - references/rl-and-checkpointing.md
 ---
+
+Separate irreducible **hard invariants** (contracted objective, useful work,
+parity/quality gates, hardware budget, and explicit production-reality gates)
+from **challengeable baseline premises** (starting parallelism mesh, schedule,
+batch/accumulation split, recompute or compression policy, runtime/dependency
+stack, container image, kernel backend, and data pipeline defaults). Never
+treat unstated baseline defaults as frozen constraints; declare every changed
+premise explicitly when comparing against the baseline.
 
 On the limiting rank, trace active callers through forward, backward, replay
 and waits. Use ergora-training-flow-map for uncertain execution edges or tensor
@@ -28,24 +36,30 @@ per step. Could spare memory at peak remove repeated work?
 Choose the cheapest observation that separates competing explanations. Use
 `search_only` screens (or smaller-topology scouts) only to filter hypotheses;
 require cold target-topology `final` confirmation before delivery (`8-GPU`
-never certifies `32-GPU`). Retain verified HBM-reducing commits as Pareto
-memory-saving bases to pair with memory-hungry speedups instead of discarding
-zero-speedup memory relief. Change the implicated mechanism, including coupled
-pieces. Pivot on contradictory evidence, remove defeated paths and keep raw
-observations. Distinguish untested options from demonstrated physical limits.
+never certifies `32-GPU`), including production-reality gates (checkpoint
+save/resume, validation/eval, and steady-state real data ingestion) or explicit
+disclosure of any unverified boundary. Retain verified HBM-reducing commits as
+Pareto memory-saving bases to pair with memory-hungry speedups instead of
+discarding zero-speedup memory relief. Change the implicated mechanism,
+including coupled pieces. Pivot on contradictory evidence, remove defeated
+paths and keep raw observations. Distinguish untested options from demonstrated
+physical limits.
 
-When target-hardware traces are missing, consider capturing an isolated short
-profile (GPU busy interval union, exposed comm/idle gaps, top kernels, and
-peak-memory attribution) before editing hot paths. When hitting memory or
-throughput ceilings, consider structural alternatives—such as micro-batch,
-accumulation, or batch-size trade-offs permitted by the task, sharding/EP
-topology changes, runtime stack limits, or replacing/fusing third-party
-kernels—rather than only tuning existing config flags. Prefer native shell,
-profiler, and domain tools directly, reuse any supplied capability inventory and
-shared harness utilities before writing ad-hoc scripts, check authorized external
-search when an upstream release or alternative could materially change the next
-expensive decision, keep a compact factual scoreboard outside prompt context, and
-check any attached prior-art or shared findings notes.
+When target-hardware traces are missing, capture an isolated short profile (GPU
+busy interval union, exposed comm/idle gaps, top kernels, and peak-memory
+attribution) before editing hot paths. Prefer native shell, profiler, and
+domain tools directly, reuse any supplied capability inventory and shared
+harness utilities before writing ad-hoc scripts, keep a compact factual
+scoreboard outside prompt context, and check any attached prior-art or shared
+findings notes. Use authorized external research across all system layers
+(algorithm and precision recipes, parallelism and topology, memory/activation
+compression and recompute, scheduling/overlap/graphs, current
+runtime/dependency stack and upstream SOTA ecosystems, data/IO/caching
+pipelines, and hardware/power/cluster behavior) at structural high-value points
+rather than fixed per-round quotas: (a) after baseline profiling and bottleneck
+attribution before writing custom code or launching expensive multi-node runs,
+(b) before major architectural or stack commitments, and (c) on plateaus,
+contradictory observations, or unexpected fallbacks or ceilings.
 
 | Observed symptom | Card | Discriminating probe |
 |---|---|---|
@@ -56,7 +70,7 @@ check any attached prior-art or shared findings notes.
 | Long-context skew | `references/context-parallel-and-packing.md` | Compare token ownership, masks, KV transfer and normalization |
 | Experts lag or pad | `references/moe-routing-and-dispatch.md` | Compare real routing skew, padding, token conservation and dispatcher |
 | Collective exposed or hung | `references/comm-compute-overlap.md` | Check launch order, dependency waits, shared-resource contention and rank traces |
-| Kernel fallback or graph breaks | `references/kernels-compile-and-graphs.md` | Verify actual kernel, compilation and replay. Use permitted Nsight Compute counters. |
+| Kernel fallback or graph breaks | `references/kernels-dispatch-and-graphs.md` | Verify actual dispatched kernel, fallbacks and graph replay. Use permitted Nsight Compute counters. |
 | Precision or update drift | `references/precision-and-optimizers.md` | Trace scaling, reductions, gradient, optimizer and resume parity |
 | Input or modality stall | `references/data-and-multimodal-pipelines.md` | Compare matched device-resident batch, decode, queues and CPU samples |
 | Rollout lag or save stalls | `references/rl-and-checkpointing.md` | Match policy versions, backlog, deferred save completion and recovery |

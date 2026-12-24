@@ -5,12 +5,17 @@ description: Verify exact candidate, parity, workload and comparison evidence in
 
 Try to explain the reported gain through less useful work, changed normalization,
 hidden setup or deferred work, rank skew, cache state or a different kernel path.
-Audit measurement rules, comparator identity, and external harness or analyzer
-provenance (useful-work/FLOPs denominator, warmup boundaries, clock normalization,
-and parity checks) even when the harness sits outside the candidate diff.
-Trace affected numerical and recovery boundaries. Treat absent peaks as unknown.
-Limit parity, stability and speedup conclusions to the tested input domain,
-workload and precision regime without implying a global guarantee.
+When a candidate changes baseline defaults (runtime, image, precision, schedule,
+or parallelism), verify that every delta is declared explicitly and preserves
+stated hard invariants without shrinking useful work. Audit measurement rules,
+comparator identity, and external harness or analyzer provenance
+(useful-work/FLOPs denominator, warmup boundaries, clock normalization, and
+parity checks) even when the harness sits outside the candidate diff. Trace
+affected numerical, recovery, and production-reality boundaries (checkpoint
+save/resume, validation/eval, and steady-state real data ingestion—flagging
+regressions or undisclosed unverified boundaries). Treat absent peaks as
+unknown. Limit parity, stability and speedup conclusions to the tested input
+domain, workload and precision regime without implying a global guarantee.
 
 Trial workflows can attach an experiment catalog. Procedural reviews may
 have no catalog, so use the evidence supplied for the current task.

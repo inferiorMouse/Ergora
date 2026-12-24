@@ -4,7 +4,7 @@
 
 Compare activations by exposed replay ms saved per additional live GiB. Count repeats per step and overlapping lifetimes across microbatches. Check the limiting rank's peaks during and after optimizer updates, including resident state, temporaries and communication buffers.
 
-Compare saving expensive GEMMs with replaying cheap pointwise ops. Replaying a whole MoE block can repeat routing and dispatch/combine collectives. Weigh exposed traffic against peak relief and verify collective order across ranks. Under `torch.compile`, try `activation_memory_budget` for selective recompute.
+Compare saving expensive GEMMs with replaying cheap pointwise ops or using explicit selective checkpointing and activation compression. Replaying a whole MoE block can repeat routing and dispatch/combine collectives. Weigh exposed traffic against peak relief and verify collective order across ranks.
 
 ## 4-Way OOM Disambiguation
 

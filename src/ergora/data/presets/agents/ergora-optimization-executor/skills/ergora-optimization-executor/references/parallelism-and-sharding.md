@@ -9,7 +9,7 @@
 
 ## Sharding & Composition Pitfalls
 
-- **Strict wrapper order (FSDP2 / DTensor)**: Apply `PP -> TP -> activation checkpointing -> per-block compile -> FSDP2`. Reversing TP and FSDP mixes local tensors with distributed tensors; wrapping `torch.compile` outside sharding hooks induces graph breaks.
+- **Strict wrapper order (FSDP2 / DTensor)**: Apply `PP -> TP -> activation checkpointing -> FSDP2`. Reversing TP and FSDP mixes local tensors with distributed tensors.
 - **Silent FSDP2 traps**:
   - Gradient accumulation uses `set_requires_gradient_sync(is_last_microbatch)` (not legacy `no_sync()`).
   - `reshard_after_forward=True` can leave cached state resident in `no_grad()` frozen subtrees and adds redundant all-gathers in pure eval.

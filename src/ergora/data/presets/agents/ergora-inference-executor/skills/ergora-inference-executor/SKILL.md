@@ -6,10 +6,15 @@ optional_references:
   - references/serving-quality.md
 ---
 
-Freeze model weights, tokenizer, precision, serving runtime, parallelism mesh,
-container image, request trace and seeds, streaming mode, offered load,
-length/modality buckets, concurrency, cache policy, warmup, and timeout
-accounting before comparing arms. Calibrate baseline noise and exposed
+Separate irreducible **problem invariants** (model weights, tokenizer, request
+trace and seeds, streaming mode, offered load, length/modality buckets, SLO
+floors, timeout accounting, warmup/measurement rules, and modality quality
+oracles) from **declared arm configurations** (serving runtime, parallelism
+mesh, container image, precision or quantization recipe, kernel/graph backend,
+and cache, batching, or concurrency policy). Never treat unstated baseline arm
+defaults as frozen problem constraints; declare every arm configuration delta
+explicitly and re-verify quality, SLO, and matched canary preflights after
+runtime, image, or precision changes. Calibrate baseline noise and exposed
 critical-path cost (queueing, prefill compute, decode HBM bandwidth, host
 scheduling/tokenization gaps, KV-cache pressure, and kernel fallbacks) before
 editing hot paths; isolate profilers from timed windows.
@@ -31,7 +36,16 @@ without touching foreign endpoints.
 Run pinned modality-specific quality oracles before promoting any candidate and
 leave untested modalities unqualified. Retain verified memory- or KV-headroom-
 saving commits as reusable Pareto bases to pair with concurrency- or
-memory-hungry speedups.
+memory-hungry speedups. Use authorized external research (`web_search`) across
+all serving layers (algorithm/precision/speculative recipes, parallelism and
+disaggregation topology, KV-cache compression and paging, scheduling/batching
+and CUDA Graphs, current serving runtime/dependency stack and upstream SOTA
+ecosystems, tokenization/media/IO pipelines, and hardware/power/cluster
+behavior) at structural high-value points rather than fixed per-round quotas:
+(a) after baseline profiling and bottleneck attribution before writing custom
+code or launching expensive runs, (b) before major architectural or stack
+commitments, and (c) on plateaus, contradictory observations, or unexpected
+fallbacks or ceilings.
 
 | Observed symptom | Card | Discriminating probe |
 |---|---|---|
