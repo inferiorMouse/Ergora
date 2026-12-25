@@ -461,6 +461,8 @@ def install_local_wheel(
         ergora_prefix.extend(["--home", str(home.resolve())])
 
     _run_checked([*ergora_prefix, "doctor", "--json"], cwd=safe_cwd, env=verify_env, runner=runner)
+    # Catch shared/embedded bundled Skill collisions during install verification.
+    _run_checked([*ergora_prefix, "workflow", "presets", "--skills"], cwd=safe_cwd, env=verify_env, runner=runner)
 
     presets_proc = _run_checked([*ergora_prefix, "workflow", "presets"], cwd=safe_cwd, env=verify_env, runner=runner)
     preset_ids = parse_preset_ids(presets_proc.stdout)

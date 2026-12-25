@@ -1174,6 +1174,18 @@ def test_grant_walk_fails_closed_on_bounds_and_worker_errors(tmp_path, monkeypat
         with pytest.raises(ValueError, match="Unable to verify hard-link isolation") as exc:
             antigravity._check_landlock_excludes_git_store((store,), [grant], limits=grant_walk.Limits(workers=4))
         assert isinstance(exc.value.__cause__, PermissionError)
+    # When a hard-linked grant activates the store walk, bounds errors identify the triggering file.
+    trigger = grant / "linked"
+    trigger.touch()
+    alias_dir = tmp_path / "other"
+    alias_dir.mkdir()
+    os.link(trigger, alias_dir / "alias")
+    for i in range(6):
+        (store / f"s{i}").touch()
+    with pytest.raises(ValueError, match=r"first trigger '.*linked'"):
+        antigravity._check_landlock_excludes_git_store(
+            (store,), [trigger], limits=grant_walk.Limits(max_entries=3, workers=1)
+        )
     with monkeypatch.context() as patch:
         def unreadable(entry, **kwargs):
             raise PermissionError("metadata unavailable")

@@ -118,7 +118,8 @@ _QUOTA_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"\byou(?:'|\u2019)?ve hit (?:your |the )?(?:usage|rate|plan|weekly|daily|hourly) limit\b"
             r"|\bhit (?:your |the )?(?:usage|rate|plan|weekly|daily|hourly) limit\b"
             r"|\b(?:have\s+)?reached (?:your |the )?(?:current )?"
-            r"(?:usage|rate|plan|weekly|daily|hourly|spending|credit|billing) limit\b"
+            r"(?:usage|rate|plan|monthly|weekly|daily|hourly|spending|credit|billing)"
+            r"(?:\s+[A-Za-z0-9._-]+){0,4}\s+(?:limit|allowance)\b"
             r"|\b(?:usage|spending|credit|billing|plan|token|request|message) limit "
             r"(?:has been )?(?:reached|exceeded|hit|exhausted)\b"
             r"|\bexceeded (?:your |the )?(?:current )?(?:usage|rate|token|spending|plan) limit\b",
@@ -136,7 +137,8 @@ _QUOTA_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|\bout of quota\b"
             r"|\bno quota remaining\b"
             r"|\bbilling_hard_limit_reached\b"
-            r"|\bcredit balance is too low\b",
+            r"|\bcredit balance is too low\b"
+            r"|\bprepayment credits (?:are |have been )?(?:depleted|exhausted)\b",
             re.IGNORECASE,
         ),
     ),

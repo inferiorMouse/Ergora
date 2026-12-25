@@ -668,6 +668,18 @@ def test_provider_quota_only_uses_provider_diagnostics_and_honors_successful_ret
     assert not classify_provider_quota_failure(adapter, document, tmp_path, call)
     output.write_bytes(_stream(call.cwd, _assistant(reason="aborted", text="quota exceeded")))
     assert not classify_provider_quota_failure(adapter, document, tmp_path, call)
+    ultra_msg = (
+        "429 You've reached your monthly Google AI Ultra allowance in third-party apps. "
+        "Switch to a Gemini API key (https://aistudio.google.com/apikey) or wait for it to reset."
+    )
+    output.write_bytes(_stream(call.cwd, _assistant(reason="error", errorMessage=ultra_msg)))
+    ultra = classify_provider_quota_failure(adapter, document, tmp_path, call)
+    assert ultra and ultra["signal"] == "usage_limit"
+    output.write_bytes(_stream(call.cwd, _assistant(reason="error", errorMessage="402 Your prepayment credits are depleted.")))
+    depleted = classify_provider_quota_failure(adapter, document, tmp_path, call)
+    assert depleted and depleted["signal"] == "quota_exceeded"
+    output.write_bytes(_stream(call.cwd, _assistant(reason="error", errorMessage="You reached your retry limit.")))
+    assert not classify_provider_quota_failure(adapter, document, tmp_path, call)
 
 
 @pytest.mark.parametrize("reason", ["error", "length"])

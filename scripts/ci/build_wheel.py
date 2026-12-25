@@ -35,6 +35,30 @@ def wheel_binding(wheel: Path, provenance: Path, git_sha: str) -> dict[str, str]
     return binding
 
 
+def _verify_bundled_presets(wheel: Path) -> None:
+    """Fail closed if a built wheel contains shared/embedded bundled Skill collisions."""
+    with zipfile.ZipFile(wheel) as archive:
+        names = [entry.filename for entry in archive.infolist() if not entry.is_dir()]
+    shared_skills: set[str] = set()
+    embedded_skills: set[tuple[str, str, str]] = set()
+    for name in names:
+        parts = name.split('/')
+        if len(parts) >= 5 and parts[:4] == ['ergora', 'data', 'presets', 'skills']:
+            shared_skills.add(parts[4])
+        elif (
+            len(parts) >= 7
+            and parts[:3] == ['ergora', 'data', 'presets']
+            and parts[3] in ('agents', 'workflows')
+            and parts[5] == 'skills'
+        ):
+            embedded_skills.add((parts[3], parts[4], parts[6]))
+    collisions = sorted(
+        f'{kind}/{owner}/skills/{skill}' for kind, owner, skill in embedded_skills if skill in shared_skills
+    )
+    if collisions:
+        raise ValueError('Wheel contains bundled shared/embedded Skill collisions: ' + ', '.join(collisions))
+
+
 def _payload(wheel: Path) -> list[dict[str, str | int]]:
     with zipfile.ZipFile(wheel) as archive:
         payload = []
@@ -77,6 +101,7 @@ def build_wheel(outdir: Path, *, epoch: int | None = None, verify_reproducible: 
     with tempfile.TemporaryDirectory(prefix='ergora-wheel-') as temporary:
         directory = Path(temporary)
         wheel = _build(directory / 'first', git_sha, epoch)
+        _verify_bundled_presets(wheel)
         digest = sha256_file(wheel)
         if verify_reproducible:
             second = _build(directory / 'second', git_sha, epoch)

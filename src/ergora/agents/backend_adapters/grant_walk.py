@@ -95,8 +95,14 @@ class Scan:
         self.roots: Counter[str] = Counter()
         self.entries = self.lstats = 0
         self.store_walk_activated = False
+        self.first_trigger: str | None = None
         self.start = time.monotonic()
         self.deadline = self.start + limits.timeout_seconds
+
+    def _record_trigger(self, path: str) -> None:
+        with self.lock:
+            if self.first_trigger is None:
+                self.first_trigger = path
 
     def _check(self, root: str, *, entry: bool) -> None:
         # A blocked kernel call cannot be preempted. Recheck between entries and after I/O.
@@ -111,9 +117,10 @@ class Scan:
         if self.entries > self.limits.max_entries or time.monotonic() >= self.deadline:
             largest = max(self.roots, key=self.roots.__getitem__, default=root)
             reason = "entry limit" if self.entries > self.limits.max_entries else "deadline"
+            trigger = f", first trigger {self.first_trigger!r}" if self.store_walk_activated and self.first_trigger else ""
             raise ValueError(
                 f"{_FAILURE}: {reason} exceeded after {self.entries} entries, "
-                f"largest root {largest!r} ({self.roots[largest]} entries). "
+                f"largest root {largest!r} ({self.roots[largest]} entries){trigger}. "
                 "Reduce the granted tree or use a smaller isolated environment."
             )
 
@@ -142,6 +149,7 @@ class Scan:
                     raise ValueError(_LINK)
             elif self._candidate(info, reliable and info.st_dev == directory.key[0]):
                 batch.candidates.append(key)
+                self._record_trigger(os.path.join(directory.path, entry.name))
 
     def _read(self, directory: _Directory) -> _Batch:
         batch = _Batch()
@@ -180,6 +188,7 @@ class Scan:
                 raise ValueError(f"{_FAILURE}: root changed to a symlink")
             elif stat.S_ISREG(info.st_mode) and self._candidate(info, reliable):
                 self.candidates.add(key)
+                self._record_trigger(root)
         return result
 
     def _visit(self, directory: _Directory, seen: set[_Inode]) -> bool:
