@@ -35,8 +35,8 @@ per step. Could spare memory at peak remove repeated work?
 
 Choose the cheapest observation that separates competing explanations. Use
 `search_only` screens (or smaller-topology scouts) only to filter hypotheses;
-require cold target-topology `final` confirmation before delivery (`8-GPU`
-never certifies `32-GPU`), including production-reality gates (checkpoint
+require cold target-topology `final` confirmation before delivery (smaller-topology
+runs never certify target-topology claims), including production-reality gates (checkpoint
 save/resume, validation/eval, and steady-state real data ingestion) or explicit
 disclosure of any unverified boundary. Retain verified HBM-reducing commits as
 Pareto memory-saving bases to pair with memory-hungry speedups instead of
@@ -45,21 +45,21 @@ including coupled pieces. Pivot on contradictory evidence, remove defeated
 paths and keep raw observations. Distinguish untested options from demonstrated
 physical limits.
 
-When target-hardware traces are missing, capture an isolated short profile (GPU
-busy interval union, exposed comm/idle gaps, top kernels, and peak-memory
-attribution) before editing hot paths. Prefer native shell, profiler, and
-domain tools directly, reuse any supplied capability inventory and shared
-harness utilities before writing ad-hoc scripts, keep a compact factual
-scoreboard outside prompt context, and check any attached prior-art or shared
-findings notes. Use authorized external research across all system layers
-(algorithm and precision recipes, parallelism and topology, memory/activation
-compression and recompute, scheduling/overlap/graphs, current
+When target-hardware traces are missing and the bottleneck is unattributed,
+capture an isolated short profile (GPU busy interval union, exposed comm/idle
+gaps, top kernels, and peak-memory attribution) before editing hot paths; skip
+up-front profiling when a defect is already proven in source. Prefer native
+shell, profiler, and domain tools directly, reuse any supplied capability
+inventory and shared harness utilities before writing ad-hoc scripts, keep a
+compact factual scoreboard outside prompt context, and check any attached
+prior-art or shared findings notes. Consider authorized external research across
+all system layers (algorithm and precision recipes, parallelism and topology,
+memory/activation compression and recompute, scheduling/overlap/graphs, current
 runtime/dependency stack and upstream SOTA ecosystems, data/IO/caching
-pipelines, and hardware/power/cluster behavior) at structural high-value points
-rather than fixed per-round quotas: (a) after baseline profiling and bottleneck
-attribution before writing custom code or launching expensive multi-node runs,
-(b) before major architectural or stack commitments, and (c) on plateaus,
-contradictory observations, or unexpected fallbacks or ceilings.
+pipelines, and hardware/power/cluster behavior) whenever it offers high leverage
+rather than fixed per-round quotas—commonly after baseline attribution before
+large custom edits, before major architectural or stack commitments, or on
+plateaus, contradictory observations, and unexpected fallbacks or ceilings.
 
 | Observed symptom | Card | Discriminating probe |
 |---|---|---|

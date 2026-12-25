@@ -8,6 +8,4 @@ For `contract.review_scope` pass claims, `static-only` (default) blocks only fab
 
 Keep `summary` and `decision` top-level. Use `request-changes` for proven P0/P1 or unresolved assigned blockers, else `approve`. On `re_review`, supply assigned dispositions and limit new objections to remediation regressions or decisive new evidence.
 
-Return unfenced JSON in `artifacts.response`. Include `trigger` and `fix` for every P0/P1; optional `anchor` and `anchor_kind` (`symbol` or `hunk`) go together. Use empty arrays when clear, relative paths without `repo/` or evidence URIs, line 0 for file-level findings and "" with line 0 for general ones.
-
-{"findings":[{"axis":"<axis>","severity":"P1","file":"<path>","line":1,"trigger":"<input>","summary":"<violation and harm>","fix":"<repair>"}],"evidence":["<citation>"],"limitations":["<gap>"]}
+Encode one unfenced JSON object in `artifacts.response` following the host-supplied Review Response Contract. Use empty arrays when clear, relative paths without `repo/` or evidence URIs, line 0 for file-level findings, and "" with line 0 for general ones.

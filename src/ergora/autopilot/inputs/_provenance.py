@@ -269,7 +269,10 @@ def _is_matching_fallback_plan_event(
         or not _valid_leaf_bindings_map(details.get("leaf_bindings"), reopened)
     ):
         return False
-    if entry.get("leaf_bindings") is not None and details.get("leaf_bindings") != entry.get("leaf_bindings"):
+    if (
+        (entry.get("leaf_bindings") is not None or details.get("leaf_bindings") is not None)
+        and details.get("leaf_bindings") != entry.get("leaf_bindings")
+    ):
         return False
     if details.get("node") == path:
         return (

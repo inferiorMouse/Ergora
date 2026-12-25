@@ -115,7 +115,7 @@ def _parse(response: str | None) -> tuple[dict | None, dict | None]:
     return document, None
 
 
-_ENVELOPE_RESPONSE_KEYS = frozenset({"decision", "summary", "verdict", "review_verdict"})
+_ENVELOPE_RESPONSE_KEYS = frozenset({"decision", "summary"})
 _SCHEMA_REASON_BY_VALIDATOR = {
     "required": "missing_required",
     "type": "type_mismatch",
@@ -181,11 +181,14 @@ def render_response_contract_lines(
         "Review Response Contract (artifacts.response JSON object):",
         f"- Allowed top-level keys inside artifacts.response: {', '.join(root_keys)}.",
         "- Keep decision and summary at the outer JSON level only; do not include decision, summary, "
-        "verdict, or any unlisted key inside artifacts.response (additionalProperties are rejected).",
+        "or any unlisted key inside artifacts.response (additionalProperties are rejected).",
         f"- Required finding keys: {', '.join(finding_schema['required'])} "
         "(P0/P1 also require trigger, fix). "
         f"Allowed finding keys: {', '.join(finding_keys)}. Allowed axis values: {axes}.",
     ]
+    if dep_req := finding_schema.get("dependentRequired"):
+        pairs = "; ".join(f"{k} with {', '.join(vs)}" for k, vs in sorted(dep_req.items()))
+        lines.append(f"- Dependent finding keys must be paired: {pairs}.")
     if allow_checklist:
         cl_required = ", ".join(root_props["checklist_results"]["items"]["required"])
         lines.append(f"- checklist_results items require exact keys: {cl_required}.")

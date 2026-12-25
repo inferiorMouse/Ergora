@@ -11,6 +11,4 @@ Check the revision, scope, exit status and cleanup behind a receipt. Count lint 
 
 Set top-level `decision` to `request-changes` for proven P0/P1 or unresolved assigned blockers, otherwise `approve`. P2 and metrics alone never block. On `re_review`, supply dispositions for assigned blockers and raise new objections only for remediation regressions or decisive new evidence.
 
-Keep `summary` top-level. Return one unfenced JSON object in `artifacts.response`. Use empty arrays when clear. Give repository-relative paths without `repo/` or evidence URIs, line 0 for file-level findings, and an attachment basename or "" with line 0 for non-repo items. Optional `anchor` and `anchor_kind` (`symbol` or `hunk`) go together.
-
-{"findings":[{"axis":"<assigned axis>","severity":"P1","file":"<path>","line":1,"trigger":"<reachable input>","summary":"<contract and consequence>","fix":"<smallest repair>"}],"evidence":["<citation>"],"limitations":["<gap>"]}
+Keep `summary` top-level. Encode one unfenced JSON object in `artifacts.response` following the host-supplied Review Response Contract. Use empty arrays when clear. Give repository-relative paths without `repo/` or evidence URIs, line 0 for file-level findings, and an attachment basename or "" with line 0 for non-repo items.

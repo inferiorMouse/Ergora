@@ -542,13 +542,12 @@ def _apply_quota_retry_decision(
             effective_model=primary_binding.get("model"),
             reason=reason,
         )
-        if len(resolved_overrides) > 1:
-            leaf_bindings = {
-                path: {"binding": dict(binding), "mode": leaf_mode}
-                for path, (binding, leaf_mode) in resolved_overrides.items()
-            }
-            entry["leaf_bindings"] = leaf_bindings
-            details["leaf_bindings"] = leaf_bindings
+        leaf_bindings = {
+            path: {"binding": dict(binding), "mode": leaf_mode}
+            for path, (binding, leaf_mode) in resolved_overrides.items()
+        }
+        entry["leaf_bindings"] = leaf_bindings
+        details["leaf_bindings"] = leaf_bindings
         event_name = _provenance.FALLBACK_APPROVED_EVENT
     else:
         event_name = _provenance.QUOTA_RETRY_EVENT

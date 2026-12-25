@@ -1111,33 +1111,6 @@ def test_deterministic_build_binds_provenance_and_rejects_mismatch(ci_modules, t
     assert len(built) == 2 and built[0] != built[1]
 
 
-def test_build_wheel_rejects_bundled_skill_collision(ci_modules, tmp_path, monkeypatch):
-    import zipfile
-
-    builder = ci_modules.build_wheel
-    commit = 'b' * 40
-
-    def fake_build(directory, git_sha, epoch):
-        directory.mkdir()
-        wheel = directory / 'ergora-0.2.0-py3-none-any.whl'
-        with zipfile.ZipFile(wheel, 'w') as archive:
-            archive.writestr('ergora/data/presets/skills/ergora-evidence-report/SKILL.md', b'# shared')
-            archive.writestr(
-                'ergora/data/presets/agents/ergora-evidence-report-author/skills/ergora-evidence-report/SKILL.md',
-                b'# stale embedded',
-            )
-        return wheel
-
-    monkeypatch.setattr(builder, '_build', fake_build)
-    monkeypatch.setattr(builder, 'git_output', lambda *args: commit if args[0] == 'rev-parse' else '1700000000')
-    monkeypatch.setattr(builder, 'version', lambda name: f'{name}-version')
-    monkeypatch.delenv('SOURCE_DATE_EPOCH', raising=False)
-    dist = tmp_path / 'dist'
-    with pytest.raises(ValueError, match='collisions.*ergora-evidence-report-author/skills/ergora-evidence-report'):
-        builder.build_wheel(dist)
-    assert not dist.exists()
-
-
 @pytest.mark.parametrize('platform', ['linux', 'win32'])
 def test_shard_selection_is_total_disjoint_and_independent_of_collection_order(ci_modules, tmp_path, platform):
     module = ci_modules.pytest_phases

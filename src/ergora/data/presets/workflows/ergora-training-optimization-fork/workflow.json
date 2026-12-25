@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-training-optimization-fork",
-  "version": "1.0.25",
+  "version": "1.0.26",
   "description": "Opt-in optimization fork with one blind proposal followed by bounded calibration rounds and independent measurement review.",
   "resources": [
     {
@@ -83,8 +83,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-optimization-executor",
-        "version": "1.0.20",
-        "digest": "21042983123ce25415126670283e12d182e8ce4a24ba781a3b4bf5a0053c394b"
+        "version": "1.0.21",
+        "digest": "4ed1d9dd89e510fd4273491f7f8619c1237c0b27d0a8b57715831e212772e4f3"
       },
       "role": "implementer",
       "depends_on": [

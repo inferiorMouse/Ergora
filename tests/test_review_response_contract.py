@@ -314,6 +314,7 @@ def test_response_contract_lines_gate_conditional_keys(allow_checklist: bool, ha
         has_prior_review=has_prior_review,
     ))
     assert "do not include decision, summary" in text
+    assert "anchor with anchor_kind" in text
     assert "architecture, correctness" in text
     assert ("checklist_results" in text) is allow_checklist
     assert ("dispositions" in text) is has_prior_review

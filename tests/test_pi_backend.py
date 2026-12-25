@@ -680,6 +680,8 @@ def test_provider_quota_only_uses_provider_diagnostics_and_honors_successful_ret
     assert depleted and depleted["signal"] == "quota_exceeded"
     output.write_bytes(_stream(call.cwd, _assistant(reason="error", errorMessage="You reached your retry limit.")))
     assert not classify_provider_quota_failure(adapter, document, tmp_path, call)
+    output.write_bytes(_stream(call.cwd, _assistant(reason="error", errorMessage="You reached your monthly Google Drive storage limit.")))
+    assert not classify_provider_quota_failure(adapter, document, tmp_path, call)
 
 
 @pytest.mark.parametrize("reason", ["error", "length"])

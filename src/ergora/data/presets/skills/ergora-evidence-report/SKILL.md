@@ -19,7 +19,7 @@ Recompute headline metrics from immutable originals. Withhold unsupported claims
 
 Do not hand-write duplicate HTML. Leave `html` as `""` (or omit `html`). The host deterministically renders the complete, spacious, strict-CSP offline HTML page—including dynamic title, clickable table of contents, aligned tables, KPI cards, inline vector SVG charts, and Sources/Limitations appendices—directly from `markdown` plus optional `kpis` and `charts`.
 
-Keep prose scannable and low-density: short paragraphs (at most 3 sentences), clean Markdown tables (at most 6 columns with `---:` right-aligned numeric columns), and concise bullet lists.
+Keep prose scannable and low-density: prefer short paragraphs, clean Markdown tables with `---:` right-aligned numeric columns (splitting overly wide tables when that aids reading), and concise bullet lists.
 
 When quantitative evidence supports visual summaries, include optional `kpis` and `charts` fields whose numbers match `markdown` verbatim:
 

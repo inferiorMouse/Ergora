@@ -118,8 +118,10 @@ _QUOTA_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"\byou(?:'|\u2019)?ve hit (?:your |the )?(?:usage|rate|plan|weekly|daily|hourly) limit\b"
             r"|\bhit (?:your |the )?(?:usage|rate|plan|weekly|daily|hourly) limit\b"
             r"|\b(?:have\s+)?reached (?:your |the )?(?:current )?"
+            r"(?:usage|rate|plan|monthly|weekly|daily|hourly|spending|credit|billing)\s+limit\b"
+            r"|\b(?:have\s+)?reached (?:your |the )?(?:current )?"
             r"(?:usage|rate|plan|monthly|weekly|daily|hourly|spending|credit|billing)"
-            r"(?:\s+[A-Za-z0-9._-]+){0,4}\s+(?:limit|allowance)\b"
+            r"(?:\s+(?!storage\b|disk\b|drive\b|file\b|filesystem\b|inode\b)[A-Za-z0-9._-]+){0,4}\s+allowance\b"
             r"|\b(?:usage|spending|credit|billing|plan|token|request|message) limit "
             r"(?:has been )?(?:reached|exceeded|hit|exhausted)\b"
             r"|\bexceeded (?:your |the )?(?:current )?(?:usage|rate|token|spending|plan) limit\b",
@@ -138,6 +140,7 @@ _QUOTA_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r"|\bno quota remaining\b"
             r"|\bbilling_hard_limit_reached\b"
             r"|\bcredit balance is too low\b"
+            r"|\b(?:http(?:/\d(?:\.\d)?)?\s+)?402\b[^.\n]{0,80}\b(?:quota|credits?|prepayment|billing|payment required)\b"
             r"|\bprepayment credits (?:are |have been )?(?:depleted|exhausted)\b",
             re.IGNORECASE,
         ),
@@ -360,6 +363,12 @@ def has_auth_error_record(record: object, depth: int = 0) -> bool:
     )
 
 
+_BILLING_OR_QUOTA_HINT_RE = re.compile(
+    r"\b(?:quota|credits?|prepayment|billing|payment required)\b",
+    re.IGNORECASE,
+)
+
+
 def _match_structured_fields(record: dict[str, Any]) -> tuple[str, str] | None:
     for key in _CODE_KEYS:
         raw = record.get(key)
@@ -371,6 +380,10 @@ def _match_structured_fields(record: dict[str, Any]) -> tuple[str, str] | None:
         raw = record.get(key)
         if (type(raw) is int and raw == 429) or (isinstance(raw, str) and raw.strip() == "429"):
             return "http_429", _extract_record_message(record)
+        if (type(raw) is int and raw == 402) or (isinstance(raw, str) and raw.strip() == "402"):
+            message = _extract_record_message(record)
+            if not message or _BILLING_OR_QUOTA_HINT_RE.search(message):
+                return "quota_exceeded", message
     return None
 
 
