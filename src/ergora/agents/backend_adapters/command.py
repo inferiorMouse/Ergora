@@ -22,8 +22,9 @@ class CommandBackend(AgentBackend):
         return self.binding["argv"][0]
 
     def command(self, request: Invocation) -> tuple[list[str], str]:
-        stdin = request.prompt
+        prompt = request.user_message
+        stdin = prompt
         if self.binding.get("protocol") == "stage-json":
-            stdin = json.dumps({"schema_version": 1, "role": request.role, "prompt": request.prompt,
+            stdin = json.dumps({"schema_version": 1, "role": request.role, "prompt": prompt,
                                 "result_schema": request.schema}, ensure_ascii=False)
         return self.binding["argv"], stdin

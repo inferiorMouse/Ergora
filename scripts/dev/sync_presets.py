@@ -65,6 +65,17 @@ def _diagnostic(message: str) -> None:
             os.write(fd, (message + '\n').encode('utf-8', errors='backslashreplace'))
 
 
+_PROMPT_AUDIT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ('uppercase_booster', re.compile(r'\b(?:IMPORTANT|CRITICAL|MUST|NEVER|ALWAYS)\b')),
+    ('verification_ritual', re.compile(r'\b(?:double[- ]check|extra careful|re-read (?:everything|all))\b', re.IGNORECASE)),
+    ('reasoning_scaffold', re.compile(r'<(?:brainstorm|thinking)>|\b(?:think out loud|step-by-step reasoning)\b', re.IGNORECASE)),
+)
+
+
+def _advisory_prompt_audit(body: str) -> list[str]:
+    return [label for label, pattern in _PROMPT_AUDIT_PATTERNS if pattern.search(body)]
+
+
 def check_skills(root: Path, *, diagnostics: bool) -> None:
     paragraphs: Counter[str] = Counter()
     total_bytes = 0
@@ -82,6 +93,8 @@ def check_skills(root: Path, *, diagnostics: bool) -> None:
         repeats = counts.total() - len(counts)
         if size > 10 * 1024 or repeats:
             _diagnostic(f'[ADVISORY] {path.relative_to(root)} bytes={size} repeated_paragraphs={repeats}')
+        if hits := _advisory_prompt_audit(body):
+            _diagnostic(f'[ADVISORY] {path.relative_to(root)} prompt_audit={",".join(hits)}')
         if diagnostics:
             total_bytes += size
             paragraphs.update(counts)

@@ -94,6 +94,52 @@ def test_clock_notice_waits_for_both_inclusive_limits(seconds, threshold, monkey
     assert messages == [("info", {"remaining_seconds": threshold, "deadline_utc": clock.deadline_utc})]
 
 
+def test_tiered_clock_notice_emits_once_per_threshold_and_command_keeps_framing(monkeypatch):
+    from ergora.agents.backend_adapters.base import Invocation
+    from ergora.agents.backend_adapters.command import CommandBackend
+    from ergora.autopilot.attempts import _agent_receipts
+    from ergora.autopilot.policy import profiles
+
+    now = 1000.0
+    clock = LeafClock.sample(1000, now, 1000.0)
+    sent: set[str] = set()
+    monkeypatch.setattr(task_mcp, "time", type("T", (), {"monotonic": staticmethod(lambda: now)})())
+    assert task_mcp._clock_tier_notice(clock, sent) is None
+    now = 1500.0  # 50% remaining
+    n50 = task_mcp._clock_tier_notice(clock, sent)
+    assert n50 is not None and n50["remaining_seconds"] == 500.0
+    assert task_mcp._clock_tier_notice(clock, sent) is None
+    now = 1800.0  # 20% remaining
+    n20 = task_mcp._clock_tier_notice(clock, sent)
+    assert n20 is not None and n20["remaining_seconds"] == 200.0
+    now = 1850.0  # <= 180s final threshold
+    nf = task_mcp._clock_tier_notice(clock, sent)
+    assert nf is not None and nf["remaining_seconds"] == 150.0
+    assert task_mcp._clock_tier_notice(clock, sent) is None
+
+    backend = CommandBackend({"tool": "command", "argv": ["echo"]}, {})
+    req = Invocation(role="worker", prompt="body", cwd=Path("/tmp"), protocol=Path("/tmp/p"),
+                     timeout=100, schema=None, leaf_clock=clock)
+    _, stdin = backend.command(req)
+    assert clock.deadline_utc in stdin
+
+    incidents = _agent_receipts.normalize_environment_incidents([
+        {"kind": "credential_error", "surface": "pi", "summary": "Key expired", "blocking": True},
+        {"kind": "bogus", "surface": "mcp", "summary": "  silent   error  "},
+        {"summary": ""},
+        "invalid",
+    ] * 10)
+    assert len(incidents) == _agent_receipts.MAX_ENVIRONMENT_INCIDENTS
+    assert incidents[0] == {"kind": "credential_error", "surface": "pi", "summary": "Key expired", "blocking": True}
+    assert incidents[1] == {"kind": "other", "surface": "mcp", "summary": "silent error", "blocking": False}
+
+    cfg = profiles.normalize_config({
+        "schema_version": 1, "project": "demo", "workflow": "engineering-review",
+        "budget": {"max_prompt_bytes": 524_288}, "goal": "check",
+    })
+    assert cfg["budget"]["max_prompt_bytes"] == 524_288
+
+
 @pytest.mark.parametrize("uri", ["packet/head/src/example.py", "context/0000"])
 def test_outline_uses_only_granted_files_without_delivery_credit(scoped, tmp_path, source_task_mcp, uri):
     _, prepared, _ = scoped

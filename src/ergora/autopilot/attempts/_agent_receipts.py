@@ -570,6 +570,41 @@ def _response_exclusion(document: dict, payload: dict) -> dict:
     return result
 
 
+ENVIRONMENT_INCIDENT_KINDS = frozenset({
+    "missing_file", "credential_error", "tool_error", "environment_error", "harness_bug", "other",
+})
+MAX_ENVIRONMENT_INCIDENTS = 16
+
+
+def normalize_environment_incidents(raw: object) -> list[dict[str, Any]]:
+    """Bound optional unattended environment/harness incident reports (no authority effect)."""
+    if not isinstance(raw, list):
+        return []
+    cleaned: list[dict[str, Any]] = []
+    for item in raw:
+        if len(cleaned) >= MAX_ENVIRONMENT_INCIDENTS:
+            break
+        if not isinstance(item, dict):
+            continue
+        summary_raw = item.get("summary")
+        if not isinstance(summary_raw, str):
+            continue
+        summary = " ".join(summary_raw.split())[:512]
+        if not summary:
+            continue
+        raw_kind = item.get("kind")
+        kind = raw_kind if isinstance(raw_kind, str) and raw_kind in ENVIRONMENT_INCIDENT_KINDS else "other"
+        raw_surface = item.get("surface")
+        surface = " ".join(raw_surface.split())[:64] if isinstance(raw_surface, str) else ""
+        cleaned.append({
+            "kind": kind,
+            "surface": surface,
+            "summary": summary,
+            "blocking": bool(item.get("blocking", False)),
+        })
+    return cleaned
+
+
 def trial_observations(document: dict) -> dict:
     payload = trial_payload(document, limit=MAX_RESULT_BYTES)
     result = _response_exclusion(document, payload)
@@ -579,6 +614,9 @@ def trial_observations(document: dict) -> dict:
     observations = payload.get("advisory_observations")
     if isinstance(observations, list):
         result["advisory_observations"] = [v[:256] for v in observations[:2] if isinstance(v, str)]
+    incidents = normalize_environment_incidents(payload.get("environment_incidents"))
+    if incidents:
+        result["environment_incidents"] = incidents
     return result
 
 

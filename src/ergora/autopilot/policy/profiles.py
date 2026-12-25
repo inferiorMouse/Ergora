@@ -369,7 +369,7 @@ def _normalize_budget(raw: Any, *, budget_kind: str | None, default_concurrency:
         raw.get("max_prompt_bytes", DEFAULT_MAX_PROMPT_BYTES),
         "budget.max_prompt_bytes",
         1024,
-        262_144,
+        524_288,
     )
     ttl_raw = raw.get("checkpoint_ttl_seconds")
     ttl = (

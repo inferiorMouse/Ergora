@@ -1470,7 +1470,7 @@ class AntigravityBackend(headless.HeadlessCliBackend):
 
     def command(self, request: Invocation) -> tuple[list[str], str]:
         model, effort = self._model_and_effort()
-        self.check_prompt_size(request.mode, len(request.prompt.encode("utf-8")))
+        self.check_prompt_size(request.mode, len(request.user_message.encode("utf-8")))
         argv = [self.executable(), "--input-format", "stream-json", "--output-format", "stream-json"]
         if request.mode not in ("task-mcp", "workspace-task-mcp"):
             argv.append("--sandbox")

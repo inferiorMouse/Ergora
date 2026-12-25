@@ -214,7 +214,8 @@ def _acceptance_leaf_entry(
     if receipt is None or error is not None:
         return {**row, "status": "unverified", "verdict": None,
                 "summary": f"Original receipt verification failed for {path}: {error}"}, None, False
-    fields = ("trial", "assumption_challenge", "salvageable_candidate", "advisory_observations", "outcome_reason", "evidence_incomplete",
+    fields = ("trial", "assumption_challenge", "salvageable_candidate", "advisory_observations", "environment_incidents",
+              "outcome_reason", "evidence_incomplete",
               "review_contract_gap", "review_contract_diagnostic", "review_observation", "triage_grounded")
     row.update({k: receipt[k] for k in fields if k in receipt})
     row.update(_projections.report_projection(leaf, receipt))

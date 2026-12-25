@@ -555,6 +555,15 @@ def _fit_leaf_task(
     upstream, diagnostic, round_evidence_dir = context
     limit = run["config"]["budget"]["max_prompt_bytes"]
     path = leaf["path"]
+    dropped: list[str] = []
+    nstate = run["node_states"][path]
+    nstate.pop("prompt_drops", None)
+
+    def _finish(fitted_run: dict[str, Any], fitted_task: _routing.LeafTask) -> _routing.LeafTask:
+        if dropped:
+            nstate["prompt_drops"] = sorted(set(dropped))
+        return _with_factual_tail_digest(fitted_run, leaf, fitted_task)
+
     candidate_run = run
     task = build_leaf_task(
         candidate_run, leaf, upstream=upstream, diagnostic=diagnostic, round_evidence_dir=round_evidence_dir,
@@ -562,9 +571,11 @@ def _fit_leaf_task(
     if _projections.mode_b_actor(candidate_run, leaf):
         try:
             _routing._check_compiled_prompt_capacity(candidate_run, composition, path, (task, limit), run_dir=run_dir)
-            return _with_factual_tail_digest(candidate_run, leaf, task)
+            return _finish(candidate_run, task)
         except workflow_definitions.PromptCapacityError:
-            run["node_states"][path].pop("sibling_pointers", None)
+            if nstate.pop("sibling_pointers", None) is not None:
+                dropped.append("sibling_pointers")
+            dropped.append("lessons")
             candidate_run = _without_lessons(candidate_run)
             task = build_leaf_task(
                 candidate_run,
@@ -576,8 +587,10 @@ def _fit_leaf_task(
     for reduced in _projections.reduced_feedback(candidate_run, leaf):
         try:
             _routing._check_compiled_prompt_capacity(candidate_run, composition, path, (task, limit), run_dir=run_dir)
-            return _with_factual_tail_digest(candidate_run, leaf, task)
+            return _finish(candidate_run, task)
         except workflow_definitions.PromptCapacityError:
+            if "feedback" not in dropped:
+                dropped.append("feedback")
             candidate_run = reduced
             task = build_leaf_task(
                 candidate_run,
@@ -587,9 +600,12 @@ def _fit_leaf_task(
                 round_evidence_dir=round_evidence_dir,
             )
     eff_limit = _routing._effective_compiled_limit(run, path, run_dir=run_dir)
+    before_retry_run = candidate_run
     candidate_run, task = _fit_retry_diagnostic(
         candidate_run, composition, leaf, context, (task, eff_limit),
     )
+    if candidate_run is not before_retry_run:
+        dropped.append("retry_diagnostic")
     try:
         _routing._check_compiled_prompt_capacity(candidate_run, composition, path, (task, limit), run_dir=run_dir)
     except workflow_definitions.PromptCapacityError as error:
@@ -607,4 +623,4 @@ def _fit_leaf_task(
             measured_bytes=actual_bytes,
             limit_bytes=eff_limit,
         ) from error
-    return _with_factual_tail_digest(candidate_run, leaf, task)
+    return _finish(candidate_run, task)

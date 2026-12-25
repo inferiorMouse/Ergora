@@ -63,6 +63,7 @@ _MODE_A_EXCLUDED_KEYS = _ADVICE_KEYS | {"hardware"}
 
 _AUTHOR_NARRATIVE_KEYS = frozenset({
     "advisory_observations",
+    "environment_incidents",
     "advisory_blocker_handoffs",
     "author_confidence",
     "author_narrative",

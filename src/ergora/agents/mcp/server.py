@@ -357,6 +357,26 @@ def _clock_notice(clock: LeafClock) -> tuple[float, dict]:
     return delay, {"remaining_seconds": max(0, round(remaining, 3)), "deadline_utc": clock.deadline_utc}
 
 
+def _clock_tier_notice(clock: LeafClock, sent_tiers: set[str]) -> dict | None:
+    remaining = max(0.0, clock.deadline_monotonic - time.monotonic())
+    effective = float(clock.effective_leaf_seconds)
+    final_threshold = min(effective / 5, 180.0)
+    tiers = (
+        ("final", final_threshold),
+        ("20pct", effective * 0.2),
+        ("50pct", effective * 0.5),
+    )
+    due = [name for name, threshold in tiers if remaining <= threshold]
+    if not due or due[0] in sent_tiers:
+        return None
+    sent_tiers.update(due)
+    return {"remaining_seconds": round(remaining, 3), "deadline_utc": clock.deadline_utc}
+
+
+def _mark_final_clock_sent(sent_tiers: set[str]) -> None:
+    sent_tiers.update(("final", "20pct", "50pct"))
+
+
 async def _notify_clock(session, clock: LeafClock) -> None:
     import anyio
 
@@ -372,14 +392,19 @@ async def _serve_stdio(view, writer, clock: LeafClock | None = None):
     import anyio
     from mcp.server.stdio import stdio_server
 
+    sent_clock_tiers: set[str] = set()
+    clock_notified_async = False
+
     async def observe(ctx, call_next):
-        nonlocal clock
+        nonlocal clock_notified_async
         if writer.exhausted:
             raise ValueError("Task MCP audit capacity reached")
         result = await call_next(ctx)
-        if clock is not None and ctx.method == "notifications/initialized":
+        if clock is not None and not clock_notified_async and ctx.method == "notifications/initialized":
+            clock_notified_async = True
             notices.start_soon(_notify_clock, ctx.session, clock)
-            clock = None
+            if _clock_notice(clock)[0] <= 0:
+                _mark_final_clock_sent(sent_clock_tiers)
         if ctx.method in ("initialize", "tools/list", "tools/call"):
             payload = result.model_dump(mode="json", by_alias=True) if hasattr(result, "model_dump") else result
             fields = {"method": ctx.method, "protocol_version": ctx.protocol_version,
@@ -394,13 +419,14 @@ async def _serve_stdio(view, writer, clock: LeafClock | None = None):
             except _AuditCapacityReached:
                 lifetime.cancel()
                 raise
-            # Handshake-free clients have no standalone notification channel.
-            if clock is not None and ctx.method == "tools/call":
-                delay, notice = _clock_notice(clock)
-                if delay <= 0:
-                    payload.setdefault("_meta", {})["ergora/clock"] = notice
-                    clock = None
-                    return payload
+            # Deliver tiered remaining-time metadata on tools/call for both handshake and handshake-free clients.
+            if (
+                clock is not None
+                and ctx.method == "tools/call"
+                and (notice := _clock_tier_notice(clock, sent_clock_tiers)) is not None
+            ):
+                payload.setdefault("_meta", {})["ergora/clock"] = notice
+                return payload
         return result
 
     server = _build_server(view, observe)._lowlevel_server
