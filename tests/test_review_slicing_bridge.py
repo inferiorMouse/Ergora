@@ -279,6 +279,85 @@ def test_engineering_report_exports_only_complete_slice_results(comparison, revi
     assert "slice_result" not in review_requests.report(state, "demo", out, **options, runs=selected)
 
 
+def test_prepare_input_capacity_error_points_to_autopilot_review_packet(comparison, review, review_manifest, monkeypatch, tmp_path):
+    receipt = _prepare(review, comparison, "s0001")
+    out = Path(receipt["directory"])
+    manifest = review_manifest("engineering")
+
+    def boom(*args, **kwargs):
+        raise workflows.PromptCapacityError("exceeds limit", measured_bytes=2_000_000, limit_bytes=1_000_000)
+
+    monkeypatch.setattr(workflows, "prepare_input_from_manifest", boom)
+    with pytest.raises(workflows.PromptCapacityError) as caught:
+        review_requests.prepare(
+            out, source_kind="local", source_sha256=receipt["packet_sha256"],
+            manifest=Path(manifest["path"]), manifest_digest=manifest["digest"],
+            instance="root/correctness", destination=tmp_path / "out-in", max_prompt_bytes=1_000_000,
+        )
+    assert "ergora run start --review-packet" in str(caught.value)
+    assert "ergora review plan" in str(caught.value)
+    assert (caught.value.measured_bytes, caught.value.limit_bytes) == (2_000_000, 1_000_000)
+
+
+def test_autopilot_export_slice_result_round_trips_bundle_slices(comparison, review, monkeypatch, tmp_path):
+    from fixtures.autopilot_support import workspace_reply
+
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+    from ergora.autopilot.coordination import engine
+    from ergora.autopilot.policy._types import StartOptions
+
+    repo, plan, _ = comparison
+    receipt = _prepare(review, comparison, "s0001")
+    packet_dir = Path(receipt["directory"])
+    state = State(tmp_path / "ap-state")
+    projects.create(state, "demo", repo)
+    workflows.install_preset(state, "engineering-review")
+    finding = {"axis": "correctness", "severity": "P1", "file": "api.py", "line": 1, "trigger": "Existing caller",
+               "summary": "Missing timeout", "fix": "Supply a default"}
+    contract_gap_mode = {"gap": False}
+
+    def agy_cmd(self, request):
+        leaf = request.prompt.split("Target Leaf: ", 1)[1].split()[0]
+        is_correctness = leaf in ("root/correctness", "root/correctness-and-tests")
+        rows = [finding] if is_correctness else []
+        body = {"findings": rows, "evidence": ["api.py:1"], "limitations": ["Check client import"]}
+        if contract_gap_mode["gap"] and is_correctness:
+            body["decision"] = "request-changes"
+        payload = {"summary": "Checked", "decision": "request-changes" if rows else "approve",
+                   "artifacts": {"response": json.dumps(body)}}
+        return workspace_reply(request, payload, repo_path="api.py")
+
+    monkeypatch.setattr(AntigravityBackend, "command", agy_cmd)
+    cfg = {
+        "schema_version": 1, "project": "demo", "workflow": "engineering-review",
+        "budget": {"wall_seconds": 300, "max_rounds": 1, "max_concurrency": 2},
+        "routing": {"allow_provider_switch": True, "backend_reason": "test fixture",
+                    "backend": "antigravity-cli", "model": "gemini-4-neon-xhigh"},
+        "goal": "Review slice s0001", "auto_accept": False,
+    }
+    started = engine.start_run(state, raw_config=cfg, options=StartOptions(review_packet=packet_dir))
+    assert started["status"] == "awaiting_acceptance", started.get("stop_reason")
+    assert "slice_binding" in started["initial_context"]["review_packet"]
+    exported = engine.export_slice_result(state, started["run_id"])
+    result_file = tmp_path / "ap-slice-result.json"
+    result_file.write_bytes(_canonical(exported))
+    summary = map_bundle.bundle_slices(plan, [result_file], tmp_path / "ap-audit")
+    assert summary["findings"] == 1 and summary["boundary_notes"] >= 1
+    assert json.loads((tmp_path / "ap-audit/bundle.json").read_bytes())["findings"][0]["value"] == finding
+
+    # Contract gap run must be refused.
+    contract_gap_mode["gap"] = True
+    gapped = engine.start_run(state, raw_config=cfg, options=StartOptions(review_packet=packet_dir))
+    with pytest.raises(ValueError, match="contract gap"):
+        engine.export_slice_result(state, gapped["run_id"])
+
+    # Non-slice run (no slice_binding) must be refused.
+    plain = {**started, "initial_context": {**started["initial_context"], "review_packet": {"packet_sha256": "0" * 64}}}
+    monkeypatch.setattr(engine, "inspect_run", lambda *a, **kw: plain)
+    with pytest.raises(ValueError, match="slice_binding"):
+        engine.export_slice_result(state, started["run_id"])
+
+
 def test_advisory_skill_and_large_scope_hint(tmp_path):
     packet = {"changes": [{"path": f"src/module{i}/app.py"} for i in range(30)], "source": {"diff": ""}}
     plan, diagnostics = tiering.select_review_plan(packet, review_tier="small")

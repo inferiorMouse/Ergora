@@ -261,6 +261,7 @@ def _snapshot_review_packet(
         "requirements_sha256": req["sha256"],
         "head_changes": tiering.head_changes(packet),
         "diff_index": index,
+        **({"slice_binding": review_packets.result_binding(packet, packet_sha)} if "slice" in packet else {}),
         **({"inventory_sha256": _views._freeze_packet_sides(staging, verified)} if staging else {}),
         "context_paths": contexts,
         "checks": packet["coverage"]["checks"],

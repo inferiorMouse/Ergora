@@ -99,7 +99,7 @@ ergora --help
 
 | 命令 | 用途 | 关键参数 |
 |---|---|---|
-| `ergora run` | 管理自动驾驶运行与人工检查点 | `start`、`advance`、`status`、`list`、`show`、`events`、`decide`、`pause`、`stop`、`resolve`、`profile`、`distill`、`init`、`checkpoint`、`note`、`handoff` |
+| `ergora run` | 管理自动驾驶运行与人工检查点 | `start`、`advance`、`status`、`list`、`show`、`events`、`decide`、`pause`、`stop`、`resolve`、`profile`、`distill`、`init`、`checkpoint`、`note`、`handoff`、`export-slice-result`（接受 `--format` 的子命令统一支持 `--json` 作为 `--format json` 别名；`start --json` 同时将进度事件设为 NDJSON） |
 | `ergora run init` | 将起始 YAML 写到标准输出或新文件 | `--workflow PRESET`、`--out FILE` |
 | `ergora run start CONFIG` | 启动带检查点的工作流。加 `--no-advance` 可先冻结暂不推进；加 `--preview` 只读检查授权与 Linux Landlock ABI 诊断且不创建/改写状态。 | `--workspace-dir`、`--leaf-skill`、`--preview`、`--no-advance` |
 | `ergora run advance RUN_ID` | 在剩余预算内继续原运行 | `--retry-failed`、`--stream` |
@@ -111,6 +111,7 @@ ergora --help
 | `ergora run decide` | 最终批准时记录有证据的裁决 | `--adjudicate` JSON、`--adjudicate-file` FILE |
 | `ergora run stop RUN_ID` | 请求 STOP 并核对待清理的资源 | `--reason` |
 | `ergora run handoff` | 管理已验收交接的证据 | `export`、`list`、`inspect`、`attach-evidence`、`verify` |
+| `ergora run export-slice-result RUN_ID` | 从已结算的切片审查运行导出已核验的 `slice_result` JSON，供 `ergora review bundle-slices` 汇总 | `--out FILE`、`--max-result-bytes N` |
 | `ergora workflow` | 管理工作流与 Agent 定义 | `presets`、`install-preset`、`list`、`show`、`preview`、`agents`、`import`、`export` |
 | `ergora workflow plumbing` | 校验包、冻结清单并运行独立图 | `check`、`file`、`prepare`、`prepare-manifest`、`show-manifest`、`run`、`graph` |
 | `ergora workflow agents list` | 列出已保存的 Agent 定义 | `--role`、`--specialty` |

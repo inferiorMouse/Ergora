@@ -115,10 +115,36 @@ def _parse(response: str | None) -> tuple[dict | None, dict | None]:
     return document, None
 
 
+_ENVELOPE_RESPONSE_KEYS = frozenset({"decision", "summary", "verdict", "review_verdict"})
+_SCHEMA_REASON_BY_VALIDATOR = {
+    "required": "missing_required",
+    "type": "type_mismatch",
+    "enum": "invalid_enum",
+}
+
+
+def _schema_issue_reason(error: Any, document: dict) -> str | None:
+    validator = getattr(error, "validator", None)
+    if validator == "additionalProperties":
+        if not list(error.absolute_schema_path)[:-1]:
+            allowed_root = set(ledger.RESPONSE_SCHEMA["properties"])
+            extras = set(document) - allowed_root
+            if extras & _ENVELOPE_RESPONSE_KEYS:
+                return "envelope_field_in_response"
+        return "unexpected_keys"
+    return _SCHEMA_REASON_BY_VALIDATOR.get(validator) if isinstance(validator, str) else None
+
+
 def _schema_issue(document: dict, allowed: frozenset[str]) -> dict | None:
     error = next(validation.StrictValidator(ledger.RESPONSE_SCHEMA).iter_errors(document), None)
     if error is not None:
-        return {"kind": "schema_violation", "schema_path": "/" + "/".join(map(str, error.absolute_schema_path))}
+        issue: dict[str, Any] = {
+            "kind": "schema_violation",
+            "schema_path": "/" + "/".join(map(str, error.absolute_schema_path)),
+        }
+        if (reason := _schema_issue_reason(error, document)) is not None:
+            issue["reason"] = reason
+        return issue
     try:
         json.dumps(document, ensure_ascii=False).encode()
     except UnicodeEncodeError:
@@ -129,6 +155,44 @@ def _schema_issue(document: dict, allowed: frozenset[str]) -> dict | None:
         if not valid_file(row["file"], row["line"]):
             return {"kind": "invalid_file_path", "schema_path": f"/findings/{index}/file"}
     return None
+
+
+def render_response_contract_lines(
+    *,
+    allowed_axes: frozenset[str],
+    allow_checklist: bool,
+    has_prior_review: bool,
+) -> list[str]:
+    """Derive exact conditional key allowlists for artifacts.response from RESPONSE_SCHEMA."""
+    root_props = ledger.RESPONSE_SCHEMA["properties"]
+    root_keys = [
+        key for key in root_props
+        if (key != "checklist_results" or allow_checklist)
+        and (key != "dispositions" or has_prior_review)
+    ]
+    finding_schema = root_props["findings"]["items"]
+    finding_keys = [
+        key for key in finding_schema["properties"]
+        if key not in ("origin_id", "basis") or has_prior_review
+    ]
+    axes = ", ".join(sorted(allowed_axes))
+    lines = [
+        "",
+        "Review Response Contract (artifacts.response JSON object):",
+        f"- Allowed top-level keys inside artifacts.response: {', '.join(root_keys)}.",
+        "- Keep decision and summary at the outer JSON level only; do not include decision, summary, "
+        "verdict, or any unlisted key inside artifacts.response (additionalProperties are rejected).",
+        f"- Required finding keys: {', '.join(finding_schema['required'])} "
+        "(P0/P1 also require trigger, fix). "
+        f"Allowed finding keys: {', '.join(finding_keys)}. Allowed axis values: {axes}.",
+    ]
+    if allow_checklist:
+        cl_required = ", ".join(root_props["checklist_results"]["items"]["required"])
+        lines.append(f"- checklist_results items require exact keys: {cl_required}.")
+    if has_prior_review:
+        disp_required = ", ".join(root_props["dispositions"]["items"]["required"])
+        lines.append(f"- dispositions items require exact keys: {disp_required}.")
+    return lines
 
 
 def _verdict_issue(document: dict, prior: dict | None, verdict: str | None) -> dict | None:

@@ -75,15 +75,21 @@ def _add_stream_arguments(parser: Any) -> None:
     )
 
 
-def _add_output_format_argument(parser: Any, *, default: str = "json") -> None:
+def _add_json_flag(parser: Any, *, help_text: str = "Alias for --format json") -> None:
+    parser.add_argument("--json", action="store_true", help=help_text)
+
+
+def _add_output_format_argument(parser: Any, *, default: str = "json", add_json: bool = True) -> None:
     parser.add_argument(
         "--format", choices=("json", "human"), default=default, dest="output_format",
         help=f"Output format: json or human-readable summary (default: {default})",
     )
+    if add_json:
+        _add_json_flag(parser)
 
 
-def _add_run_output_arguments(parser: Any) -> None:
-    _add_output_format_argument(parser)
+def _add_run_output_arguments(parser: Any, *, add_json: bool = True) -> None:
+    _add_output_format_argument(parser, add_json=add_json)
     parser.add_argument("--compact", action="store_true", help="Omit large inline text from JSON run output")
 
 
@@ -163,7 +169,7 @@ def _register_start_parser(ops: Any) -> None:
         "--owner-receipts", action="store_true",
         help="Record original owner receipts on Linux for text-only or audited Task MCP leaves and manual final acceptance",
     )
-    _add_run_output_arguments(start_cmd)
+    _add_run_output_arguments(start_cmd, add_json=False)
     _add_stream_arguments(start_cmd)
 
 
@@ -233,7 +239,6 @@ def _register_run_parsers(ops: Any) -> None:
     status_cmd.add_argument("--events", action="store_true", help="Include recent structured progress events")
     status_cmd.add_argument("--events-limit", type=int, default=50, help="Max recent events when --events is set")
     _add_run_output_arguments(status_cmd)
-    status_cmd.add_argument("--json", action="store_const", const="json", dest="output_format")
 
     show_cmd = ops.add_parser("show", help="Read the verified run record as JSON")
     show_cmd.add_argument("run_id", help="Autopilot run ID")
@@ -301,3 +306,11 @@ def register_autopilot_parser(commands: Any) -> None:
         "--decision-id",
         help="Displayed pending decision_id required when this edit releases an active pause",
     )
+
+    export_slice = ops.add_parser(
+        "export-slice-result",
+        help="Export a verified slice_result JSON from a settled Autopilot slice review run",
+    )
+    export_slice.add_argument("run_id", help="Settled Autopilot slice review run ID")
+    export_slice.add_argument("--out", type=Path, help="Optional output file path (written atomically)")
+    export_slice.add_argument("--max-result-bytes", type=int, default=8_388_608)

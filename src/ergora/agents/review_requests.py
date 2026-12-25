@@ -111,7 +111,15 @@ def _publish_input(frozen: dict, instance: str, task: bytes, destination: Path,
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".review-input-", dir=destination.parent) as temporary:
         staged = Path(temporary) / "input"
-        workflow_definitions.prepare_input_from_manifest(manifest, instance, task, staged, max_prompt_bytes)
+        try:
+            workflow_definitions.prepare_input_from_manifest(manifest, instance, task, staged, max_prompt_bytes)
+        except workflow_definitions.PromptCapacityError as error:
+            raise workflow_definitions.PromptCapacityError(
+                f"{error} For review packets over 1 MB, use 'ergora run start --review-packet <dir>' "
+                "(Task MCP spills oversized packets up to 16 MiB) or split further with 'ergora review plan'.",
+                measured_bytes=error.measured_bytes,
+                limit_bytes=error.limit_bytes,
+            ) from error
         prepared = workflow_definitions.inspect_input(staged, material=True)
         if prepared["composition"] != frozen["composition"]:
             raise ValueError("Review manifest changed while preparing its input; no input published")

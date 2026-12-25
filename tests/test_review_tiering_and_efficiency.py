@@ -328,7 +328,7 @@ def test_running_followup_checks_each_completed_reviewers_dispositions(review):
         snapshot["node_states"][finished[0]]["response_excerpt"] = missing
         rendered = autopilot_cli.format_run_human(snapshot, state=state)
         assert rendered.count("followup_violation") == 1
-        assert f"malformed JSON findings from {finished[0]}" in rendered
+        assert f"review response contract violation from {finished[0]}" in rendered
     assert "Warning:" not in autopilot_cli.format_run_human(done, state=state)
 
 

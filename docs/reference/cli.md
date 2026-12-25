@@ -99,7 +99,7 @@ Read [Register a project](../projects/registration.md) and [Read-only tracker so
 
 | Command | Purpose | Key Flags |
 |---|---|---|
-| `ergora run` | Control Autopilot runs and human checkpoints | `start`, `advance`, `status`, `list`, `show`, `events`, `decide`, `pause`, `stop`, `resolve`, `profile`, `distill`, `init`, `checkpoint`, `note`, `handoff` |
+| `ergora run` | Control Autopilot runs and human checkpoints | `start`, `advance`, `status`, `list`, `show`, `events`, `decide`, `pause`, `stop`, `resolve`, `profile`, `distill`, `init`, `checkpoint`, `note`, `handoff`, `export-slice-result` (`--json` aliases `--format json` on `--format`-accepting subcommands; `start --json` also sets NDJSON stream format) |
 | `ergora run init` | Write starter YAML to stdout or a new file | `--workflow PRESET`, `--out FILE` |
 | `ergora run start CONFIG` | Start a checkpointed workflow. Freeze before advancing with `--no-advance`, or inspect effective grants and Linux Landlock ABI diagnostics without mutating state via `--preview`. | `--workspace-dir`, `--leaf-skill`, `--preview`, `--no-advance` |
 | `ergora run advance RUN_ID` | Continue the saved run under its remaining budget | `--retry-failed`, `--stream` |
@@ -111,6 +111,7 @@ Read [Register a project](../projects/registration.md) and [Read-only tracker so
 | `ergora run decide` | Record evidence-backed decisions at final approval | `--adjudicate` JSON, `--adjudicate-file` FILE |
 | `ergora run stop RUN_ID` | Request STOP and inspect outstanding cleanup | `--reason` |
 | `ergora run handoff` | Manage evidence for an accepted handoff | `export`, `list`, `inspect`, `attach-evidence`, `verify` |
+| `ergora run export-slice-result RUN_ID` | Export a verified `slice_result` JSON from a settled slice review run for `ergora review bundle-slices` | `--out FILE`, `--max-result-bytes N` |
 | `ergora workflow` | Manage workflow and Agent definitions | `presets`, `install-preset`, `list`, `show`, `preview`, `agents`, `import`, `export` |
 | `ergora workflow plumbing` | Validate packages, freeze manifests and run standalone graphs | `check`, `file`, `prepare`, `prepare-manifest`, `show-manifest`, `run`, `graph` |
 | `ergora workflow agents list` | List stored Agent definitions | `--role`, `--specialty` |

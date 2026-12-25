@@ -3330,3 +3330,81 @@ def test_native_effort_matches_admitted_leaf_and_replay(tmp_path, monkeypatch):
     assert _preverify._native_agent_row_generation(ctx, "demo", attempt) != before
     with pytest.raises(ValueError, match="effort"):
         _agent_receipts.verify_agent_leaf(state, run, reviewer)
+
+
+def test_multi_leaf_quota_failed_siblings_override_and_provenance_tamper(tmp_path: Path) -> None:
+    """One fallback decision overrides all quota-failed siblings sharing the exhausted backend/model only."""
+    from ergora.autopilot.settlement import _decisions
+    from ergora.autopilot.state import _events
+
+    state, _ = _make_git_project(tmp_path, "multi-quota")
+    agent_ids = {}
+    for name in ("rev-a", "rev-b", "rev-c", "rev-d"):
+        agent_ids[name] = _import_agent_bundle(
+            state,
+            tmp_path / "agents-mq" / name,
+            agent_id=f"mq-{name}",
+            role="reviewer",
+            backend={"tool": "codex", "model": "gpt-5.4", "reasoning_effort": "high"},
+        )
+    wf_doc = workflow_support.definition(
+        "multi-quota-wf",
+        [
+            {**workflow_support.leaf(name, workflow_support.ref(aid, "agent")), "review_requirement": "required"}
+            for name, aid in agent_ids.items()
+        ],
+    )
+    workflow_definitions.import_bundle(state, workflow_support.write_bundle(tmp_path / "wf-mq", wf_doc))
+    cfg = _base_config("multi-quota", "multi-quota-wf", auto_accept=True)
+    cfg["budget"]["max_concurrency"] = 4
+
+    def runner(req: dict[str, Any]) -> dict[str, Any]:
+        path = req["leaf"]["path"]
+        routing = req["routing"]
+        if path == "root/rev-a" and routing.get("backend") == "codex":
+            return _quota_failure_doc("codex", "gpt-5.4")
+        return {"status": "succeeded", "result": {"summary": f"{path} ok", "verdict": "approve"}}
+
+    paused = engine.start_run(state, raw_config=cfg, options=StartOptions(leaf_runner=runner))
+    assert paused["status"] == "awaiting_decision"
+    run_dir = _store.run_dir(state, paused["run_id"])
+    # Mark rev-b as quota-failed (same exhausted backend/model), rev-c completed, rev-d non-quota failed.
+    paused["node_states"]["root/rev-b"].update(status="failed", failure_kind=PROVIDER_QUOTA_EXHAUSTED)
+    paused["node_states"]["root/rev-c"].update(status="completed", failure_kind=None)
+    paused["node_states"]["root/rev-d"].update(status="failed", failure_kind="invalid_response_json")
+    leaves = list(paused["leaves"])
+    reopen = _decisions._quota_reopen_candidates(paused, leaves, "root/rev-a")
+    assert reopen == ["root/rev-a", "root/rev-b"]
+    ctx = ExecContext(state, run_dir)
+    request = _checkpoints.DecisionRequest(
+        action="retry",
+        note="Swap exhausted codex siblings",
+        carryover_blockers=(),
+        fallback_backend="claude-code",
+        fallback_model="claude-sonnet-4-6",
+    )
+    entry = _decisions.apply_decision(ctx, paused, request)
+    assert set(entry["leaf_bindings"]) == {"root/rev-a", "root/rev-b"}
+    assert set(paused["leaf_backend_overrides"]) == {"root/rev-a", "root/rev-b"}
+    assert paused["node_states"]["root/rev-c"]["status"] == "completed"
+    assert paused["node_states"]["root/rev-d"]["status"] == "failed"
+    assert paused["node_states"]["root/rev-d"]["failure_kind"] == "invalid_response_json"
+    # Persist decision events into the journal so provenance cross-checks pass cleanly.
+    for slot, (dec_id, ev_slot, name, details) in enumerate(_provenance.decision_events(entry)):
+        assert slot == ev_slot
+        _events._append(run_dir, name, details, None, decision_id=dec_id, event_slot=ev_slot)
+    for target in ("root/rev-a", "root/rev-b"):
+        resolved = _provenance.verified_leaf_fallback_decision(
+            paused, target, target_round=paused["round"], run_dir=run_dir,
+        )
+        assert resolved is not None and resolved["backend"] == "claude-code" and resolved["model"] == "claude-sonnet-4-6"
+    assert _provenance.verified_leaf_fallback_decision(
+        paused, "root/rev-c", target_round=paused["round"], run_dir=run_dir,
+    ) is None
+    # Tampering with leaf_bindings in decision_history fails closed.
+    tampered = json.loads(json.dumps(paused))
+    tampered["decision_history"][-1]["leaf_bindings"]["root/rev-b"]["binding"]["tool"] = "codex"
+    with pytest.raises(ValueError, match="fallback override"):
+        _provenance.verified_leaf_fallback_decision(
+            tampered, "root/rev-b", target_round=tampered["round"], run_dir=run_dir,
+        )

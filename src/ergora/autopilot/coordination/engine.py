@@ -123,6 +123,7 @@ __all__ = [
     "bind_start_options",
     "comparison_arm_digests",
     "decide_run",
+    "export_slice_result",
     "format_event_line",
     "incumbent_at",
     "inspect_run",
@@ -2064,3 +2065,73 @@ def read_run_events_range(
 ) -> dict[str, Any]:
     """Read forward through one pinned run event snapshot."""
     return _events.read_run_events_range(_store.run_dir(state, run_id), **bounds)
+
+
+def export_slice_result(
+    state: State, run_id: str, *, max_result_bytes: int = 8_388_608,
+) -> dict[str, Any]:
+    """Export a verified slice_result JSON from a settled Autopilot slice review run."""
+    import json
+
+    from ergora.agents import run_inspection
+    from ergora.configuration import validation as contracts
+    from ergora.review import ledger
+
+    if type(max_result_bytes) is not int or max_result_bytes < 1:
+        raise ValueError("max_result_bytes must be a positive integer")
+    run = inspect_run(state, run_id)
+    if run["status"] not in ("completed", "awaiting_acceptance"):
+        raise ValueError(
+            f"Slice result export requires a settled run (completed or awaiting_acceptance), got {run['status']!r}"
+        )
+    review_packet = (run.get("initial_context") or {}).get("review_packet")
+    binding = review_packet.get("slice_binding") if isinstance(review_packet, dict) else None
+    if not isinstance(binding, dict):
+        raise ValueError(
+            f"Autopilot run {run_id} lacks a recorded slice_binding; re-run with a slice packet on this version"
+        )
+    report = run.get("acceptance_report")
+    if not isinstance(report, dict) or report.get("round") != run["round"]:
+        raise ValueError(f"Autopilot run {run_id} lacks a verified acceptance_report for round {run['round']}")
+    reviewers = [leaf for leaf in (run.get("leaves") or ()) if isinstance(leaf, dict) and leaf.get("role") == "reviewer"]
+    if not reviewers:
+        raise ValueError(f"Autopilot run {run_id} has no reviewer leaves")
+    leaf_rows = {
+        row["node"]: row for row in (report.get("leaf_results") or ()) if isinstance(row, dict) and "node" in row
+    }
+    exported_findings: list[dict[str, Any]] = []
+    boundary_notes: list[str] = []
+    finding_schema = ledger.RESPONSE_SCHEMA["properties"]["findings"]["items"]
+    for leaf in reviewers:
+        path = leaf["path"]
+        nstate = (run.get("node_states") or {}).get(path) or {}
+        row = leaf_rows.get(path)
+        if nstate.get("status") != "completed" or row is None:
+            raise ValueError(f"Reviewer leaf {path} is incomplete in Autopilot run {run_id}")
+        if row.get("review_contract_gap") or not findings.is_engineering_review_leaf(leaf):
+            raise ValueError(f"Reviewer leaf {path} has a review contract gap or lacks engineering-review contract")
+        observed = run_inspection.inspect_run(
+            state, run["project"], row["agent_run_id"], max_result_bytes=max_result_bytes,
+        )
+        result_obs = observed.get("result") or {}
+        expected_sha = row.get("output_sha256")
+        if (
+            not result_obs.get("available")
+            or not isinstance(expected_sha, str)
+            or expected_sha != nstate.get("output_sha256")
+            or result_obs.get("sha256") != expected_sha
+        ):
+            raise ValueError(f"Verified result.json missing or mismatched for reviewer leaf {path}")
+        response = result_obs["document"]["artifacts"]["response"]
+        rows, issue = findings.inspect_leaf(run, path, response, row.get("verdict"))
+        if issue is not None:
+            raise ValueError(f"Reviewer leaf {path} response violates contract: {issue.get('kind')}")
+        for item in rows:
+            cleaned = {k: v for k, v in item.items() if k != "finding_id"}
+            contracts.validate(cleaned, finding_schema, "Slice finding")
+            if not findings.valid_file(cleaned["file"], cleaned["line"]):
+                raise ValueError(f"Invalid slice finding location in {path}")
+            exported_findings.append(cleaned)
+        parsed = json.loads(response)
+        boundary_notes.extend(note for note in parsed["limitations"] if isinstance(note, str) and note.strip())
+    return {**dict(binding), "findings": exported_findings, "boundary_notes": boundary_notes}

@@ -65,7 +65,7 @@ def test_contract_metadata_never_echoes_untrusted_fields(reply, verdict, kind):
     run = _run()
     issue = findings.diagnose_leaf(run, _PATH, reply, verdict)
     assert issue is not None and issue["kind"] == kind
-    assert set(issue) <= {"kind", "schema_path", "expected_verdict", "actual_verdict", "blocking_count"}
+    assert set(issue) <= {"kind", "schema_path", "reason", "expected_verdict", "actual_verdict", "blocking_count"}
     assert len(json.dumps(issue).encode()) <= 256 and "raw-value" not in json.dumps(issue)
     if kind == "verdict_mismatch":
         assert issue["blocking_count"] == int(verdict == "approve")
@@ -302,3 +302,77 @@ def test_review_outcome_never_projects_stale_or_invalid_approval(wrong):
     empty = _acceptance.summarize_review_outcome(run)
     assert empty["review_outcome"] is empty["acceptance_source"] is empty["all_reviews_approved"] is None
     assert _acceptance.summarize_review_outcome({**run, "acceptance_report": {**report, **wrong}}) == empty
+
+
+@pytest.mark.parametrize(("allow_checklist", "has_prior_review"), [
+    (False, False), (True, False), (False, True), (True, True),
+])
+def test_response_contract_lines_gate_conditional_keys(allow_checklist: bool, has_prior_review: bool):
+    text = "\n".join(findings.render_response_contract_lines(
+        allowed_axes=frozenset({"architecture", "correctness"}),
+        allow_checklist=allow_checklist,
+        has_prior_review=has_prior_review,
+    ))
+    assert "do not include decision, summary" in text
+    assert "architecture, correctness" in text
+    assert ("checklist_results" in text) is allow_checklist
+    assert ("dispositions" in text) is has_prior_review
+    assert ("origin_id" in text) is has_prior_review
+    assert ("basis" in text) is has_prior_review
+
+
+def test_schema_violation_reason_and_cli_label():
+    run = _run()
+    env_issue = findings.diagnose_leaf(run, _PATH, _response(decision="approve", summary="x"), "approve")
+    assert env_issue is not None and env_issue["kind"] == "schema_violation"
+    assert env_issue["reason"] == "envelope_field_in_response"
+    assert "summary" not in env_issue
+
+    extra_issue = findings.diagnose_leaf(run, _PATH, _response(**{"raw-value": "raw-value"}), "approve")
+    assert extra_issue is not None and extra_issue["reason"] == "unexpected_keys"
+    assert "raw-value" not in json.dumps(extra_issue)
+
+    missing_issue = findings.diagnose_leaf(run, _PATH, json.dumps({"findings": [], "limitations": []}), "approve")
+    assert missing_issue is not None and missing_issue["reason"] == "missing_required"
+
+    node = {"status": "completed", "last_run_id": "r1", "verdict": "approve",
+            "response_excerpt": _response(decision="approve", summary="mismatch")}
+    row = {"node": _PATH, "agent_run_id": "r1", "review_contract_gap": True, "review_contract_diagnostic": env_issue}
+    rendered = autopilot_cli.format_run_human(
+        {**run, "round": 1, "node_states": {_PATH: node}, "acceptance_report": {"round": 1, "leaf_results": [row]}},
+    )
+    assert "review response schema violation from root/correctness" in rendered
+    assert "malformed JSON findings" not in rendered
+    assert "envelope_field_in_response" in rendered
+
+
+@pytest.mark.parametrize("argv", [
+    ["run", "advance", "rid", "--json"],
+    ["run", "decide", "rid", "approve", "--json"],
+    ["run", "pause", "rid", "--json"],
+    ["run", "stop", "rid", "--json"],
+    ["run", "list", "--json"],
+    ["run", "note", "rid", "--note", "hi", "--json"],
+    ["run", "status", "rid", "--json"],
+    ["run", "handoff", "list", "rid", "--json"],
+])
+def test_run_subcommands_accept_json_alias_and_reject_human_conflict(argv: list[str]):
+    import argparse
+
+    from ergora.interfaces.terminal import autopilot_args
+
+    parser = argparse.ArgumentParser()
+    subs = parser.add_subparsers(dest="command", required=True)
+    autopilot_args.register_autopilot_parser(subs)
+    parsed = parser.parse_args(argv)
+    assert parsed.json is True and parsed.output_format == "json"
+
+    conflict = parser.parse_args([*argv, "--format", "human"])
+    with pytest.raises(ValueError, match="--json conflicts with --format human"):
+        autopilot_cli.handle_autopilot(conflict)
+
+    start_args = parser.parse_args(["run", "start", "--json"])
+    assert start_args.json is True and start_args.output_format == "json"
+    start_conflict = parser.parse_args(["run", "start", "--json", "--format", "human"])
+    with pytest.raises(ValueError, match="--json conflicts with --format human"):
+        autopilot_cli.handle_autopilot(start_conflict)

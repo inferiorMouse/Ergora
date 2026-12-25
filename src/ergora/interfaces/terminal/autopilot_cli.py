@@ -516,8 +516,16 @@ def _inspect_review_reply(run: dict, path: str, node: dict, state: State | None)
             lines.append(
                 f"  Warning: acceptance checklist gate blocked {_clean_inline(path)} ({_clean_inline(run_id)}) {detail}"
             )
-        else:
+        elif issue.get("kind") == "json_decode_error":
             lines.append(f"  Warning: malformed JSON findings from {_clean_inline(path)} ({_clean_inline(run_id)}) {detail}")
+        elif issue.get("kind") == "schema_violation":
+            lines.append(
+                f"  Warning: review response schema violation from {_clean_inline(path)} ({_clean_inline(run_id)}) {detail}"
+            )
+        else:
+            lines.append(
+                f"  Warning: review response contract violation from {_clean_inline(path)} ({_clean_inline(run_id)}) {detail}"
+            )
         if issue.get("kind") == "json_decode_error":
             for item in review_findings.recover_preview(run, path, response):
                 preview = {**item, "leaf": path, "agent_run_id": run_id}
@@ -1236,12 +1244,37 @@ def _handle_resolve(args) -> int:
     return 0
 
 
+def _handle_export_slice_result(state: State, args: Any) -> int:
+    import os
+    import tempfile
+
+    payload = engine.export_slice_result(state, args.run_id, max_result_bytes=args.max_result_bytes)
+    raw = (json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    if args.out is not None:
+        dest = args.out.expanduser().absolute()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.tmp.", dir=str(dest.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(raw)
+            os.replace(tmp_path, dest)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return _emit_json({"run_id": args.run_id, "slice_id": payload["slice_id"], "out": str(dest),
+                           "findings": len(payload["findings"]), "boundary_notes": len(payload["boundary_notes"])})
+    return _emit_json(payload)
+
+
 def handle_autopilot(args: Any) -> int:
     """Dispatch ``ergora run`` subcommands."""
-    if args.operation == "start" and args.json:
+    if getattr(args, "json", False) and hasattr(args, "output_format"):
         if args.output_format == "human":
             raise ValueError("--json conflicts with --format human")
-        args.output_format, args.stream_format = "json", "ndjson"
+        args.output_format = "json"
+        if args.operation == "start":
+            args.stream_format = "ndjson"
     if args.operation == "resolve":
         return _handle_resolve(args)
     if args.operation == "handoff":
@@ -1251,7 +1284,7 @@ def handle_autopilot(args: Any) -> int:
     if getattr(args, "compact", False) and getattr(args, "output_format", "json") != "json":
         raise ValueError("--compact requires --format json")
     read_only = (
-        args.operation in ("status", "show", "events", "list")
+        args.operation in ("status", "show", "events", "list", "export-slice-result")
         or (args.operation == "start" and bool(getattr(args, "preview", False)))
     )
     state = State(resolve_home(getattr(args, "home", None)), read_only=read_only)
@@ -1263,6 +1296,7 @@ def handle_autopilot(args: Any) -> int:
         "events": _handle_events,
         "advance": _handle_advance,
         "list": _handle_runs,
+        "export-slice-result": _handle_export_slice_result,
         "show": lambda st, a: _emit_json(engine.inspect_run(st, a.run_id)),
         "pause": lambda st, a: _emit_run(a, engine.pause_run(st, a.run_id)),
         "decide": _handle_decide,

@@ -22,6 +22,9 @@ from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.definitions import evidence_report
 from ergora.definitions.graph_contracts import has_workspace_writer_ancestor
 from ergora.improvement import lessons, shared_cases
+from ergora.review import findings as review_findings
+from ergora.review import ledger as review_ledger
+from ergora.review import tiering as review_tiering
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore
 from ergora.storage.assets import canonical_sha256
 
@@ -681,6 +684,28 @@ def _context_lines_with_spans(
         emit("projection_checklist", ["", f"Frozen repository: repo/ at {view['commit']} (view {view['sha256']})"])
     emit("evidence", _operator_evidence_lines(run, path))
     emit("advice", _advice_lines(run, leaf, projection, dispatch_round, attempt_run_id))
+    # Emit leaf-specific response allowlist after the shared operator-evidence prefix
+    # so parallel reviewer leaves keep a byte-identical prefix for cache reuse.
+    if (
+        review_findings.is_engineering_review_leaf(leaf)
+        and (allowed_axes := review_findings.leaf_axes(run, path)) is not None
+    ):
+        prior_history = ctx.get("prior_review")
+        has_prior_review = bool(
+            prior_history and review_ledger.assigned(
+                prior_history, path,
+                adjudications=ctx.get("prior_adjudications", ()),
+                target_owners=review_tiering.transfer_targets(run),
+            )
+        )
+        emit(
+            "projection_checklist",
+            review_findings.render_response_contract_lines(
+                allowed_axes=allowed_axes,
+                allow_checklist=bool(_projections.leaf_acceptance_checklist(run, leaf)),
+                has_prior_review=has_prior_review,
+            ),
+        )
     emit("projection_checklist", _projected_tail_context_lines(
         run,
         leaf,

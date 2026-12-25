@@ -389,15 +389,32 @@ def _apply_budget_extension(
     )
 
 
+def _quota_reopen_candidates(
+    run: dict[str, Any], leaves: Sequence[dict[str, Any]], target_path: str,
+) -> list[str]:
+    reopen: list[str] = []
+    for leaf in leaves:
+        path = leaf["path"]
+        nstate = run["node_states"][path]
+        if (
+            path == target_path
+            or nstate["status"] == "cancelled"
+            or (nstate["status"] == "failed" and nstate.get("failure_kind") == _provenance.QUOTA_DECISION_KIND)
+        ):
+            reopen.append(path)
+    return reopen
+
+
 def _reopen_quota_paused_leaves(
     run: dict[str, Any], leaves: Sequence[dict[str, Any]], target_path: str,
 ) -> list[str]:
+    reopen_set = set(_quota_reopen_candidates(run, leaves, target_path))
     reopened: list[str] = []
     min_idx = len(leaves)
     for idx, leaf in enumerate(leaves):
         path = leaf["path"]
-        nstate = run["node_states"][path]
-        if path == target_path or nstate["status"] == "cancelled":
+        if path in reopen_set:
+            nstate = run["node_states"][path]
             prior_wait_ctx = nstate.get("retry_context")
             _admission.reset_node_outcome(nstate, retry_round=run["round"])
             _external_wait.restore_wait_context_after_reset(run, nstate, prior_wait_ctx)
@@ -411,6 +428,47 @@ def _reopen_quota_paused_leaves(
     run["status"] = "running"
     _checkpoints.sync_cursor(run)
     return reopened
+
+
+def _quota_override_paths(
+    ctx: ExecContext,
+    run: dict[str, Any],
+    reopen_paths: Sequence[str],
+    target_path: str,
+    pending: dict[str, Any],
+) -> list[str]:
+    exhausted_backend = _provenance._optional_str(pending.get("exhausted_backend"))
+    exhausted_model = _provenance._optional_str(pending.get("exhausted_model"))
+    if exhausted_backend is None:
+        return [target_path]
+    pins = _provenance.read_admitted_leaf_bindings(ctx.run_dir, run)
+    overrides = run.get("leaf_backend_overrides")
+    selected = [target_path]
+    for path in reopen_paths:
+        if path == target_path:
+            continue
+        nstate = run["node_states"][path]
+        if not (
+            nstate["status"] == "failed"
+            and nstate.get("failure_kind") == _provenance.QUOTA_DECISION_KIND
+        ):
+            continue
+        active_override = overrides.get(path) if isinstance(overrides, dict) else None
+        if (
+            isinstance(active_override, dict)
+            and active_override.get("round") == run["round"]
+            and isinstance(active_override.get("binding"), dict)
+        ):
+            current = active_override["binding"]
+        else:
+            pin = pins.get(path)
+            current = pin.get("binding") if isinstance(pin, dict) else None
+        if not isinstance(current, dict):
+            continue
+        cur_backend, cur_model, _ = _provenance.binding_identity(current)
+        if cur_backend == exhausted_backend and (exhausted_model is None or cur_model == exhausted_model):
+            selected.append(path)
+    return selected
 
 
 def _apply_quota_retry_decision(
@@ -428,7 +486,7 @@ def _apply_quota_retry_decision(
     target_path = str(pending["node"])
     if not any(leaf["path"] == target_path for leaf in leaves):
         raise ValueError(f"Paused leaf {target_path} is missing from the admitted run")
-    leaf_mode = _agent_receipts.effective_leaf_mode(run["config"], target_path, run=run)
+    reopen_paths = _quota_reopen_candidates(run, leaves, target_path)
     details: dict[str, Any] = {
         "node": target_path,
         "short_node": pending["short_node"],
@@ -441,38 +499,56 @@ def _apply_quota_retry_decision(
         run, target_path, target_round=run["round"], run_dir=ctx.run_dir,
     )
     if request.fallback_backend is not None:
-        binding = _provenance.validate_fallback_binding(
-            ctx.run_dir,
-            run,
-            target_path,
-            (request.fallback_backend, request.fallback_model),
-            leaf_mode=leaf_mode,
-        )
+        override_paths = _quota_override_paths(ctx, run, reopen_paths, target_path, pending)
         reason = f"{_provenance.QUOTA_DECISION_KIND}: {request.note}" if request.note else _provenance.QUOTA_DECISION_KIND
         overrides = run.setdefault("leaf_backend_overrides", {})
         if not isinstance(overrides, dict):
             raise ValueError("Corrupted leaf_backend_overrides in Autopilot run state")
-        overrides[target_path] = {
-            "decision_id": pending["decision_id"],
-            "round": run["round"],
-            "binding": dict(binding),
-            "backend": str(binding["tool"]),
-            "model": binding.get("model"),
-            "mode": leaf_mode,
-            "reason": reason,
-            "exhausted_backend": pending.get("exhausted_backend"),
-            "exhausted_model": pending.get("exhausted_model"),
-        }
-        entry["effective_binding"] = dict(binding)
-        entry["effective_mode"] = leaf_mode
+        resolved_overrides: dict[str, tuple[dict[str, Any], str]] = {}
+        for path in override_paths:
+            if path != target_path:
+                _provenance.verified_leaf_fallback_decision(
+                    run, path, target_round=run["round"], run_dir=ctx.run_dir,
+                )
+            leaf_mode = _agent_receipts.effective_leaf_mode(run["config"], path, run=run)
+            binding = _provenance.validate_fallback_binding(
+                ctx.run_dir,
+                run,
+                path,
+                (request.fallback_backend, request.fallback_model),
+                leaf_mode=leaf_mode,
+            )
+            resolved_overrides[path] = (dict(binding), leaf_mode)
+        for path, (binding, leaf_mode) in resolved_overrides.items():
+            overrides[path] = {
+                "decision_id": pending["decision_id"],
+                "round": run["round"],
+                "binding": dict(binding),
+                "backend": str(binding["tool"]),
+                "model": binding.get("model"),
+                "mode": leaf_mode,
+                "reason": reason,
+                "exhausted_backend": pending.get("exhausted_backend"),
+                "exhausted_model": pending.get("exhausted_model"),
+            }
+        primary_binding, primary_mode = resolved_overrides[target_path]
+        entry["effective_binding"] = dict(primary_binding)
+        entry["effective_mode"] = primary_mode
         entry["fallback_reason"] = reason
         details.update(
             fallback_backend=request.fallback_backend,
             fallback_model=request.fallback_model,
-            effective_backend=str(binding["tool"]),
-            effective_model=binding.get("model"),
+            effective_backend=str(primary_binding["tool"]),
+            effective_model=primary_binding.get("model"),
             reason=reason,
         )
+        if len(resolved_overrides) > 1:
+            leaf_bindings = {
+                path: {"binding": dict(binding), "mode": leaf_mode}
+                for path, (binding, leaf_mode) in resolved_overrides.items()
+            }
+            entry["leaf_bindings"] = leaf_bindings
+            details["leaf_bindings"] = leaf_bindings
         event_name = _provenance.FALLBACK_APPROVED_EVENT
     else:
         event_name = _provenance.QUOTA_RETRY_EVENT

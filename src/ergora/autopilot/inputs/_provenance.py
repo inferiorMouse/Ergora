@@ -208,6 +208,47 @@ def declared_leaf_binding(run_dir: Path, run: dict[str, Any], path: str) -> dict
     return binding
 
 
+def _valid_leaf_bindings_map(raw_map: object, reopened: object) -> bool:
+    if raw_map is None:
+        return True
+    if not isinstance(raw_map, dict) or not raw_map or not isinstance(reopened, list):
+        return False
+    for key, value in raw_map.items():
+        if not isinstance(key, str) or not key.strip() or key not in reopened:
+            return False
+        if not isinstance(value, dict):
+            return False
+        binding, mode = value.get("binding"), value.get("mode")
+        if (
+            not isinstance(binding, dict)
+            or not isinstance(binding.get("tool"), str)
+            or not binding["tool"].strip()
+            or not isinstance(mode, str)
+            or not mode.strip()
+        ):
+            return False
+    return True
+
+
+def _fallback_target_entry(entry: dict[str, Any], path: str) -> tuple[dict[str, Any], str] | None:
+    if entry.get("node") == path:
+        binding, mode = entry.get("effective_binding"), entry.get("effective_mode")
+    else:
+        raw_map = entry.get("leaf_bindings")
+        if not isinstance(raw_map, dict) or not isinstance(raw_map.get(path), dict):
+            return None
+        binding, mode = raw_map[path].get("binding"), raw_map[path].get("mode")
+    if (
+        not isinstance(binding, dict)
+        or not isinstance(binding.get("tool"), str)
+        or not binding["tool"].strip()
+        or not isinstance(mode, str)
+        or not mode.strip()
+    ):
+        return None
+    return binding, mode
+
+
 def _is_matching_fallback_plan_event(
     plan: dict[str, Any],
     entry: dict[str, Any],
@@ -220,15 +261,23 @@ def _is_matching_fallback_plan_event(
     if not isinstance(details, dict):
         return False
     reopened = details.get("reopened_leaves")
-    return (
-        details.get("node") == path
-        and type(details.get("round")) is int
-        and details["round"] == entry.get("round")
-        and details.get("effective_backend") == binding["tool"]
-        and _optional_str(details.get("effective_model")) == _optional_str(binding.get("model"))
-        and isinstance(reopened, list)
-        and path in reopened
-    )
+    if (
+        type(details.get("round")) is not int
+        or details["round"] != entry.get("round")
+        or not isinstance(reopened, list)
+        or path not in reopened
+        or not _valid_leaf_bindings_map(details.get("leaf_bindings"), reopened)
+    ):
+        return False
+    if entry.get("leaf_bindings") is not None and details.get("leaf_bindings") != entry.get("leaf_bindings"):
+        return False
+    if details.get("node") == path:
+        return (
+            details.get("effective_backend") == binding["tool"]
+            and _optional_str(details.get("effective_model")) == _optional_str(binding.get("model"))
+        )
+    leaf_map = details.get("leaf_bindings")
+    return isinstance(leaf_map, dict) and path in leaf_map and leaf_map[path]["binding"] == binding
 
 
 def _valid_event_plan(planned: object) -> TypeGuard[list[dict]]:
@@ -256,29 +305,24 @@ def _is_matching_fallback_decision(
 ) -> bool:
     if not isinstance(entry, dict):
         return False
-    binding = entry.get("effective_binding")
+    target_pair = _fallback_target_entry(entry, path)
     recorded_id = entry.get("decision_id")
-    mode = entry.get("effective_mode")
     entry_round = entry.get("round")
     if (
         entry.get("action") != "retry"
         or entry.get("kind") != QUOTA_DECISION_KIND
-        or entry.get("node") != path
+        or target_pair is None
         or type(entry_round) is not int
         or entry_round < 1
         or not isinstance(recorded_id, str)
         or not recorded_id.strip()
-        or not isinstance(mode, str)
-        or not mode.strip()
-        or not isinstance(binding, dict)
-        or not isinstance(binding.get("tool"), str)
-        or not binding["tool"].strip()
     ):
         return False
     if target_round is not None and (type(target_round) is not int or entry_round != target_round):
         return False
     if decision_id is not None and recorded_id != decision_id:
         return False
+    binding, _mode = target_pair
     return _has_valid_fallback_event_plan(entry, path, binding)
 
 
@@ -416,6 +460,17 @@ def _validate_fallback_log_event(event: dict[str, Any], path: str) -> tuple[str,
     return node, ev_round, decision_id
 
 
+def _fallback_event_covers_leaf(details: dict[str, Any], path: str) -> bool:
+    if details.get("node") == path:
+        return True
+    leaf_map = details.get("leaf_bindings")
+    return (
+        isinstance(leaf_map, dict)
+        and path in leaf_map
+        and _valid_leaf_bindings_map(leaf_map, details.get("reopened_leaves"))
+    )
+
+
 def _latest_fallback_event_decision_id(
     run_dir: Path,
     run: dict[str, Any],
@@ -429,8 +484,8 @@ def _latest_fallback_event_decision_id(
     for event in _events._iter_events(run_dir):
         if event.get("run_id") != run_id or event.get("event") != FALLBACK_APPROVED_EVENT:
             continue
-        node, ev_round, decision_id = _validate_fallback_log_event(event, path)
-        if node != path:
+        _node, ev_round, decision_id = _validate_fallback_log_event(event, path)
+        if not _fallback_event_covers_leaf(event["details"], path):
             continue
         if effective_round is None or ev_round == effective_round:
             latest_id = decision_id
@@ -459,18 +514,24 @@ def verify_decision_events(run_dir: Path, run: dict[str, Any], entry: dict[str, 
         )
 
 
-def _verify_fallback_events_in_log(run_dir: Path, run: dict, entry: dict) -> None:
+def _verify_fallback_events_in_log(run_dir: Path, run: dict, entry: dict, path: str | None = None) -> None:
     verify_decision_events(run_dir, run, entry)
-    decision_id, path = entry["decision_id"], entry["node"]
-    latest_log_id = _latest_fallback_event_decision_id(run_dir, run, path, target_round=entry["round"])
+    decision_id = entry["decision_id"]
+    target = entry["node"] if path is None else path
+    latest_log_id = _latest_fallback_event_decision_id(run_dir, run, target, target_round=entry["round"])
     if latest_log_id != decision_id:
         raise ValueError(
-            f"Committed fallback decision {decision_id!r} for {path} was superseded by {latest_log_id!r} in the event log"
+            f"Committed fallback decision {decision_id!r} for {target} was superseded by {latest_log_id!r} in the event log"
         )
 
 
-def _normalize_fallback_from_decision(entry: dict[str, Any]) -> dict[str, Any]:
-    binding = dict(entry["effective_binding"])
+def _normalize_fallback_from_decision(entry: dict[str, Any], path: str | None = None) -> dict[str, Any]:
+    target = entry["node"] if path is None else path
+    target_pair = _fallback_target_entry(entry, target)
+    if target_pair is None:
+        raise ValueError(f"Committed fallback decision lacks a valid binding for {target}")
+    raw_binding, mode = target_pair
+    binding = dict(raw_binding)
     reason = entry.get("fallback_reason")
     return {
         "decision_id": str(entry["decision_id"]),
@@ -478,7 +539,7 @@ def _normalize_fallback_from_decision(entry: dict[str, Any]) -> dict[str, Any]:
         "binding": binding,
         "backend": str(binding["tool"]),
         "model": _optional_str(binding.get("model")),
-        "mode": entry.get("effective_mode"),
+        "mode": mode,
         "reason": str(reason) if isinstance(reason, str) and reason.strip() else QUOTA_DECISION_KIND,
     }
 
@@ -508,7 +569,7 @@ def _verify_override_against_history(
         raise ValueError(
             f"Leaf {path} fallback override lacks a matching committed operator fallback decision"
         )
-    expected = _normalize_fallback_from_decision(latest)
+    expected = _normalize_fallback_from_decision(latest, path)
     if (
         override.get("round") != expected["round"]
         or override.get("binding") != expected["binding"]
@@ -544,7 +605,7 @@ def _resolve_verified_fallback_decision(
         ),
         None,
     )
-    return (_normalize_fallback_from_decision(matched), matched) if matched is not None else None
+    return (_normalize_fallback_from_decision(matched, path), matched) if matched is not None else None
 
 
 def verified_leaf_fallback_decision(
@@ -571,7 +632,7 @@ def verified_leaf_fallback_decision(
         raise ValueError(
             f"Verifying committed fallback decision for {path} requires run_dir to cross-check the event log"
         )
-    _verify_fallback_events_in_log(run_dir, run, entry)
+    _verify_fallback_events_in_log(run_dir, run, entry, path)
     return normalized
 
 
@@ -619,15 +680,15 @@ def replaced_review_provenance(
     latest = None
     for event in before:
         if event["event"] == FALLBACK_APPROVED_EVENT:
-            node, number, key = _validate_fallback_log_event(event, path)
-            if (node, number) == (path, target_round):
+            _node, number, key = _validate_fallback_log_event(event, path)
+            if number == target_round and _fallback_event_covers_leaf(event["details"], path):
                 latest = key
     fallback = None
     if latest is not None:
         entry = next(item for item in history if item["decision_id"] == latest)
         if not _is_matching_fallback_decision(entry, path, target_round=target_round, decision_id=latest):
             raise ValueError(f"Invalid operator fallback before the original dispatch for {path}")
-        fallback = _normalize_fallback_from_decision(entry)
+        fallback = _normalize_fallback_from_decision(entry, path)
     return _checked_provenance(path, pin, effective, fallback)
 
 
