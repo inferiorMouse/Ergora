@@ -5594,5 +5594,5 @@ def test_goal_handoff_preserves_multiline_unicode_and_exclusions_verbatim(
     rendered_open = _task_context.shared_task_prefix(run, implementer["path"]).decode("utf-8")
     assert f"\nObjective:\n{goal}\n" in rendered_open
     rendered_blind = _task_context.shared_task_prefix(run, blind_leaf["path"]).decode("utf-8")
-    assert goal not in rendered_blind
-    assert "Explicit exclusions:" not in rendered_blind
+    for forbidden in (goal, "优化算子吞吐", "Measure on real hardware", "checkpoint layout", "Explicit exclusions:"):
+        assert forbidden not in rendered_blind

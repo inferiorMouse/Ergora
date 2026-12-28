@@ -105,7 +105,6 @@ _LESSON_REF_RE = re.compile(
     r"(?<![A-Za-z0-9_/-])memory://([^/\s\"'`,;)]+)/([^/\s\"'`,;)]+)/([1-9][0-9]{0,8})(?![0-9A-Za-z_/-])",
 )
 _SKILL_URI_RE = re.compile(r"^definitions/shared-skills/([^/]+)/([0-9a-f]{64})/")
-_TOKENS = TOKEN_FIELDS
 
 _NATIVE_TOOL_MAP: dict[str, str] = {
     "command_execution": "shell",
@@ -719,6 +718,58 @@ def _valid_token(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
 
 
+def normalized_usage(telemetry: Mapping[str, Any]) -> dict[str, int]:
+    """Extract validated non-negative integer token counters without fabricating missing denominators."""
+    norm = telemetry.get("normalized_tokens")
+    if isinstance(norm, Mapping) and "total_input_tokens" in norm:
+        values = {dst: _valid_token(norm.get(src)) for dst, src in _STANDALONE_TOKEN_MAP}
+        return {key: value for key, value in values.items() if value is not None}
+
+    raw_usage = telemetry.get("usage")
+    usage: Mapping[str, Any] = raw_usage if isinstance(raw_usage, Mapping) else {}
+    norm_map: Mapping[str, Any] = norm if isinstance(norm, Mapping) else {}
+    raw_input = _valid_token(usage.get("input_tokens"))
+    cache_read = _valid_token(
+        norm_map.get("cache_read_tokens") if "cache_read_tokens" in norm_map else usage.get("cached_input_tokens")
+    )
+    cache_write = _valid_token(norm_map.get("cache_write_tokens"))
+    output = _valid_token(norm_map.get("output_tokens") if "output_tokens" in norm_map else usage.get("output_tokens"))
+    visible_output = _valid_token(norm_map.get("visible_output_tokens"))
+    reasoning = _valid_token(norm_map.get("reasoning_tokens"))
+    total = _valid_token(
+        norm_map.get("total_tokens") if "total_tokens" in norm_map else telemetry.get("total_tokens")
+    )
+    normalized_total = _valid_token(norm_map.get("normalized_total"))
+    cache_included = usage.get("cache_included_in_input")
+    uncached = _valid_token(norm_map.get("uncached_input_tokens"))
+    total_input: int | None = None
+    if cache_included is True:
+        total_input = raw_input
+        if uncached is None and raw_input is not None and cache_read is not None and cache_read <= raw_input:
+            uncached = raw_input - cache_read
+    elif cache_included is False:
+        if uncached is None:
+            uncached = raw_input
+        # Require all exclusive components before summing so unreported cache writes/reads never bias denominators.
+        if raw_input is not None and cache_read is not None and cache_write is not None:
+            total_input = raw_input + cache_read + cache_write
+    elif cache_included is None and cache_read is None and cache_write is None:
+        total_input = raw_input
+    values = {
+        "input_tokens": total_input,
+        "total_input_tokens": total_input,
+        "uncached_input_tokens": uncached,
+        "cached_input_tokens": cache_read,
+        "cache_write_tokens": cache_write,
+        "output_tokens": output,
+        "visible_output_tokens": visible_output,
+        "reasoning_tokens": reasoning,
+        "total_tokens": total,
+        "normalized_total": normalized_total,
+    }
+    return {key: value for key, value in values.items() if value is not None}
+
+
 def _cache_ratio_bucket(
     observations: list[Mapping[str, Any]],
     numerator_key: str,
@@ -843,7 +894,9 @@ class _NodeBucket:
     reviewer_rejections: int = 0
     wall_samples: list[float] = field(default_factory=list)
     active_samples: list[float] = field(default_factory=list)
-    tokens: dict[str, list[int | None]] = field(default_factory=lambda: {k: [] for k in _TOKENS})
+    tokens: dict[str, list[int | None]] = field(default_factory=lambda: {k: [] for k in TOKEN_FIELDS})
+    applicable_token_attempts: int = 0
+    run_incomplete: bool = False
     compaction_observed_events: int = 0
     compaction_supported_attempts: int = 0
     compaction_unknown_attempts: int = 0
@@ -1405,10 +1458,14 @@ class SurfaceFold:
             if is_incomplete:
                 nb.incomplete_attempts += 1
                 self._incomplete_attempts += 1
+            if not complete:
+                nb.run_incomplete = True
 
-            toks = attempt_tokens.get(aid) or {}
-            for key in _TOKENS:
-                nb.tokens[key].append(toks.get(key))
+            if "capability" not in leaf:
+                nb.applicable_token_attempts += 1
+                toks = attempt_tokens.get(aid) or {}
+                for key in TOKEN_FIELDS:
+                    nb.tokens[key].append(toks.get(key))
 
             observed = observed_attempts.get(aid)
             telemetry = (observed or {}).get("telemetry") if isinstance(observed, dict) else None
@@ -1615,6 +1672,7 @@ class SurfaceFold:
             nb = self._node(wf_id, wf_ver, node_path, role, origin)
             nb.active_runs.add(run_key)
             nb.dispatched_attempts += 1
+            nb.applicable_token_attempts += 1
             nb.dispatches_by_cause["initial"] += 1
             if doc.get("status") == "succeeded":
                 nb.completed_attempts += 1
@@ -1629,14 +1687,19 @@ class SurfaceFold:
         has_mcp = policy.get("mode") in ("task-mcp", "workspace-task-mcp") and bool(prepared.get("available"))
         telemetry = observed.get("telemetry") if isinstance(observed.get("telemetry"), dict) else None
         compactions, comp_observable, diag_ok = 0, False, False
+        toks: dict[str, int] = {}
         if isinstance(telemetry, dict) and telemetry.get("available"):
             compactions, comp_observable, diag_ok = self._observe_native_tools_for_attempt(
                 reader, run_key, telemetry, has_mcp_audit=has_mcp,
             )
-            norm = telemetry.get("normalized_tokens")
-            if isinstance(norm, dict):
-                for dst_key, src_key in _STANDALONE_TOKEN_MAP:
-                    nb.tokens[dst_key].append(norm.get(src_key))
+            if not diag_ok:
+                nb.incomplete_attempts += 1
+            toks = normalized_usage(telemetry)
+        else:
+            nb.incomplete_attempts += 1
+            self._incomplete_attempts += 1
+        for key in TOKEN_FIELDS:
+            nb.tokens[key].append(toks.get(key))
         self._observe_compaction(
             nb, compaction_events=compactions, compaction_observable=comp_observable, diagnostics_ok=diag_ok,
         )
@@ -1749,6 +1812,7 @@ class SurfaceFold:
                 else:
                     nb.active_runs.add(gkey)
                     nb.dispatched_attempts += 1
+                    nb.applicable_token_attempts += 1
                     nb.dispatches_by_cause["initial"] += 1
                     if node.get("status") == "succeeded":
                         nb.completed_attempts += 1
@@ -2034,11 +2098,11 @@ class SurfaceFold:
                     "total": round(sum(b.active_samples), 6) if b.active_samples else None,
                     "median": median(b.active_samples) if b.active_samples else None,
                 },
-                "tokens": {k: _token_sum(b.tokens[k]) for k in _TOKENS},
+                "tokens": {k: _token_sum(b.tokens[k]) for k in TOKEN_FIELDS},
                 "cache_metrics": cache_token_summary(
                     cache_rows,
-                    applicable_attempts=len(b.tokens["total_input_tokens"]),
-                    complete_override=False if b.incomplete_attempts > 0 else None,
+                    applicable_attempts=max(b.applicable_token_attempts, len(b.tokens["total_input_tokens"])),
+                    complete_override=False if b.run_incomplete else None,
                 ),
                 "compaction": {
                     "status": comp_status,

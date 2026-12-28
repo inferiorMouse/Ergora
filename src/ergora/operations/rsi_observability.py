@@ -191,56 +191,7 @@ def _timestamp_order_key(value: object) -> datetime | None:
         return None
 
 
-def _normalized_usage(telemetry: dict) -> dict[str, int]:
-    norm = telemetry.get("normalized_tokens")
-    if isinstance(norm, dict) and "total_input_tokens" in norm:
-        total_input = norm.get("total_input_tokens")
-        uncached = norm.get("uncached_input_tokens")
-        cache_read = norm.get("cache_read_tokens")
-        cache_write = norm.get("cache_write_tokens")
-        output = norm.get("output_tokens")
-        visible_output = norm.get("visible_output_tokens")
-        reasoning = norm.get("reasoning_tokens")
-        total = norm.get("total_tokens")
-        normalized_total = norm.get("normalized_total")
-    else:
-        usage = telemetry.get("usage") or {}
-        norm_map = norm if isinstance(norm, dict) else {}
-        raw_input = usage.get("input_tokens")
-        cache_read = norm_map.get("cache_read_tokens") if "cache_read_tokens" in norm_map else usage.get("cached_input_tokens")
-        cache_write = norm_map.get("cache_write_tokens")
-        output = norm_map.get("output_tokens") if "output_tokens" in norm_map else usage.get("output_tokens")
-        visible_output = norm_map.get("visible_output_tokens")
-        reasoning = norm_map.get("reasoning_tokens")
-        total = norm_map.get("total_tokens")
-        normalized_total = norm_map.get("normalized_total")
-        cache_included = usage.get("cache_included_in_input")
-        uncached = norm_map.get("uncached_input_tokens")
-        total_input = None
-        if cache_included is True:
-            total_input = raw_input
-            if uncached is None and raw_input is not None and cache_read is not None and cache_read <= raw_input:
-                uncached = raw_input - cache_read
-        elif cache_included is False:
-            if uncached is None:
-                uncached = raw_input
-            if raw_input is not None:
-                total_input = raw_input + (cache_read or 0) + (cache_write or 0)
-        elif cache_read is None and cache_write is None:
-            total_input = raw_input
-    values = {
-        "input_tokens": total_input,
-        "total_input_tokens": total_input,
-        "uncached_input_tokens": uncached,
-        "cached_input_tokens": cache_read,
-        "cache_write_tokens": cache_write,
-        "output_tokens": output,
-        "visible_output_tokens": visible_output,
-        "reasoning_tokens": reasoning,
-        "total_tokens": total,
-        "normalized_total": normalized_total,
-    }
-    return {key: value for key, value in values.items() if value is not None}
+_normalized_usage = surface_telemetry.normalized_usage
 
 
 @dataclass
@@ -383,14 +334,14 @@ def _events(state, snap, leaves, signals, *, run=None, capture=None):
             for k in attempt_tokens[aid]:
                 metric_observed_attempts[k] += 1
             telemetry = (observed_attempts.get(aid) or {}).get("telemetry") or {}
-            if attempt_tokens[aid] or telemetry.get("available"):
-                raw_backend = telemetry.get("source")
-                raw_model = telemetry.get("observed_model_id")
+            raw_backend = telemetry.get("source")
+            raw_model = telemetry.get("observed_model_id")
+            has_source = isinstance(raw_backend, str) and bool(raw_backend)
+            if attempt_tokens[aid] or telemetry.get("available") or has_source:
                 attempt_usage_records.append({
-                    "backend": raw_backend if isinstance(raw_backend, str) and raw_backend else "unknown",
+                    "backend": raw_backend if has_source else "unknown",
                     "model": raw_model if isinstance(raw_model, str) and raw_model else "unknown",
                     "tokens": attempt_tokens[aid],
-                    "complete": not attempt_incomplete[aid],
                 })
         # Heartbeat counters are cumulative. The provider and MCP audit can witness the same failure.
         # Some providers include search and outline in the aggregate failed-read count.
@@ -616,6 +567,7 @@ def _observe_run(
     if include_backend_models:
         row["by_backend_model"] = _summarize_backend_models(
             usage_slice["records"],
+            applicable_attempts=usage_slice["applicable_attempts"],
             complete_override=run_complete_override,
         )
     if include_search_path and capture is not None and ext_ops_info is not None:
@@ -699,15 +651,25 @@ def _cohorts(state, groups):
 def _summarize_backend_models(
     records: list[dict[str, Any]],
     *,
+    applicable_attempts: int | None = None,
     complete_override: bool | None = None,
 ) -> list[dict[str, Any]]:
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     for rec in records:
         grouped[(rec["backend"], rec["model"])].append(rec)
+    has_unattributed = (
+        (applicable_attempts is not None and len(records) < applicable_attempts)
+        or any(rec["backend"] == "unknown" for rec in records)
+    )
+    backends_with_unknown_model = {rec["backend"] for rec in records if rec["model"] == "unknown"}
     rows: list[dict[str, Any]] = []
     for (backend, model), items in sorted(grouped.items()):
         token_rows = [item["tokens"] for item in items]
-        all_complete = complete_override is not False and all(item["complete"] for item in items)
+        slice_incomplete = (
+            complete_override is False
+            or has_unattributed
+            or (model != "unknown" and backend in backends_with_unknown_model)
+        )
         rows.append({
             "backend": backend,
             "model": model,
@@ -716,7 +678,7 @@ def _summarize_backend_models(
             "cache_metrics": surface_telemetry.cache_token_summary(
                 token_rows,
                 applicable_attempts=len(items),
-                complete_override=False if not all_complete else None,
+                complete_override=False if slice_incomplete else None,
             ),
         })
     return rows
@@ -768,6 +730,7 @@ def _bucket(key, rows, cohorts, usage_slices):
         ),
         "by_backend_model": _summarize_backend_models(
             all_records,
+            applicable_attempts=total_applicable,
             complete_override=complete_override,
         ),
         **{k: _total(row[k] for row in rows) for k in (

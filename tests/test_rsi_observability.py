@@ -1463,10 +1463,10 @@ def test_wave1_restored_token_fields_and_cache_rate_missingness(tmp_path):
         "complete": False,
     }
 
-    # Weighted hit rate matches non-uniform token counts (not unweighted mean of per-attempt rates).
+    # Weighted hit rate uses unequal denominators (unweighted mean = 0.34 != weighted 484/1000 = 0.484).
     weighted = surface_telemetry.cache_token_summary([
-        {"total_input_tokens": 500, "cached_input_tokens": 400},
-        {"total_input_tokens": 500, "cached_input_tokens": 84},
+        {"total_input_tokens": 200, "cached_input_tokens": 20},
+        {"total_input_tokens": 800, "cached_input_tokens": 464},
     ])
     assert weighted["cache_hit_rate"]["rate"] == 0.484
     high = surface_telemetry.cache_token_summary([agy_u])
@@ -1475,14 +1475,53 @@ def test_wave1_restored_token_fields_and_cache_rate_missingness(tmp_path):
     assert high["cache_write_rate"]["rate"] == 0.0
     assert high["cache_write_rate"]["complete"] is True
 
-    # SurfaceFold node summary exposes all 10 token fields and cache_metrics parity.
+    # Zero denominator, read+write > total_input (individually valid), bool and negative counters are excluded safely.
+    edge_summary = surface_telemetry.cache_token_summary([
+        {"total_input_tokens": 0, "cached_input_tokens": 0, "cache_write_tokens": 0},
+        {"total_input_tokens": 100, "cached_input_tokens": 60, "cache_write_tokens": 50},
+        {"total_input_tokens": True, "cached_input_tokens": 1, "cache_write_tokens": 0},
+        {"total_input_tokens": -10, "cached_input_tokens": 0, "cache_write_tokens": 0},
+    ])
+    assert edge_summary["cache_hit_rate"] == {
+        "rate": None,
+        "numerator_tokens": None,
+        "denominator_tokens": None,
+        "observed_attempts": 1,
+        "eligible_attempts": 0,
+        "applicable_attempts": 4,
+        "complete": False,
+        "zero_read_observations": 0,
+    }
+    assert edge_summary["cache_write_rate"] == {
+        "rate": None,
+        "numerator_tokens": None,
+        "denominator_tokens": None,
+        "observed_attempts": 1,
+        "eligible_attempts": 0,
+        "applicable_attempts": 4,
+        "complete": False,
+    }
+
+    # SurfaceFold node summary exposes all 10 explicit token fields and cache_metrics parity.
+    expected_token_keys = {
+        "input_tokens",
+        "total_input_tokens",
+        "uncached_input_tokens",
+        "cached_input_tokens",
+        "cache_write_tokens",
+        "output_tokens",
+        "visible_output_tokens",
+        "reasoning_tokens",
+        "total_tokens",
+        "normalized_total",
+    }
     fold = surface_telemetry.SurfaceFold()
     node = fold._node("wf", "1", _WRITER, "implementer", "autopilot")
     for obs in (codex_u, agy_u, zero_u):
         for key in surface_telemetry.TOKEN_FIELDS:
             node.tokens[key].append(obs.get(key))
     node_summary, = fold.summarize()["nodes"]
-    assert set(node_summary["tokens"]) == set(surface_telemetry.TOKEN_FIELDS)
+    assert set(node_summary["tokens"]) == expected_token_keys
     assert node_summary["tokens"]["reasoning_tokens"] == 90
     assert node_summary["tokens"]["visible_output_tokens"] == 30
     assert node_summary["tokens"]["total_tokens"] == 1810
@@ -1506,12 +1545,176 @@ def test_wave1_restored_token_fields_and_cache_rate_missingness(tmp_path):
         "applicable_attempts": 3,
         "complete": False,
     }
-    # Verify legacy fallback without normalized_tokens retains fields as None rather than fabricating them.
-    legacy = rsi_observability._normalized_usage({"usage": {"input_tokens": 100, "cached_input_tokens": 25, "output_tokens": 10, "cache_included_in_input": True}})
+    # Legacy fallbacks: inclusive retains total_tokens fallback; exclusive without cache_write does NOT fabricate denominator; bools rejected.
+    legacy = rsi_observability._normalized_usage({
+        "usage": {"input_tokens": 100, "cached_input_tokens": 25, "output_tokens": 10, "cache_included_in_input": True},
+        "total_tokens": 110,
+    })
     assert legacy == {
         "input_tokens": 100,
         "total_input_tokens": 100,
         "uncached_input_tokens": 75,
         "cached_input_tokens": 25,
         "output_tokens": 10,
+        "total_tokens": 110,
     }
+    legacy_excl_missing_write = rsi_observability._normalized_usage({
+        "usage": {"input_tokens": 3, "cached_input_tokens": 21, "output_tokens": 2, "cache_included_in_input": False},
+    })
+    assert "total_input_tokens" not in legacy_excl_missing_write
+    assert legacy_excl_missing_write == {
+        "uncached_input_tokens": 3,
+        "cached_input_tokens": 21,
+        "output_tokens": 2,
+    }
+    legacy_excl_complete = rsi_observability._normalized_usage({
+        "usage": {"input_tokens": 3, "cached_input_tokens": 21, "output_tokens": 2, "cache_included_in_input": False},
+        "normalized_tokens": {"cache_write_tokens": 6},
+    })
+    assert legacy_excl_complete["total_input_tokens"] == 30
+    legacy_bool = rsi_observability._normalized_usage({
+        "usage": {"input_tokens": True, "cached_input_tokens": 2, "output_tokens": False, "cache_included_in_input": False},
+    })
+    assert legacy_bool == {"cached_input_tokens": 2}
+
+
+def test_wave1_standalone_coverage_capability_exclusion_and_complete_parity(tmp_path, monkeypatch):
+    """Verify standalone missing-telemetry coverage, capability-leaf exclusion, and uniform complete semantics."""
+    from ergora.agents import run_inspection
+    from ergora.operations import surface_telemetry
+
+    state = State(tmp_path / "state")
+    # 1. Standalone ingestion path: 2 standalone attempts on same node (1 metered, 1 missing telemetry) -> 1/2 complete=False.
+    base_doc = {
+        "kind": "composition-agent-run",
+        "project": "demo",
+        "role": "implementer",
+        "status": "succeeded",
+        "input_request": {"root": {"id": "standalone-wf", "version": "1.0.0"}, "instance": "root/worker"},
+        "started": "2026-03-01T00:00:00+00:00",
+        "finished": "2026-03-01T00:00:10+00:00",
+    }
+    with state.transaction() as db:
+        db.execute(
+            "INSERT INTO agent_runs (id, project, document) VALUES (?, ?, ?)",
+            ("sa-1", "demo", json.dumps({**base_doc, "id": "sa-1"})),
+        )
+        db.execute(
+            "INSERT INTO agent_runs (id, project, document) VALUES (?, ?, ?)",
+            ("sa-2", "demo", json.dumps({**base_doc, "id": "sa-2", "status": "failed"})),
+        )
+
+    def fake_inspect(_reader, _owner, aid):
+        if aid == "sa-1":
+            return {
+                "input": {"available": True},
+                "telemetry": {
+                    "available": True,
+                    "source": "codex",
+                    "normalized_tokens": {
+                        "total_input_tokens": 1000,
+                        "uncached_input_tokens": 200,
+                        "cache_read_tokens": 800,
+                        "cache_write_tokens": None,
+                        "output_tokens": 40,
+                        "visible_output_tokens": 10,
+                        "reasoning_tokens": 30,
+                        "total_tokens": 1040,
+                        "normalized_total": 1040,
+                    },
+                },
+            }
+        return {"input": {"available": True}, "telemetry": {"available": False}}
+
+    monkeypatch.setattr(run_inspection, "inspect_run", fake_inspect)
+    fold = surface_telemetry.SurfaceFold()
+    fold.observe_standalone_runs(state, project="demo")
+    standalone_node, = fold.summarize()["nodes"]
+    assert standalone_node["dispatched_attempts"] == 2
+    assert standalone_node["tokens"]["reasoning_tokens"] == 30
+    assert standalone_node["tokens"]["visible_output_tokens"] == 10
+    assert standalone_node["cache_metrics"]["cache_hit_rate"] == {
+        "rate": 0.8,
+        "numerator_tokens": 800,
+        "denominator_tokens": 1000,
+        "observed_attempts": 1,
+        "eligible_attempts": 1,
+        "applicable_attempts": 2,
+        "complete": False,
+        "zero_read_observations": 0,
+    }
+
+    # 2. Autopilot capability exclusion + non-token incomplete attempt parity + known-backend unavailable sibling.
+    leaves = [
+        {"path": _WRITER, "role": "implementer"},
+        {"path": _REVIEW, "role": "reviewer"},
+        {"path": "root/job", "capability": "job.local"},
+    ]
+    rid_non_token_inc = _seed_timed_run(
+        state, 20, workflow="parity-wf", wall_seconds=10, leaves=leaves,
+        timed_events=[
+            (0, "leaf_dispatched", {"node": _WRITER, "agent_run_id": "nt-1", "round": 1}),
+            (4, "leaf_completed", {"node": _WRITER, "agent_run_id": "nt-1", "round": 1, "elapsed_seconds": 4.0}),
+            (4, "leaf_dispatched", {"node": "root/job", "agent_run_id": "cap-1", "round": 1}),
+            (6, "leaf_completed", {"node": "root/job", "agent_run_id": "cap-1", "round": 1, "elapsed_seconds": 2.0}),
+        ],
+    )
+    rid_known_unavail = _seed_timed_run(
+        state, 21, workflow="unavail-wf", wall_seconds=10, leaves=leaves,
+        timed_events=[
+            (0, "leaf_dispatched", {"node": _WRITER, "agent_run_id": "ku-1", "round": 1}),
+            (4, "leaf_completed", {"node": _WRITER, "agent_run_id": "ku-1", "round": 1, "elapsed_seconds": 4.0}),
+            (4, "leaf_dispatched", {"node": _REVIEW, "agent_run_id": "ku-2", "round": 1}),
+            (8, "leaf_completed", {"node": _REVIEW, "agent_run_id": "ku-2", "round": 1, "elapsed_seconds": 4.0}),
+        ],
+    )
+
+    def fake_attempt(st, snap, dispatch, leaf, meters, errors):
+        aid = dispatch["agent_run_id"]
+        if aid in ("nt-1", "ku-1"):
+            meters.update({
+                "input_tokens": 1000,
+                "total_input_tokens": 1000,
+                "uncached_input_tokens": 200,
+                "cached_input_tokens": 800,
+                "output_tokens": 50,
+                "total_tokens": 1050,
+                "normalized_total": 1050,
+            })
+            if aid == "nt-1":
+                meters["incomplete"] = 1  # Non-token incompleteness (e.g. missing stage_timing).
+            return {
+                "input": {"available": True},
+                "stage_timing": {"available": aid != "nt-1"},
+                "telemetry": {"available": True, "source": "codex", "observed_model_id": "gpt-5.4"},
+            }
+        # ku-2: known backend with unavailable telemetry (e.g. normalization_error).
+        meters["incomplete"] = 1
+        return {
+            "input": {"available": True},
+            "stage_timing": {"available": True},
+            "telemetry": {"available": False, "source": "codex"},
+        }
+
+    monkeypatch.setattr(rsi_observability, "_attempt", fake_attempt)
+    parity_report = bucketed_telemetry(state, workflow="parity-wf")
+    parity_bucket, = parity_report["buckets"]
+    parity_single = run_trajectory(state, rid_non_token_inc)["trajectory"]
+    # Consistent complete=True across run, bucket, by_backend_model, and autopilot node when token telemetry is complete.
+    assert parity_single["cache_metrics"]["cache_hit_rate"]["complete"] is True
+    assert parity_bucket["cache_metrics"]["cache_hit_rate"]["complete"] is True
+    assert parity_single["by_backend_model"][0]["cache_metrics"]["cache_hit_rate"]["complete"] is True
+    assert parity_bucket["by_backend_model"][0]["cache_metrics"]["cache_hit_rate"]["complete"] is True
+    nodes_by_path = {n["node"]: n for n in parity_report["surfaces"]["nodes"]}
+    assert nodes_by_path[_WRITER]["cache_metrics"]["cache_hit_rate"]["complete"] is True
+    assert nodes_by_path["root/job"]["cache_metrics"]["cache_hit_rate"]["applicable_attempts"] == 0
+
+    # Known-backend unavailable attempt stays attributed and marks same-backend model slices incomplete.
+    unavail_bucket, = bucketed_telemetry(state, workflow="unavail-wf")["buckets"]
+    assert unavail_bucket["cache_metrics"]["cache_hit_rate"]["complete"] is False
+    assert unavail_bucket["cache_metrics"]["cache_hit_rate"]["applicable_attempts"] == 2
+    assert len(unavail_bucket["by_backend_model"]) == 2
+    assert sum(item["attempts"] for item in unavail_bucket["by_backend_model"]) == 2
+    assert all(item["cache_metrics"]["cache_hit_rate"]["complete"] is False for item in unavail_bucket["by_backend_model"])
+    assert unavail_bucket["by_backend_model"][1]["cache_metrics"]["cache_hit_rate"]["eligible_attempts"] == 0
+    assert run_trajectory(state, rid_known_unavail)["trajectory"]["cache_metrics"]["cache_hit_rate"]["complete"] is False
