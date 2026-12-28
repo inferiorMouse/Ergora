@@ -5548,3 +5548,51 @@ def test_fact_rich_narrative_blind_end_to_end_dispatch_and_receipt_verification(
     assert env["leaf_projection"] == _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND
     assert isinstance(env["required_repo_view_sha256"], str) and len(env["required_repo_view_sha256"]) == 64
     assert verified.receipt["verified"] is True and "grant_sha256" in verified.receipt
+
+
+def test_goal_handoff_preserves_multiline_unicode_and_exclusions_verbatim(
+    tmp_path: Path,
+) -> None:
+    """Delegate ctx['goal'] verbatim while keeping fact_rich_narrative_blind excluded."""
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    init_model(repo)
+    commit_files(repo, "Add kernel", {"src/kernel.py": "def step(x):\n    return x * 2\n"})
+    projects.create(state, "demo", repo)
+    _install_fact_rich_workflow(
+        state,
+        tmp_path / "bundles",
+        workflow_id="goal-verbatim",
+        backend={"tool": "antigravity-cli", "model": "gemini-4-neon", "effort": "xhigh"},
+    )
+    goal = (
+        "优化算子吞吐（仅针对 fp16/bf16，保留数值误差 <= 1e-3）。\n"
+        "Qualifications:\n"
+        "- Measure on real hardware; do NOT extrapolate from mocks.\n"
+        "Explicit exclusions:\n"
+        "- Do NOT modify checkpoint layout.\n"
+        "- Do NOT raise memory footprint beyond 5% (保留现有接口)."
+    )
+    run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo",
+            "workflow": "goal-verbatim",
+            "mode": "task-mcp",
+            "goal": goal,
+            "inputs": {
+                "problem_brief": dict(_FACT_RICH_SAMPLE_BRIEF),
+                "extra": {
+                    "leaf_projections": {"root/propose": _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND},
+                },
+            },
+        },
+        options=engine.StartOptions(auto_advance=False),
+    )
+    implementer = next(item for item in run["leaves"] if item["path"] == "root/lead")
+    blind_leaf = next(item for item in run["leaves"] if item["path"] == "root/propose")
+    rendered_open = _task_context.shared_task_prefix(run, implementer["path"]).decode("utf-8")
+    assert f"\nObjective:\n{goal}\n" in rendered_open
+    rendered_blind = _task_context.shared_task_prefix(run, blind_leaf["path"]).decode("utf-8")
+    assert goal not in rendered_blind
+    assert "Explicit exclusions:" not in rendered_blind

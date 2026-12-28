@@ -83,7 +83,12 @@ _STANDALONE_TOKEN_MAP: tuple[tuple[str, str], ...] = (
     ("cached_input_tokens", "cache_read_tokens"),
     ("cache_write_tokens", "cache_write_tokens"),
     ("output_tokens", "output_tokens"),
+    ("visible_output_tokens", "visible_output_tokens"),
+    ("reasoning_tokens", "reasoning_tokens"),
+    ("total_tokens", "total_tokens"),
+    ("normalized_total", "normalized_total"),
 )
+TOKEN_FIELDS: tuple[str, ...] = tuple(dst for dst, _ in _STANDALONE_TOKEN_MAP)
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
 
 _AUTO_FAILURE_REOPENS = frozenset({
@@ -100,14 +105,7 @@ _LESSON_REF_RE = re.compile(
     r"(?<![A-Za-z0-9_/-])memory://([^/\s\"'`,;)]+)/([^/\s\"'`,;)]+)/([1-9][0-9]{0,8})(?![0-9A-Za-z_/-])",
 )
 _SKILL_URI_RE = re.compile(r"^definitions/shared-skills/([^/]+)/([0-9a-f]{64})/")
-_TOKENS = (
-    "input_tokens",
-    "total_input_tokens",
-    "uncached_input_tokens",
-    "cached_input_tokens",
-    "cache_write_tokens",
-    "output_tokens",
-)
+_TOKENS = TOKEN_FIELDS
 
 _NATIVE_TOOL_MAP: dict[str, str] = {
     "command_execution": "shell",
@@ -715,6 +713,89 @@ def _extract_result_citations(result_doc: object) -> tuple[set[tuple[str, int]],
 def _token_sum(values: list[int | None]) -> int | None:
     present = [v for v in values if v is not None]
     return sum(present) if present else None
+
+
+def _valid_token(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _cache_ratio_bucket(
+    observations: list[Mapping[str, Any]],
+    numerator_key: str,
+    *,
+    applicable_attempts: int | None = None,
+    complete_override: bool | None = None,
+    include_zero_count: bool = False,
+) -> dict[str, Any]:
+    observed = 0
+    eligible = 0
+    zero_obs = 0
+    num_total = 0
+    den_total = 0
+    for obs in observations:
+        total_in = _valid_token(obs.get("total_input_tokens"))
+        num = _valid_token(obs.get(numerator_key))
+        if total_in is None or num is None:
+            continue
+        # Exclude incompatible rows rather than clamping or distorting denominators.
+        read = _valid_token(obs.get("cached_input_tokens"))
+        write = _valid_token(obs.get("cache_write_tokens"))
+        if num > total_in or (read is not None and write is not None and read + write > total_in):
+            continue
+        observed += 1
+        if total_in > 0:
+            eligible += 1
+            num_total += num
+            den_total += total_in
+            if include_zero_count and num == 0:
+                zero_obs += 1
+    applicable = len(observations) if applicable_attempts is None else applicable_attempts
+    rate = round(num_total / den_total, 6) if eligible > 0 and den_total > 0 else None
+    complete = applicable > 0 and eligible == applicable
+    if complete_override is False:
+        complete = False
+    result: dict[str, Any] = {
+        "rate": rate,
+        "numerator_tokens": num_total if eligible > 0 else None,
+        "denominator_tokens": den_total if eligible > 0 else None,
+        "observed_attempts": observed,
+        "eligible_attempts": eligible,
+        "applicable_attempts": applicable,
+        "complete": complete,
+    }
+    if include_zero_count:
+        result["zero_read_observations"] = zero_obs
+    return result
+
+
+def cache_token_summary(
+    observations: Iterable[Mapping[str, Any]],
+    *,
+    applicable_attempts: int | None = None,
+    complete_override: bool | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Compute token-weighted cache read/write rates strictly over compatible observations.
+
+    Missing numerator or denominator counters are excluded (never coerced to 0.0).
+    zero_read_observations counts reported cached_input_tokens == 0 rows descriptively only.
+    """
+    rows = list(observations)
+    return {
+        "cache_hit_rate": _cache_ratio_bucket(
+            rows,
+            "cached_input_tokens",
+            applicable_attempts=applicable_attempts,
+            complete_override=complete_override,
+            include_zero_count=True,
+        ),
+        "cache_write_rate": _cache_ratio_bucket(
+            rows,
+            "cache_write_tokens",
+            applicable_attempts=applicable_attempts,
+            complete_override=complete_override,
+            include_zero_count=False,
+        ),
+    }
 
 
 @dataclass
@@ -1918,6 +1999,14 @@ class SurfaceFold:
         for b in sorted(self._nodes.values(), key=lambda x: (x.origin, x.workflow_id, x.node, x.role)):
             causes = {c: b.dispatches_by_cause.get(c, 0) for c in DISPATCH_CAUSES}
             comp_status = "observed" if b.compaction_supported_attempts > 0 else "unknown"
+            cache_rows = (
+                {
+                    "total_input_tokens": b.tokens["total_input_tokens"][idx],
+                    "cached_input_tokens": b.tokens["cached_input_tokens"][idx],
+                    "cache_write_tokens": b.tokens["cache_write_tokens"][idx],
+                }
+                for idx in range(len(b.tokens["total_input_tokens"]))
+            )
             nodes_rows.append({
                 "workflow_id": b.workflow_id,
                 "workflow_version": b.workflow_version,
@@ -1946,6 +2035,11 @@ class SurfaceFold:
                     "median": median(b.active_samples) if b.active_samples else None,
                 },
                 "tokens": {k: _token_sum(b.tokens[k]) for k in _TOKENS},
+                "cache_metrics": cache_token_summary(
+                    cache_rows,
+                    applicable_attempts=len(b.tokens["total_input_tokens"]),
+                    complete_override=False if b.incomplete_attempts > 0 else None,
+                ),
                 "compaction": {
                     "status": comp_status,
                     "observed_events": b.compaction_observed_events if comp_status == "observed" else None,

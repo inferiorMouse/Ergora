@@ -22,7 +22,12 @@ from ergora.definitions import workflows
 from ergora.identity import canonical_json_bytes, sha256_bytes
 from ergora.interfaces import cli
 from ergora.operations import experience, rsi_observability
-from ergora.operations.rsi_observability import bucketed_telemetry, passive_affordance_audit, trajectory_view
+from ergora.operations.rsi_observability import (
+    bucketed_telemetry,
+    passive_affordance_audit,
+    run_trajectory,
+    trajectory_view,
+)
 from ergora.storage.assets import digest_tree
 from ergora.storage.state import State, now
 
@@ -116,6 +121,10 @@ def test_windows_and_bucket_boundaries(tmp_path):
         "cached_input_tokens": None,
         "cache_write_tokens": None,
         "output_tokens": None,
+        "visible_output_tokens": None,
+        "reasoning_tokens": None,
+        "total_tokens": None,
+        "normalized_total": None,
     }
     assert small["review_blockers"] is None
     options = {"window_runs": 3, "project": "demo", "workflow": "test-loop"}
@@ -295,6 +304,10 @@ pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(jso
         "cached_input_tokens": None,
         "cache_write_tokens": None,
         "output_tokens": 80,
+        "visible_output_tokens": None,
+        "reasoning_tokens": None,
+        "total_tokens": 680,
+        "normalized_total": 680,
     }
     assert bucket["quality_escapes"] == bucket["feedback"]["false_approval"] == 1
     assert bucket["full_evaluation_cohorts"] == [{**scope, "d1": {"k": 0, "n": 0}, "d2": {"k": 1, "n": 1},
@@ -340,6 +353,11 @@ print(json.dumps({"type": "result", "structured_output": reply, "usage": {"input
         "cached_input_tokens": None,
         "cache_write_tokens": None,
         "output_tokens": 0,
+        "visible_output_tokens": None,
+        "reasoning_tokens": None,
+        # claude.py uses complete_sum over input/cache_read/cache_write/output; missing cache fields keep totals None.
+        "total_tokens": None,
+        "normalized_total": None,
     }
     assert row["incomplete_attempts"] == 0
     assert passive_affordance_audit(state)["incomplete_receipts"] == []
@@ -564,6 +582,10 @@ def test_damaged_round_only_marks_its_own_run_incomplete(archived_writer_run, da
         "cached_input_tokens": None,
         "cache_write_tokens": None,
         "output_tokens": None,
+        "visible_output_tokens": None,
+        "reasoning_tokens": None,
+        "total_tokens": None,
+        "normalized_total": None,
     } and row["mcp_read_bytes"] is None
     buckets = {b["workflow_id"]: b for b in bucketed_telemetry(state)["buckets"]}
     assert buckets["test-loop"]["incomplete_attempts"] == 0
@@ -672,6 +694,10 @@ pathlib.Path(sys.argv[sys.argv.index("--output-last-message")+1]).write_text(jso
             "cached_input_tokens": None,
             "cache_write_tokens": None,
             "output_tokens": 7,
+            "visible_output_tokens": None,
+            "reasoning_tokens": None,
+            "total_tokens": 50,
+            "normalized_total": 50,
         }
         assert row["reconstruction_warnings"] == row["incomplete_attempts"] == 1
     warning, = passive_affordance_audit(state)["incomplete_receipts"]
@@ -936,6 +962,10 @@ print(json.dumps({"type": "result", "structured_output": reply,
         "cached_input_tokens": 800,
         "cache_write_tokens": None,
         "output_tokens": 50,
+        "visible_output_tokens": None,
+        "reasoning_tokens": None,
+        "total_tokens": 1050,
+        "normalized_total": 1050,
     }
     assert rows[claude_run["run_id"]]["tokens"] == {
         "input_tokens": 30,
@@ -944,6 +974,10 @@ print(json.dumps({"type": "result", "structured_output": reply,
         "cached_input_tokens": 21,
         "cache_write_tokens": 6,
         "output_tokens": 2,
+        "visible_output_tokens": None,
+        "reasoning_tokens": None,
+        "total_tokens": 32,
+        "normalized_total": 32,
     }
     assert rows[codex_run["run_id"]]["wall_s"] is not None
     assert rows[claude_run["run_id"]]["wall_s"] is not None
@@ -956,7 +990,44 @@ print(json.dumps({"type": "result", "structured_output": reply,
         "cached_input_tokens": 821,
         "cache_write_tokens": 6,
         "output_tokens": 52,
+        "visible_output_tokens": None,
+        "reasoning_tokens": None,
+        "total_tokens": 1082,
+        "normalized_total": 1082,
     }
+    assert bucket["cache_metrics"] == {
+        "cache_hit_rate": {
+            "rate": round(821 / 1030, 6),
+            "numerator_tokens": 821,
+            "denominator_tokens": 1030,
+            "observed_attempts": 2,
+            "eligible_attempts": 2,
+            "applicable_attempts": 2,
+            "complete": True,
+            "zero_read_observations": 0,
+        },
+        "cache_write_rate": {
+            "rate": 0.2,
+            "numerator_tokens": 6,
+            "denominator_tokens": 30,
+            "observed_attempts": 1,
+            "eligible_attempts": 1,
+            "applicable_attempts": 2,
+            "complete": False,
+        },
+    }
+    by_pair = {entry["backend"]: entry for entry in bucket["by_backend_model"]}
+    assert set(by_pair) == {"claude-code", "codex"}
+    assert by_pair["codex"]["cache_metrics"]["cache_hit_rate"]["rate"] == 0.8
+    assert by_pair["codex"]["cache_metrics"]["cache_write_rate"]["rate"] is None
+    assert by_pair["claude-code"]["cache_metrics"]["cache_hit_rate"]["rate"] == 0.7
+    assert by_pair["claude-code"]["cache_metrics"]["cache_write_rate"]["rate"] == 0.2
+    assert "by_backend_model" not in rows[codex_run["run_id"]]
+    single = run_trajectory(state, codex_run["run_id"])["trajectory"]
+    assert single["by_backend_model"][0]["backend"] == "codex"
+    assert single["by_backend_model"][0]["cache_metrics"]["cache_hit_rate"]["rate"] == 0.8
+    assert "cost_weighted_tokens" not in bucket["tokens"]
+    assert "cache_cold_suspect" not in bucket["cache_metrics"]
 
 
 def _seed_timed_run(state, number, *, status="completed", workflow="timed-wf", wall_seconds=100, timed_events=(), **fields):
@@ -1146,7 +1217,21 @@ def test_wall_time_decomposition_and_outcome_normalized_ratios(tmp_path, monkeyp
         ],
     )
 
-    rows = {r["run_id"]: r for r in trajectory_view(state)["trajectories"]}
+    from ergora.storage.artifact_query import MAX_OUTPUT_BYTES
+
+    tv = trajectory_view(state)
+    assert len(canonical_json_bytes(tv)) < MAX_OUTPUT_BYTES
+    assert tv["window_coverage"]["matched_runs"] == 14
+    assert tv["window_coverage"]["returned_runs"] == len(tv["trajectories"])
+    assert tv["window_coverage"]["truncated"] == (len(tv["trajectories"]) < 14)
+
+    all_rids = (
+        rid_nested, rid_parallel, rid_tool, rid_agent_tool_overlap,
+        rid_skewed, rid_after_end, rid_subms_over, rid_exceeds_wall,
+        rid_missing_sibling, rid_mismatch, rid_conflict_op, rid_conflict_sha,
+        rid_budget_only, rid_zero_comp,
+    )
+    rows = {rid: run_trajectory(state, rid)["trajectory"] for rid in all_rids}
     assert rows[rid_nested]["wall_s"] == 10.0
     assert rows[rid_nested]["active_agent_s"] == 4.0
     assert rows[rid_nested]["active_tool_s"] == 0.0
@@ -1303,3 +1388,130 @@ def test_zero_duration_attempts_respect_run_window_placement(tmp_path):
     for oob_wf in ("oob-zero-after-wf", "oob-zero-before-wf"):
         assert buckets[oob_wf]["outcome_normalized"]["active_agent_s_per_completed_run"] is None
     assert buckets["ok-zero-inside-wf"]["outcome_normalized"]["active_agent_s_per_completed_run"] == 6.0
+
+
+def test_wave1_restored_token_fields_and_cache_rate_missingness(tmp_path):
+    """Restored output/reasoning/normalized totals stay exact; missing cache counters stay None."""
+    from ergora.agents.backend_adapters.base import ProviderMetrics, TokenUsage
+    from ergora.operations import surface_telemetry
+
+    codex_norm = ProviderMetrics(
+        "gpt-5.4",
+        TokenUsage(input_tokens=1000, cached_input_tokens=800, output_tokens=120, cache_included_in_input=True),
+        total_tokens=1120,
+        reasoning_tokens=90,
+    ).normalized_tokens()
+    agy_norm = ProviderMetrics(
+        "gemini-4-neon",
+        TokenUsage(input_tokens=100, cached_input_tokens=600, output_tokens=50, cache_included_in_input=False),
+        total_tokens=150,
+        cache_write_tokens=0,
+        total_excludes_cache=True,
+    ).normalized_tokens()
+    pi_incomplete_norm = ProviderMetrics(
+        "pi-model",
+        TokenUsage(input_tokens=200, cached_input_tokens=50, output_tokens=20, cache_included_in_input=False),
+        total_tokens=270,
+        cache_tokens_incomplete=True,
+    ).normalized_tokens()
+    zero_read_norm = ProviderMetrics(
+        "gpt-5.4",
+        TokenUsage(input_tokens=500, cached_input_tokens=0, output_tokens=40, cache_included_in_input=True),
+        total_tokens=540,
+    ).normalized_tokens()
+
+    codex_u = rsi_observability._normalized_usage({"normalized_tokens": codex_norm})
+    agy_u = rsi_observability._normalized_usage({"normalized_tokens": agy_norm})
+    pi_u = rsi_observability._normalized_usage({"normalized_tokens": pi_incomplete_norm})
+    zero_u = rsi_observability._normalized_usage({"normalized_tokens": zero_read_norm})
+
+    assert codex_u["reasoning_tokens"] == 90
+    assert codex_u["visible_output_tokens"] == 30
+    assert codex_u["total_tokens"] == 1120
+    assert codex_u["normalized_total"] == 1120
+    assert agy_u["total_input_tokens"] == 700
+    assert agy_u["total_tokens"] == 150
+    assert agy_u["normalized_total"] == 750
+    assert "total_input_tokens" not in pi_u
+    assert pi_u["cached_input_tokens"] == 50
+
+    # Mixed observations: Pi incomplete row and incompatible row are excluded without coercing to 0.0.
+    summary = surface_telemetry.cache_token_summary([
+        {"total_input_tokens": 500, "cached_input_tokens": 400, "cache_write_tokens": None},
+        {"total_input_tokens": 500, "cached_input_tokens": 84, "cache_write_tokens": None},
+        pi_u,
+        {"total_input_tokens": 100, "cached_input_tokens": 150, "cache_write_tokens": None},
+        zero_u,
+    ])
+    assert summary["cache_hit_rate"] == {
+        "rate": round(484 / 1500, 6),
+        "numerator_tokens": 484,
+        "denominator_tokens": 1500,
+        "observed_attempts": 3,
+        "eligible_attempts": 3,
+        "applicable_attempts": 5,
+        "complete": False,
+        "zero_read_observations": 1,
+    }
+    assert summary["cache_write_rate"] == {
+        "rate": None,
+        "numerator_tokens": None,
+        "denominator_tokens": None,
+        "observed_attempts": 0,
+        "eligible_attempts": 0,
+        "applicable_attempts": 5,
+        "complete": False,
+    }
+
+    # Weighted hit rate matches non-uniform token counts (not unweighted mean of per-attempt rates).
+    weighted = surface_telemetry.cache_token_summary([
+        {"total_input_tokens": 500, "cached_input_tokens": 400},
+        {"total_input_tokens": 500, "cached_input_tokens": 84},
+    ])
+    assert weighted["cache_hit_rate"]["rate"] == 0.484
+    high = surface_telemetry.cache_token_summary([agy_u])
+    assert high["cache_hit_rate"]["rate"] == round(600 / 700, 6)
+    assert high["cache_hit_rate"]["complete"] is True
+    assert high["cache_write_rate"]["rate"] == 0.0
+    assert high["cache_write_rate"]["complete"] is True
+
+    # SurfaceFold node summary exposes all 10 token fields and cache_metrics parity.
+    fold = surface_telemetry.SurfaceFold()
+    node = fold._node("wf", "1", _WRITER, "implementer", "autopilot")
+    for obs in (codex_u, agy_u, zero_u):
+        for key in surface_telemetry.TOKEN_FIELDS:
+            node.tokens[key].append(obs.get(key))
+    node_summary, = fold.summarize()["nodes"]
+    assert set(node_summary["tokens"]) == set(surface_telemetry.TOKEN_FIELDS)
+    assert node_summary["tokens"]["reasoning_tokens"] == 90
+    assert node_summary["tokens"]["visible_output_tokens"] == 30
+    assert node_summary["tokens"]["total_tokens"] == 1810
+    assert node_summary["tokens"]["normalized_total"] == 2410
+    assert node_summary["cache_metrics"]["cache_hit_rate"] == {
+        "rate": round(1400 / 2200, 6),
+        "numerator_tokens": 1400,
+        "denominator_tokens": 2200,
+        "observed_attempts": 3,
+        "eligible_attempts": 3,
+        "applicable_attempts": 3,
+        "complete": True,
+        "zero_read_observations": 1,
+    }
+    assert node_summary["cache_metrics"]["cache_write_rate"] == {
+        "rate": 0.0,
+        "numerator_tokens": 0,
+        "denominator_tokens": 700,
+        "observed_attempts": 1,
+        "eligible_attempts": 1,
+        "applicable_attempts": 3,
+        "complete": False,
+    }
+    # Verify legacy fallback without normalized_tokens retains fields as None rather than fabricating them.
+    legacy = rsi_observability._normalized_usage({"usage": {"input_tokens": 100, "cached_input_tokens": 25, "output_tokens": 10, "cache_included_in_input": True}})
+    assert legacy == {
+        "input_tokens": 100,
+        "total_input_tokens": 100,
+        "uncached_input_tokens": 75,
+        "cached_input_tokens": 25,
+        "output_tokens": 10,
+    }

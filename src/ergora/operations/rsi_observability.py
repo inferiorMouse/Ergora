@@ -27,14 +27,7 @@ from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS
 from ergora.storage.assets import canonical_json_bytes
 from ergora.storage.state import State
 
-_TOKENS = (
-    "input_tokens",
-    "total_input_tokens",
-    "uncached_input_tokens",
-    "cached_input_tokens",
-    "cache_write_tokens",
-    "output_tokens",
-)
+_TOKENS = surface_telemetry.TOKEN_FIELDS
 
 
 def _scale(run):
@@ -206,6 +199,10 @@ def _normalized_usage(telemetry: dict) -> dict[str, int]:
         cache_read = norm.get("cache_read_tokens")
         cache_write = norm.get("cache_write_tokens")
         output = norm.get("output_tokens")
+        visible_output = norm.get("visible_output_tokens")
+        reasoning = norm.get("reasoning_tokens")
+        total = norm.get("total_tokens")
+        normalized_total = norm.get("normalized_total")
     else:
         usage = telemetry.get("usage") or {}
         norm_map = norm if isinstance(norm, dict) else {}
@@ -213,6 +210,10 @@ def _normalized_usage(telemetry: dict) -> dict[str, int]:
         cache_read = norm_map.get("cache_read_tokens") if "cache_read_tokens" in norm_map else usage.get("cached_input_tokens")
         cache_write = norm_map.get("cache_write_tokens")
         output = norm_map.get("output_tokens") if "output_tokens" in norm_map else usage.get("output_tokens")
+        visible_output = norm_map.get("visible_output_tokens")
+        reasoning = norm_map.get("reasoning_tokens")
+        total = norm_map.get("total_tokens")
+        normalized_total = norm_map.get("normalized_total")
         cache_included = usage.get("cache_included_in_input")
         uncached = norm_map.get("uncached_input_tokens")
         total_input = None
@@ -234,6 +235,10 @@ def _normalized_usage(telemetry: dict) -> dict[str, int]:
         "cached_input_tokens": cache_read,
         "cache_write_tokens": cache_write,
         "output_tokens": output,
+        "visible_output_tokens": visible_output,
+        "reasoning_tokens": reasoning,
+        "total_tokens": total,
+        "normalized_total": normalized_total,
     }
     return {key: value for key, value in values.items() if value is not None}
 
@@ -354,6 +359,8 @@ def _events(state, snap, leaves, signals, *, run=None, capture=None):
     observed_attempts = {}
     attempt_tokens = {}
     attempt_incomplete = {}
+    agent_token_rows: list[dict[str, int]] = []
+    attempt_usage_records: list[dict[str, Any]] = []
     applicable_agent_attempts = 0
     metric_observed_attempts = Counter()
     for aid, dispatch in classification.dispatches.items():
@@ -372,8 +379,19 @@ def _events(state, snap, leaves, signals, *, run=None, capture=None):
         attempt_tokens[aid] = {k: meters[k] for k in _TOKENS if k in meters}
         attempt_incomplete[aid] = bool(meters.get("incomplete"))
         if not is_capability:
+            agent_token_rows.append(attempt_tokens[aid])
             for k in attempt_tokens[aid]:
                 metric_observed_attempts[k] += 1
+            telemetry = (observed_attempts.get(aid) or {}).get("telemetry") or {}
+            if attempt_tokens[aid] or telemetry.get("available"):
+                raw_backend = telemetry.get("source")
+                raw_model = telemetry.get("observed_model_id")
+                attempt_usage_records.append({
+                    "backend": raw_backend if isinstance(raw_backend, str) and raw_backend else "unknown",
+                    "model": raw_model if isinstance(raw_model, str) and raw_model else "unknown",
+                    "tokens": attempt_tokens[aid],
+                    "complete": not attempt_incomplete[aid],
+                })
         # Heartbeat counters are cumulative. The provider and MCP audit can witness the same failure.
         # Some providers include search and outline in the aggregate failed-read count.
         leaf.mcp_errors += max(errors.total(), classification.reads[aid], meters["failed_reads"])
@@ -398,7 +416,12 @@ def _events(state, snap, leaves, signals, *, run=None, capture=None):
             attempt_tokens=attempt_tokens,
             attempt_incomplete=attempt_incomplete,
         )
-    return totals, classification, token_coverage
+    usage_slice = {
+        "rows": agent_token_rows,
+        "applicable_attempts": applicable_agent_attempts,
+        "records": attempt_usage_records,
+    }
+    return totals, classification, token_coverage, usage_slice
 
 
 def _run_document(state, snap):
@@ -500,6 +523,7 @@ def _observe_run(
     audit_only: bool = False,
     surface_fold: surface_telemetry.SurfaceFold | None = None,
     include_search_path: bool = False,
+    include_backend_models: bool = False,
 ):
     snap = experience._run_fence(state, rid, project)
     if not include_success and snap["status"] == "completed":
@@ -509,7 +533,7 @@ def _observe_run(
     signals = defaultdict(_Leaf)
     need_capture = surface_fold is not None or include_search_path
     capture: dict[str, Any] | None = {} if need_capture else None
-    counts, classification, token_coverage = _events(state, snap, leaves, signals, run=run, capture=capture)
+    counts, classification, token_coverage, usage_slice = _events(state, snap, leaves, signals, run=run, capture=capture)
     last_completed_at = classification.last_completed_at
     history = run.get("round_history", ()) if complete else ()
     for entry in (*history, run):
@@ -559,6 +583,8 @@ def _observe_run(
     timing = _timing_decomposition(classification, wall_window_us, complete=complete)
     if not complete:
         token_coverage = {k: {**v, "complete": False} for k, v in token_coverage.items()}
+    usage_slice = {**usage_slice, "complete": complete}
+    run_complete_override = False if not complete else None
     row: dict[str, Any] = {
         "run_id": rid, "project": snap["project"], "workflow_id": snap["workflow_id"], "status": snap["status"],
         "scale_bucket": _scale(run), "rounds": run.get("round"),
@@ -570,6 +596,11 @@ def _observe_run(
         "harness_overhead_s": timing["harness_overhead_s"],
         "tokens": {key: counts.get(key) for key in _TOKENS},
         "token_coverage": token_coverage,
+        "cache_metrics": surface_telemetry.cache_token_summary(
+            usage_slice["rows"],
+            applicable_attempts=usage_slice["applicable_attempts"],
+            complete_override=run_complete_override,
+        ),
         "retries": counts["retries"],
         "raw_excess_dispatches": counts["raw_excess_dispatches"],
         "dispatch_causes": {cause: counts[f"cause:{cause}"] for cause in surface_telemetry.DISPATCH_CAUSES},
@@ -582,6 +613,11 @@ def _observe_run(
         "summary": {"manifest_digest": snap["manifest_digest"], "latest_seq": snap["latest_seq"],
                     "review_outcome": review.get("review_outcome"), "fencing_epoch": snap["fencing_epoch"]},
     }
+    if include_backend_models:
+        row["by_backend_model"] = _summarize_backend_models(
+            usage_slice["records"],
+            complete_override=run_complete_override,
+        )
     if include_search_path and capture is not None and ext_ops_info is not None:
         run_fold = surface_telemetry.SurfaceFold()
         run_fold.observe_autopilot_run(
@@ -606,7 +642,7 @@ def _observe_run(
             external_ops_info=ext_ops_info,
             surfaces=run_fold.summarize(),
         )
-    return row, leaves, signals, state, snap["updated_at"]
+    return row, leaves, signals, state, snap["updated_at"], usage_slice
 
 
 def _window(primary, project, window_runs, workflow, *, extra_homes=(), include_success=True, audit_only=False,
@@ -660,7 +696,33 @@ def _cohorts(state, groups):
     return links, len(matches) > MAX_ROWS
 
 
-def _bucket(key, rows, cohorts):
+def _summarize_backend_models(
+    records: list[dict[str, Any]],
+    *,
+    complete_override: bool | None = None,
+) -> list[dict[str, Any]]:
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        grouped[(rec["backend"], rec["model"])].append(rec)
+    rows: list[dict[str, Any]] = []
+    for (backend, model), items in sorted(grouped.items()):
+        token_rows = [item["tokens"] for item in items]
+        all_complete = complete_override is not False and all(item["complete"] for item in items)
+        rows.append({
+            "backend": backend,
+            "model": model,
+            "attempts": len(items),
+            "tokens": {k: _total(item.get(k) for item in token_rows) for k in _TOKENS},
+            "cache_metrics": surface_telemetry.cache_token_summary(
+                token_rows,
+                applicable_attempts=len(items),
+                complete_override=False if not all_complete else None,
+            ),
+        })
+    return rows
+
+
+def _bucket(key, rows, cohorts, usage_slices):
     workflow, scale = key
     wall = sorted(row["wall_s"] for row in rows if row["wall_s"] is not None)
     status = Counter(row["status"] for row in rows)
@@ -670,6 +732,11 @@ def _bucket(key, rows, cohorts):
         for cause in surface_telemetry.DISPATCH_CAUSES
     }
     failure_retries = dispatch_causes["failure_retry"]
+    all_token_rows = [obs for item in usage_slices for obs in item["rows"]]
+    total_applicable = sum(item["applicable_attempts"] for item in usage_slices)
+    all_records = [rec for item in usage_slices for rec in item["records"]]
+    all_runs_complete = all(item["complete"] for item in usage_slices)
+    complete_override = False if not all_runs_complete else None
     return {
         "workflow_id": workflow, "scale_bucket": scale, "total": len(rows),
         "completed": completed, "failed": status["failed"] + status["expired"],
@@ -694,6 +761,15 @@ def _bucket(key, rows, cohorts):
             "failure_retries_per_completed_run": round(failure_retries / completed, 6) if completed > 0 else None,
         },
         "tokens": {k: _total(row["tokens"][k] for row in rows) for k in _TOKENS},
+        "cache_metrics": surface_telemetry.cache_token_summary(
+            all_token_rows,
+            applicable_attempts=total_applicable,
+            complete_override=complete_override,
+        ),
+        "by_backend_model": _summarize_backend_models(
+            all_records,
+            complete_override=complete_override,
+        ),
         **{k: _total(row[k] for row in rows) for k in (
             "retries", "raw_excess_dispatches", "mcp_read_bytes", "mcp_errors", "quality_escapes", "review_requests",
             "review_blockers", "incomplete_attempts", "reconstruction_warnings")},
@@ -711,19 +787,25 @@ def bucketed_telemetry(state: State, *, project=None, window_runs=50, workflow=N
     Completion uses all selected runs, including pending work. Expiry counts as
     failure, STOP and abort as cancellation. P95 uses nearest rank; awaiting_acceptance
     runs measure execution span to the latest leaf completion (or updated_at). Input
-    tokens are normalized across providers via cache_included_in_input into
-    total_input_tokens (also mirrored in input_tokens, including cache writes when
-    reported separately), uncached_input_tokens, cached_input_tokens and
-    cache_write_tokens. Review requests span all rounds. Unresolved blockers refer to
-    the final report. Incomplete attempts include one additional count per run with
-    unverified run receipts.
+    and output tokens are normalized across providers via ProviderMetrics.normalized_tokens()
+    into total_input_tokens (also mirrored in input_tokens, including cache writes when
+    reported separately), uncached_input_tokens, cached_input_tokens, cache_write_tokens,
+    output_tokens, visible_output_tokens, reasoning_tokens, total_tokens and
+    normalized_total. cache_metrics reports token-weighted cache_hit_rate and
+    cache_write_rate strictly over compatible observations with non-missing numerator and
+    denominator (zero_read_observations is descriptive only). by_backend_model preserves
+    attributed per-(backend, model) token and cache breakdowns. Review requests span all
+    rounds. Unresolved blockers refer to the final report. Incomplete attempts include one
+    additional count per run with unverified run receipts.
     """
     groups = defaultdict(list)
+    usage_groups = defaultdict(list)
     per_home = defaultdict(lambda: defaultdict(list))
     fold = surface_telemetry.SurfaceFold()
-    for row, _, _, reader, _ in _window(state, project, window_runs, workflow, extra_homes=extra_homes, surface_fold=fold):
+    for row, _, _, reader, _, usage_slice in _window(state, project, window_runs, workflow, extra_homes=extra_homes, surface_fold=fold):
         key = row["workflow_id"], row["scale_bucket"]
         groups[key].append(row)
+        usage_groups[key].append(usage_slice)
         per_home[reader][key].append(row)
     fold.observe_standalone_runs(state, project=project, workflow=workflow, extra_homes=extra_homes, limit=window_runs)
     links, clipped = defaultdict(list), False
@@ -738,7 +820,7 @@ def bucketed_telemetry(state: State, *, project=None, window_runs=50, workflow=N
         "execution_authorized": False,
         "anti_goodhart": dict(surface_telemetry.ANTI_GOODHART_METADATA),
         "cohort_links_truncated": clipped,
-        "buckets": [_bucket(key, rows, links[key]) for key, rows in groups.items()],
+        "buckets": [_bucket(key, rows, links[key], usage_groups[key]) for key, rows in groups.items()],
     }, max_bytes=max(1024, MAX_OUTPUT_BYTES - reserved))
     remaining = MAX_OUTPUT_BYTES - len(canonical_json_bytes(result)) - 32
     result["surfaces"] = surface_telemetry.bound_surfaces(surfaces_raw, max(0, remaining))
@@ -753,7 +835,7 @@ def trajectory_view(state: State, *, project=None, window_runs=50, include_succe
     """Return trace pointers, unified Search-Path facts, and explicit window coverage."""
     rows = [
         row
-        for row, _, _, _, _ in _window(
+        for row, _, _, _, _, _ in _window(
             state,
             project,
             window_runs,
@@ -797,10 +879,17 @@ def run_trajectory(state: State, run_id: str) -> dict[str, Any]:
     ).fetchone())
     if not exists:
         raise engine.AutopilotNotFoundError(f"Unknown Autopilot run: {run_id}")
-    observed = _observe_run(reader, run_id, None, include_success=True, include_search_path=True)
+    observed = _observe_run(
+        reader,
+        run_id,
+        None,
+        include_success=True,
+        include_search_path=True,
+        include_backend_models=True,
+    )
     if observed is None:
         raise engine.AutopilotNotFoundError(f"Unknown Autopilot run: {run_id}")
-    row, _, _, _, _ = observed
+    row, *_ = observed
     return {"execution_authorized": False, "trajectory": row}
 
 
@@ -814,7 +903,7 @@ def passive_affordance_audit(state: State, *, project=None, window_runs=50, work
     bursts, denials, incomplete, compactions, active_runs = [], [], [], [], []
     permissions = {}
     diagnostics = Diagnostics()
-    for row, leaves, signals, _, updated_at in _window(state, project, window_runs, workflow, audit_only=True, extra_homes=extra_homes):
+    for row, leaves, signals, _, updated_at, _ in _window(state, project, window_runs, workflow, audit_only=True, extra_homes=extra_homes):
         identity = {k: row[k] for k in ("project", "workflow_id", "run_id", "status")}
         if row["incomplete_attempts"]:
             incomplete.append({**identity, "attempts": row["incomplete_attempts"],
