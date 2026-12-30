@@ -58,6 +58,15 @@ def _feedback(snapshot: dict, writer: str):
     if feedback.get("round") == number:
         for item in feedback.get("falsified_constraints", ()):
             yield item.get("stop_reason")
+    settlement = snapshot.get("settlement") or {}
+    if settlement.get("round") == number:
+        for item in settlement.get("falsified_constraints", ()):
+            if isinstance(item, str):
+                yield item
+            elif isinstance(item, dict):
+                for value in item.values():
+                    if isinstance(value, str):
+                        yield value
 
 
 def _cited_growth(snapshot: dict, writer: str) -> dict[str, tuple[int, int]]:
@@ -74,6 +83,72 @@ def _cited_growth(snapshot: dict, writer: str) -> dict[str, tuple[int, int]]:
         if (paths is None or path in paths)
         and re.search(r"(?<![\w./-])(?:\./)?" + re.escape(path) + r"(?![\w/-]|\.[\w.-])", feedback)
     }
+
+
+def _non_advancing_diff_paths(snapshot: dict, writer: str) -> tuple[bool, set[str]]:
+    """Return (is_trial_non_advance, touched_paths) for an unadvanced archived round."""
+    node = snapshot.get("node_states", {}).get(writer, {})
+    receipt = node.get("workspace_receipt") or {}
+    number = snapshot["round"]
+    if node.get("completed_round") != number or receipt.get("round") != number:
+        return False, set()
+    raw_paths = receipt.get("diff_paths")
+    if not isinstance(raw_paths, list):
+        return False, set()
+    paths = {p for p in raw_paths if isinstance(p, str) and p and p.isprintable()}
+    if not paths:
+        return False, set()
+    settlement = snapshot.get("settlement") or {}
+    if settlement.get("round") == number:
+        if settlement.get("candidate_disposition") == "advance_incumbent":
+            return False, set()
+        if (settlement.get("candidate_disposition") == "discard_to_incumbent"
+                or settlement.get("verdict") == "request-changes"):
+            return True, paths
+        return False, set()
+    has_request_changes = any(
+        p != writer and st.get("verdict") == "request-changes" and st.get("completed_round") == number
+        for p, st in snapshot.get("node_states", {}).items()
+    )
+    return (False, paths) if has_request_changes else (False, set())
+
+
+def _narrow_churn_notice(history: list[dict], writer: str, dispatch_round: int) -> str | None:
+    """Catch consecutive in-place narrow-file churn without advance (including +N/-N edits)."""
+    last = dispatch_round - 1
+    expected = last
+    union_paths: set[str] = set()
+    common_paths: set[str] | None = None
+    first = last + 1
+    streak = 0
+    trial_streak = True
+    for snapshot in reversed(history):
+        number = snapshot["round"]
+        if number > last:
+            continue
+        if number != expected:
+            break
+        is_trial, paths = _non_advancing_diff_paths(snapshot, writer)
+        if not paths:
+            break
+        candidate_union = union_paths | paths
+        candidate_common = paths if common_paths is None else (common_paths & paths)
+        max_paths = 3 if (trial_streak and is_trial) else 2
+        if not candidate_common or len(candidate_union) > max_paths:
+            break
+        union_paths = candidate_union
+        common_paths = candidate_common
+        trial_streak = trial_streak and is_trial
+        first = number
+        streak += 1
+        expected -= 1
+    min_streak = 2 if trial_streak else 3
+    if streak < min_streak or not common_paths:
+        return None
+    shown = ", ".join(json.dumps(p) for p in sorted(union_paths))
+    return (
+        f"Patch history — narrow-file churn across rounds {first}-{last} without advance on {shown}."
+    )
 
 
 def patch_history_notice(history: list[dict], writer: str, dispatch_round: int) -> str | None:
@@ -100,8 +175,8 @@ def patch_history_notice(history: list[dict], writer: str, dispatch_round: int) 
         expected -= 1
     rows = [f"{json.dumps(path)} (rounds {first}-{last}, +{plus}/-{minus})"
             for path, (first, plus, minus) in sorted(totals.items()) if first < last]
-    if not rows:
-        return None
-    shown = ", ".join(rows[:3])
-    more = f" and {len(rows) - 3} more" if len(rows) > 3 else ""
-    return f"Patch history — {shown}{more} had net additions and appeared in revision feedback each round."
+    if rows:
+        shown = ", ".join(rows[:3])
+        more = f" and {len(rows) - 3} more" if len(rows) > 3 else ""
+        return f"Patch history — {shown}{more} had net additions and appeared in revision feedback each round."
+    return _narrow_churn_notice(history, writer, dispatch_round)

@@ -437,10 +437,26 @@ def trial_opening(run: dict) -> dict:
                     )
                 )
                 due_view["requires_comparable_trial"] = not has_sel
+    advisory = run.get("stagnation_advisory")
+    cohort = run.get("measurement_cohort")
+    if (isinstance(advisory, dict) and isinstance(cohort, dict)
+            and cohort.get("cohort_id") == advisory.get("cohort_id")):
+        recent_misses = list(cohort.get("recent_misses") or ())
+        projected_advisory: dict[str, Any] | None = {
+            "key": advisory["key"],
+            "advisory_only": advisory["advisory_only"],
+            "recommended_action": advisory["recommended_action"],
+            "comparable_non_improvements": cohort["comparable_non_improvements"],
+            "direction": grant["direction"],
+            **({"recent_misses": recent_misses} if recent_misses else {}),
+            **({"same_nonempty_warnings": True} if cohort.get("same_nonempty_warnings") else {}),
+        }
+    else:
+        projected_advisory = None
     opening: dict[str, Any] = {
         "count": used, "shots_remaining": grant["shot_limit"] - used,
         "contract_sha256": canonical_sha256(grant), "configurations": grant["configurations"],
-        "amendable_rules": grant["amendable_rules"], "stagnation_advisory": run.get("stagnation_advisory"),
+        "amendable_rules": grant["amendable_rules"], "stagnation_advisory": projected_advisory,
         **({"remeasurement_due": due_view} if due_view is not None else {}),
     }
     if "measurement_roles" in grant or "require_cold_final" in grant:

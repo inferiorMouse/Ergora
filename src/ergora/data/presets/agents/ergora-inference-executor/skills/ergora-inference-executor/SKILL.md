@@ -36,7 +36,14 @@ without touching foreign endpoints.
 Run pinned modality-specific quality oracles before promoting any candidate and
 leave untested modalities unqualified. Retain verified memory- or KV-headroom-
 saving commits as reusable Pareto bases to pair with concurrency- or
-memory-hungry speedups. Use authorized external research (`web_search`) across
+memory-hungry speedups; to compose a coupled jump from a pinned anchor
+(`candidate_ref`), stay on the admitted branch
+(`git cherry-pick --no-commit <candidate_ref>` or apply the patch from
+`<comparator_commit>..<candidate_ref>` onto `HEAD`, never switching or
+detaching `HEAD`), stack the speedup, and submit one clean commit against
+`working_incumbent_head`. When repeated narrow edits fail to move the
+bottleneck, revert only your own speculative changes cleanly before pivoting
+to a structurally different lever. Use authorized external research (`web_search`) across
 all serving layers (algorithm/precision/speculative recipes, parallelism and
 disaggregation topology, KV-cache compression and paging, scheduling/batching
 and CUDA Graphs, current serving runtime/dependency stack and upstream SOTA

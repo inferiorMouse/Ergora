@@ -40,7 +40,14 @@ runs never certify target-topology claims), including production-reality gates (
 save/resume, validation/eval, and steady-state real data ingestion) or explicit
 disclosure of any unverified boundary. Retain verified HBM-reducing commits as
 Pareto memory-saving bases to pair with memory-hungry speedups instead of
-discarding zero-speedup memory relief. Change the implicated mechanism,
+discarding zero-speedup memory relief; to compose a coupled jump from a pinned
+`memory_headroom_anchor` (`candidate_ref`), stay on the admitted branch
+(`git cherry-pick --no-commit <candidate_ref>` or apply the patch from
+`<comparator_commit>..<candidate_ref>` onto `HEAD`, never switching or
+detaching `HEAD`), stack the speedup, and submit one clean commit against
+`working_incumbent_head`. When repeated narrow edits fail to move the critical
+path, revert only your own speculative changes cleanly before pivoting to a
+structurally different lever. Change the implicated mechanism,
 including coupled pieces. Pivot on contradictory evidence, remove defeated
 paths and keep raw observations. Distinguish untested options from demonstrated
 physical limits.

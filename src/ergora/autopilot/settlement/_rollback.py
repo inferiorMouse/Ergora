@@ -255,6 +255,7 @@ def _apply_rollback(
     _progression._archive_round(run, partial=pending["kind"] != "final_acceptance")
     if trial_slots(run):
         run.pop("stagnation_advisory", None)
+        run.pop("measurement_cohort", None)
         run["working_incumbent_head"] = git_result.target_head
         run["working_incumbent_view"] = verified_target.view
     new_round = from_round + 1

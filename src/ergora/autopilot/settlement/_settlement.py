@@ -169,6 +169,7 @@ def _settle_trial(ctx: ExecContext, run: dict, report: dict, captures: dict | No
     run["settlement"] = settlement
     if advance:
         run.pop("stagnation_advisory", None)
+        run.pop("measurement_cohort", None)
     report.update(_acceptance.incumbent_fields(run))
     return intent_id
 

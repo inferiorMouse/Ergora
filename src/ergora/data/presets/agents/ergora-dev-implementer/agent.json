@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-dev-implementer",
-  "version": "1.0.14",
+  "version": "1.0.15",
   "description": "Plan and verify a development milestone at real callers, leaving a clean workspace and evidence bound to the observed revision.",
   "roles": [
     "implementer"
@@ -29,7 +29,7 @@
       "id": "ergora-dev-implementer-skill",
       "kind": "skill",
       "path": "skills/ergora-dev-implementer",
-      "digest": "fb64852254cabe6d8ed1f50df68dc0bfa7c113486d3352367cfbc5740709d97f"
+      "digest": "09ab03068294e70c924c236743ee715ad6e52a696de7b7d594f35903b5e11a07"
     },
     {
       "id": "ergora-workspace-navigation-skill",

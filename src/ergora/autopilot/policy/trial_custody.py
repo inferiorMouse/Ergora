@@ -11,6 +11,7 @@ from collections.abc import Iterable, Mapping
 
 from ergora.autopilot.policy import confirmation, paired
 from ergora.autopilot.policy._types import RUN_ID_RE
+from ergora.evidence import experiments
 from ergora.identity import canonical_sha256, git_oid, nonblank_text, sha256
 
 _INDEPENDENT = ("pinned_local_verifier", "host_collector_verified")
@@ -366,8 +367,10 @@ def evaluate_measurement_stagnation(
     has_role_policy = bool(admitted_contract.get("measurement_roles")) or "measurement_role" in admitted_contract
     active = _cohort(admitted_contract)
     seen: dict[str, str] = {}
-    count = oom = rejected = excluded = 0
+    count = oom = rejected = excluded = search_only = 0
     triggering = None
+    recent_misses: list[str] = []
+    recent_warning_sets: list[tuple[str, ...]] = []
     for item in receipts:
         observed = validate_measurement_receipt(item)
         digest = canonical_sha256(observed)
@@ -395,10 +398,18 @@ def evaluate_measurement_stagnation(
         else:
             op_role = contract_measurement_role(admitted_contract)
         if not confirmation.role_is_comparable(op_role):
+            if (
+                _cohort(observed) == active
+                and observed["status"] not in _INFRA
+                and observed.get("cleanup_confirmed") is True
+            ):
+                search_only += 1
             continue
         if _cohort(observed) != active:
-            count = oom = rejected = excluded = 0
+            count = oom = rejected = excluded = search_only = 0
             triggering = None
+            recent_misses.clear()
+            recent_warning_sets.clear()
             continue
         status = observed["status"]
         if status in _INFRA:
@@ -410,18 +421,35 @@ def evaluate_measurement_stagnation(
                 oom, rejected = 0, rejected + 1
             elif (improved := comparable_gain(observed, {**admitted_contract, "measurement_role": op_role})) is not None:
                 oom = rejected = 0
-                count = 0 if improved else count + 1
-                if count == threshold:
-                    triggering = digest
-                elif improved:
+                if improved:
+                    count = 0
+                    search_only = 0
                     triggering = None
+                    recent_misses.clear()
+                    recent_warning_sets.clear()
+                else:
+                    count += 1
+                    recent_misses.append(experiments.experiment_location(observed))
+                    recent_misses = recent_misses[-2:]
+                    warnings = tuple(sorted(set(observed.get("warning_signatures") or ())))
+                    recent_warning_sets.append(warnings)
+                    recent_warning_sets = recent_warning_sets[-2:]
+                    if count == threshold:
+                        triggering = digest
     advisory = None
     if triggering is not None:
         advisory = {"cohort_id": active, "triggering_receipt_sha256": triggering,
                     "key": canonical_sha256([active, triggering]), "advisory_only": True,
                     "recommended_action": "ergora-design-council"}
+    same_nonempty_warnings = bool(
+        len(recent_warning_sets) == 2
+        and recent_warning_sets[0]
+        and recent_warning_sets[0] == recent_warning_sets[1]
+    )
     return {"cohort_id": active, "comparable_non_improvements": count, "oom_streak": oom,
             "numerical_rejection_streak": rejected, "excluded_infra_count": excluded,
+            "non_advancing_search_only_shots": search_only,
+            "recent_misses": recent_misses, "same_nonempty_warnings": same_nonempty_warnings,
             "stagnation_advisory": advisory}
 
 

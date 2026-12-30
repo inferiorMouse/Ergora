@@ -673,6 +673,64 @@ def test_held_trial_remeasures_under_amendment_without_renewal(sprint):
     assert json.loads(blobs.get_blob(state, revision["revision_sha256"]))["version"] == 1
 
 
+@pytest.mark.parametrize("action", ["amend_contract", "reject_challenge"])
+def test_amend_contract_clears_stale_stagnation_advisory_while_reject_keeps_it(sprint, action):
+    """Installing an amended contract invalidates the superseded cohort's stagnation advisory."""
+    state, repo, base, config = sprint
+    config["measurement_contract"]["shot_limit"] = 6
+    calls = []
+    heads = []
+    reopened_ledgers = []
+
+    def runner(req):
+        calls.append(req["leaf"]["short_path"])
+        if calls[-1] == "review":
+            return _review(req, "advance_incumbent" if action == "amend_contract" else "discard_to_incumbent")
+        ledger = _ledger(req)
+        if len(calls) <= 2:
+            heads.append(commit_files(repo, f"Miss {len(calls)}", {"model.py": f"VALUE = {10 + len(calls)}\n"}))
+            return _writer(heads[-1], "trial", "miss")
+        if len(calls) == 3:
+            # Two comparable misses fired the compact factual stagnation advisory.
+            assert ledger["stagnation_advisory"]["comparable_non_improvements"] == 2
+            assert ledger["stagnation_advisory"]["recent_misses"] == ["r1/m1", "r1/m2"]
+            heads.append(commit_files(repo, "Parity probe", {"model.py": "VALUE = 30\n"}))
+            return _writer(heads[-1], "trial", "unpaired")
+        if len(calls) == 4:
+            challenge = _challenge({**ledger["trial_measurements"][-1], "contract_sha256": ledger["contract_sha256"]})
+            return {"status": "succeeded", "result": {"artifacts": {"response": json.dumps(challenge)}}}
+        reopened_ledgers.append(ledger)
+        assert action == "amend_contract"
+        assert ledger["stagnation_advisory"] is None
+        assert ledger["remeasurement_due"] == {"candidate_commit": heads[-1], "configuration_ref": "unpaired"}
+        return _writer(heads[-1], label="unpaired")
+
+    held = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert held["status"] == "awaiting_decision", held.get("stop_reason")
+    assert held.get("stagnation_advisory") is not None
+    pending = held["pending_decision"]
+    done = engine.decide_run(
+        state,
+        held["run_id"],
+        action=action,
+        options=engine.DecisionOptions(expected_decision_id=pending["decision_id"], leaf_runner=runner),
+    )
+    expected_status = "completed" if action == "amend_contract" else "awaiting_acceptance"
+    assert done["status"] == expected_status, done.get("stop_reason")
+    assert done["sprint_challenge"]["action"] == action
+    if action == "amend_contract":
+        assert len(reopened_ledgers) == 1
+        assert reopened_ledgers[0]["stagnation_advisory"] is None
+        assert done["shots_spent"] == 4
+        assert done["working_incumbent_head"] == heads[-1]
+        assert held["sprint_budget"]["active_limit_ms"] == done["sprint_budget"]["active_limit_ms"]
+    else:
+        assert not reopened_ledgers
+        assert done.get("stagnation_advisory") == held["stagnation_advisory"]
+        assert done["working_incumbent_head"] == base
+        assert done["settlement"]["candidate_disposition"] == "discard_to_incumbent"
+
+
 def test_parity_replay_keeps_single_run_observation_unscored_after_amendment(sprint):
     """One rejected historical sample cannot prove a matched gain, even with a new control."""
     state, repo, base, config = sprint

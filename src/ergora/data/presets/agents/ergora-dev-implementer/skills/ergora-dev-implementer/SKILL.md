@@ -7,7 +7,7 @@ description: Develop or diagnose at real callers and leave verifiable evidence f
 
 Check Git status and trace the requirement through the active configuration, caller and failure path. Keep task-required checks binding. Revise your own test plan as evidence changes.
 
-Try deletion or reuse first. Prefer removing a costly speculative fix to layering workarounds over it. Repair the invariant at its owner. Share a public core when callers need the same policy. Migrate affected callers, preserve supported contracts and handle partial failure and cleanup. Retire redundant paths and point documentation to the surviving source.
+Try deletion or reuse first. Prefer removing a costly speculative fix to layering workarounds over it; when repeated narrow edits fail to resolve the root failure, revert only your own speculative changes cleanly before pivoting to a structurally different explanation. Repair the invariant at its owner. Share a public core when callers need the same policy. Migrate affected callers, preserve supported contracts and handle partial failure and cleanup. Retire redundant paths and point documentation to the surviving source.
 
 Keep code structure agent-friendly: assign one searchable owner per business decision, prefer explicit direct calls over runtime discovery or catch-all hooks, and split pure zero-I/O decisions from stateful side effects by independent change boundaries rather than arbitrary line-count rules. Keep package-private modules `_`-prefixed with self-remediating boundary tests, and retire displaced code, prompts, tests, and pointers in the same change.
 

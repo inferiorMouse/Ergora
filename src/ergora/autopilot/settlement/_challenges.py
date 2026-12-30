@@ -123,6 +123,8 @@ def decide(ctx: ExecContext, run: dict, request: _checkpoints.DecisionRequest,
         decision["revision_sha256"] = digest
         run.setdefault("contract_revisions", []).append({**revision, "revision_sha256": digest})
         run["revised_contract"] = replacement
+        run.pop("stagnation_advisory", None)
+        run.pop("measurement_cohort", None)
         for target in _rounds.amendment_targets(slots, needs_remeasurement=grade["needs_remeasurement"]):
             if target == slots.reviewer:
                 reviewer = run["node_states"][slots.reviewer]

@@ -338,21 +338,25 @@ def inventory(run: dict, through: int, opening: dict, head: str | None) -> dict:
         role = row.get("measurement_role") or confirmation.resolve_measurement_role(row["configuration_ref"], role_map)
         return confirmation.role_is_comparable(role)
 
-    comparable = [
+    contract_comparable = [
         row for row in rows
         if row["verified_gain"] is not None
         and row["contract_sha256"] == contract
-        and row["comparator_commit"] == head
         and _is_comparable_row(row)
     ]
+    comparable = [row for row in contract_comparable if row["comparator_commit"] == head]
     direction = run["admission"]["measurement_contract"]["direction"]
     best = min if direction == "at_most" else max
     wins = [row for row in comparable if row["verified_gain"]]
-    memory = [row for row in comparable if "peak_hbm_gib" in row]
-    anchors = {"best_verified_head": best(wins, key=lambda r: r["score"])["candidate_commit"] if wins else head}
+    memory = [row for row in contract_comparable if "peak_hbm_gib" in row]
+    anchors: dict = {"best_verified_head": best(wins, key=lambda r: r["score"])["candidate_commit"] if wins else head}
     if memory:
-        anchor = min(memory, key=lambda r: r["peak_hbm_gib"])
-        anchors["memory_headroom_anchor"] = {key: anchor[key] for key in ("candidate_commit", "measurement_ref", "peak_hbm_gib")}
+        score_sign = 1.0 if direction == "at_most" else -1.0
+        anchor = min(memory, key=lambda r: (r["peak_hbm_gib"], score_sign * r["score"]))
+        anchors["memory_headroom_anchor"] = {
+            **{key: anchor[key] for key in ("candidate_commit", "candidate_ref", "measurement_ref", "peak_hbm_gib", "comparator_commit") if key in anchor},
+            "comparator_matches_head": anchor["comparator_commit"] == head,
+        }
     window = run["admission"].get("ledger_window") or len(rows)
     keys = ("op_id", "measurement_ref", "candidate_commit", "configuration_ref", "measurement_role", "status",
             "score", "comparator_score", "delta_score", "peak_hbm_gib",
