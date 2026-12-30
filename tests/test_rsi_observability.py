@@ -1718,3 +1718,42 @@ def test_wave1_standalone_coverage_capability_exclusion_and_complete_parity(tmp_
     assert all(item["cache_metrics"]["cache_hit_rate"]["complete"] is False for item in unavail_bucket["by_backend_model"])
     assert unavail_bucket["by_backend_model"][1]["cache_metrics"]["cache_hit_rate"]["eligible_attempts"] == 0
     assert run_trajectory(state, rid_known_unavail)["trajectory"]["cache_metrics"]["cache_hit_rate"]["complete"] is False
+
+
+def test_by_backend_model_falls_back_to_binding_model_when_observed_model_id_is_absent(tmp_path, monkeypatch):
+    state = State(tmp_path / "state")
+    rid = _seed_timed_run(
+        state,
+        92,
+        workflow="codex-model-wf",
+        timed_events=[
+            (0, "leaf_dispatched", {"node": _WRITER, "agent_run_id": "cm-1", "round": 1}),
+            (5, "leaf_completed", {"node": _WRITER, "agent_run_id": "cm-1", "round": 1, "elapsed_seconds": 5.0}),
+        ],
+    )
+
+    def fake_attempt(st, snap, dispatch, leaf, meters, errors):
+        meters.update({
+            "input_tokens": 1000,
+            "total_input_tokens": 1000,
+            "uncached_input_tokens": 100,
+            "cached_input_tokens": 900,
+            "output_tokens": 50,
+            "total_tokens": 1050,
+            "normalized_total": 1050,
+        })
+        return {
+            "input": {"available": True},
+            "stage_timing": {"available": True},
+            "run": {"binding": {"tool": "codex", "model": "gpt-6.3-astra"}},
+            "telemetry": {"available": True, "source": "codex", "observed_model_id": None},
+        }
+
+    monkeypatch.setattr(rsi_observability, "_attempt", fake_attempt)
+    bucket, = bucketed_telemetry(state, workflow="codex-model-wf")["buckets"]
+    entry, = bucket["by_backend_model"]
+    assert entry["backend"] == "codex"
+    assert entry["model"] == "gpt-6.3-astra"
+    assert entry["cache_metrics"]["cache_hit_rate"]["complete"] is True
+    single = run_trajectory(state, rid)["trajectory"]
+    assert single["by_backend_model"][0]["model"] == "gpt-6.3-astra"

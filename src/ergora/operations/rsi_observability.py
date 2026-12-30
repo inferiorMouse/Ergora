@@ -333,9 +333,13 @@ def _events(state, snap, leaves, signals, *, run=None, capture=None):
             agent_token_rows.append(attempt_tokens[aid])
             for k in attempt_tokens[aid]:
                 metric_observed_attempts[k] += 1
-            telemetry = (observed_attempts.get(aid) or {}).get("telemetry") or {}
+            observed_attempt = observed_attempts.get(aid) or {}
+            telemetry = observed_attempt.get("telemetry") or {}
             raw_backend = telemetry.get("source")
-            raw_model = telemetry.get("observed_model_id")
+            observed_run = observed_attempt.get("run") or {}
+            binding = observed_run.get("binding") if isinstance(observed_run, dict) else None
+            binding_model = binding.get("model") if isinstance(binding, dict) else None
+            raw_model = telemetry.get("observed_model_id") or (binding_model if telemetry.get("available") else None)
             has_source = isinstance(raw_backend, str) and bool(raw_backend)
             if attempt_tokens[aid] or telemetry.get("available") or has_source:
                 attempt_usage_records.append({

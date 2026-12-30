@@ -325,8 +325,17 @@ class CodexBackend(AgentBackend):
             kind = event.get("type")
             if kind in ("thread.started", "turn.started", "turn.completed"):
                 models.extend((event.get("model"), event.get("model_id")))
-            if kind in ("turn.completed", "turn.failed", "error"):
+            if kind in ("turn.completed", "turn.failed"):
                 terminal.append(event)
+            elif kind == "error":
+                # Transient stream reconnect notices precede turn.completed on healthy runs;
+                # keep all other error events (and any error after turn completion) fail-closed.
+                msg = event.get("message")
+                is_transient_reconnect = (
+                    not terminal and isinstance(msg, str) and msg.startswith("Reconnecting...")
+                )
+                if not is_transient_reconnect:
+                    terminal.append(event)
         model = unique_model(models)
         if len(terminal) != 1 or terminal[0]["type"] not in ("turn.completed", "turn.failed"):
             return ProviderMetrics(model)

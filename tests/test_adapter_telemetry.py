@@ -32,6 +32,20 @@ def _jsonl(records):
     ("codex", _jsonl([{"type": "turn.completed", "usage": {"output_tokens": 0}}]),
      (None, TokenUsage(None, None, 0, True))),
     ("codex", _jsonl([*_CODEX, {"type": "error"}]), ("served", TokenUsage())),
+    ("codex", _jsonl([
+        {"type": "turn.started", "model": "served"},
+        {"type": "error", "message": "Reconnecting... 1/5 (stream disconnected before completion)"},
+        {"type": "turn.completed", "usage": {"input_tokens": 31, "cached_input_tokens": 7, "output_tokens": 9}},
+    ]), ("served", TokenUsage(31, 7, 9, True))),
+    ("codex", _jsonl([
+        *_CODEX,
+        {"type": "error", "message": "Reconnecting... 1/5 (after completion)"},
+    ]), ("served", TokenUsage())),
+    ("codex", _jsonl([
+        {"type": "turn.started", "model": "served"},
+        {"type": "error", "message": "Fatal stream error"},
+        {"type": "turn.completed", "usage": {"input_tokens": 31, "cached_input_tokens": 7, "output_tokens": 9}},
+    ]), ("served", TokenUsage())),
     ("claude-code", json.dumps({"type": "result", "modelUsage": {"served": {}},
                                "usage": {"input_tokens": 21, "cache_read_input_tokens": 8, "output_tokens": 2}},
                               indent=2).encode(), ("served", TokenUsage(21, 8, 2, False))),
