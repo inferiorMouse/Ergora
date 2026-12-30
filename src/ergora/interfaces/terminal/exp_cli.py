@@ -16,6 +16,11 @@ from ergora.storage.artifact_query import MAX_OUTPUT_BYTES
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256, read_regular_bytes
 from ergora.storage.state import State, resolve_home
 
+
+def _verify_comparison(state, **options):
+    return rsi_custody.verify_comparison_optimization(state, **options)["verification_receipt"]
+
+
 _ACTIONS = {
     "list": experience.list_runs, "show": experience.show_run, "failures": experience.cluster_failures,
     "telemetry": rsi_observability.bucketed_telemetry, "audit": rsi_observability.passive_affordance_audit,
@@ -26,16 +31,20 @@ _ACTIONS = {
     "decisions": rsi_custody.list_optimizations, "history": rsi_custody.optimization_history,
     "adopt": rsi_custody.record_verification_and_adopt,
     "receipt": rsi_custody.verification_receipt, "feedback": experience.record_feedback,
-    "verify": rsi_custody.verify_candidate_in_subprocess, "reconcile": rsi_custody.reconcile_optimization,
+    "verify": rsi_custody.verify_candidate_in_subprocess,
+    "verify-comparison": _verify_comparison,
+    "reconcile": rsi_custody.reconcile_optimization,
     "assess": experience.assess_adoption, "revert": rsi_custody.revert_adoption,
     "eval-schedule": experience.schedule_evaluation, "eval-observe": experience.observe_evaluation,
     "eval-adjudicate": experience.adjudicate_evaluation, "eval-summary": experience.evaluation_summary,
 }
 
 
-_RECEIPTS = {"verify", "receipt"}
+_RECEIPTS = {"verify", "verify-comparison", "receipt"}
 _DECISIONS = {"adopt", "assess", "revert", "verify", "reconcile"}
-_WRITES = _DECISIONS | {"dismiss", "triage", "feedback", "eval-schedule", "eval-observe", "eval-adjudicate"}
+_ID_SCOPED = _DECISIONS | {"receipt", "history"}
+_WRITES = _DECISIONS | {"verify-comparison", "dismiss", "triage", "feedback", "eval-schedule", "eval-observe", "eval-adjudicate"}
+_TRUST_KEY_MAX_BYTES = 4096
 
 
 def register_exp_parser(commands):
@@ -45,12 +54,16 @@ def register_exp_parser(commands):
 
     def action(name, help_text):
         parser = actions.add_parser(name, help=help_text, description=help_text)
-        if name in _DECISIONS | _RECEIPTS | {"history"}:
+        if name in _ID_SCOPED:
             parser.add_argument("--id", dest="optimization_id", required=True, help="Optimization ID from exp decisions")
             if name not in {"assess", "history"}:
                 parser.add_argument("--expected-revision", required=True, type=int, help="Current revision from exp decisions")
         else:
-            parser.add_argument("--project", required=name in {"inspect", "dismiss", "feedback"}, help="Scope the operation to this project ID")
+            parser.add_argument(
+                "--project",
+                required=name in {"inspect", "dismiss", "feedback", "verify-comparison"},
+                help="Scope the operation to this project ID",
+            )
         parser.add_argument("--json", action="store_true", help="Print the result as JSON")
         return parser
 
@@ -142,9 +155,37 @@ def register_exp_parser(commands):
         "The signed JSON on stdout includes the verdict. Save it with --out for exp adopt --verification. "
         "Recover a lost handoff with exp receipt using the current revision from exp decisions."
     )
+    verify_comparison = action(
+        "verify-comparison",
+        "Authenticate a comparison archive and emit a signed verification receipt",
+    )
+    verify_comparison.description = (
+        "Authenticate a 2-arm or 3-arm comparison archive against --trusted-archive-sha256 or --trust-key-file, "
+        "record the comparison optimization decision, and emit its signed JSON receipt on stdout. "
+        "Save it with --out for exp adopt --verification, or recover it with exp receipt."
+    )
     receipt = action("receipt", "Recover the signed JSON receipt for a pending adoption")
-    for parser in (verify, receipt):
+    for parser in (verify, verify_comparison, receipt):
         parser.add_argument("--out", type=Path, help="Atomically save the signed JSON receipt without replacing a different file")
+    verify_comparison.add_argument("--target-kind", choices=("workflow", "agent", "skill"), required=True,
+                                   help="Kind of artifact compared in the archive")
+    verify_comparison.add_argument("--target-id", required=True, help="Identifier of the target workflow, agent or skill")
+    verify_comparison.add_argument(
+        "--objective",
+        dest="improvement_objective",
+        choices=("efficiency", "capability", "simplification", "reliability"),
+        required=True,
+        help="Predeclared improvement objective matching the comparison archive",
+    )
+    verify_comparison.add_argument("--incumbent-digest", required=True, help="SHA-256 digest of the incumbent artifact")
+    verify_comparison.add_argument("--candidate-digest", required=True, help="SHA-256 digest of the candidate artifact")
+    verify_comparison.add_argument("--archive", type=Path, required=True, help="Sealed comparison archive JSON file")
+    trust_anchor = verify_comparison.add_mutually_exclusive_group(required=True)
+    trust_anchor.add_argument("--trusted-archive-sha256", help="Trusted SHA-256 digest of the comparison archive")
+    trust_anchor.add_argument("--trust-key-file", type=Path, help="Regular file containing the HMAC trust key bytes (up to 4096 bytes)")
+    verify_comparison.add_argument("--workflow", help="Optional workflow ID to include in applicability_scope")
+    verify_comparison.add_argument("--node", help="Optional leaf node path to include in applicability_scope")
+    verify_comparison.add_argument("--opportunity", dest="opportunity_key", help="Optional opportunity_key from exp opportunities linked to this comparison")
     verify.add_argument("--before", required=True, type=Path, help="Incumbent file or bundle directory")
     verify.add_argument("--after", required=True, type=Path, help="Candidate file or bundle directory")
     verify.add_argument("--verifier", required=True, type=Path, help="Trusted Python script for replay and control checks")
@@ -160,7 +201,7 @@ def register_exp_parser(commands):
                            help="Reject the interrupted optimization (abort) or reserve it again (retry)")
     adopt = action("adopt", "Check a signed replay receipt and optionally approve adoption")
     adopt.description = (
-        "Pass the signed JSON from exp verify --out or exp receipt --out to --verification. "
+        "Pass the signed JSON from exp verify --out, exp verify-comparison --out, or exp receipt --out to --verification. "
         "Use its selected_digest and the current optimization revision. Only eligible candidates can be approved."
     )
     adopt.add_argument("--selected-digest", required=True, help="Candidate digest selected in the signed receipt")
@@ -233,6 +274,27 @@ def _options(args):
             raise ValueError("Receipt output already exists. Choose a new file")
         options["replay"] = rsi_custody.CandidateReplay(**{k: options.pop(k) for k in
             ("before", "after", "verifier", "reported_cost_complete", "delta_cost", "path_b_authorized", "ledger", "deps")})
+    if args.operation == "verify-comparison":
+        if args.out is not None and (args.out.exists() or args.out.is_symlink()):
+            raise ValueError("Receipt output already exists. Choose a new file")
+        options["target"] = {"kind": options.pop("target_kind"), "id": options.pop("target_id")}
+        archive_path = options.pop("archive")
+        options["archive_bytes"] = read_regular_bytes(
+            archive_path, max_bytes=assets.MAX_TREE_BYTES, reject_symlink_ancestors=True,
+        )
+        trust_key_file = options.pop("trust_key_file")
+        if trust_key_file is not None:
+            options["trust_key"] = read_regular_bytes(
+                trust_key_file, max_bytes=_TRUST_KEY_MAX_BYTES, reject_symlink_ancestors=True,
+            )
+        scope = {"project": options["project"]}
+        workflow = options.pop("workflow")
+        if workflow is not None:
+            scope["workflow"] = workflow
+        node = options.pop("node")
+        if node is not None:
+            scope["node"] = node
+        options["applicability_scope"] = scope
     if args.operation == "adopt":
         options["promotion"] = rsi_custody.Promotion(options.pop("verification_receipt"), options.pop("selected_digest"),
                                                      options.pop("operator_approved"))

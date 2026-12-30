@@ -36,6 +36,9 @@ _MIN_CACHE_TOKENS = 32_000
 _LOW_CACHE_HIT_RATE = 0.55
 _MIN_UNIQUE_READ_BYTES = 32_768
 _HIGH_REPEATED_READ_RATIO = 0.30
+_MIN_REPEATED_READ_RUNS = 2
+_MIN_REPEATED_READ_DISTINCT_TASKS = 2
+_MAX_READ_BYTE_COUNTER = (1 << 63) - 1
 _MIN_DISPERSION_RUNS = 2
 _DISPERSION_RATIO = 1.5
 _MIN_RELIABILITY_RUNS = 3
@@ -1203,14 +1206,31 @@ def derive_opportunities(
         # 6. Repeated read bytes / tool friction from tools surface
         for tool in surf_data.get("tools") or ():
             uniq_raw = tool.get("unique_read_bytes")
+            unverified_raw = tool.get("unverified_read_bytes")
             rep_raw = tool.get("repeated_read_bytes")
-            uniq = uniq_raw if type(uniq_raw) is int else 0
-            rep = rep_raw if type(rep_raw) is int else 0
-            if uniq >= _MIN_UNIQUE_READ_BYTES and rep / max(1, uniq) >= _HIGH_REPEATED_READ_RATIO:
+            obs_raw = tool.get("observed_runs")
+            uniq = uniq_raw if type(uniq_raw) is int and 0 < uniq_raw <= _MAX_READ_BYTE_COUNTER else 0
+            unverified = (
+                unverified_raw
+                if type(unverified_raw) is int and 0 < unverified_raw <= _MAX_READ_BYTE_COUNTER
+                else 0
+            )
+            rep = rep_raw if type(rep_raw) is int and 0 < rep_raw <= _MAX_READ_BYTE_COUNTER else 0
+            eligible = obs_raw if type(obs_raw) is int and 0 < obs_raw <= _MAX_READ_BYTE_COUNTER else 0
+            total_unique = uniq + unverified
+            if (
+                eligible >= _MIN_REPEATED_READ_RUNS
+                and total_unique >= _MIN_UNIQUE_READ_BYTES
+                and rep / max(1, total_unique) >= _HIGH_REPEATED_READ_RATIO
+            ):
                 tname = f"{tool.get('tool_kind')}:{tool.get('tool_name')}"
-                ratio = rep / max(1, uniq)
-                eligible = int(tool.get("observed_runs") or 0)
+                ratio = rep / max(1, total_unique)
                 w_ids, distinct_tasks, basis = _component_provenance("tools", tname, eligible)
+                if (
+                    basis in ("contributing_runs_manifest_digest", "window_manifest_digest_bound")
+                    and distinct_tasks < _MIN_REPEATED_READ_DISTINCT_TASKS
+                ):
+                    continue
                 items.append(_opportunity(
                     project=surf_proj,
                     family="recurring_execution_overhead",
@@ -1220,8 +1240,11 @@ def derive_opportunities(
                     workflow_id="*",
                     model_id="",
                     observed=(
-                        f"Tool {tname} logged {rep:,} repeated read bytes vs {uniq:,} unique read bytes "
-                        f"(ratio {ratio:.2f}) across {tool.get('observed_runs')} run(s)."
+                        f"Tool {tname} logged {rep:,} repeated read bytes vs {total_unique:,} total unique read bytes "
+                        f"(verified={uniq:,}, unverified={unverified:,}; ratio {ratio:.2f}) across {eligible} run(s)."
+                        if unverified > 0
+                        else f"Tool {tname} logged {rep:,} repeated read bytes vs {total_unique:,} unique read bytes "
+                        f"(ratio {ratio:.2f}) across {eligible} run(s)."
                     ),
                     why_it_matters=(
                         "High re-read ratios indicate missing outline/query affordances, overly narrow slices, "
@@ -1239,7 +1262,9 @@ def derive_opportunities(
                     priority_score=72.0 + min(15.0, ratio * 15.0),
                     metrics={
                         "repeated_read_bytes": rep,
+                        "total_unique_read_bytes": total_unique,
                         "unique_read_bytes": uniq,
+                        "unverified_read_bytes": unverified,
                         "repeat_ratio": round(ratio, 3),
                         "distinct_tasks_basis": basis,
                     },

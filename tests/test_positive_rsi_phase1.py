@@ -2015,3 +2015,385 @@ def test_leaf_skew_p2_regressions_topology_pairing_timeouts_timing_and_diagnosti
     assert p206_cls.failed_attempts["root/a"] == 7
     assert p206_cls.timeout_attempts["root/a"] == 5
 
+
+def test_defect05_repeated_read_ratio_includes_unverified_and_requires_cohort():
+    # 1. Mixed verified + unverified read bytes: exact LPR-01 Fault byte counts across 2 runs / 2 distinct tasks
+    two_task_rows = [
+        {"run_id": "r1", "project": "demo", "workflow_id": "review", "scale_bucket": "small",
+         "status": "completed", "summary": {"manifest_digest": "task-1"}},
+        {"run_id": "r2", "project": "demo", "workflow_id": "review", "scale_bucket": "small",
+         "status": "completed", "summary": {"manifest_digest": "task-2"}},
+    ]
+    mixed_surfaces_by_project = {
+        "demo": {
+            "summary": {
+                "tools": [
+                    {
+                        "tool_kind": "mcp",
+                        "tool_name": "read",
+                        "unique_read_bytes": 220_143,
+                        "unverified_read_bytes": 588_382,
+                        "repeated_read_bytes": 327_402,
+                        "observed_runs": 2,
+                    },
+                ],
+            },
+            "contributing_runs": {"tools": {"mcp:read": ["r1", "r2"]}},
+        },
+    }
+    mixed_rep = _opportunity_index.derive_opportunities(
+        [], {}, two_task_rows, project="demo", surfaces_by_project=mixed_surfaces_by_project,
+    )
+    tool_opps = [o for o in mixed_rep["opportunities"] if o["target"]["id"] == "mcp:read"]
+    assert len(tool_opps) == 1
+    opp = tool_opps[0]
+    assert opp["family"] == "recurring_execution_overhead"
+    assert opp["objective"] == "efficiency"
+    assert opp["statistical_unit"] == {"eligible_runs": 2, "distinct_tasks": 2, "witness_run_ids": ["r1", "r2"]}
+    assert opp["metrics"]["unique_read_bytes"] == 220_143
+    assert opp["metrics"]["unverified_read_bytes"] == 588_382
+    assert opp["metrics"]["total_unique_read_bytes"] == 808_525
+    assert opp["metrics"]["repeated_read_bytes"] == 327_402
+    assert opp["metrics"]["repeat_ratio"] == round(327_402 / (220_143 + 588_382), 3) == 0.405
+
+    # 2. Mixed reads whose true ratio (< 0.30) would have false-fired under the old verified-only denominator
+    below_thresh = {
+        "demo": {
+            "summary": {
+                "tools": [
+                    {
+                        "tool_kind": "mcp",
+                        "tool_name": "read",
+                        "unique_read_bytes": 220_143,
+                        "unverified_read_bytes": 588_382,
+                        "repeated_read_bytes": 200_000,  # 200k / 808.5k = 0.247 < 0.30 (old: 200k / 220k = 0.908)
+                        "observed_runs": 2,
+                    },
+                ],
+            },
+            "contributing_runs": {"tools": {"mcp:read": ["r1", "r2"]}},
+        },
+    }
+    assert _opportunity_index.derive_opportunities(
+        [], {}, two_task_rows, project="demo", surfaces_by_project=below_thresh,
+    )["opportunities"] == []
+
+    # 3. Pure unverified reads (unique_read_bytes == 0, unverified_read_bytes > 0) still detect genuine multi-task churn
+    unverified_only = {
+        "demo": {
+            "summary": {
+                "tools": [
+                    {
+                        "tool_kind": "mcp",
+                        "tool_name": "read",
+                        "unique_read_bytes": 0,
+                        "unverified_read_bytes": 100_000,
+                        "repeated_read_bytes": 45_000,
+                        "observed_runs": 2,
+                    },
+                ],
+            },
+            "contributing_runs": {"tools": {"mcp:read": ["r1", "r2"]}},
+        },
+    }
+    unv_opps = _opportunity_index.derive_opportunities(
+        [], {}, two_task_rows, project="demo", surfaces_by_project=unverified_only,
+    )["opportunities"]
+    assert len(unv_opps) == 1
+    assert unv_opps[0]["metrics"]["total_unique_read_bytes"] == 100_000
+    assert unv_opps[0]["metrics"]["unique_read_bytes"] == 0
+    assert unv_opps[0]["metrics"]["unverified_read_bytes"] == 100_000
+    assert unv_opps[0]["metrics"]["repeat_ratio"] == 0.45
+
+    # 4. Single-run outlier (observed_runs == 1) MUST NOT fire even when contributing_runs has 2 distinct tasks
+    single_run_surfaces = {
+        "demo": {
+            "summary": {
+                "tools": [
+                    {
+                        "tool_kind": "mcp",
+                        "tool_name": "read",
+                        "unique_read_bytes": 220_143,
+                        "unverified_read_bytes": 588_382,
+                        "repeated_read_bytes": 327_402,
+                        "observed_runs": 1,
+                    },
+                ],
+            },
+            "contributing_runs": {"tools": {"mcp:read": ["r1", "r2"]}},
+        },
+    }
+    assert _opportunity_index.derive_opportunities(
+        [], {}, two_task_rows, project="demo", surfaces_by_project=single_run_surfaces,
+    )["opportunities"] == []
+
+    # 4b. Malformed, negative, boolean, or oversized (> int64 max) byte counters MUST NOT crash or fire
+    for bad_counters in (
+        {"unique_read_bytes": -100_000, "unverified_read_bytes": 100_000, "repeated_read_bytes": 50_000},
+        {"unique_read_bytes": True, "unverified_read_bytes": False, "repeated_read_bytes": 100_000},
+        {"unique_read_bytes": 100_000, "unverified_read_bytes": 0, "repeated_read_bytes": 10**315},
+        {"unique_read_bytes": 10**315, "unverified_read_bytes": 0, "repeated_read_bytes": 100_000},
+    ):
+        bad_surfaces = {
+            "demo": {
+                "summary": {
+                    "tools": [
+                        {
+                            "tool_kind": "mcp",
+                            "tool_name": "read",
+                            "observed_runs": 2,
+                            **bad_counters,
+                        },
+                    ],
+                },
+                "contributing_runs": {"tools": {"mcp:read": ["r1", "r2"]}},
+            },
+        }
+        out_bad = _opportunity_index.derive_opportunities(
+            [], {}, two_task_rows, project="demo", surfaces_by_project=bad_surfaces,
+        )["opportunities"]
+        if bad_counters["unverified_read_bytes"] == 100_000 and bad_counters["unique_read_bytes"] == -100_000:
+            # Negative unique_read_bytes is clamped to 0, leaving genuine positive unverified_read_bytes
+            assert len(out_bad) == 1
+            assert out_bad[0]["metrics"]["unique_read_bytes"] == 0
+            assert out_bad[0]["metrics"]["total_unique_read_bytes"] == 100_000
+        else:
+            assert out_bad == []
+
+    # 5. Multi-run single-task retries (observed_runs == 2, distinct_tasks == 1) MUST NOT fire
+    same_task_rows = [
+        {"run_id": "s1", "project": "demo", "workflow_id": "review", "scale_bucket": "small",
+         "status": "completed", "summary": {"manifest_digest": "same-task"}},
+        {"run_id": "s2", "project": "demo", "workflow_id": "review", "scale_bucket": "small",
+         "status": "completed", "summary": {"manifest_digest": "same-task"}},
+    ]
+    same_task_surfaces = {
+        "demo": {
+            "summary": {
+                "tools": [
+                    {
+                        "tool_kind": "mcp",
+                        "tool_name": "read",
+                        "unique_read_bytes": 100_000,
+                        "unverified_read_bytes": 0,
+                        "repeated_read_bytes": 80_000,
+                        "observed_runs": 2,
+                    },
+                ],
+            },
+            "contributing_runs": {"tools": {"mcp:read": ["s1", "s2"]}},
+        },
+    }
+    assert _opportunity_index.derive_opportunities(
+        [], {}, same_task_rows, project="demo", surfaces_by_project=same_task_surfaces,
+    )["opportunities"] == []
+    # Also blocked under window_manifest_digest_bound when all rows share one manifest_digest
+    assert _opportunity_index.derive_opportunities(
+        [], same_task_surfaces["demo"]["summary"], same_task_rows, project="demo",
+    )["opportunities"] == []
+
+
+def test_exp_verify_comparison_cli_end_to_end_and_rejections(forge_builder, monkeypatch, capsys, tmp_path):
+    import os
+
+    from ergora.storage import blobs
+
+    state, build, make_runner, key = forge_builder
+    arms = {
+        "incumbent": build("incumbent", prompt="Verbose legacy prompt. " * 20),
+        "simplified": build("simplified", prompt="Concise."),
+    }
+
+    def grade_pass(_arm, case, _repeat):
+        if case == "fault":
+            return {"decision": "request-changes", "defects": ["scope"], "audited": True}
+        return {"decision": "approve", "defects": [], "audited": True}
+
+    _grader(monkeypatch, grade_pass)
+    runner = make_runner()
+    archive = runner.compare(arms, _manifest(arms, runner, improvement_objective="simplification"), key=key)
+    inc_digest = arms["incumbent"].digests()["workflow_digest"]
+    cand_digest = arms["simplified"].digests()["workflow_digest"]
+    opp_key = "a" * 64
+
+    archive_path = tmp_path / "comparison-archive.json"
+    archive_path.write_bytes(archive)
+    key_path = tmp_path / "trust.key"
+    key_path.write_bytes(key)
+    receipt_path = tmp_path / "receipt.json"
+
+    base_args = [
+        "verify-comparison",
+        "--project", "demo",
+        "--target-kind", "workflow",
+        "--target-id", "review",
+        "--objective", "simplification",
+        "--incumbent-digest", inc_digest,
+        "--candidate-digest", cand_digest,
+        "--archive", str(archive_path),
+        "--workflow", "review",
+        "--node", "root/audit",
+        "--opportunity", opp_key,
+    ]
+
+    # Argparse enforces mutually exclusive required trust anchor
+    for bad_trust in ([], ["--trusted-archive-sha256", sha256_bytes(archive), "--trust-key-file", str(key_path)]):
+        with pytest.raises(SystemExit) as exited:
+            cli.parser().parse_args(["--home", str(state.root), "exp", *base_args, *bad_trust])
+        assert exited.value.code == 2
+
+    # Fail-closed rejections before recording any decision:
+    # 1. Existing --out path rejected before mutating SQLite
+    receipt_path.write_bytes(b"keep-me")
+    err = _exp(state, capsys, *base_args, "--trust-key-file", key_path, "--out", receipt_path, code=2)
+    assert "exists" in err
+    assert receipt_path.read_bytes() == b"keep-me"
+    assert rsi_custody.list_optimizations(state, project="demo")["decisions"] == []
+    receipt_path.unlink()
+
+    # 2. Wrong key, short key, oversized key (>4096 bytes), symlink key/archive, tampered archive, bad sha256
+    wrong_key = tmp_path / "wrong.key"
+    wrong_key.write_bytes(secrets.token_bytes(32))
+    assert "authentication failed" in _exp(
+        state, capsys, *base_args, "--trust-key-file", wrong_key, "--out", receipt_path, code=2,
+    )
+    assert not receipt_path.exists()
+
+    short_key = tmp_path / "short.key"
+    short_key.write_bytes(b"too-short")
+    assert "at least 32 bytes" in _exp(
+        state, capsys, *base_args, "--trust-key-file", short_key, "--out", receipt_path, code=2,
+    )
+    assert not receipt_path.exists()
+
+    big_key = tmp_path / "big.key"
+    big_key.write_bytes(b"k" * 4097)
+    assert _exp(state, capsys, *base_args, "--trust-key-file", big_key, "--out", receipt_path, code=2)
+    assert not receipt_path.exists()
+
+    tampered_archive = tmp_path / "tampered-archive.json"
+    tampered_archive.write_bytes(canonical_json_bytes({**json.loads(archive), "hmac": "0" * 64}))
+    tampered_args = [str(tampered_archive) if a == str(archive_path) else a for a in base_args]
+    assert "authentication failed" in _exp(
+        state, capsys, *tampered_args, "--trust-key-file", key_path, "--out", receipt_path, code=2,
+    )
+    assert not receipt_path.exists()
+
+    assert "authentication failed" in _exp(
+        state, capsys, *base_args, "--trusted-archive-sha256", "0" * 64, "--out", receipt_path, code=2,
+    )
+    assert not receipt_path.exists()
+
+    if os.name == "posix":
+        link_key = tmp_path / "link.key"
+        link_key.symlink_to(key_path)
+        assert _exp(state, capsys, *base_args, "--trust-key-file", link_key, "--out", receipt_path, code=2)
+        assert not receipt_path.exists()
+
+        link_archive = tmp_path / "link-archive.json"
+        link_archive.symlink_to(archive_path)
+        link_args = [str(link_archive) if a == str(archive_path) else a for a in base_args]
+        assert _exp(state, capsys, *link_args, "--trust-key-file", key_path, "--out", receipt_path, code=2)
+        assert not receipt_path.exists()
+
+        real_dir = tmp_path / "real_parent"
+        real_dir.mkdir()
+        (real_dir / "archive.json").write_bytes(archive)
+        (real_dir / "trust.key").write_bytes(key)
+        link_dir = tmp_path / "link_parent"
+        link_dir.symlink_to(real_dir)
+        assert _exp(state, capsys, *base_args, "--trust-key-file", link_dir / "trust.key", "--out", receipt_path, code=2)
+        assert not receipt_path.exists()
+        link_parent_args = [
+            str(link_dir / "archive.json") if a == str(archive_path) else a for a in base_args
+        ]
+        assert _exp(state, capsys, *link_parent_args, "--trust-key-file", key_path, "--out", receipt_path, code=2)
+        assert not receipt_path.exists()
+
+    assert rsi_custody.list_optimizations(state, project="demo")["decisions"] == []
+
+    # Full CLI end-to-end with --trust-key-file (works even without --json because verify-comparison is in _RECEIPTS)
+    rc = cli.main(["--home", str(state.root), "exp", *base_args, "--trust-key-file", str(key_path), "--out", str(receipt_path)])
+    captured = capsys.readouterr()
+    assert rc == 0, captured
+    signed = json.loads(captured.out)
+    assert signed["evidence_kind"] == "comparison"
+    assert signed["verdict"] == "eligible"
+    assert signed["winner_arm"] == "simplified"
+    assert signed["comparative_verdict"] == "parsimony_gain"
+    assert signed["selected_digest"] == cand_digest
+    assert signed["applicability_scope"] == {"project": "demo", "workflow": "review", "node": "root/audit"}
+    assert receipt_path.read_bytes() == canonical_json_bytes(signed)
+    if os.name == "posix":
+        assert receipt_path.stat().st_mode & 0o777 == 0o600
+
+    # Stored decision links opportunity_key and verification_blob matches signed receipt byte-for-byte
+    current, = rsi_custody.list_optimizations(state, project="demo")["decisions"]
+    assert current["id"] == signed["optimization_id"]
+    assert current["opportunity_key"] == opp_key
+    assert blobs.get_blob(state, current["verification_blob"]) == canonical_json_bytes(signed)
+
+    # exp receipt recovers the exact same signed receipt
+    recovered = _exp(
+        state, capsys,
+        "receipt", "--id", signed["optimization_id"], "--expected-revision", signed["revision"],
+    )
+    assert recovered == signed
+
+    # exp adopt -> exp assess -> exp revert
+    adopted = _exp(
+        state, capsys,
+        "adopt", "--id", signed["optimization_id"], "--expected-revision", signed["revision"],
+        "--selected-digest", cand_digest, "--verification", receipt_path, "--approve",
+    )
+    assert adopted["status"] == "adopted" and adopted["selected_digest"] == cand_digest
+
+    assessed = _exp(state, capsys, "assess", "--id", adopted["id"])
+    assert assessed["status"] == "adopted"
+    assert assessed["assessment"] == "insufficient_exposure"
+
+    reverted = _exp(
+        state, capsys,
+        "revert", "--id", assessed["id"], "--expected-revision", assessed["revision"],
+        "--reason", "verify-comparison cli e2e revert",
+    )
+    assert reverted["status"] == "reverted" and reverted["selected_digest"] == inc_digest
+
+    # --trusted-archive-sha256 path succeeds cleanly on a distinct candidate archive
+    arms_sha = {
+        "incumbent": arms["incumbent"],
+        "simplified": build("simplified", prompt="Tiny."),
+    }
+    runner_sha = make_runner()
+    archive_sha_bytes = runner_sha.compare(
+        arms_sha, _manifest(arms_sha, runner_sha, improvement_objective="simplification", sampling={"seed": 11}), key=key,
+    )
+    archive_sha_path = tmp_path / "comparison-sha.json"
+    archive_sha_path.write_bytes(archive_sha_bytes)
+    receipt_sha_path = tmp_path / "receipt-sha.json"
+    cand_sha_digest = arms_sha["simplified"].digests()["workflow_digest"]
+
+    signed_sha = _exp(
+        state, capsys,
+        "verify-comparison",
+        "--project", "demo",
+        "--target-kind", "workflow",
+        "--target-id", "review",
+        "--objective", "simplification",
+        "--incumbent-digest", inc_digest,
+        "--candidate-digest", cand_sha_digest,
+        "--archive", archive_sha_path,
+        "--trusted-archive-sha256", sha256_bytes(archive_sha_bytes),
+        "--out", receipt_sha_path,
+    )
+    assert signed_sha["verdict"] == "eligible"
+    assert signed_sha["selected_digest"] == cand_sha_digest
+    assert receipt_sha_path.read_bytes() == canonical_json_bytes(signed_sha)
+    adopted_sha = _exp(
+        state, capsys,
+        "adopt", "--id", signed_sha["optimization_id"], "--expected-revision", signed_sha["revision"],
+        "--selected-digest", cand_sha_digest, "--verification", receipt_sha_path, "--approve",
+    )
+    assert adopted_sha["status"] == "adopted" and adopted_sha["selected_digest"] == cand_sha_digest
+
+
