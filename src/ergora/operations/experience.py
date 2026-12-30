@@ -252,7 +252,9 @@ def cluster_failures(state, *, project=None, window_runs=30, group_by="signature
 
 
 def find_observed_cluster(state, *, project, cluster_key, run_id=None, max_runs=MAX_ROWS):
-    """Find an actual event or active feedback witness before any display limits."""
+    """Find an actual event, active feedback, or fast positive-opportunity witness before display limits."""
+    from ergora.operations import _opportunity_index
+
     state = _reader(state)
     ids = [run_id] if run_id is not None else [rid for _, rid in run_window(state, project, max_runs)]
     recent = set(ids)
@@ -266,6 +268,26 @@ def find_observed_cluster(state, *, project, cluster_key, run_id=None, max_runs=
                     witness = {**snap, "group_by": mode, "seq": item["seq"], "cluster_key": cluster_key}
                     witness["sha256"] = state.read_query(lambda db, w=witness: incident_clusters.witness_digest(db, w))
                     return witness
+    with state.connect(timeout=0.05) as db:
+        candidates = _opportunity_index.fast_sqlite_opportunity_candidates(
+            db,
+            project,
+            run_id,
+            window_runs=30,
+            deadline=monotonic() + 2.0,
+            include_dismissed=True,
+        )
+    for cand in candidates:
+        if cand["opportunity_key"] != cluster_key:
+            continue
+        witness_rids = [run_id] if run_id is not None else list(cand.get("witness_run_ids") or ())
+        for witness_rid in witness_rids:
+            snap = _run_fence(state, witness_rid, project)
+            if snap["latest_seq"] <= 0:
+                continue
+            witness = {**snap, "group_by": "opportunity", "seq": snap["latest_seq"], "cluster_key": cluster_key}
+            witness["sha256"] = state.read_query(lambda db_, w=witness: incident_clusters.witness_digest(db_, w))
+            return witness
     return None
 
 
@@ -286,6 +308,8 @@ def _hint(group, project, rid):
 
 
 def advisory_hint(state, run_id, *, project=None, window_runs=30) -> dict | None:
+    from ergora.operations import _opportunity_index
+
     deadline = monotonic() + 0.085
     try:
         with _reader(state).connect(timeout=0.01) as db:
@@ -298,10 +322,15 @@ def advisory_hint(state, run_id, *, project=None, window_runs=30) -> dict | None
             project = row[0]
             ids = [run_id, *(r[0] for r in db.execute("SELECT run_id FROM autopilot_runs WHERE project=? AND run_id!=? "
                     "ORDER BY updated_at DESC,run_id DESC LIMIT ?", (project, run_id, _limit(window_runs) - 1)))]
+            # Failure clusters always preempt positive-RSI opportunities.
             for group in incident_clusters.clusters(_advisory_streams(db, ids, deadline), "signature"):
                 if (group["actionable"] and run_id in group["run_ids"]
                         and not rsi_custody.is_advisory_dismissed(db, project, group["cluster_key"])):
                     return _hint(group, project, run_id) if monotonic() < deadline else None
+            if monotonic() < deadline:
+                return _opportunity_index.fast_sqlite_opportunity_hint(
+                    db, project, run_id, window_runs=window_runs, deadline=deadline,
+                )
     except (ValueError, OSError, sqlite3.OperationalError, InspectionChangedError, WalWithoutShmError):
         return None
     return None

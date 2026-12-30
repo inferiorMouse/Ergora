@@ -20,8 +20,9 @@ _ACTIONS = {
     "list": experience.list_runs, "show": experience.show_run, "failures": experience.cluster_failures,
     "telemetry": rsi_observability.bucketed_telemetry, "audit": rsi_observability.passive_affordance_audit,
     "trajectories": rsi_observability.trajectory_view,
+    "opportunities": rsi_observability.positive_opportunities,
     "diff": experience.diff_runs, "read": experience.read_ref, "inspect": experience.inspect_incidents,
-    "dismiss": experience.dismiss_advisory, "triage": experience.triage_packet,
+    "dismiss": rsi_observability.dismiss_advisory, "triage": experience.triage_packet,
     "decisions": rsi_custody.list_optimizations, "history": rsi_custody.optimization_history,
     "adopt": rsi_custody.record_verification_and_adopt,
     "receipt": rsi_custody.verification_receipt, "feedback": experience.record_feedback,
@@ -76,6 +77,7 @@ def register_exp_parser(commands):
         ("telemetry", "Summarize outcomes, timing, usage and passive surface telemetry by workflow and input size"),
         ("audit", "Inspect tool error bursts, permission denials and grants with no observed use"),
         ("trajectories", "Show per-run outcomes, retries and review signals, including successful runs"),
+        ("opportunities", "Discover positive efficiency, simplification/unhobbling, reliability and capability opportunities"),
     ):
         view = action(name, description)
         view.add_argument("--extra-home", metavar="PATH", type=Path, action="append", dest="extra_homes", default=[],
@@ -83,6 +85,12 @@ def register_exp_parser(commands):
         view.add_argument("--workflow", help="Filter by workflow ID before selecting the run window")
         view.add_argument("--window", "--limit", dest="window_runs", metavar="N", type=int, default=50,
                           help="Inspect the N most recently updated matching runs (1 to 1000, default %(default)s)")
+        if name == "opportunities":
+            view.add_argument(
+                "--objective",
+                choices=("efficiency", "capability", "simplification", "reliability"),
+                help="Filter opportunities by predeclared improvement objective",
+            )
 
     diff = action("diff", "Compare two run snapshots")
     diff.add_argument("run_a", help="First run ID")
@@ -105,8 +113,9 @@ def register_exp_parser(commands):
 
     _feedback_arguments(action("feedback", "Attach independent evidence to a verified outcome"))
 
-    dismiss = action("dismiss", "Dismiss a project cluster for this version of Ergora")
-    dismiss.add_argument("--cluster", dest="cluster_key", required=True, help="Cluster key from exp failures")
+    dismiss = action("dismiss", "Dismiss a project failure cluster or positive opportunity for this version of Ergora")
+    dismiss.add_argument("--cluster", "--opportunity", dest="cluster_key", required=True,
+                         help="Cluster key from exp failures or opportunity_key from exp opportunities")
     dismiss.add_argument("--run", dest="run_id", help="Verify this specific witness, including outside the recent window")
     dismiss.add_argument("--reason", help="Record why this advisory was dismissed")
 
@@ -231,11 +240,25 @@ def _options(args):
 
 
 def render_advisory(hint, *, home=None):
-    inspect, triage, dismiss = (hint["actions"][name] for name in ("inspect", "triage", "dismiss"))
-    runs = [arg for run in inspect["run_ids"] for arg in ("--run", run)]
     command = ["ergora"]
     if home is not None:
         command.extend(["--home", str(home)])
+    if hint.get("kind") == "opportunity":
+        opp = hint["actions"]["opportunities"]
+        dismiss = hint["actions"]["dismiss"]
+        opp_cmd = [*command, "exp", "opportunities", "--project", opp["project"]]
+        if opp.get("workflow"):
+            opp_cmd.extend(["--workflow", opp["workflow"]])
+        return {
+            **hint,
+            "opportunities_command": shlex.join(opp_cmd),
+            "dismiss_command": shlex.join([
+                *command, "exp", "dismiss", "--project", dismiss["project"],
+                "--opportunity", dismiss["opportunity_key"], "--run", dismiss["run_id"],
+            ]),
+        }
+    inspect, triage, dismiss = (hint["actions"][name] for name in ("inspect", "triage", "dismiss"))
+    runs = [arg for run in inspect["run_ids"] for arg in ("--run", run)]
     directory = "incident-" + canonical_sha256([hint["cluster_key"], inspect])[:16]
     return {**hint,
             "inspect_command": shlex.join([*command, "exp", "inspect", "--project", inspect["project"], *runs,
@@ -330,12 +353,22 @@ def maybe_emit_advisory(state, run, *, stream=None) -> dict | None:
         hint = (run["rsi_advisory"] if "rsi_advisory" in run else
                 experience.advisory_hint(state, run["run_id"], project=run.get("project")))
         if hint:
-            if "inspect_command" not in hint:
-                hint = render_advisory(hint, home=state.root if state.root != resolve_home() else None)
-            print(f"RSI Advisory Hint — {hint['summary']} (cluster {hint['cluster_key']})\n"
-                  "Inspect this failure and investigate a fix?\n"
-                  f"  {hint['inspect_command']}\n"
-                  f"  {hint['triage_command']}\n"
-                  f"  {hint['dismiss_command']}", file=stream if stream is not None else sys.stderr)
+            if hint.get("kind") == "opportunity":
+                if "opportunities_command" not in hint:
+                    hint = render_advisory(hint, home=state.root if state.root != resolve_home() else None)
+                print(
+                    f"RSI Positive Opportunity — {hint['summary']} ({hint['opportunity_key'][:12]})\n"
+                    f"  {hint['opportunities_command']}\n"
+                    f"  {hint['dismiss_command']}",
+                    file=stream if stream is not None else sys.stderr,
+                )
+            else:
+                if "inspect_command" not in hint:
+                    hint = render_advisory(hint, home=state.root if state.root != resolve_home() else None)
+                print(f"RSI Advisory Hint — {hint['summary']} (cluster {hint['cluster_key']})\n"
+                      "Inspect this failure and investigate a fix?\n"
+                      f"  {hint['inspect_command']}\n"
+                      f"  {hint['triage_command']}\n"
+                      f"  {hint['dismiss_command']}", file=stream if stream is not None else sys.stderr)
         return hint
     return None

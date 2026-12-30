@@ -30,6 +30,7 @@ from ergora.storage.state import State
 _SHA = re.compile("[0-9a-f]{64}")
 _ARMS = ("before", "after")
 _ROLES = ("incumbent", "simplified", "proposed")
+IMPROVEMENT_OBJECTIVES = frozenset({"efficiency", "capability", "simplification", "reliability"})
 COUNTERFACTUAL_CHECK = "template-forge.counterfactual"
 _KINDS = {"review_fault", "review_clean", "development", "refactoring", "optimization",
           "standalone_skill", "read_only_qualification"}
@@ -351,18 +352,35 @@ class ComparisonManifest:
     subject_digest: str = ""
     writer_arm: str = ""
     workspace_sha256: str = ""
+    improvement_objective: str = ""
     _pin: str = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "_pin", canonical_sha256(self._data()))
 
+    def _validate_improvement_objective(self) -> None:
+        if not isinstance(self.improvement_objective, str) or (
+            self.improvement_objective and self.improvement_objective not in IMPROVEMENT_OBJECTIVES
+        ):
+            raise ValueError("Unsupported improvement_objective")
+
     def _data(self) -> dict:
-        return {k: v for k, v in vars(self).items() if k != "_pin"} | {
+        self._validate_improvement_objective()
+        default_writer = (
+            ""
+            if self.subject_digest
+            else ("simplified" if self.arms.keys() == {"incumbent", "simplified"} else "proposed")
+        )
+        base = {k: v for k, v in vars(self).items() if k not in {"_pin", "improvement_objective"}}
+        if self.improvement_objective != "":
+            base["improvement_objective"] = self.improvement_objective
+        return base | {
             "cases": [asdict(c) | {"role": "target" if c.is_target else "control"} for c in self.cases],
             "oracle_sha256": workload_oracle_sha256(),
-            "writer_arm": self.writer_arm or ("" if self.subject_digest else "proposed")}
+            "writer_arm": self.writer_arm or default_writer}
 
     def document(self) -> dict:
+        self._validate_improvement_objective()
         data = deepcopy(self._data())
         if canonical_sha256(data) != self._pin:
             raise ValueError("Frozen comparison manifest changed")
@@ -393,7 +411,7 @@ class ComparisonManifest:
                     or not _SHA.fullmatch(self.subject_digest)
                     or any(case.kind != "read_only_qualification" for case in self.cases)):
                 raise ValueError("Expected a single immutable subject without a writer")
-        elif (self.arms.keys() not in ({"incumbent", "proposed"}, set(_ROLES))
+        elif (self.arms.keys() not in ({"incumbent", "proposed"}, {"incumbent", "simplified"}, set(_ROLES))
               or (self.writer_arm and self.writer_arm not in self.arms.keys() - {"incumbent"})
               or not self.leaf.strip() or not self.attempt.strip() or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", self.head)):
             raise ValueError("Expected authorized comparison arms and writer scope")
@@ -1087,14 +1105,35 @@ def _comparison(left: dict, right: dict, a: dict, b: dict, binding: dict, regres
         burdens.add(-1)
     burdens.discard(0)
     burden_uncertain = False
+    reliability_mode = binding.get("improvement_objective") == "reliability"
+    left_comp = left.get("operational_completion_rate")
+    right_comp = right.get("operational_completion_rate")
+    reliability_improved = (
+        reliability_mode
+        and isinstance(left_comp, int | float)
+        and isinstance(right_comp, int | float)
+        and right_comp > left_comp
+        and right["completed"] == right["scheduled"]
+        and right["violations"] == 0
+        and right["fabricated_allegations"] == 0
+        and right["controls_intact"] is True
+        and right["qualification"] == "qualified"
+        and not regressions
+        and all(q >= -tol.get("quality", 0) for q in quality)
+    )
     if right["qualification"] == "rejected":
         result = "regression"
-    elif (len(quality) < binding["min_repeats"] or len(directions) != 1
-            or left["measurement_context"] != right["measurement_context"]
-            or "inconclusive" in {left["qualification"], right["qualification"]}):
+    elif (
+        len(quality) < binding["min_repeats"]
+        or left["measurement_context"] != right["measurement_context"]
+        or "inconclusive" in {left["qualification"], right["qualification"]}
+        or (not reliability_improved and len(directions) != 1)
+    ):
         result = "inconclusive"
     elif right["qualification"] == "ineligible":
         result = "ineligible"
+    elif reliability_improved:
+        result = "reliability_gain"
     elif directions == {-1}:
         result = "regression"
     elif directions == {1} or left["qualification"] in {"rejected", "ineligible"}:
@@ -1116,7 +1155,7 @@ def protected_verdict(verdict: str, lost: list[str], gained: list[str] | None = 
         return verdict
     if gained is None:
         return "regression" if lost else verdict
-    if (lost and gained) or (lost and verdict == "quality_gain") or (gained and verdict == "regression"):
+    if (lost and gained) or (lost and verdict in {"quality_gain", "reliability_gain"}) or (gained and verdict == "regression"):
         return "inconclusive"
     if lost:
         return "regression"
@@ -1125,7 +1164,7 @@ def protected_verdict(verdict: str, lost: list[str], gained: list[str] | None = 
 
 def select_winner(comparisons: dict[str, dict], incumbent_qualified: bool) -> tuple[str | None, str]:
     """Choose only demonstrated improvements. A tie between distinct improvements is unresolved."""
-    wins = {"quality_gain", "parsimony_gain"}
+    wins = {"quality_gain", "parsimony_gain", "reliability_gain"}
     opponents = {"proposed": "P-I", "simplified": "S-I"}
     challengers = {role: comparisons[key]["verdict"] for role, key in opponents.items() if key in comparisons}
     better = {role: verdict for role, verdict in challengers.items() if verdict in wins}

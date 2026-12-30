@@ -10,6 +10,7 @@ import json
 import math
 import sqlite3
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from statistics import median
@@ -19,8 +20,8 @@ from ergora.agents.attempts import run_delivery
 from ergora.agents.mcp import audit
 from ergora.autopilot.coordination import engine
 from ergora.evidence import mcp_cleanup
-from ergora.improvement import incident_clusters, rsi_feedback
-from ergora.operations import _search_path, experience, surface_telemetry
+from ergora.improvement import incident_clusters, rsi_custody, rsi_feedback
+from ergora.operations import _opportunity_index, _search_path, experience, surface_telemetry
 from ergora.operations._attempt_diagnostics import DENIED, RECEIPT_ERRORS, SHELL_TOOLS, Diagnostics, inspect_attempt
 from ergora.storage import assets
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS
@@ -538,7 +539,13 @@ def _observe_run(
     timing = _timing_decomposition(classification, wall_window_us, complete=complete)
     if not complete:
         token_coverage = {k: {**v, "complete": False} for k, v in token_coverage.items()}
-    usage_slice = {**usage_slice, "complete": complete}
+    admitted_routes = (run.get("admission") or {}).get("routes") or ()
+    admitted_regimes = sorted({
+        f"{route.get('tool')}/{route.get('model')}"
+        for route in admitted_routes
+        if isinstance(route, dict) and route.get("tool") and route.get("model")
+    })
+    usage_slice = {**usage_slice, "complete": complete, "admitted_regimes": admitted_regimes}
     run_complete_override = False if not complete else None
     row: dict[str, Any] = {
         "run_id": rid, "project": snap["project"], "workflow_id": snap["workflow_id"], "status": snap["status"],
@@ -797,6 +804,218 @@ def bucketed_telemetry(state: State, *, project=None, window_runs=50, workflow=N
     return result
 
 
+def _accumulate_grant_audit(
+    permissions: dict[tuple[str, str, str, str], dict[str, Any]],
+    row: Mapping[str, Any],
+    leaves: Mapping[str, Mapping[str, Any]],
+    signals: Mapping[str, _Leaf],
+    *,
+    include_witnesses: bool = False,
+    require_complete_for_unobserved: bool = False,
+) -> None:
+    """Accumulate per-(project, workflow, leaf, grant) declaration/dispatch/use counts."""
+    complete_evidence = not require_complete_for_unobserved or row.get("incomplete_attempts") == 0
+    for path, leaf in leaves.items():
+        sig = signals[path]
+        for grant in sorted(set(_grants(leaf)) | sig.tools):
+            key = (row["project"], row["workflow_id"], path, grant)
+            entry = permissions.get(key)
+            if entry is None:
+                entry = {
+                    "declared_runs": 0,
+                    "dispatched_runs": 0,
+                    "observed_runs": 0,
+                    **({"witness_run_ids": []} if include_witnesses else {}),
+                }
+                permissions[key] = entry
+            if complete_evidence:
+                entry["declared_runs"] += 1
+                if sig.attempts:
+                    entry["dispatched_runs"] += 1
+                    if include_witnesses:
+                        entry["witness_run_ids"].append(row["run_id"])
+            if grant in sig.used:
+                entry["observed_runs"] += 1
+
+
+class _PerProjectSurfaceFold:
+    """Route Autopilot runs into per-project SurfaceFold instances without cross-project mixing."""
+
+    def __init__(self) -> None:
+        self.folds: dict[str, surface_telemetry.SurfaceFold] = {}
+
+    def observe_autopilot_run(self, state: State, snap: dict[str, Any], *args: Any, **kwargs: Any) -> None:
+        owner = str(snap["project"])
+        fold = self.folds.get(owner)
+        if fold is None:
+            fold = surface_telemetry.SurfaceFold()
+            self.folds[owner] = fold
+        fold.observe_autopilot_run(state, snap, *args, **kwargs)
+
+
+def _compute_positive_opportunities(
+    state: State,
+    *,
+    project=None,
+    window_runs=50,
+    workflow=None,
+    objective=None,
+    extra_homes=(),
+    max_witnesses: int | None = 6,
+    check_dismissals: bool = True,
+) -> dict[str, Any]:
+    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    usage_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    all_rows: list[dict[str, Any]] = []
+    project_folds = _PerProjectSurfaceFold()
+    permissions: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    for row, leaves, signals, _, _, usage_slice in _window(
+        state, project, window_runs, workflow, extra_homes=extra_homes, surface_fold=project_folds,  # type: ignore[arg-type]
+    ):
+        pkey = (row["project"], row["workflow_id"], row["scale_bucket"])
+        groups[pkey].append(row)
+        usage_groups[pkey].append(usage_slice)
+        observed_regimes = sorted({
+            f"{rec['backend']}/{rec['model']}"
+            for rec in usage_slice["records"]
+            if rec.get("backend") not in (None, "", "unknown")
+            and rec.get("model") not in (None, "", "unknown")
+        })
+        all_rows.append({
+            **row,
+            "model_regimes": observed_regimes or list(usage_slice.get("admitted_regimes") or ()),
+        })
+        _accumulate_grant_audit(
+            permissions,
+            row,
+            leaves,
+            signals,
+            include_witnesses=True,
+            require_complete_for_unobserved=True,
+        )
+    unobserved_in_window = [
+        {"project": owner, "workflow_id": wf, "leaf": path, "grant": grant, **counts}
+        for (owner, wf, path, grant), counts in sorted(permissions.items())
+        if counts["dispatched_runs"] > 0 and counts["observed_runs"] == 0
+    ]
+    if project is not None and project not in project_folds.folds:
+        project_folds.folds[project] = surface_telemetry.SurfaceFold()
+    surfaces_by_project: dict[str, dict[str, Any]] = {}
+    for owner, fold in sorted(project_folds.folds.items()):
+        fold.observe_standalone_runs(state, project=owner, workflow=workflow, extra_homes=extra_homes, limit=window_runs)
+        surfaces_by_project[owner] = {
+            "summary": fold.summarize(),
+            "contributing_runs": fold.contributing_run_ids(),
+        }
+    buckets = [
+        {**_bucket((wf, scale), rows, [], usage_groups[(owner, wf, scale)]), "project": owner}
+        for (owner, wf, scale), rows in sorted(groups.items())
+    ]
+
+    report = _opportunity_index.derive_opportunities(
+        buckets,
+        {},
+        all_rows,
+        audit={"unobserved_in_window": unobserved_in_window},
+        project=project,
+        objective=objective,
+        max_witnesses=max_witnesses,
+        surfaces_by_project=surfaces_by_project,
+    )
+    if check_dismissals and report.get("opportunities"):
+        State(state.root, read_only=True).read_query(
+            lambda db: _opportunity_index.annotate_dismissals(
+                report,
+                lambda owner, key: rsi_custody.is_advisory_dismissed(db, owner, key),
+            )
+        )
+    return report
+
+
+@assets.without_publication_recovery()
+def positive_opportunities(
+    state: State,
+    *,
+    project=None,
+    window_runs=50,
+    workflow=None,
+    objective=None,
+    extra_homes=(),
+) -> dict:
+    """Derive ranked positive-RSI & model-unhobbling opportunities in one read-only window pass."""
+    report = _compute_positive_opportunities(
+        state,
+        project=project,
+        window_runs=window_runs,
+        workflow=workflow,
+        objective=objective,
+        extra_homes=extra_homes,
+        max_witnesses=6,
+        check_dismissals=True,
+    )
+    return incident_clusters.bounded_lists(report, max_bytes=MAX_OUTPUT_BYTES)
+
+
+def find_observed_advisory(state: State, *, project: str, cluster_key: str, run_id: str | None = None, max_runs: int = MAX_ROWS):
+    """Find a failure-cluster witness first, then an observed positive-RSI opportunity witness."""
+    witness = experience.find_observed_cluster(state, project=project, cluster_key=cluster_key, run_id=run_id, max_runs=max_runs)
+    if witness is not None:
+        return witness
+    local = State(state.root, read_only=True)
+    lookup_window = min(MAX_ROWS, max(int(max_runs), 200))
+    workflows_to_try: list[str | None] = [None]
+    if run_id is not None:
+        wf_row = local.read_query(lambda db: db.execute(
+            "SELECT coalesce(json_extract(document, '$.workflow.id'), json_extract(document, '$.workflow')) "
+            "FROM autopilot_runs WHERE run_id=? AND project=?",
+            (run_id, project),
+        ).fetchone())
+        if not wf_row:
+            return None
+        wf_id = str(wf_row[0]) if wf_row[0] else None
+        workflows_to_try = [wf_id, None] if wf_id is not None else [None]
+
+    for wf_scope in workflows_to_try:
+        report = _compute_positive_opportunities(
+            local,
+            project=project,
+            window_runs=lookup_window,
+            workflow=wf_scope,
+            max_witnesses=None,
+            check_dismissals=False,
+        )
+        for opp in report.get("opportunities", ()):
+            if opp["opportunity_key"] != cluster_key:
+                continue
+            w_rids = opp["statistical_unit"]["witness_run_ids"]
+            if run_id is not None:
+                if run_id not in w_rids:
+                    continue
+                candidates = [run_id]
+            else:
+                candidates = list(w_rids)
+            for witness_rid in candidates:
+                snap = experience._run_fence(local, witness_rid, project)
+                if snap["latest_seq"] <= 0:
+                    continue
+                out = {**snap, "group_by": "opportunity", "seq": snap["latest_seq"], "cluster_key": cluster_key}
+                out["sha256"] = local.read_query(lambda db, w=out: incident_clusters.witness_digest(db, w))
+                return out
+    return None
+
+
+def dismiss_advisory(state: State, *, project: str, cluster_key: str, reason: str | None = None, run_id: str | None = None) -> dict:
+    """Dismiss either an observed failure cluster or an observed positive-RSI opportunity."""
+    return rsi_custody.dismiss_advisory(
+        state,
+        project=project,
+        cluster_key=cluster_key,
+        reason=reason,
+        run_id=run_id,
+        find_observed_cluster=find_observed_advisory,
+    )
+
+
 @assets.without_publication_recovery()
 def trajectory_view(state: State, *, project=None, window_runs=50, include_success=True, workflow=None, extra_homes=()) -> dict:
     """Return trace pointers, unified Search-Path facts, and explicit window coverage."""
@@ -896,13 +1115,14 @@ def passive_affordance_audit(state: State, *, project=None, window_runs=50, work
                 "compactions": run_compactions,
                 "errors": errors,
             })
-        for path, leaf in leaves.items():
-            for grant in sorted(set(_grants(leaf)) | signals[path].tools):
-                key = row["project"], row["workflow_id"], path, grant
-                counts = permissions.setdefault(key, Counter())
-                counts["declared_runs"] += 1
-                counts["dispatched_runs"] += int(bool(signals[path].attempts))
-                counts["observed_runs"] += int(grant in signals[path].used)
+        _accumulate_grant_audit(
+            permissions,
+            row,
+            leaves,
+            signals,
+            include_witnesses=False,
+            require_complete_for_unobserved=False,
+        )
     return incident_clusters.bounded_lists({
         "execution_authorized": False,
         "active_runs": active_runs,

@@ -2208,6 +2208,35 @@ class SurfaceFold:
             "triage_advisories": self._build_triage_advisories(),
         }
 
+    def contributing_run_ids(self) -> dict[str, dict[str, list[str]]]:
+        """Return deduplicated Autopilot run IDs that contributed to each component or tool."""
+        skills_inline: dict[str, set[str]] = defaultdict(set)
+        skills_indexed: dict[str, set[str]] = defaultdict(set)
+        knowledge_offered: dict[str, set[str]] = defaultdict(set)
+        tools_observed: dict[str, set[str]] = defaultdict(set)
+        for b in self._skills.values():
+            for rk in b.inline_runs:
+                if rk in self._seen_autopilot_runs:
+                    skills_inline[b.skill_id].add(rk[1])
+            for rk in b.indexed_runs:
+                if rk in self._seen_autopilot_runs:
+                    skills_indexed[b.skill_id].add(rk[1])
+        for kb in self._knowledge.values():
+            for rk in kb.exposed_runs:
+                if rk in self._seen_autopilot_runs:
+                    knowledge_offered[kb.item_id].add(rk[1])
+        for (tk, tn), tb in self._tools.items():
+            tkey = f"{tk}:{tn}"
+            for rk in tb.observed_runs:
+                if rk in self._seen_autopilot_runs:
+                    tools_observed[tkey].add(rk[1])
+        return {
+            "skills_inline": {k: sorted(v) for k, v in skills_inline.items()},
+            "skills_indexed": {k: sorted(v) for k, v in skills_indexed.items()},
+            "knowledge_offered": {k: sorted(v) for k, v in knowledge_offered.items()},
+            "tools": {k: sorted(v) for k, v in tools_observed.items()},
+        }
+
 
 def _empty_triage_skeleton(raw: object, *, compact: bool = False) -> dict[str, Any] | None:
     if not isinstance(raw, dict):

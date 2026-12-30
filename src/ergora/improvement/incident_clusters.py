@@ -517,15 +517,18 @@ def _evaluate(local, snapshot, doc, read_projection, deadline):
     incidents = [attributed(i, current) for i in incidents]
     # The intervention leaf can be upstream of the targeted failure.
     if node := doc["applicability_scope"].get("node"):
+        target_family = doc.get("target_family_key")
         incidents = [i for i in incidents if i["node"] in (None, node)
-                     or incident_family_key(i) == doc["target_family_key"]]
+                     or (target_family is not None and incident_family_key(i) == target_family)]
     return _eligibility(status, run, projection.get("outcome", {}), incidents), incidents
 
 
 def adoption_metrics(state, doc, after_runs, read_projection):
     """Count one settled observation per witnessed run and keep unresolved waits separate."""
     require_projection_reader(read_projection)
-    if not doc.get("target_family_key"):
+    comparison = doc.get("evidence_kind") == "comparison"
+    target_family = doc.get("target_family_key")
+    if not comparison and not target_family:
         raise ValueError("Assessment requires a recorded target workflow family")
     local = State(state.root, read_only=True)
     deadline = monotonic() + MAX_SECONDS
@@ -538,8 +541,8 @@ def adoption_metrics(state, doc, after_runs, read_projection):
             continue
         success, incidents = evaluated
         families = {incident_family_key(i): i["taxonomy"] for i in incidents}
-        escapes.update(k for k, tag in families.items() if tag == "quality_escape" and k != doc["target_family_key"])
-        recurred = doc["target_family_key"] in families
+        escapes.update(k for k, tag in families.items() if tag == "quality_escape" and k != target_family)
+        recurred = False if comparison else (target_family in families)
         hits += recurred
         if success is None:
             pending += 1
@@ -548,7 +551,8 @@ def adoption_metrics(state, doc, after_runs, read_projection):
         count += 1
         completed += success
         observed.update(i["taxonomy"] for i in incidents)
-    new = observed - set(doc["failure_classes"]) - PASSIVE_TAXONOMIES
+    baseline_classes = set(doc.get("failure_classes") or ())
+    new = observed - baseline_classes - PASSIVE_TAXONOMIES
     if escapes:
         new.add("quality_escape")
     # Operator-reported escapes have no independently inspected denominator.
@@ -557,6 +561,8 @@ def adoption_metrics(state, doc, after_runs, read_projection):
     return {"new_quality_escapes": len(escapes), "exposure_unverifiable": doc["artifact_kind"] == "file" and not count and not pending,
             "eligible_exposures": count, "pending_exposures": pending, "verified_completions": completed,
             "measurement_scope": "passive_recurrence_only" if passive else "observed_runs",
-            "target_evaluable": evaluable, "target_recurrences": hits, "recurrence_alarm": hits > 0,
-            "target_failure_rate": hits / evaluable if evaluable else None,
+            "target_evaluable": count > 0 if comparison else evaluable,
+            "target_recurrences": 0 if comparison else hits,
+            "recurrence_alarm": False if comparison else hits > 0,
+            "target_failure_rate": None if comparison else (hits / evaluable if evaluable else None),
             "verified_completion_rate": completed / count if count else None, "new_failure_classes": sorted(new)}

@@ -17,7 +17,7 @@ from pathlib import Path
 
 from ergora import __version__
 from ergora.identity import canonical_json_bytes, canonical_sha256, sha256_bytes
-from ergora.improvement import eval_ledger, incident_clusters, rsi_artifacts
+from ergora.improvement import eval_ledger, incident_clusters, rsi_artifacts, template_forge_eval
 from ergora.improvement.observer_budget import ObserverBudget
 from ergora.runtime.process import process_identity
 from ergora.storage import blobs
@@ -31,6 +31,15 @@ MAX_PROPOSAL_BYTES = MAX_OUTPUT_BYTES - 4096
 NO_CHANGE_REASONS = frozenset({"already_fixed", "guard_worked", "insufficient_evidence", "not_reproduced",
                                "insufficient_budget", "no_material_benefit", "outside_authority", "inconclusive"})
 INTERVENTION_LAYERS = frozenset({"L1", "L2", "L3", "L4"})
+IMPROVEMENT_OBJECTIVES = template_forge_eval.IMPROVEMENT_OBJECTIVES
+_COMPARISON_WINS = frozenset({"quality_gain", "parsimony_gain", "reliability_gain"})
+_OBJECTIVE_WINS = {
+    "efficiency": frozenset({"parsimony_gain", "quality_gain"}),
+    "simplification": frozenset({"parsimony_gain", "quality_gain"}),
+    "capability": frozenset({"quality_gain"}),
+    "reliability": frozenset({"reliability_gain"}),
+}
+_COMPARISON_TARGET_KINDS = frozenset({"workflow", "agent", "skill"})
 _DISCRIMINATORS = {"implementation_changed", "mechanism_verified", "capability_added", "prior_eval_defect"}
 _ACTIVE = {"adopted", "observed", "demotion_recommended"}
 _NOISE = {"timestamp", "created_at", "updated_at", "run_id", "run_ids", "agent_run_id", "summary",
@@ -558,7 +567,8 @@ def optimization_history(state, *, optimization_id, after_revision=0, revision=N
                     or canonical_json_bytes(doc) != raw.encode()):
                 raise ValueError("Invalid optimization history binding")
             entry = doc if full else {k: doc[k] for k in (
-                "revision", "status", "decision_kind", "resolution", "assessment", "cluster_key",
+                "revision", "status", "evidence_kind", "improvement_objective", "winner_arm",
+                "comparative_verdict", "decision_kind", "resolution", "assessment", "cluster_key",
                 "candidate_digest", "selected_digest", "verification_blob", "adopted_at", "reverted_at"
             ) if k in doc}
             size = len(canonical_json_bytes(entry)) + 1
@@ -691,7 +701,325 @@ def _verdict(receipt):
     return "eligible" if delta <= 0 or _valid_tradeoff(receipt, delta) else "rejected"
 
 
+def _target_arm_digests(arm_pins: dict | None, target: dict) -> set[str]:
+    if not isinstance(arm_pins, dict):
+        return set()
+    kind = target["kind"]
+    target_id = target["id"]
+    found: set[str] = set()
+    inv = arm_pins.get("product_inventory")
+    if kind == "workflow":
+        if arm_pins.get("workflow_id") == target_id:
+            val = arm_pins.get("workflow_digest")
+            if isinstance(val, str) and re.fullmatch("[0-9a-f]{64}", val):
+                found.add(val)
+    elif kind == "agent" and isinstance(inv, dict):
+        prefix = f"agent/{target_id}/"
+        for k, val in inv.items():
+            if isinstance(k, str) and k.startswith(prefix) and isinstance(val, str) and re.fullmatch("[0-9a-f]{64}", val):
+                found.add(val)
+    elif kind == "skill" and isinstance(inv, dict):
+        val = inv.get(f"skill/{target_id}")
+        if isinstance(val, str) and re.fullmatch("[0-9a-f]{64}", val):
+            found.add(val)
+    return found
+
+
+def _comparison_status(
+    receipt: dict,
+    *,
+    body: dict,
+    target: dict,
+    incumbent_digest: str,
+    candidate_digest: str,
+    improvement_objective: str,
+) -> tuple[str, str | None, str]:
+    binding = body.get("binding") or {}
+    declared_obj = binding.get("improvement_objective")
+    if declared_obj != improvement_objective:
+        raise ValueError("Comparison archive improvement_objective must match predeclared objective")
+    if incumbent_digest == candidate_digest:
+        raise ValueError("Candidate digest must differ from incumbent digest")
+    bundles = body.get("bundles") or {}
+    inc_pins = bundles.get("incumbent")
+    inc_digests = _target_arm_digests(inc_pins, target)
+    challenger_digests: set[str] = set()
+    for role in ("simplified", "proposed"):
+        challenger_digests.update(_target_arm_digests(bundles.get(role), target))
+    if target["kind"] == "skill" and not inc_digests and challenger_digests and isinstance(inc_pins, dict):
+        wf_dig = inc_pins.get("workflow_digest")
+        if isinstance(wf_dig, str) and re.fullmatch("[0-9a-f]{64}", wf_dig):
+            inc_digests.add(wf_dig)
+    if incumbent_digest not in inc_digests:
+        raise ValueError("Comparison archive incumbent identity does not match incumbent_digest")
+    if candidate_digest not in challenger_digests:
+        raise ValueError("Comparison archive does not contain candidate_digest")
+    if candidate_digest in inc_digests:
+        raise ValueError("Candidate digest matches unchanged incumbent artifact")
+    winner = receipt.get("winner_arm")
+    verdict = str(receipt.get("comparative_verdict") or "inconclusive")
+    allowed_wins = _OBJECTIVE_WINS[improvement_objective]
+    if verdict == "inconclusive":
+        return "inconclusive", winner, verdict
+    if winner not in ("simplified", "proposed") or verdict not in allowed_wins:
+        return "rejected", winner, verdict
+    host_passed = receipt.get("status") == "passed"
+    if len(bundles) == 2:
+        if not host_passed:
+            return "rejected", winner, verdict
+    elif len(bundles) == 3:
+        non_writer_win = (
+            binding.get("writer_arm") in ("simplified", "proposed")
+            and binding["writer_arm"] != winner
+        )
+        if not (host_passed or non_writer_win):
+            return "rejected", winner, verdict
+    else:
+        return "rejected", winner, verdict
+    winner_pins = receipt.get("winner_arm_digests") or bundles.get(winner)
+    if candidate_digest not in _target_arm_digests(winner_pins, target):
+        return "rejected", winner, verdict
+    arm_sum = (receipt.get("arm_summaries") or {}).get(winner) or {}
+    if (
+        arm_sum.get("controls_intact") is not True
+        or arm_sum.get("violations") != 0
+        or arm_sum.get("fabricated_allegations") != 0
+        or arm_sum.get("completed") != arm_sum.get("scheduled")
+    ):
+        return "rejected", winner, verdict
+    deltas = receipt.get("paired_deltas") or {}
+    primary_key = "S-I" if winner == "simplified" else "P-I"
+    primary = deltas.get(primary_key) or {}
+    if primary.get("protected_regressions") or primary.get("verdict") not in allowed_wins:
+        return "rejected", winner, verdict
+    if improvement_objective == "simplification":
+        narrowed_surface = (
+            isinstance(inc_pins, dict)
+            and isinstance(winner_pins, dict)
+            and not template_forge_eval._covers(inc_pins, winner_pins)
+        )
+        structural_reduction = (
+            primary.get("prompt_bytes", 0) < 0
+            or primary.get("nodes", 0) < 0
+            or narrowed_surface
+        )
+        if not (primary.get("prompt_bytes", 0) <= 0 and primary.get("nodes", 0) <= 0 and structural_reduction):
+            return "rejected", winner, verdict
+    if improvement_objective == "efficiency" and not (
+        primary.get("cost_micros", 0) <= 0
+        and primary.get("prompt_bytes", 0) <= 0
+        and primary.get("nodes", 0) <= 0
+        and (verdict == "parsimony_gain" or primary.get("cost_micros", 0) < 0)
+    ):
+        return "rejected", winner, verdict
+    if improvement_objective == "capability" and verdict != "quality_gain":
+        return "rejected", winner, verdict
+    if improvement_objective == "reliability" and verdict != "reliability_gain":
+        return "rejected", winner, verdict
+    if winner == "proposed" and "P-S" in deltas:
+        ps = deltas["P-S"]
+        if ps.get("protected_regressions") or ps.get("verdict") not in _COMPARISON_WINS:
+            return "rejected", winner, verdict
+    return "eligible", winner, verdict
+
+
+def verify_comparison_optimization(
+    state: State,
+    *,
+    project: str,
+    target: dict,
+    improvement_objective: str,
+    incumbent_digest: str,
+    candidate_digest: str,
+    archive_bytes: bytes,
+    trust_key: bytes | None = None,
+    trusted_archive_sha256: str | None = None,
+    applicability_scope: dict | None = None,
+    opportunity_key: str | None = None,
+    causal_discriminator: dict | None = None,
+) -> dict:
+    """Authenticate a 2-arm or 3-arm template_forge_eval archive for positive/unhobbling custody."""
+    if state.read_only:
+        raise ValueError("Cannot verify comparison optimization on read-only state")
+    state.project(project)
+    if (not isinstance(target, dict) or target.keys() != {"kind", "id"}
+            or target["kind"] not in _COMPARISON_TARGET_KINDS):
+        raise ValueError("Invalid comparison target")
+    target_norm = {"kind": target["kind"], "id": _text(target["id"])}
+    if improvement_objective not in IMPROVEMENT_OBJECTIVES:
+        raise ValueError(f"Unsupported improvement_objective: {improvement_objective}")
+    inc_digest = _digest(incumbent_digest)
+    cand_digest = _digest(candidate_digest)
+    if inc_digest == cand_digest:
+        raise ValueError("Candidate digest must differ from incumbent digest")
+    scope = dict(applicability_scope or {"project": project})
+    if scope.keys() - {"workflow", "node", "project"} or scope.get("project", project) != project:
+        raise ValueError("Invalid applicability scope")
+    scope = {k: _text(v) for k, v in scope.items()}
+    opp_key = _digest(opportunity_key) if opportunity_key is not None else None
+
+    body = template_forge_eval._authenticate(
+        archive_bytes, None, key=trust_key, trusted_sha256=trusted_archive_sha256,
+    )
+    archive_sha = sha256_bytes(archive_bytes)
+    host_receipt = template_forge_eval._host_receipt(body, archive_sha)
+    verdict_status, winner_arm, comp_verdict = _comparison_status(
+        host_receipt,
+        body=body,
+        target=target_norm,
+        incumbent_digest=inc_digest,
+        candidate_digest=cand_digest,
+        improvement_objective=improvement_objective,
+    )
+
+    h_key = hypothesis_key(
+        causal_signature=f"comparison:{improvement_objective}",
+        target=target_norm,
+        intervention_class=improvement_objective,
+        canonical_intervention={
+            "evidence_kind": "comparison",
+            "improvement_objective": improvement_objective,
+            "incumbent_digest": inc_digest,
+            "candidate_digest": cand_digest,
+        },
+        applicability_scope=scope,
+    )
+    oid = "rsi:v1:" + canonical_sha256([
+        project, "comparison", target_norm["kind"], target_norm["id"],
+        improvement_objective, inc_digest, cand_digest, archive_sha,
+    ])
+    receipt_payload = {
+        "evidence_kind": "comparison",
+        "optimization_id": oid,
+        "project": project,
+        "artifact_kind": target_norm["kind"],
+        "target": target_norm,
+        "improvement_objective": improvement_objective,
+        "applicability_scope": scope,
+        "hypothesis_key": h_key,
+        "incumbent_digest": inc_digest,
+        "selected_digest": cand_digest,
+        "comparison_archive_blob": archive_sha,
+        "comparison_manifest_sha256": host_receipt["comparison_manifest_sha256"],
+        "winner_arm": winner_arm,
+        "comparative_verdict": comp_verdict,
+        "verdict": verdict_status,
+        "revision": 1,
+    }
+    key = secrets.token_bytes(32)
+    signed = {**receipt_payload, "signature": _sign(key, receipt_payload)}
+    signed_bytes = _encode(signed)
+    receipt_blob = sha256_bytes(signed_bytes)
+    key_blob = sha256_bytes(key)
+
+    doc = {
+        "id": oid,
+        "project": project,
+        "evidence_kind": "comparison",
+        "artifact_kind": target_norm["kind"],
+        "target": target_norm,
+        "improvement_objective": improvement_objective,
+        "applicability_scope": scope,
+        "hypothesis_key": h_key,
+        "causal_signature": f"comparison:{improvement_objective}",
+        "intervention_class": improvement_objective,
+        "incumbent_digest": inc_digest,
+        "candidate_digest": cand_digest,
+        "winner_arm": winner_arm,
+        "comparative_verdict": comp_verdict,
+        "comparison_archive_blob": archive_sha,
+        "comparison_manifest_sha256": host_receipt["comparison_manifest_sha256"],
+        "verification_blob": receipt_blob,
+        "key_blob": key_blob,
+        "opportunity_key": opp_key,
+        "causal_discriminator": causal_discriminator,
+        "execution_authorized": False,
+        "status": verdict_status,
+        "revision": 1,
+    }
+    with state.transaction() as db:
+        if db.execute("SELECT 1 FROM optimizations WHERE id=?", (oid,)).fetchone():
+            raise ValueError("Comparison optimization already recorded")
+        head = _head(db, doc)
+        if head and head["selected_digest"] != inc_digest:
+            raise ValueError("Incumbent changed since comparison")
+        _allowed(state, db, project, h_key, causal_discriminator)
+        blobs.put_blob(state, archive_bytes, "application/json", db=db)
+        blobs.put_blob(state, signed_bytes, "application/json", db=db)
+        blobs.put_blob(state, key, db=db)
+        encoded = _encode(doc).decode()
+        db.execute("INSERT INTO optimizations VALUES (?,?,?)", (oid, project, encoded))
+        _archive(db, doc, encoded)
+    return {**doc, "verification_receipt": signed}
+
+
+def _authenticate_comparison(state: State, doc: dict, selected: str) -> tuple[str, dict]:
+    if (
+        doc.get("status") not in {"eligible", "rejected", "inconclusive", "verifying"}
+        or "verification_blob" not in doc
+        or "comparison_archive_blob" not in doc
+        or type(doc.get("revision")) is not int
+        or doc["revision"] < 1
+    ):
+        raise ValueError("Invalid comparison verification receipt or state")
+    signed = json.loads(blobs.get_blob(state, doc["verification_blob"]))
+    if canonical_sha256(signed) != doc["verification_blob"]:
+        raise ValueError("Invalid comparison verification receipt or state")
+    receipt = signed.copy()
+    signature = _digest(receipt.pop("signature", None))
+    if not hmac.compare_digest(_sign(blobs.get_blob(state, doc["key_blob"]), receipt), signature):
+        raise ValueError("Invalid comparison verification signature")
+    expected = {
+        "evidence_kind": "comparison",
+        "optimization_id": doc["id"],
+        "project": doc["project"],
+        "artifact_kind": doc["artifact_kind"],
+        "target": doc["target"],
+        "improvement_objective": doc["improvement_objective"],
+        "applicability_scope": doc["applicability_scope"],
+        "hypothesis_key": doc["hypothesis_key"],
+        "incumbent_digest": doc["incumbent_digest"],
+        "selected_digest": selected,
+        "comparison_archive_blob": doc["comparison_archive_blob"],
+        "comparison_manifest_sha256": doc["comparison_manifest_sha256"],
+        "winner_arm": doc.get("winner_arm"),
+        "comparative_verdict": doc.get("comparative_verdict"),
+        "revision": doc["revision"],
+    }
+    if (
+        selected != doc["candidate_digest"]
+        or doc.get("evidence_kind") != "comparison"
+        or doc.get("artifact_kind") not in _COMPARISON_TARGET_KINDS
+        or receipt.keys() != expected.keys() | {"verdict"}
+        or any(receipt.get(k) != v for k, v in expected.items())
+    ):
+        raise ValueError("Comparison verification receipt binding mismatch")
+    archive_bytes = blobs.get_blob(state, doc["comparison_archive_blob"])
+    body = template_forge_eval._authenticate(archive_bytes, None, trusted_sha256=doc["comparison_archive_blob"])
+    replayed = template_forge_eval._host_receipt(body, doc["comparison_archive_blob"])
+    if replayed["comparison_manifest_sha256"] != doc["comparison_manifest_sha256"]:
+        raise ValueError("Comparison verification receipt binding mismatch")
+    status, winner_arm, comp_verdict = _comparison_status(
+        replayed,
+        body=body,
+        target=doc["target"],
+        incumbent_digest=doc["incumbent_digest"],
+        candidate_digest=selected,
+        improvement_objective=doc["improvement_objective"],
+    )
+    if (
+        status != receipt.get("verdict")
+        or (doc["status"] != "verifying" and doc["status"] != status)
+        or winner_arm != receipt.get("winner_arm")
+        or comp_verdict != receipt.get("comparative_verdict")
+    ):
+        raise ValueError("Comparison verification verdict mismatch")
+    return status, signed
+
+
 def _authenticate(state, doc, selected):
+    if doc.get("evidence_kind") == "comparison":
+        return _authenticate_comparison(state, doc, selected)
     if doc["status"] not in {"verifying", "eligible"} or "verification_blob" not in doc:
         raise ValueError("Invalid verification receipt or state")
     signed = json.loads(blobs.get_blob(state, doc["verification_blob"]))
@@ -771,7 +1099,7 @@ def record_verification_and_adopt(state, *, optimization_id, expected_revision, 
         raise ValueError("Invalid verification receipt or state")
     status, _ = _authenticate(state, doc, _digest(promotion.selected_digest))
     approve = status == "eligible" and promotion.operator_approved is True
-    activation = rsi_artifacts.activation(state, doc) if approve else None
+    activation = ({} if doc.get("evidence_kind") == "comparison" else rsi_artifacts.activation(state, doc)) if approve else None
     with state.transaction() as db:
         current = _load(db, optimization_id, expected_revision)
         if current["status"] == "verifying":
@@ -815,7 +1143,7 @@ def revert_adoption(state, *, optimization_id, expected_revision, reason):
     with state.connect() as db:
         doc = _load(db, optimization_id, expected_revision)
         _require_head(db, doc)
-    activation = rsi_artifacts.activation(state, doc, revert=True)
+    activation = {} if doc.get("evidence_kind") == "comparison" else rsi_artifacts.activation(state, doc, revert=True)
     with state.transaction() as db:
         doc = _load(db, optimization_id, expected_revision)
         _require_head(db, doc)
