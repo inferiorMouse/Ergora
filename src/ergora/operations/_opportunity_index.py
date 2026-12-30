@@ -60,11 +60,25 @@ def _is_number(value: Any) -> TypeGuard[int | float]:
     return type(value) in (int, float) and math.isfinite(value)
 
 
-def _is_budget_timeout(stop_reason: Any, status: Any = None) -> bool:
-    if status == "expired":
+_SETTLED_DECISION_KINDS = frozenset({"budget_exhausted", "provider_quota_exhausted"})
+
+
+def _is_budget_timeout(stop_reason: Any, status: Any = None, pending_decision_kind: Any = None) -> bool:
+    if status == "expired" or pending_decision_kind == "budget_exhausted":
         return True
     sr = str(stop_reason or "").lower()
     return "wall_seconds" in sr or "budget_exhausted" in sr or "wall_timeout" in sr
+
+
+def _is_settled_run(row: Mapping[str, Any]) -> bool:
+    status = row.get("status")
+    if status in SETTLED_STATUSES:
+        return True
+    if status == "awaiting_decision":
+        pkind = row.get("pending_decision_kind")
+        stop_reason = row.get("stop_reason") if "stop_reason" in row else (row.get("summary") or {}).get("stop_reason")
+        return pkind in _SETTLED_DECISION_KINDS or _is_budget_timeout(stop_reason, status, pkind)
+    return False
 
 
 def _has_regime_divergence(run_regime_sets: Sequence[frozenset[str]]) -> bool:
@@ -317,9 +331,14 @@ def derive_opportunities(
             ))
 
         # 3. Family: recurring_execution_overhead — Reliability / completion / retry drag (D4)
-        # Restrict reliability denominator to settled runs so in-flight running/stopping runs never false-fire.
+        # Restrict reliability denominator to settled runs (including budget/quota-exhausted awaiting_decision pauses)
+        # so in-flight running/stopping runs never false-fire while real wall_seconds timeouts are always observed.
+        settled_rows = [r for r in wf_rows if _is_settled_run(r)]
         has_bucket_statuses = bool(wf_buckets) and all(isinstance(b.get("status_counts"), Mapping) for b in wf_buckets)
-        if has_bucket_statuses:
+        if wf_rows:
+            settled_total = len(settled_rows)
+            exec_completed = sum(1 for r in settled_rows if r.get("status") in EXECUTION_COMPLETED_STATUSES)
+        elif has_bucket_statuses:
             settled_total = sum(
                 c
                 for b in wf_buckets
@@ -333,8 +352,8 @@ def derive_opportunities(
                 if s in EXECUTION_COMPLETED_STATUSES and type(c) is int
             )
         else:
-            settled_total = sum(1 for r in wf_rows if r.get("status") in SETTLED_STATUSES)
-            exec_completed = sum(1 for r in wf_rows if r.get("status") in EXECUTION_COMPLETED_STATUSES)
+            settled_total = 0
+            exec_completed = 0
 
         total_failure_retries = 0.0
         completed_for_retries = 0
@@ -353,7 +372,6 @@ def derive_opportunities(
         retry_per_done = round(total_failure_retries / completed_for_retries, 6) if completed_for_retries > 0 else None
 
         exec_rate = exec_completed / settled_total if settled_total > 0 else 1.0
-        settled_rows = [r for r in wf_rows if r.get("status") in SETTLED_STATUSES]
         row_budget_timeouts = sum(
             1
             for r in settled_rows
@@ -361,6 +379,7 @@ def derive_opportunities(
             or _is_budget_timeout(
                 r.get("stop_reason") if "stop_reason" in r else (r.get("summary") or {}).get("stop_reason"),
                 r.get("status"),
+                r.get("pending_decision_kind"),
             )
         )
         bucket_budget_timeouts = sum(
@@ -1126,6 +1145,7 @@ def _parse_fast_run_row(rid: str, status: str, raw: str) -> dict[str, Any] | Non
         "regimes": regimes,
         "elapsed": doc.get("execution_elapsed_seconds"),
         "stop_reason": doc.get("stop_reason") or "",
+        "pending_decision_kind": (doc.get("pending_decision") or {}).get("kind"),
         "manifest_digest": doc.get("manifest_digest") or rid,
     }
 
@@ -1178,10 +1198,13 @@ def _evaluate_fast_wf_candidates(
 
     # 2. Reliability drag (settled runs only: low execution completion or repeated budget timeouts)
     if monotonic() < deadline:
-        settled_rows = [r for r in wf_rows if r["status"] in SETTLED_STATUSES]
+        settled_rows = [r for r in wf_rows if _is_settled_run(r)]
         total = len(settled_rows)
         exec_done = sum(1 for r in settled_rows if r["status"] in EXECUTION_COMPLETED_STATUSES)
-        budget_timeouts = sum(1 for r in settled_rows if _is_budget_timeout(r["stop_reason"], r["status"]))
+        budget_timeouts = sum(
+            1 for r in settled_rows
+            if _is_budget_timeout(r["stop_reason"], r["status"], r.get("pending_decision_kind"))
+        )
         witness_rids = [r["run_id"] for r in settled_rows]
         if (
             ((total >= _MIN_RELIABILITY_RUNS and exec_done / total < _LOW_COMPLETION_RATE) or budget_timeouts >= 2)

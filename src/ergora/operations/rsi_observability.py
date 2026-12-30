@@ -565,6 +565,7 @@ def _observe_run(
     row: dict[str, Any] = {
         "run_id": rid, "project": snap["project"], "workflow_id": snap["workflow_id"], "status": snap["status"],
         "stop_reason": run.get("stop_reason"),
+        "pending_decision_kind": (run.get("pending_decision") or {}).get("kind"),
         "scale_bucket": _scale(run), "rounds": run.get("round"),
         "wall_s": wall_s,
         "active_agent_s": timing["active_agent_s"],

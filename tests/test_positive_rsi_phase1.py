@@ -1522,3 +1522,19 @@ def test_passive_rsi_blind_spots_bs01_bs02_bs05_bs06_and_zero_noise_controls():
     with pytest.raises(ValueError, match="signed 64-bit bounds"):
         _skills.parse_metadata(huge_int_text)
 
+    # DEFECT-04: real production wall_seconds timeouts pause in status="awaiting_decision"
+    # with pending_decision_kind="budget_exhausted" -> MUST count as settled reliability drag!
+    ad_rows = [
+        {
+            "run_id": f"ad-{i}", "project": "demo", "workflow_id": "slow-review", "scale_bucket": "small",
+            "status": "awaiting_decision", "pending_decision_kind": "budget_exhausted",
+            "stop_reason": "Leaf review timed_out: wall_seconds budget timeout (budget.wall_seconds)",
+            "summary": {"manifest_digest": f"m-ad-{i}"},
+        }
+        for i in (1, 2)
+    ]
+    ad_rep = _opportunity_index.derive_opportunities([], {}, ad_rows, project="demo")
+    assert [(o["objective"], o["target"]["id"]) for o in ad_rep["opportunities"]] == [
+        ("reliability", "reliability:slow-review"),
+    ]
+
