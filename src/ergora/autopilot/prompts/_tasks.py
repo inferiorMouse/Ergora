@@ -556,11 +556,12 @@ def _fit_leaf_task(
     limit = run["config"]["budget"]["max_prompt_bytes"]
     path = leaf["path"]
     dropped: list[str] = []
-    nstate = run["node_states"][path]
-    nstate.pop("prompt_drops", None)
+    nstate = run["node_states"].get(path)
+    if isinstance(nstate, dict):
+        nstate.pop("prompt_drops", None)
 
     def _finish(fitted_run: dict[str, Any], fitted_task: _routing.LeafTask) -> _routing.LeafTask:
-        if dropped:
+        if dropped and isinstance(nstate, dict):
             nstate["prompt_drops"] = sorted(set(dropped))
         return _with_factual_tail_digest(fitted_run, leaf, fitted_task)
 
@@ -573,7 +574,7 @@ def _fit_leaf_task(
             _routing._check_compiled_prompt_capacity(candidate_run, composition, path, (task, limit), run_dir=run_dir)
             return _finish(candidate_run, task)
         except workflow_definitions.PromptCapacityError:
-            if nstate.pop("sibling_pointers", None) is not None:
+            if isinstance(nstate, dict) and nstate.pop("sibling_pointers", None) is not None:
                 dropped.append("sibling_pointers")
             dropped.append("lessons")
             candidate_run = _without_lessons(candidate_run)
