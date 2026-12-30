@@ -719,11 +719,11 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     }
     assert set(dag.members) == set(expected_leaves) == set(dag.terminal_sources())
     assert all(not predecessors for predecessors in dag.predecessors.values())
-    expected_gemini = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-xhigh', 'effort': 'xhigh'}
+    expected_gemini = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-high', 'effort': 'high'}
     expected_astra_xhigh = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'xhigh'}
     expected_backends = {
         'root/architecture': expected_gemini,
-        'root/code-quality': {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-high', 'effort': 'high'},
+        'root/code-quality': expected_gemini,
         'root/correctness': expected_astra_xhigh,
         'root/test-quality': expected_astra_xhigh,
     }

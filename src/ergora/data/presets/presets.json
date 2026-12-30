@@ -31,7 +31,7 @@
         "ergora-orthogonal-review-compact",
         "ergora-orthogonal-review-triaged"
       ],
-      "bundle_sha256": "bd56431db0ea195ad41d15a288462ed0d689ee4ffe56c7395104dc29cf33518c"
+      "bundle_sha256": "19c3ba9cb79a21f01976c7c241b0bd6f58d34d117cfd8dd2588aff1a1c96dbd7"
     },
     "template-forge": {
       "design_council": "ergora-design-council",
@@ -126,7 +126,7 @@
       "workflows": [
         "ergora-dev-loop"
       ],
-      "bundle_sha256": "a2f23332f32f7af5191ab01d53110152819552393977917d7fe927d49f7dec98"
+      "bundle_sha256": "939fff621c14bdad28e920a99abbc78c0e85f01fa5b1d59d6ac986cc2a80540d"
     },
     "troubleshoot-loop": {
       "revise_from": "root/develop",
@@ -140,7 +140,7 @@
       "workflows": [
         "ergora-troubleshoot-loop"
       ],
-      "bundle_sha256": "6e74d9e8fef35e254c34596ecf112986cc89b9a31d2d4a1fa45f4e52a626b91e"
+      "bundle_sha256": "bd6fc7e1cccc4bba4ae3a445c8e4cb4bad17695f404b6943b36493b0e802535d"
     },
     "ergora-design-council": {
       "common_premise": true,

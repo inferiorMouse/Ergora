@@ -19,7 +19,7 @@ Capture a product RED at the cheapest real caller on baseline with only the regr
 
 Use the smallest real workload exercising relevant failure modes under default settings (scale, topology, hot-path costs, real data, concurrent storage), isolate profiling from timed runs, and state coverage gaps.
 
-Establish a reusable Round 1 smoke check. After context compaction or revision reopen, run a quick baseline check before stacking edits. Verify the tested commit sits cleanly on target base (re-run impacted checks if base moved) and save a landing summary (base, SHA, checks, gaps) in `$ERGORA_ROUND_EVIDENCE_DIR`.
+Establish a reusable check or smoke command on Round 1. After context compaction or a review-triggered revision reopen, run a quick baseline health check before stacking new edits. Verify the tested commit sits cleanly on target base (re-run impacted checks if base moved) and save a landing summary (base, SHA, checks, gaps) in `$ERGORA_ROUND_EVIDENCE_DIR`.
 
 Remove temporary probes and leave a clean tree matching the outcome:
 
