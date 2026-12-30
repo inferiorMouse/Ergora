@@ -23,7 +23,7 @@ from ergora.evidence import mcp_cleanup
 from ergora.improvement import incident_clusters, rsi_custody, rsi_feedback
 from ergora.operations import _opportunity_index, _search_path, experience, surface_telemetry
 from ergora.operations._attempt_diagnostics import DENIED, RECEIPT_ERRORS, SHELL_TOOLS, Diagnostics, inspect_attempt
-from ergora.storage import assets
+from ergora.storage import assets, verification_cache
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_ROWS
 from ergora.storage.assets import canonical_json_bytes
 from ergora.storage.state import State
@@ -772,6 +772,7 @@ def _bucket(key, rows, cohorts, usage_slices):
 
 
 @assets.without_publication_recovery()
+@verification_cache.scope(share=True)
 def bucketed_telemetry(state: State, *, project=None, window_runs=50, workflow=None, extra_homes=()) -> dict:
     """Group by packet paths or frozen input files (up to 10, 11–40, 41+).
 
@@ -1133,6 +1134,7 @@ def _compute_positive_opportunities(
 
 
 @assets.without_publication_recovery()
+@verification_cache.scope(share=True)
 def positive_opportunities(
     state: State,
     *,
@@ -1156,6 +1158,7 @@ def positive_opportunities(
     return incident_clusters.bounded_lists(report, max_bytes=MAX_OUTPUT_BYTES)
 
 
+@verification_cache.scope(share=True)
 def find_observed_advisory(state: State, *, project: str, cluster_key: str, run_id: str | None = None, max_runs: int = MAX_ROWS):
     """Find a failure-cluster witness first, then an observed positive-RSI opportunity witness."""
     witness = experience.find_observed_cluster(state, project=project, cluster_key=cluster_key, run_id=run_id, max_runs=max_runs)
@@ -1217,6 +1220,7 @@ def dismiss_advisory(state: State, *, project: str, cluster_key: str, reason: st
 
 
 @assets.without_publication_recovery()
+@verification_cache.scope(share=True)
 def trajectory_view(state: State, *, project=None, window_runs=50, include_success=True, workflow=None, extra_homes=()) -> dict:
     """Return trace pointers, unified Search-Path facts, and explicit window coverage."""
     rows = [
@@ -1256,6 +1260,7 @@ def trajectory_view(state: State, *, project=None, window_runs=50, include_succe
 
 
 @assets.without_publication_recovery()
+@verification_cache.scope(share=True)
 def run_trajectory(state: State, run_id: str) -> dict[str, Any]:
     """Return the read-only Search-Path trajectory projection for one Autopilot run."""
     reader = State(state.root, read_only=True)
@@ -1280,6 +1285,7 @@ def run_trajectory(state: State, run_id: str) -> dict[str, Any]:
 
 
 @assets.without_publication_recovery()
+@verification_cache.scope(share=True)
 def passive_affordance_audit(state: State, *, project=None, window_runs=50, workflow=None, extra_homes=()) -> dict:
     """Compare positive observations on the same project, workflow, leaf and grant.
 

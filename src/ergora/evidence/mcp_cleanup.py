@@ -19,6 +19,7 @@ from ergora.evidence import git_commands
 from ergora.identity import canonical_json_bytes, canonical_sha256
 from ergora.runtime.budget_clock import LeafClock
 from ergora.runtime.process import process_identity
+from ergora.storage import verification_cache
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, MAX_SECONDS, QUERY_ADAPTERS
 from ergora.storage.assets import (
     fixed_file,
@@ -66,11 +67,20 @@ def read_scope(path: Path, expected: str) -> dict:
             encoded = stream.read(details.st_size + 1)
             if len(encoded) != details.st_size or hashlib.sha256(encoded).hexdigest() != expected:
                 raise ValueError("Task MCP scope digest mismatch")
+    cache = verification_cache.current()
+    bytes_key = (read_scope, "validated_bytes", expected)
+    if cache is not None and bytes_key in cache:
+        return json.loads(encoded)
     document = parse_json(encoded.decode(), "Task MCP scope", finite=True)
     contracts.validate(document, SCOPE_SCHEMA, "Task MCP scope")
     if len(encoded) > MAX_INLINE_SCOPE_BYTES and not {"external_artifacts", "repo_view"}.intersection(document):
         raise ValueError("Complete task MCP scope exceeds 16 MB")
     check_scope_capacity(document)
+    if cache is not None:
+        cache[bytes_key] = True
+        cache[(read_scope, "validated_doc", canonical_sha256(document))] = True
+        if "repo_view" in document:
+            cache[(read_scope, "validated_repo_view", canonical_sha256(document["repo_view"]))] = True
     return document
 
 

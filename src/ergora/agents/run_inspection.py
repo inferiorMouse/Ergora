@@ -19,6 +19,7 @@ from ergora.agents.sessions import continuations, session_records
 from ergora.configuration import catalog as components
 from ergora.configuration import validation as contracts
 from ergora.definitions.bundles import parse_json
+from ergora.storage import verification_cache
 from ergora.storage.assets import inventory_tree
 from ergora.storage.state import State
 
@@ -197,6 +198,30 @@ def _observe_telemetry(run: dict, storage: Path, run_id: str) -> dict | None:
         source = run["binding"]["tool"]
         # Offline readback uses the registered decoder without constructing a live binding.
         adapter = agent_backends._BACKENDS[components.COMPONENTS[source]["implementation"]]
+        cache = verification_cache.current()
+        cache_key = None
+        source_sha256 = receipt.get("source_sha256")
+        if (
+            cache is not None
+            and receipt.get("source_artifact") == "stdout.txt"
+            and isinstance(source_sha256, str)
+            and source_sha256
+        ):
+            cache_key = (
+                _observe_telemetry,
+                adapter,
+                source,
+                source_sha256,
+                run["telemetry_sha256"],
+                receipt["termination_reason"],
+                stamp,
+            )
+            if cache_key in cache:
+                # Authenticate live stdout bytes before reusing pure decode output.
+                stdout_raw = agent_sources.artifact(storage / run_id, "stdout.txt", adapter.telemetry_byte_limit)
+                if hashlib.sha256(stdout_raw).hexdigest() != source_sha256:
+                    raise agent_sources.ArtifactIdentityError("Provider telemetry differs from the original attempt or source")
+                return json.loads(cache[cache_key])
         current, metrics = adapter.decode_telemetry(storage / run_id, receipt["termination_reason"], stamp, source=source)
         if agent_sources.encode(asdict(current)) != raw:
             raise agent_sources.ArtifactIdentityError("Provider telemetry differs from the original attempt or source")
@@ -207,6 +232,8 @@ def _observe_telemetry(run: dict, storage: Path, run_id: str) -> dict | None:
                 observation["normalized_tokens"] = metrics.normalized_tokens()
             except ValueError as error:
                 observation.update(available=False, normalization_error=str(error))
+        if cache is not None and cache_key is not None:
+            cache[cache_key] = json.dumps(observation, ensure_ascii=True)
         return observation
     except (OSError, KeyError, ValueError, TypeError, RecursionError) as error:
         return {"available": False, **agent_sources.observation_failure(error)}

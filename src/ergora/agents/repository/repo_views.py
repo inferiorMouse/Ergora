@@ -18,6 +18,7 @@ from ergora.storage import verification_cache
 from ergora.storage.assets import fixed_file, fsync_directory, pinned_directory, rename_exclusive
 
 MAX_REPO_BYTES = 128 << 20
+_REPO_VIEW_SCHEMA = {**mcp_cleanup.SCOPE_SCHEMA["properties"]["repo_view"], "$defs": mcp_cleanup.SCOPE_SCHEMA["$defs"]}
 
 
 def _verify_selected_objects_exist(
@@ -126,7 +127,12 @@ def verify_repo_materialization(
     verify_blobs: bool = False,
 ) -> None:
     """Match the complete descriptor to its immutable publication and the host-selected Git objects."""
-    contracts.validate(repo, {**mcp_cleanup.SCOPE_SCHEMA["properties"]["repo_view"], "$defs": mcp_cleanup.SCOPE_SCHEMA["$defs"]}, "Repository view")
+    cache = verification_cache.current()
+    schema_key = (mcp_cleanup.read_scope, "validated_repo_view", canonical_sha256(repo)) if cache is not None else None
+    if cache is None or schema_key not in cache:
+        contracts.validate(repo, _REPO_VIEW_SCHEMA, "Repository view")
+        if cache is not None and schema_key is not None:
+            cache[schema_key] = True
     record = {key: value for key, value in repo.items() if key != "materialization_sha256"}
     digest = canonical_sha256(record)
     if digest != repo.get("materialization_sha256"):

@@ -2397,3 +2397,261 @@ def test_exp_verify_comparison_cli_end_to_end_and_rejections(forge_builder, monk
     assert adopted_sha["status"] == "adopted" and adopted_sha["selected_digest"] == cand_sha_digest
 
 
+def test_wave3_parse_json_and_check_document_tree_bounds_equivalence():
+    from ergora.storage import assets
+
+    # Exact duplicate-key, BOM, bytes, and non-finite error behavior preserved with prebuilt decoders
+    assert assets.parse_json('{"a": 1, "b": [2, {"c": 3}]}', "Demo", finite=True, bounded=True) == {
+        "a": 1, "b": [2, {"c": 3}],
+    }
+    assert assets.parse_json(b'{"ok": true}', "Demo", finite=True, bounded=True) == {"ok": True}  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match=r"UTF-8 BOM"):
+        assets.parse_json("\ufeff{}", "Demo", finite=True, bounded=True)
+    with pytest.raises(ValueError, match=r"Duplicate JSON key in Demo: a"):
+        assets.parse_json('{"a": 1, "b": 2, "a": 3}', "Demo", finite=True, bounded=True)
+    with pytest.raises(ValueError, match=r"Non-finite JSON number in Demo: NaN"):
+        assets.parse_json('{"x": NaN}', "Demo", finite=True, bounded=True)
+    with pytest.raises(ValueError, match=r"Non-finite JSON number in Demo: 1e400"):
+        assets.parse_json('{"x": 1e400}', "Demo", finite=True, bounded=True)
+
+    # Exact depth boundary: 64 levels OK (including empty container at depth 64), 65 raises
+    deep_ok: object = {}
+    for _ in range(63):
+        deep_ok = [deep_ok]
+    assets.check_document_tree(deep_ok, "DepthOK")
+
+    deep_list_fail: object = [1]
+    for _ in range(63):
+        deep_list_fail = [deep_list_fail]
+    with pytest.raises(ValueError, match=r"DepthList exceeds 64 levels / 100000 values"):
+        assets.check_document_tree(deep_list_fail, "DepthList")
+
+    deep_dict_fail: object = {"k": 1}
+    for _ in range(63):
+        deep_dict_fail = [deep_dict_fail]
+    with pytest.raises(ValueError, match=r"DepthDict exceeds 64 levels / 100000 values"):
+        assets.check_document_tree(deep_dict_fail, "DepthDict")
+
+    # Exact value count boundary: 100_000 values OK (root list + 99_999 scalars), 100_001 raises
+    assets.check_document_tree([0] * 99_999, "ValuesOK")
+    with pytest.raises(ValueError, match=r"ValuesOver exceeds 64 levels / 100000 values"):
+        assets.check_document_tree([0] * 100_000, "ValuesOver")
+    # Dict counts root (1) + 2*N (keys + values): 49_999 entries -> 99_999 OK; 50_000 -> 100_001 raises
+    assets.check_document_tree({str(i): i for i in range(49_999)}, "DictOK")
+    with pytest.raises(ValueError, match=r"DictOver exceeds 64 levels / 100000 values"):
+        assets.check_document_tree({str(i): i for i in range(50_000)}, "DictOver")
+
+
+def test_wave3_verification_cache_detached_and_scoped(tmp_path, monkeypatch):
+    from ergora.agents.mcp import resources as mcp_resources
+    from ergora.evidence import mcp_cleanup
+    from ergora.storage import verification_cache
+
+    scope_doc = {
+        "schema_version": 1,
+        "kind": "task-mcp-scope",
+        "run_id": "a" * 32,
+        "instance": "root/review",
+        "input_digest": "b" * 64,
+        "tools": ["list", "read"],
+        "files": {},
+    }
+    raw = canonical_json_bytes(scope_doc)
+    digest = sha256_bytes(raw)
+    scope_path = tmp_path / f"{'a' * 32}.scope.json"
+    scope_path.write_bytes(raw)
+
+    validate_calls = 0
+    orig_validate = mcp_cleanup.contracts.validate
+
+    def counting_validate(value, schema, context):
+        nonlocal validate_calls
+        if context == "Task MCP scope":
+            validate_calls += 1
+        return orig_validate(value, schema, context)
+
+    monkeypatch.setattr(mcp_cleanup.contracts, "validate", counting_validate)
+
+    # Inside one verification_cache.scope(), repeated read_scope + validate_scope only runs jsonschema once,
+    # and mutating a returned dict NEVER poisons subsequent detached cache reads.
+    with verification_cache.scope():
+        first = mcp_cleanup.read_scope(scope_path, digest)
+        assert validate_calls == 1
+        first["tools"].append("mutated-tool")
+        second = mcp_cleanup.read_scope(scope_path, digest)
+        assert second["tools"] == ["list", "read"]
+        assert validate_calls == 1
+        mcp_resources.validate_scope(second)
+        assert validate_calls == 1
+
+    # Outside the scope, verification_cache is empty and re-verifies from scratch
+    assert verification_cache.current() is None
+    third = mcp_cleanup.read_scope(scope_path, digest)
+    assert third["tools"] == ["list", "read"]
+    assert validate_calls == 2
+
+    # Warm-cache symlink alias and same-path tampering MUST still be rejected live
+    import os
+    if os.name == "posix":
+        link_scope = tmp_path / f"{'c' * 32}.scope.json"
+        link_scope.symlink_to(scope_path)
+        with verification_cache.scope():
+            assert mcp_cleanup.read_scope(scope_path, digest)["tools"] == ["list", "read"]
+            with pytest.raises((OSError, ValueError)):
+                mcp_cleanup.read_scope(link_scope, digest)
+            scope_path.write_bytes(b'{"tampered": true}')
+            with pytest.raises(ValueError, match="digest mismatch"):
+                mcp_cleanup.read_scope(scope_path, digest)
+
+
+def test_wave3_diagnostics_observe_cache_ordering_mutation_and_tamper(tmp_path):
+    from ergora.operations._attempt_diagnostics import Diagnostics
+    from ergora.storage import verification_cache
+    from ergora.storage.state import State
+
+    state = State(tmp_path / "home")
+    aid = "d" * 32
+    run_dir = state.root / "runs" / aid
+    run_dir.mkdir(parents=True)
+    # Tool call BEFORE compaction -> cold and warm callbacks must observe compactions == 0 during tool callback
+    # Also include an escaped lone surrogate (\ud800) to verify ASCII-safe detached serialization never raises
+    lines = [
+        '{"type":"item.completed","item":{"type":"mcp_tool_call","tool":"read","status":"completed",'
+        '"result":{"isError":false,"nested":["keep","\\ud800"]}}}',
+        json.dumps({"type": "context.compacted"}),
+    ]
+    raw = ("\n".join(lines) + "\n").encode("utf-8")
+    (run_dir / "stdout.txt").write_bytes(raw)
+    telemetry = {
+        "attempt_id": aid,
+        "source": "codex",
+        "source_artifact": "stdout.txt",
+        "source_sha256": sha256_bytes(raw),
+    }
+
+    with verification_cache.scope():
+        cold_seen: list[tuple[int, object]] = []
+        d_cold = Diagnostics()
+
+        def on_cold(name, failed, diagnostic):
+            cold_seen.append((d_cold.compactions, list(diagnostic["nested"])))
+            diagnostic["nested"][0] = "MUTATED_BY_CALLBACK"
+
+        d_cold.observe(state, telemetry, on_tool=on_cold)
+        assert cold_seen == [(0, ["keep", "\ud800"])]
+        assert d_cold.compactions == 1
+
+        # Warm replay preserves exact ordering (compactions == 0 during tool) and fresh detached diagnostic
+        warm_seen: list[tuple[int, object]] = []
+        d_warm = Diagnostics()
+
+        def on_warm(name, failed, diagnostic):
+            warm_seen.append((d_warm.compactions, list(diagnostic["nested"])))
+
+        d_warm.observe(state, telemetry, on_tool=on_warm)
+        assert warm_seen == [(0, ["keep", "\ud800"])]
+        assert d_warm.compactions == 1
+
+        # Mid-stream callback exception stops replay before subsequent compaction
+        d_err = Diagnostics()
+        with pytest.raises(RuntimeError, match="boom"):
+            d_err.observe(state, telemetry, on_tool=lambda *_: (_ for _ in ()).throw(RuntimeError("boom")))
+        assert d_err.compactions == 0
+
+        # Replacing stdout.txt on disk within the SAME cache scope MUST still fail live SHA-256 authentication
+        (run_dir / "stdout.txt").write_bytes(b'{"type": "turn.completed"}\n')
+        with pytest.raises(ValueError, match="Tool events differ"):
+            Diagnostics().observe(state, telemetry)
+
+
+def test_wave3_delivered_digests_cache_binds_actual_scope_content(tmp_path):
+    from ergora.agents.attempts import run_delivery
+    from ergora.storage import verification_cache
+
+    out_dir = tmp_path / "attempt"
+    out_dir.mkdir()
+    raw = b'{"ok": true}\n'
+    (out_dir / "stdout.txt").write_bytes(raw)
+    digest = sha256_bytes(raw)
+    calls = 0
+
+    class _FakeAdapter:
+        telemetry_artifact = "stdout.txt"
+        telemetry_byte_limit = 65_536
+
+        def delivered_task_mcp_read_digests(self, output, scope, *, interrupted=False, expected_sha256=None):
+            nonlocal calls
+            calls += 1
+            return frozenset({"has-max"}) if "max_response_bytes" in scope else None
+
+    scope: dict = {"tools": ["list", "read"]}
+    common = {"adapter": _FakeAdapter(), "output": out_dir, "scope": scope, "digest": "fixed-stale-digest"}
+    run = {"telemetry": {"source_sha256": digest}}
+    with verification_cache.scope():
+        assert run_delivery._delivered_digests(common, run) is None
+        assert calls == 1
+        assert run_delivery._delivered_digests(common, run) is None
+        assert calls == 1
+        # Mutating scope in place with unchanged common["digest"] MUST NOT hit the stale cache entry
+        scope["max_response_bytes"] = 16_384
+        assert run_delivery._delivered_digests(common, run) == frozenset({"has-max"})
+        assert calls == 2
+
+        # Tampering stdout.txt on disk MUST NOT reuse cached result on warm hit
+        (out_dir / "stdout.txt").write_bytes(b'{"tampered": true}\n')
+        assert run_delivery._delivered_digests(common, run) == frozenset({"has-max"})
+        assert calls == 3
+
+
+def test_wave3_diagnostics_bounded_trace_admission_and_exhausted_budget(tmp_path, monkeypatch):
+    from ergora.operations import _attempt_diagnostics
+    from ergora.operations._attempt_diagnostics import Diagnostics
+    from ergora.storage import verification_cache
+    from ergora.storage.state import State
+
+    state = State(tmp_path / "home")
+    aid = "e" * 32
+    run_dir = state.root / "runs" / aid
+    run_dir.mkdir(parents=True)
+    big_raw = (
+        json.dumps({
+            "type": "item.completed",
+            "item": {
+                "type": "mcp_tool_call",
+                "tool": "read",
+                "status": "completed",
+                "result": {"isError": False, "payload": "x" * 1024},
+            },
+        }) + "\n"
+    ).encode("utf-8")
+    (run_dir / "stdout.txt").write_bytes(big_raw)
+    telemetry = {
+        "attempt_id": aid,
+        "source": "codex",
+        "source_artifact": "stdout.txt",
+        "source_sha256": sha256_bytes(big_raw),
+    }
+
+    # Oversized trace exceeds per-trace limit -> falls back cleanly without caching
+    monkeypatch.setattr(_attempt_diagnostics, "_MAX_DIAG_TRACE_CHARS", 256)
+    with verification_cache.scope():
+        d1 = Diagnostics()
+        d1.observe(state, telemetry)
+        assert (Diagnostics.observe, "codex", telemetry["source_sha256"]) not in (verification_cache.current() or {})
+
+    # Exhausted cumulative budget skips cold trace serialization altogether
+    monkeypatch.setattr(_attempt_diagnostics, "_MAX_DIAG_TRACE_CHARS", 512_000)
+    monkeypatch.setattr(_attempt_diagnostics, "_MAX_DIAG_TRACE_TOTAL_CHARS", 100)
+    with verification_cache.scope():
+        cache = verification_cache.current()
+        assert cache is not None
+        cache[_attempt_diagnostics._DIAG_TRACE_BUDGET_KEY] = 100
+        d2 = Diagnostics()
+        d2.observe(state, telemetry)
+        assert (Diagnostics.observe, "codex", telemetry["source_sha256"]) not in cache
+
+
+
+
+
+

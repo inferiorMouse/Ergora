@@ -20,6 +20,8 @@ from ergora.agents.repository import git_blobs, git_object_store, git_proxy, rep
 from ergora.configuration import validation as contracts
 from ergora.definitions.workflows import operator_evidence_uri
 from ergora.evidence import experiments, git_commands, mcp_cleanup
+from ergora.identity import canonical_sha256
+from ergora.storage import verification_cache
 from ergora.storage.artifacts import LocalReadOnlyArtifactStore, VerifiedBlockFile
 from ergora.storage.git import GitLimits
 
@@ -272,6 +274,17 @@ def _external_resources(document: dict, *, verify_all_blocks: bool = False) -> d
 
 
 def validate_scope(document: dict) -> frozenset[str]:
+    cache = verification_cache.current()
+    if cache is not None:
+        vkey = (mcp_cleanup.read_scope, "validated_doc", canonical_sha256(document))
+        if vkey in cache:
+            return exhaustive_uris(document)
+        contracts.validate(document, mcp_cleanup.SCOPE_SCHEMA, "Task MCP scope")
+        mcp_cleanup.check_scope_capacity(document)
+        cache[vkey] = True
+        if "repo_view" in document:
+            cache[(mcp_cleanup.read_scope, "validated_repo_view", canonical_sha256(document["repo_view"]))] = True
+        return exhaustive_uris(document)
     contracts.validate(document, mcp_cleanup.SCOPE_SCHEMA, "Task MCP scope")
     mcp_cleanup.check_scope_capacity(document)
     return exhaustive_uris(document)

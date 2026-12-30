@@ -1,5 +1,6 @@
 """Bind Task MCP delivery and nonrenewable wall reservations to the original input."""
 
+import hashlib
 import json
 import math
 import os
@@ -153,7 +154,30 @@ def _delivered_digests(common, run, *, interrupted=False) -> frozenset[str] | Ca
     verify = partial(common["adapter"].delivered_task_mcp_read_digests, common["output"], common["scope"],
                      interrupted=interrupted, expected_sha256=expected)
     # Only an unsealed interruption can defer opening stdout until a read needs credit.
-    return verify if interrupted and expected is None else verify()
+    if interrupted and expected is None:
+        return verify
+    cache = verification_cache.current()
+    adapter = common["adapter"]
+    if (
+        cache is not None
+        and isinstance(expected, str)
+        and expected
+        and getattr(adapter, "telemetry_artifact", None) == "stdout.txt"
+    ):
+        cache_key = (_delivered_digests, type(adapter), expected, canonical_sha256(common["scope"]), interrupted)
+        if cache_key in cache:
+            # Authenticate live stdout bytes before reusing pure JSONL extraction results.
+            try:
+                raw = agent_sources.artifact(common["output"], "stdout.txt", adapter.telemetry_byte_limit)
+            except (OSError, ValueError):
+                return verify()
+            if hashlib.sha256(raw).hexdigest() != expected:
+                return verify()
+            return cache[cache_key]
+        result = verify()
+        cache[cache_key] = result
+        return result
+    return verify()
 
 
 def _dispatched_delivery(state, run, parent, dispatch):

@@ -1,6 +1,7 @@
 """Passive dispatch binding and allowlisted diagnostics from original provider bytes."""
 
 import io
+import json
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
@@ -10,8 +11,55 @@ from ergora.agents.backend_adapters import pi, quota, registry
 from ergora.definitions import workflows
 from ergora.evidence import agent_sources
 from ergora.identity import canonical_sha256, sha256_bytes
+from ergora.storage import verification_cache
 
 SHELL_TOOLS = ("command_execution", "run_command", "Bash", "bash")
+_MAX_DIAG_TRACE_CHARS = 512_000
+_MAX_DIAG_TRACE_TOTAL_CHARS = 8_000_000
+_DIAG_TRACE_BUDGET_KEY = ("_attempt_diagnostics", "trace_budget_chars")
+_ASCII_ENCODER = json.JSONEncoder(ensure_ascii=True, separators=(",", ":"))
+
+
+def _within_raw_budget(value: object, max_chars: int) -> bool:
+    """Reject oversized string/container payloads before JSONEncoder allocates escaped strings."""
+    budget = max_chars
+    stack: list[object] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            # Each UTF-16 code unit escapes to at most 6 ASCII chars, plus 2 quotes.
+            if len(item) > budget:
+                return False
+            budget -= len(item) + 2
+        elif isinstance(item, dict):
+            budget -= 2
+            for k, v in item.items():
+                if not isinstance(k, str) or len(k) > budget:
+                    return False
+                budget -= len(k) + 4
+                stack.append(v)
+        elif isinstance(item, list | tuple):
+            budget -= 2 + len(item)
+            stack.extend(item)
+        else:
+            budget -= 6
+        if budget < 0:
+            return False
+    return True
+
+
+def _bounded_json_dumps(value: object, max_chars: int) -> str | None:
+    """Serialize value as ASCII JSON, aborting immediately if output exceeds max_chars."""
+    if max_chars <= 0 or not _within_raw_budget(value, max_chars):
+        return None
+    parts: list[str] = []
+    total = 0
+    for chunk in _ASCII_ENCODER.iterencode(value):
+        total += len(chunk)
+        if total > max_chars:
+            return None
+        parts.append(chunk)
+    return "".join(parts)
 RECEIPT_ERRORS = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RecursionError)
 DENIED = re.compile(
     r"\b(?:EACCES|EPERM|operation not permitted|read-only file system|tool call denied by pre-tool hook|"
@@ -200,11 +248,38 @@ class Diagnostics:
         if sha256_bytes(raw) != telemetry["source_sha256"]:
             raise ValueError("Tool events differ from the original provider receipt")
 
+        cache = verification_cache.current()
+        cache_key = (Diagnostics.observe, source, telemetry["source_sha256"]) if cache is not None else None
+        if cache is not None and cache_key is not None and cache_key in cache:
+            trace = json.loads(cache[cache_key])
+            for record in trace["events"]:
+                if record[0] == "compaction":
+                    self.compactions += 1
+                else:
+                    _, name, failed, diagnostic, item_meta, is_mcp, line = record
+                    if name in SHELL_TOOLS:
+                        failed = self.command(item_meta, failed, diagnostic, aid, line)
+                    if on_tool:
+                        on_tool(name, failed, diagnostic)
+                    if on_tool_origin:
+                        on_tool_origin(name, failed, diagnostic, is_mcp)
+            if trace["compaction_observable"]:
+                self.compaction_observable = True
+            if trace["rejection"] is not None:
+                self.rejections.append({"attempt_id": aid, "line": trace["rejection"][0], "category": trace["rejection"][1]})
+            return
+
         event_count = 0
         claude_stream = False
+        local_observable = False
+        used_before = int(cache.get(_DIAG_TRACE_BUDGET_KEY, 0)) if cache is not None else _MAX_DIAG_TRACE_TOTAL_CHARS
+        trace_limit = min(_MAX_DIAG_TRACE_CHARS, _MAX_DIAG_TRACE_TOTAL_CHARS - used_before)
+        record_trace = cache is not None and trace_limit > 128
+        recorded_chars = 0
+        encoded_events: list[str] = []
 
         def events():
-            nonlocal event_count, claude_stream
+            nonlocal event_count, claude_stream, record_trace, recorded_chars
             lines = (i for i, row in enumerate(io.BytesIO(raw), 1) if row.strip())
             names, finished = {}, set()
             for event in adapter.stdout_events(raw):
@@ -214,9 +289,33 @@ class Diagnostics:
                     claude_stream = True
                 if _is_compaction(event):
                     self.compactions += 1
+                    if record_trace:
+                        encoded_events.append('["compaction"]')
+                        recorded_chars += 15
+                        if recorded_chars > trace_limit - 128:
+                            record_trace = False
+                            encoded_events.clear()
                 for name, failed, diagnostic, item, is_mcp in _provider_tools_with_origin(event, names, finished):
+                    item_meta = (
+                        {k: item[k] for k in ("exit_code", "command") if k in item}
+                        if isinstance(item, dict)
+                        else {}
+                    )
+                    if record_trace:
+                        remaining = (trace_limit - 128) - recorded_chars
+                        encoded_entry = _bounded_json_dumps(
+                            ["tool", name, bool(failed), diagnostic, item_meta, bool(is_mcp), line],
+                            remaining,
+                        )
+                        if encoded_entry is not None:
+                            recorded_chars += len(encoded_entry) + 1
+                            encoded_events.append(encoded_entry)
+                            encoded_entry = None
+                        else:
+                            record_trace = False
+                            encoded_events.clear()
                     if name in SHELL_TOOLS:
-                        failed = self.command(item if isinstance(item, dict) else {}, failed, diagnostic, aid, line)
+                        failed = self.command(dict(item_meta), failed, diagnostic, aid, line)
                     if on_tool:
                         on_tool(name, failed, diagnostic)
                     if on_tool_origin:
@@ -227,6 +326,7 @@ class Diagnostics:
         if isinstance(adapter, pi.PiBackend):
             _, terminal, _ = pi.outcome(events())
             if event_count > 0:
+                local_observable = True
                 self.compaction_observable = True
         else:
             for line, event in events():
@@ -239,6 +339,23 @@ class Diagnostics:
                     result = event.get("result") or {}
                     terminal = (line, result) if result.get("status") != "SUCCESS" else None
             if source == "claude-code" and (claude_stream or event_count > 1):
+                local_observable = True
                 self.compaction_observable = True
+        rejection: list[object] | None = None
         if terminal and (category := _rejection(terminal[1])):
+            rejection = [terminal[0], category]
             self.rejections.append({"attempt_id": aid, "line": terminal[0], "category": category})
+        if cache is not None and cache_key is not None and record_trace:
+            serialized = (
+                '{"events":['
+                + ",".join(encoded_events)
+                + '],"compaction_observable":'
+                + json.dumps(local_observable)
+                + ',"rejection":'
+                + json.dumps(rejection, ensure_ascii=True)
+                + "}"
+            )
+            used_chars = int(cache.get(_DIAG_TRACE_BUDGET_KEY, 0))
+            if len(serialized) <= _MAX_DIAG_TRACE_CHARS and used_chars + len(serialized) <= _MAX_DIAG_TRACE_TOTAL_CHARS:
+                cache[cache_key] = serialized
+                cache[_DIAG_TRACE_BUDGET_KEY] = used_chars + len(serialized)

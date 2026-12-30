@@ -37,36 +37,89 @@ class WindowsReparsePointError(ValueError):
 
 def check_document_tree(value: Any, label: str) -> None:
     """Apply the standard depth and element bound to a decoded document tree."""
-    pending, values = [(value, 1)], 0
+    if not isinstance(value, dict | list):
+        return
+    pending: list[tuple[Any, int]] = [(value, 1)]
+    values = 1
     while pending:
         item, depth = pending.pop()
-        values += 1
-        if depth > 64 or values > 100_000:
-            raise ValueError(f"{label} exceeds 64 levels / 100000 values")
         if isinstance(item, dict):
-            pending.extend((child, depth + 1) for pair in item.items() for child in pair)
-        elif isinstance(item, list):
-            pending.extend((child, depth + 1) for child in item)
+            n = len(item)
+            if n:
+                child_depth = depth + 1
+                values += n * 2
+                if child_depth > 64 or values > 100_000:
+                    raise ValueError(f"{label} exceeds 64 levels / 100000 values")
+                for child in item.values():
+                    if isinstance(child, dict | list):
+                        pending.append((child, child_depth))
+        else:
+            n = len(item)
+            if n:
+                child_depth = depth + 1
+                values += n
+                if child_depth > 64 or values > 100_000:
+                    raise ValueError(f"{label} exceeds 64 levels / 100000 values")
+                for child in item:
+                    if isinstance(child, dict | list):
+                        pending.append((child, child_depth))
+
+
+class _DuplicateKeyError(ValueError):
+    def __init__(self, key: str) -> None:
+        self.key = key
+
+
+class _NonFiniteNumberError(ValueError):
+    def __init__(self, token: str) -> None:
+        self.token = token
+
+
+def _unique_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        seen: set[str] = set()
+        for key, _ in pairs:
+            if key in seen:
+                raise _DuplicateKeyError(key)
+            seen.add(key)
+    return value
+
+
+def _finite_number(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise _NonFiniteNumberError(token)
+    return value
+
+
+_UNIQUE_DECODER = json.JSONDecoder(object_pairs_hook=_unique_object_pairs)
+_FINITE_UNIQUE_DECODER = json.JSONDecoder(
+    object_pairs_hook=_unique_object_pairs,
+    parse_float=_finite_number,
+    parse_constant=_finite_number,
+)
 
 
 def parse_json(text: str, label: str, *, finite: bool = False, bounded: bool = False) -> Any:
     """Decode JSON; observation callers can require finite and bounded data trees."""
-    def unique(pairs):
-        value = {}
-        for key, item in pairs:
-            if key in value:
-                raise ValueError(f"Duplicate JSON key in {label}: {key}")
-            value[key] = item
-        return value
-
-    def number(token):
-        value = float(token)
-        if not math.isfinite(value):
-            raise ValueError(f"Non-finite JSON number in {label}: {token}")
-        return value
-
-    value = json.loads(text, object_pairs_hook=unique, parse_float=number if finite else None,
-                       parse_constant=number if finite else None)
+    try:
+        if type(text) is str and not text.startswith("\ufeff"):
+            decoder = _FINITE_UNIQUE_DECODER if finite else _UNIQUE_DECODER
+            value = decoder.decode(text)
+        elif finite:
+            value = json.loads(
+                text,
+                object_pairs_hook=_unique_object_pairs,
+                parse_float=_finite_number,
+                parse_constant=_finite_number,
+            )
+        else:
+            value = json.loads(text, object_pairs_hook=_unique_object_pairs)
+    except _DuplicateKeyError as error:
+        raise ValueError(f"Duplicate JSON key in {label}: {error.key}") from None
+    except _NonFiniteNumberError as error:
+        raise ValueError(f"Non-finite JSON number in {label}: {error.token}") from None
     if bounded:
         check_document_tree(value, label)
     return value
