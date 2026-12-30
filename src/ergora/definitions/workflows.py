@@ -1698,13 +1698,21 @@ def _partition_resource(item: dict[str, Any], *, prefix_mode: bool, compact: boo
     return _PartitionedResource(True, rendered, additional_framing)
 
 
+_EXPLICIT_SKILL_COMPONENT_ROLES = frozenset({
+    "safety_guard",
+    "always_on_guidance",
+    "ondemand_knowledge",
+    "unclassified",
+})
+
+
 def _skill_structure_entry(item: dict[str, Any], partitioned: _PartitionedResource) -> dict[str, Any]:
     meta = item.get("skill") or {}
     name = meta.get("name") or (item.get("ids") or ["unknown"])[0]
     indexed = bool(item.get("indexed_skill"))
     text = item.get("text", "")
     meta_files = meta.get("files")
-    return {
+    entry: dict[str, Any] = {
         "name": name,
         "digest": item.get("content_digest"),
         "delivery": "indexed" if indexed else "inline",
@@ -1718,6 +1726,16 @@ def _skill_structure_entry(item: dict[str, Any], partitioned: _PartitionedResour
             else 0
         ),
     }
+    raw_meta = meta.get("metadata")
+    if isinstance(raw_meta, dict):
+        role_val = raw_meta.get("component_role")
+        if not isinstance(role_val, str) or role_val not in _EXPLICIT_SKILL_COMPONENT_ROLES:
+            role_val = raw_meta.get("role")
+        if isinstance(role_val, str) and role_val in _EXPLICIT_SKILL_COMPONENT_ROLES:
+            entry["component_role"] = role_val
+        if isinstance(raw_meta.get("guard"), bool):
+            entry["guard"] = raw_meta["guard"]
+    return entry
 
 
 def _partition_resources(

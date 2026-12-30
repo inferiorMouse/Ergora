@@ -2,6 +2,7 @@
 
 import difflib
 import json
+import math
 import re
 import shutil
 import tempfile
@@ -111,6 +112,58 @@ def _activation(frontmatter: dict) -> dict:
     return {"activation": activation, **({"applies_to": normalized} if normalized else {})}
 
 
+_MAX_METADATA_DEPTH = 4
+_MAX_METADATA_ENTRIES = 64
+_MAX_METADATA_KEY_LEN = 128
+_MAX_METADATA_STR_LEN = 1024
+_MAX_METADATA_BYTES = 4096
+_MIN_METADATA_INT = -(2**63)
+_MAX_METADATA_INT = 2**63 - 1
+
+
+def _valid_metadata_value(value: object, *, depth: int, counter: list[int]) -> object:
+    counter[0] += 1
+    if counter[0] > _MAX_METADATA_ENTRIES:
+        raise ValueError("Skill metadata exceeds maximum entry count")
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if not _MIN_METADATA_INT <= value <= _MAX_METADATA_INT:
+            raise ValueError("Skill metadata integers must fit within signed 64-bit bounds")
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("Skill metadata floats must be finite")
+        return value
+    if isinstance(value, str):
+        if "\0" in value or len(value) > _MAX_METADATA_STR_LEN:
+            raise ValueError("Skill metadata strings must be <= 1024 characters without NUL bytes")
+        return value
+    if depth >= _MAX_METADATA_DEPTH:
+        raise ValueError("Skill metadata exceeds maximum nesting depth")
+    if isinstance(value, list):
+        return [_valid_metadata_value(item, depth=depth + 1, counter=counter) for item in value]
+    if isinstance(value, dict):
+        cleaned: dict[str, object] = {}
+        for k, v in value.items():
+            if not isinstance(k, str) or not 1 <= len(k) <= _MAX_METADATA_KEY_LEN or "\0" in k:
+                raise ValueError("Skill metadata keys must be non-empty strings (<= 128 chars) without NUL bytes")
+            cleaned[k] = _valid_metadata_value(v, depth=depth + 1, counter=counter)
+        return cleaned
+    raise ValueError("Skill metadata values must be JSON-compatible primitives, lists or mappings")
+
+
+def _valid_metadata(raw: object) -> dict[str, object]:
+    if not isinstance(raw, dict):
+        raise ValueError("Skill metadata must be a mapping")
+    cleaned = _valid_metadata_value(raw, depth=0, counter=[0])
+    if not isinstance(cleaned, dict):
+        raise ValueError("Skill metadata must be a mapping")
+    if len(json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")) > _MAX_METADATA_BYTES:
+        raise ValueError(f"Skill metadata exceeds {_MAX_METADATA_BYTES} serialized bytes")
+    return cleaned
+
+
 def parse_metadata(text: str) -> dict:
     """Read the same Agent Skills metadata before or after directory publication."""
     text = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
@@ -132,6 +185,10 @@ def parse_metadata(text: str) -> dict:
         optional_refs = _valid_optional_references(frontmatter["optional_references"])
         if optional_refs:
             result["optional_references"] = optional_refs
+    if "metadata" in frontmatter and frontmatter["metadata"] is not None:
+        meta = _valid_metadata(frontmatter["metadata"])
+        if meta:
+            result["metadata"] = meta
     return result
 
 

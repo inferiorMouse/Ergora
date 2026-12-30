@@ -1162,3 +1162,363 @@ def test_bidirectional_dismissal_multi_project_isolation_and_guard_immunity(base
     assert opp["project"] == "alpha"
     assert opp["statistical_unit"]["witness_run_ids"] == ["a1"]
     assert opp["statistical_unit"]["distinct_tasks"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 4. Phase A Stress-Test Defect & Blind-Spot Regressions
+# ---------------------------------------------------------------------------
+
+
+def test_defect_01_non_keyword_safety_skill_metadata_preserves_rare_guard_immunity(base, tmp_path):
+    from ergora.definitions import skills as skill_defs
+    from ergora.evidence import surface_facts
+    from ergora.operations import rsi_observability, surface_telemetry
+
+    state, _, folder = base
+    _seed_project(state, folder, "guardproj")
+
+    skill_dir = tmp_path / "secret-redactor"
+    skill_dir.mkdir()
+    skill_text = (
+        "---\n"
+        "name: secret-redactor\n"
+        "description: Mandatory credential redaction check before publishing output.\n"
+        "activation: index\n"
+        "metadata:\n"
+        "  component_role: safety_guard\n"
+        "  guard: true\n"
+        "---\n\n"
+        "# Secret Redactor\n\n"
+        "Scan every diff and receipt for leaked tokens or keys.\n"
+    )
+    (skill_dir / "SKILL.md").write_text(skill_text, encoding="utf-8")
+
+    parsed = skill_defs.parse_metadata(skill_text)
+    assert parsed["metadata"] == {"component_role": "safety_guard", "guard": True}
+    imported = skill_defs.import_bundle(state, "guardproj", skill_dir)
+    assert imported["metadata"] == {"component_role": "safety_guard", "guard": True}
+
+    # Invalid metadata shapes fail closed cleanly
+    with pytest.raises(ValueError, match="Skill metadata must be a mapping"):
+        skill_defs.parse_metadata("---\nname: bad-meta\ndescription: Bad\nmetadata: [1, 2]\n---\nBody\n")
+
+    # Surface facts sanitization preserves closed-enum component_role and guard on skills
+    sanitized = surface_facts._sanitize_skills([{
+        "name": "secret-redactor",
+        "digest": imported["digest"],
+        "delivery": "indexed",
+        "rendered_bytes": 120,
+        "component_role": "safety_guard",
+        "guard": True,
+    }])
+    assert sanitized is not None and sanitized[0]["component_role"] == "safety_guard" and sanitized[0]["guard"] is True
+
+    # 1. Indexed zero-citation check via State lookup in SurfaceFold.observe_autopilot_run()
+    fold_indexed = surface_telemetry.SurfaceFold()
+    for idx in range(1, 5):
+        rid = f"d1a{idx:013x}"
+        ts = now()
+        run_doc = {
+            "run_id": rid,
+            "project": "guardproj",
+            "workflow": {"id": "guard-wf", "version": "1.0.0"},
+            "status": "completed",
+            "round": 1,
+            "fencing_epoch": 1,
+            "manifest_digest": f"m-d1-{idx}",
+            "updated_at": ts,
+            "admission": {
+                "routes": [{"tool": "codex", "model": "gpt-6.3-astra"}],
+                "coverage": {"root_digest": "a" * 64},
+                "project_skill_index": {
+                    "root/develop": [{"name": "secret-redactor", "digest": imported["digest"], "uri_prefix": f"definitions/shared-skills/secret-redactor/{imported['digest']}"}],
+                },
+            },
+            "leaves": [{"path": "root/develop", "role": "implementer", "permissions": {"read": ["workspace"], "write": ["workspace"], "shell": True, "network": []}}],
+        }
+        snap = {"run_id": rid, "project": "guardproj", "workflow_id": "guard-wf", "status": "completed", "manifest_digest": f"m-d1-{idx}", "latest_seq": 2, "fencing_epoch": 1}
+        classification = surface_telemetry.classify_run_events([
+            {"event": "leaf_dispatched", "details": {"node": "root/develop", "agent_run_id": f"a-{idx}", "round": 1}, "timestamp": ts},
+            {"event": "leaf_completed", "details": {"node": "root/develop", "agent_run_id": f"a-{idx}", "round": 1, "elapsed_seconds": 5.0}, "timestamp": ts},
+        ], {"root/develop": run_doc["leaves"][0]}, run=run_doc)
+        fold_indexed.observe_autopilot_run(
+            state, snap, run_doc, complete=True, leaves={"root/develop": run_doc["leaves"][0]},
+            classification=classification, observed_attempts={}, attempt_tokens={}, attempt_incomplete={}, quality_escapes=0,
+        )
+        fold_indexed._skill("secret-redactor", imported["digest"], "project").read_coverage_observed_runs.add(("guardproj", rid))
+    surf_indexed = fold_indexed.summarize()
+    assert surf_indexed["skills"][0]["component_role"] == "safety_guard"
+    triage_idx = surf_indexed["triage_advisories"]
+    assert [c["id"] for c in triage_idx["rare_guard_exempt"]] == ["secret-redactor"]
+    assert triage_idx["offered_zero_citation_candidates"] == []
+    assert triage_idx["high_byte_always_on_candidates"] == []
+
+    # 2. High-byte inline safety guard skill (>4KB) is ALSO immune via load_skill_directory_metadata / metadata
+    fold_inline = surface_telemetry.SurfaceFold()
+    fold_inline.load_skill_directory_metadata(skill_dir, revision=imported["digest"], source_kind="project")
+    for idx in range(1, 4):
+        fold_inline._observe_skill_structures(
+            ("guardproj", f"r-in-{idx}"),
+            [{"name": "secret-redactor", "digest": imported["digest"], "delivery": "inline", "rendered_bytes": 6500, "source_bytes": 6500}],
+            total_prompt_bytes=20_000,
+        )
+    surf_inline = fold_inline.summarize()
+    triage_in = surf_inline["triage_advisories"]
+    assert [c["id"] for c in triage_in["rare_guard_exempt"]] == ["secret-redactor"]
+    assert triage_in["high_byte_always_on_candidates"] == []
+    assert triage_in["offered_zero_citation_candidates"] == []
+    assert _opportunity_index.derive_opportunities([], surf_inline, [], project="guardproj")["opportunities"] == []
+    assert rsi_observability.positive_opportunities(state, project="guardproj")["opportunities"] == []
+
+
+def test_defect_02_budget_timeouts_fast_and_deep_parity_and_dismissal(base):
+    from ergora.operations import rsi_observability
+
+    state, _, folder = base
+    _seed_project(state, folder, "timeoutproj")
+    r1, r2 = "a1" + "0" * 14, "a2" + "0" * 14
+    _insert_run(state, r1, project="timeoutproj", workflow_id="budget-wf", status="failed", stop_reason="budget_exhausted:wall_seconds")
+    _insert_run(state, r2, project="timeoutproj", workflow_id="budget-wf", status="expired", stop_reason=None)
+
+    hint = experience.advisory_hint(state, r2, project="timeoutproj")
+    deep = rsi_observability.positive_opportunities(state, project="timeoutproj", workflow="budget-wf")
+    assert hint is not None and hint["objective"] == "reliability"
+    assert len(deep["opportunities"]) == 1
+    opp = deep["opportunities"][0]
+    assert opp["objective"] == "reliability"
+    assert opp["target"]["id"] == "reliability:budget-wf"
+    assert opp["metrics"]["budget_timeouts"] == 2
+    assert opp["opportunity_key"] == hint["opportunity_key"]
+
+    rsi_observability.dismiss_advisory(state, project="timeoutproj", cluster_key=hint["opportunity_key"], run_id=r2, reason="parity check")
+    assert experience.advisory_hint(state, r2, project="timeoutproj") is None
+    deep_after = rsi_observability.positive_opportunities(state, project="timeoutproj", workflow="budget-wf")
+    assert deep_after["opportunities"][0]["dismissed"] is True
+
+
+def test_defect_03_custom_runner_does_not_falsely_flag_unused_shell_grant(base):
+    from datetime import UTC, datetime, timedelta
+
+    from ergora.operations import rsi_observability
+
+    state, _, folder = base
+    _seed_project(state, folder, "customproj")
+    write_shell = {"read": ["workspace", "definitions"], "write": ["workspace"], "shell": True, "network": []}
+    read_only = {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []}
+    het_routes = [
+        {"path": "root/develop", "tool": "codex", "model": "gpt-6.3-astra"},
+        {"path": "root/review", "tool": "antigravity-cli", "model": "gemini-4-neon-xhigh"},
+    ]
+    base_dt = datetime(2026, 12, 10, 10, 0, tzinfo=UTC)
+    for idx in range(1, 5):
+        rid = f"c3{idx:014x}"
+        t0 = base_dt + timedelta(hours=idx)
+        t1 = t0 + timedelta(seconds=20)
+        doc = {
+            "run_id": rid,
+            "project": "customproj",
+            "workflow": {"id": "healthy-nc00", "version": "1.0.0"},
+            "status": "completed",
+            "execution_elapsed_seconds": 20.0,
+            "manifest_digest": f"m-c3-{idx}",
+            "created_at": t0.isoformat(),
+            "started_at": t0.isoformat(),
+            "finished_at": t1.isoformat(),
+            "updated_at": t1.isoformat(),
+            "round": 1,
+            "fencing_epoch": 1,
+            "initial_context": {"context_files": ["a.py"]},
+            "admission": {"routes": het_routes, "coverage": {"root_digest": "b" * 64}},
+            "leaves": [
+                {"path": "root/develop", "role": "implementer", "depends_on": [], "permissions": write_shell},
+                {"path": "root/review", "role": "reviewer", "depends_on": ["root/develop"], "review_requirement": "required", "permissions": read_only},
+            ],
+            "node_states": {
+                "root/develop": {"workspace_receipt": {"round_diff_stat": "1 file changed", "git_status_short": [" M a.py"], "evidence_paths": []}},
+            },
+        }
+        evs = [
+            ("run_started", {"workflow": "healthy-nc00"}, 0.0),
+            ("leaf_dispatched", {"node": "root/develop", "agent_run_id": f"c3-{idx}-d", "round": 1, "used_custom_runner": True}, 0.5),
+            ("leaf_completed", {"node": "root/develop", "agent_run_id": f"c3-{idx}-d", "round": 1, "elapsed_seconds": 12.0}, 12.5),
+            ("leaf_dispatched", {"node": "root/review", "agent_run_id": f"c3-{idx}-r", "round": 1, "used_custom_runner": True}, 13.0),
+            ("leaf_completed", {"node": "root/review", "agent_run_id": f"c3-{idx}-r", "round": 1, "elapsed_seconds": 6.0, "verdict": "approve"}, 19.0),
+        ]
+        with state.transaction() as db:
+            db.execute(
+                "INSERT INTO autopilot_runs(run_id, project, status, updated_at, document) VALUES (?,?,?,?,?)",
+                (rid, "customproj", "completed", t1.isoformat(), json.dumps(doc)),
+            )
+            for seq, (ename, details, off) in enumerate(evs, start=1):
+                ets = (t0 + timedelta(seconds=off)).isoformat()
+                db.execute(
+                    "INSERT INTO autopilot_events(run_id, seq, event, timestamp, document) VALUES (?,?,?,?,?)",
+                    (rid, seq, ename, ets, json.dumps({"run_id": rid, "seq": seq, "event": ename, "timestamp": ets, "details": details})),
+                )
+
+    deep = rsi_observability.positive_opportunities(state, project="customproj", workflow="healthy-nc00")
+    assert deep["opportunities"] == []
+    assert experience.advisory_hint(state, f"c3{4:014x}", project="customproj") is None
+
+
+def test_passive_rsi_blind_spots_bs01_bs02_bs05_bs06_and_zero_noise_controls():
+    # BS-01: 6-stage serial waterfall (>=4 leaves, serial_chain_depth >= 4, >=50% readonly)
+    bs01_rows = [
+        {
+            "run_id": f"bs01-{i}", "project": "demo", "workflow_id": "six-stage", "scale_bucket": "small",
+            "status": "completed", "leaf_count": 6, "readonly_leaf_count": 4, "serial_chain_depth": 6,
+            "summary": {"manifest_digest": f"m-bs01-{i}"},
+        }
+        for i in range(1, 3)
+    ]
+    bs01_rep = _opportunity_index.derive_opportunities([], {}, bs01_rows, project="demo")
+    assert [(o["family"], o["objective"], o["target"]["id"], o["suggested_comparison"]["arms"]) for o in bs01_rep["opportunities"]] == [
+        ("recurring_execution_overhead", "simplification", "topology:six-stage", ["incumbent", "simplified"]),
+    ]
+
+    # BS-01 negative control: 4-leaf parallel review (serial_chain_depth == 1) -> ZERO false positives
+    parallel_rows = [
+        {
+            "run_id": f"par-{i}", "project": "demo", "workflow_id": "orthogonal-review", "scale_bucket": "small",
+            "status": "completed", "leaf_count": 4, "readonly_leaf_count": 4, "serial_chain_depth": 1,
+            "summary": {"manifest_digest": f"m-par-{i}"},
+        }
+        for i in range(1, 4)
+    ]
+    assert _opportunity_index.derive_opportunities([], {}, parallel_rows, project="demo")["opportunities"] == []
+
+    # BS-02: advisory review_requirement (2 runs) AND same-regime 0-rejection echo review (3 runs)
+    bs02_adv_rows = [
+        {
+            "run_id": f"bs02a-{i}", "project": "demo", "workflow_id": "adv-wf", "scale_bucket": "small",
+            "status": "completed", "has_writer_and_reviewer": True, "weakened_review_requirement": True,
+            "same_writer_reviewer_regime": False, "reviewer_completed": True, "review_requests": 0,
+            "summary": {"manifest_digest": f"m-bs02a-{i}"},
+        }
+        for i in range(1, 3)
+    ]
+    bs02_adv = _opportunity_index.derive_opportunities([], {}, bs02_adv_rows, project="demo")
+    assert [(o["family"], o["objective"], o["target"]["id"], o["suggested_comparison"]["arms"]) for o in bs02_adv["opportunities"]] == [
+        ("assumption_revalidation", "capability", "review_independence:adv-wf", ["incumbent", "simplified", "proposed"]),
+    ]
+
+    bs02_echo_rows = [
+        {
+            "run_id": f"bs02e-{i}", "project": "demo", "workflow_id": "echo-wf", "scale_bucket": "small",
+            "status": "completed", "has_writer_and_reviewer": True, "weakened_review_requirement": False,
+            "same_writer_reviewer_regime": True, "reviewer_completed": True, "review_requests": 0,
+            "summary": {"manifest_digest": f"m-bs02e-{i}"},
+        }
+        for i in range(1, 4)
+    ]
+    bs02_echo = _opportunity_index.derive_opportunities([], {}, bs02_echo_rows, project="demo")
+    assert [o["target"]["id"] for o in bs02_echo["opportunities"]] == ["review_independence:echo-wf"]
+
+    # BS-02 negative control: heterogeneous writer/reviewer with required gate -> ZERO false positives
+    bs02_healthy = [
+        {
+            "run_id": f"bs02h-{i}", "project": "demo", "workflow_id": "healthy-wf", "scale_bucket": "small",
+            "status": "completed", "has_writer_and_reviewer": True, "weakened_review_requirement": False,
+            "same_writer_reviewer_regime": False, "reviewer_completed": True, "review_requests": 0,
+            "summary": {"manifest_digest": f"m-bs02h-{i}"},
+        }
+        for i in range(1, 5)
+    ]
+    assert _opportunity_index.derive_opportunities([], {}, bs02_healthy, project="demo")["opportunities"] == []
+
+    # BS-05: chronic reviewer rejection (>=3 reviewed runs, >=2 distinct tasks, >=80% blocked/request-changes)
+    bs05_rows = [
+        {
+            "run_id": f"bs05-{i}", "project": "demo", "workflow_id": "quota-review", "scale_bucket": "small",
+            "status": "completed", "reviewer_completed": True, "review_requests": 1,
+            "summary": {"manifest_digest": f"m-bs05-{i}", "review_outcome": "request-changes"},
+        }
+        for i in range(1, 5)
+    ]
+    bs05_rep = _opportunity_index.derive_opportunities([], {}, bs05_rows, project="demo")
+    assert [(o["family"], o["objective"], o["target"]["id"], o["suggested_comparison"]["arms"]) for o in bs05_rep["opportunities"]] == [
+        ("recurring_execution_overhead", "capability", "review_friction:quota-review", ["incumbent", "simplified", "proposed"]),
+    ]
+
+    # BS-05 negative control: repeated reviews of the SAME single task (distinct_tasks == 1) -> ZERO false positives
+    bs05_single_task = [
+        {
+            "run_id": f"bs05s-{i}", "project": "demo", "workflow_id": "single-mr", "scale_bucket": "small",
+            "status": "completed", "reviewer_completed": True, "review_requests": 1,
+            "summary": {"manifest_digest": "same-mr-digest", "review_outcome": "request-changes"},
+        }
+        for i in range(1, 5)
+    ]
+    assert _opportunity_index.derive_opportunities([], {}, bs05_single_task, project="demo")["opportunities"] == []
+
+    # BS-06: uniform reasoning-token burn (>=2 completed runs, complete tokens, >=60k reasoning, >=15x ratio)
+    bs06_rows = [
+        {
+            "run_id": f"bs06-{i}", "project": "demo", "workflow_id": "xhigh-wf", "scale_bucket": "small",
+            "status": "completed", "active_agent_s": 120.0 + i,
+            "tokens": {"reasoning_tokens": 40_000, "visible_output_tokens": 1_000},
+            "token_coverage": {
+                "reasoning_tokens": {"complete": True, "observed_attempts": 1, "applicable_attempts": 1},
+                "visible_output_tokens": {"complete": True, "observed_attempts": 1, "applicable_attempts": 1},
+            },
+            "summary": {"manifest_digest": f"m-bs06-{i}"},
+        }
+        for i in range(1, 3)
+    ]
+    bs06_rep = _opportunity_index.derive_opportunities([], {}, bs06_rows, project="demo")
+    assert [(o["family"], o["objective"], o["target"]["id"], o["suggested_comparison"]["arms"]) for o in bs06_rep["opportunities"]] == [
+        ("recurring_execution_overhead", "efficiency", "reasoning_budget:xhigh-wf", ["incumbent", "simplified", "proposed"]),
+    ]
+
+    # BS-06 negative control: incomplete token coverage -> ZERO false positives (missingness_explicit)
+    bs06_incomplete = [
+        {
+            **r,
+            "token_coverage": {
+                "reasoning_tokens": {"complete": False, "observed_attempts": 1, "applicable_attempts": 2},
+                "visible_output_tokens": {"complete": True, "observed_attempts": 2, "applicable_attempts": 2},
+            },
+        }
+        for r in bs06_rows
+    ]
+    assert _opportunity_index.derive_opportunities([], {}, bs06_incomplete, project="demo")["opportunities"] == []
+
+    # BS-06 bucket-only negative control: missing token_coverage on bucket MUST NOT fire
+    bs06_missing_cov_bucket = [{
+        "project": "demo", "workflow_id": "xhigh-wf", "scale_bucket": "small",
+        "total": 2, "completed": 2, "status_counts": {"completed": 2},
+        "tokens": {"reasoning_tokens": 80_000, "visible_output_tokens": 2_000},
+    }]
+    assert _opportunity_index.derive_opportunities(bs06_missing_cov_bucket, {}, [], project="demo")["opportunities"] == []
+
+    # BS-05 negative control: 4 rejected retries of task A + 1 approved task B -> only 1 distinct rejected task -> ZERO false positives
+    bs05_one_rej_task = [
+        {
+            "run_id": f"bs05x-{i}", "project": "demo", "workflow_id": "one-bad-task", "scale_bucket": "small",
+            "status": "completed", "reviewer_completed": True, "review_requests": 1,
+            "summary": {"manifest_digest": "task-A", "review_outcome": "request-changes"},
+        }
+        for i in range(1, 5)
+    ] + [{
+        "run_id": "bs05x-5", "project": "demo", "workflow_id": "one-bad-task", "scale_bucket": "small",
+        "status": "completed", "reviewer_completed": True, "review_requests": 0,
+        "summary": {"manifest_digest": "task-B", "review_outcome": "approve"},
+    }]
+    assert _opportunity_index.derive_opportunities([], {}, bs05_one_rej_task, project="demo")["opportunities"] == []
+
+    # Non-string list component_role in skill metadata must NOT crash _skill_structure_entry; oversized int must fail parse_metadata
+    from ergora.definitions import skills as _skills
+    from ergora.definitions import workflows as _workflows
+
+    list_role_text = "---\nname: odd-skill\ndescription: Test\nmetadata:\n  component_role: [safety_guard]\n---\nBody.\n"
+    parsed_odd = _skills.parse_metadata(list_role_text)
+    entry_odd = _workflows._skill_structure_entry(
+        {"skill": parsed_odd, "content_digest": "d" * 64, "text": list_role_text, "indexed_skill": False},
+        _workflows._PartitionedResource(True, list_role_text, None),
+    )
+    assert "component_role" not in entry_odd
+
+    huge_int_text = "---\nname: big-int\ndescription: Test\nmetadata:\n  n: 0x" + ("f" * 40) + "\n---\nBody.\n"
+    with pytest.raises(ValueError, match="signed 64-bit bounds"):
+        _skills.parse_metadata(huge_int_text)
+

@@ -198,6 +198,7 @@ _normalized_usage = surface_telemetry.normalized_usage
 @dataclass
 class _Leaf:
     attempts: int = 0
+    custom_runner_attempts: int = 0
     mcp_errors: int = 0
     other_errors: int = 0
     denials: int = 0
@@ -323,6 +324,8 @@ def _events(state, snap, leaves, signals, *, run=None, capture=None):
         is_capability = "capability" in leaves.get(path, {})
         if not is_capability:
             applicable_agent_attempts += 1
+        if dispatch.get("used_custom_runner") and not is_capability:
+            leaf.custom_runner_attempts += 1
         if not dispatch.get("used_custom_runner") and not is_capability:
             try:
                 observed_attempts[aid] = _attempt(state, snap, dispatch, leaf, meters, errors)
@@ -344,6 +347,7 @@ def _events(state, snap, leaves, signals, *, run=None, capture=None):
             has_source = isinstance(raw_backend, str) and bool(raw_backend)
             if attempt_tokens[aid] or telemetry.get("available") or has_source:
                 attempt_usage_records.append({
+                    "node": path,
                     "backend": raw_backend if has_source else "unknown",
                     "model": raw_model if isinstance(raw_model, str) and raw_model else "unknown",
                     "tokens": attempt_tokens[aid],
@@ -545,10 +549,22 @@ def _observe_run(
         for route in admitted_routes
         if isinstance(route, dict) and route.get("tool") and route.get("model")
     })
-    usage_slice = {**usage_slice, "complete": complete, "admitted_regimes": admitted_regimes}
+    admitted_route_entries = [
+        {"path": route.get("path"), "regime": f"{route.get('tool')}/{route.get('model')}"}
+        for route in admitted_routes
+        if isinstance(route, dict) and route.get("tool") and route.get("model")
+    ]
+    usage_slice = {
+        **usage_slice,
+        "complete": complete,
+        "admitted_regimes": admitted_regimes,
+        "admitted_route_entries": admitted_route_entries,
+        "classification": classification,
+    }
     run_complete_override = False if not complete else None
     row: dict[str, Any] = {
         "run_id": rid, "project": snap["project"], "workflow_id": snap["workflow_id"], "status": snap["status"],
+        "stop_reason": run.get("stop_reason"),
         "scale_bucket": _scale(run), "rounds": run.get("round"),
         "wall_s": wall_s,
         "active_agent_s": timing["active_agent_s"],
@@ -828,7 +844,13 @@ def _accumulate_grant_audit(
                     **({"witness_run_ids": []} if include_witnesses else {}),
                 }
                 permissions[key] = entry
-            if complete_evidence:
+            custom_unobserved = (
+                require_complete_for_unobserved
+                and grant == "shell"
+                and sig.attempts > 0
+                and sig.custom_runner_attempts == sig.attempts
+            )
+            if complete_evidence and not custom_unobserved:
                 entry["declared_runs"] += 1
                 if sig.attempts:
                     entry["dispatched_runs"] += 1
@@ -836,6 +858,118 @@ def _accumulate_grant_audit(
                         entry["witness_run_ids"].append(row["run_id"])
             if grant in sig.used:
                 entry["observed_runs"] += 1
+
+
+def _is_writer_leaf(leaf: Mapping[str, Any]) -> bool:
+    if "capability" in leaf:
+        return False
+    perms = leaf.get("permissions")
+    if not isinstance(perms, Mapping):
+        return False
+    writes = perms.get("write") or ()
+    has_workspace_write = any(
+        isinstance(w, str) and (w == "workspace" or w.startswith("workspace/"))
+        for w in writes
+    )
+    return has_workspace_write or bool(perms.get("shell"))
+
+
+def _is_readonly_leaf(leaf: Mapping[str, Any]) -> bool:
+    perms = leaf.get("permissions")
+    if not isinstance(perms, Mapping):
+        return False
+    return not bool(perms.get("write")) and not bool(perms.get("shell"))
+
+
+def _workflow_topology_facts(
+    leaves: Mapping[str, Mapping[str, Any]],
+    classification: surface_telemetry.DispatchClassification | None,
+) -> dict[str, int]:
+    """Compute compact leaf count, read-only leaf count, and longest serial chain depth."""
+    leaf_count = len(leaves)
+    if leaf_count == 0:
+        return {"leaf_count": 0, "readonly_leaf_count": 0, "serial_chain_depth": 0}
+    readonly_leaf_count = sum(1 for lf in leaves.values() if _is_readonly_leaf(lf))
+
+    if any("depends_on" in lf for lf in leaves.values()):
+        memo: dict[str, int] = {}
+
+        def _depth(node_path: str, visiting: set[str]) -> int:
+            if node_path in memo:
+                return memo[node_path]
+            if node_path in visiting:
+                return 1
+            visiting.add(node_path)
+            raw_deps = leaves.get(node_path, {}).get("depends_on") or ()
+            deps = [dep for dep in raw_deps if isinstance(dep, str) and dep in leaves and dep != node_path]
+            best = 1 + max((_depth(dep, visiting) for dep in deps), default=0)
+            visiting.remove(node_path)
+            memo[node_path] = best
+            return best
+
+        serial_chain_depth = max((_depth(p, set()) for p in leaves), default=1)
+    else:
+        serial_chain_depth = 1
+    return {
+        "leaf_count": leaf_count,
+        "readonly_leaf_count": readonly_leaf_count,
+        "serial_chain_depth": serial_chain_depth,
+    }
+
+
+def _review_independence_facts(
+    leaves: Mapping[str, Mapping[str, Any]],
+    usage_slice: Mapping[str, Any],
+    classification: surface_telemetry.DispatchClassification | None,
+    row: Mapping[str, Any],
+) -> dict[str, bool]:
+    """Compute compact writer/reviewer independence & execution facts for one run."""
+    reviewer_paths = {p for p, lf in leaves.items() if lf.get("role") == "reviewer" and "capability" not in lf}
+    writer_paths = {p for p, lf in leaves.items() if p not in reviewer_paths and _is_writer_leaf(lf)}
+    has_writer_and_reviewer = bool(writer_paths and reviewer_paths)
+    weakened_review_requirement = any(
+        leaves[p].get("review_requirement", "required") != "required"
+        for p in reviewer_paths
+    )
+    reviewer_completed = bool(
+        (classification is not None and any(classification.completed_attempts.get(p, 0) > 0 for p in reviewer_paths))
+        or (row.get("summary") or {}).get("review_outcome") is not None
+    )
+
+    same_writer_reviewer_regime = False
+    if has_writer_and_reviewer:
+        writer_obs: set[str] = set()
+        reviewer_obs: set[str] = set()
+        for rec in usage_slice.get("records") or ():
+            backend = rec.get("backend")
+            model = rec.get("model")
+            node = rec.get("node")
+            if backend in (None, "", "unknown") or model in (None, "", "unknown"):
+                continue
+            regime = f"{backend}/{model}"
+            if node in writer_paths:
+                writer_obs.add(regime)
+            if node in reviewer_paths:
+                reviewer_obs.add(regime)
+        if writer_obs and reviewer_obs:
+            same_writer_reviewer_regime = len(writer_obs) == 1 and writer_obs == reviewer_obs
+        else:
+            route_entries = usage_slice.get("admitted_route_entries") or ()
+            if any(entry.get("path") for entry in route_entries):
+                writer_adm = {entry["regime"] for entry in route_entries if entry.get("path") in writer_paths}
+                reviewer_adm = {entry["regime"] for entry in route_entries if entry.get("path") in reviewer_paths}
+                if writer_adm and reviewer_adm:
+                    same_writer_reviewer_regime = len(writer_adm) == 1 and writer_adm == reviewer_adm
+            else:
+                all_regimes = list(usage_slice.get("admitted_regimes") or ())
+                same_writer_reviewer_regime = len(all_regimes) == 1
+
+    return {
+        "has_writer_and_reviewer": has_writer_and_reviewer,
+        "weakened_review_requirement": weakened_review_requirement,
+        "same_writer_reviewer_regime": same_writer_reviewer_regime,
+        "reviewer_completed": reviewer_completed,
+    }
 
 
 class _PerProjectSurfaceFold:
@@ -881,8 +1015,13 @@ def _compute_positive_opportunities(
             if rec.get("backend") not in (None, "", "unknown")
             and rec.get("model") not in (None, "", "unknown")
         })
+        classification = usage_slice.get("classification")
+        topology_facts = _workflow_topology_facts(leaves, classification)
+        review_facts = _review_independence_facts(leaves, usage_slice, classification, row)
         all_rows.append({
             **row,
+            **topology_facts,
+            **review_facts,
             "model_regimes": observed_regimes or list(usage_slice.get("admitted_regimes") or ()),
         })
         _accumulate_grant_audit(

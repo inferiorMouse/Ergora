@@ -510,7 +510,7 @@ def _sanitize_skills(raw: object) -> list[dict[str, Any]] | None:
         delivery = item.get("delivery")
         if delivery not in SKILL_DELIVERIES:
             raise ValueError("Invalid skill delivery")
-        cleaned.append({
+        cleaned_skill: dict[str, Any] = {
             "name": _bounded_identifier(item.get("name"), "skill name"),
             "digest": _opt_sha256(item.get("digest"), "skill digest"),
             "delivery": delivery,
@@ -519,7 +519,12 @@ def _sanitize_skills(raw: object) -> list[dict[str, Any]] | None:
             "source_bytes": _nonneg_int(item.get("source_bytes"), "skill source_bytes", allow_none=True),
             "rendered_bytes": _nonneg_int(item.get("rendered_bytes", 0), "skill rendered_bytes"),
             "duplicated_bytes": _nonneg_int(item.get("duplicated_bytes", 0), "skill duplicated_bytes"),
-        })
+        }
+        if item.get("component_role") in ("safety_guard", "always_on_guidance", "ondemand_knowledge", "unclassified"):
+            cleaned_skill["component_role"] = item["component_role"]
+        if isinstance(item.get("guard"), bool):
+            cleaned_skill["guard"] = item["guard"]
+        cleaned.append(cleaned_skill)
     return cleaned
 
 

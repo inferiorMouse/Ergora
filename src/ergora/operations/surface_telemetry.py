@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -31,6 +32,8 @@ from ergora.agents.backend_adapters import registry as agent_backends
 from ergora.agents.mcp import audit as mcp_audit
 from ergora.agents.tools import workflow_tools
 from ergora.autopilot.coordination import observer_input
+from ergora.definitions import bundles as definition_bundles
+from ergora.definitions import skills as skill_definitions
 from ergora.evidence import mcp_cleanup, surface_facts
 from ergora.identity import canonical_json_bytes
 from ergora.operations._attempt_diagnostics import DENIED, RECEIPT_ERRORS, SHELL_TOOLS, Diagnostics
@@ -367,6 +370,7 @@ class DispatchClassification:
     attempt_wall_durations: dict[str, list[float]] = field(default_factory=lambda: defaultdict(list))
     agent_active_intervals: list[tuple[datetime, datetime]] = field(default_factory=list)
     tool_active_intervals: list[tuple[datetime, datetime]] = field(default_factory=list)
+    leaf_intervals: dict[str, list[tuple[datetime, datetime]]] = field(default_factory=lambda: defaultdict(list))
     observed_agent_attempts: int = 0
     observed_tool_attempts: int = 0
     unplaced_agent_attempts: int = 0
@@ -450,6 +454,7 @@ def _record_attempt_timing(
     if placed and start_ts is not None and event_ts is not None:
         target = out.tool_active_intervals if is_tool else out.agent_active_intervals
         target.append((start_ts, event_ts))
+        out.leaf_intervals[path].append((start_ts, event_ts))
     elif is_tool:
         out.unplaced_tool_attempts += 1
     else:
@@ -873,6 +878,7 @@ class _SkillBucket:
     complete_attempts: int = 0
     incomplete_attempts: int = 0
     native_delivery_known_attempts: int = 0
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -979,13 +985,107 @@ class SurfaceFold:
         self._knowledge_missing_pre_trunc_runs = 0
         self._knowledge_missing_lesson_proof_attempts = 0
         self._flushed_facts = False
+        self._skill_meta_cache: dict[tuple[Path, str, str], dict[str, Any]] = {}
+        self._bundled_skill_meta_cache: dict[str, tuple[str, dict[str, Any]]] | None = None
 
     def _ensure_facts_flushed(self) -> None:
         if not self._flushed_facts:
             surface_facts.flush_pending()
             self._flushed_facts = True
 
-    def _skill(self, skill_id: str, revision: str | None, source_kind: str = "unknown") -> _SkillBucket:
+    def _bundled_skill_metadata(self, skill_id: str, digest: str | None) -> dict[str, Any]:
+        if self._bundled_skill_meta_cache is None:
+            cache: dict[str, tuple[str, dict[str, Any]]] = {}
+            library = Path(__file__).resolve().parent.parent / "data" / "presets" / "skills"
+            try:
+                sources = definition_bundles.shared_skill_sources(library)
+            except (OSError, ValueError):
+                sources = {}
+            for name, directory in sources.items():
+                try:
+                    meta = skill_definitions.metadata(directory).get("metadata")
+                    if isinstance(meta, Mapping) and meta:
+                        tree_digest = assets.digest_tree(directory)[0]
+                        cache[name] = (tree_digest, dict(meta))
+                except (OSError, ValueError):
+                    continue
+            self._bundled_skill_meta_cache = cache
+        entry = self._bundled_skill_meta_cache.get(skill_id)
+        if entry is None:
+            return {}
+        bundled_digest, meta = entry
+        if isinstance(digest, str) and digest and bundled_digest != digest:
+            return {}
+        return meta
+
+    def _lookup_skill_metadata(
+        self,
+        state: State,
+        project: str,
+        skill_id: str,
+        digest: str | None,
+        source_kind: str = "unknown",
+    ) -> dict[str, Any]:
+        if isinstance(digest, str) and digest and source_kind in ("project", "unknown"):
+            cache_key = (state.root, project, digest)
+            cached = self._skill_meta_cache.get(cache_key)
+            if cached is not None:
+                if cached:
+                    return cached
+            else:
+                found: dict[str, Any] = {}
+                try:
+                    row = state.read_query(
+                        lambda db, _p=project, _d=digest: db.execute(
+                            "SELECT document FROM skill_versions WHERE project=? AND digest=?",
+                            (_p, _d),
+                        ).fetchone(),
+                        timeout=0.05,
+                    )
+                    if row and isinstance(row[0], str):
+                        doc = json.loads(row[0])
+                        if isinstance(doc, Mapping):
+                            raw_meta = doc.get("metadata")
+                            if isinstance(raw_meta, Mapping) and raw_meta:
+                                found = dict(raw_meta)
+                            elif isinstance(doc.get("path"), str) and doc["path"]:
+                                skill_dir = Path(doc["path"])
+                                if skill_dir.is_dir():
+                                    parsed_meta = skill_definitions.metadata(skill_dir).get("metadata")
+                                    if isinstance(parsed_meta, Mapping) and parsed_meta:
+                                        found = dict(parsed_meta)
+                except (sqlite3.Error, OSError, ValueError, TypeError):
+                    found = {}
+                self._skill_meta_cache[cache_key] = found
+                if found:
+                    return found
+        if source_kind == "bundled":
+            return self._bundled_skill_metadata(skill_id, digest)
+        return {}
+
+    def load_skill_directory_metadata(
+        self,
+        directory: Path,
+        *,
+        revision: str | None = None,
+        source_kind: str = "unknown",
+    ) -> dict[str, Any]:
+        """Inspect a skill directory via skills.metadata() and attach its frontmatter metadata."""
+        parsed = skill_definitions.metadata(directory)
+        meta = parsed.get("metadata")
+        meta_dict = dict(meta) if isinstance(meta, Mapping) else {}
+        if meta_dict:
+            self._skill(str(parsed["name"]), revision, source_kind, metadata=meta_dict)
+        return meta_dict
+
+    def _skill(
+        self,
+        skill_id: str,
+        revision: str | None,
+        source_kind: str = "unknown",
+        *,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> _SkillBucket:
         key = (skill_id, revision)
         bucket = self._skills.get(key)
         if bucket is None:
@@ -993,6 +1093,10 @@ class SurfaceFold:
             self._skills[key] = bucket
         elif bucket.source_kind == "unknown" and source_kind != "unknown":
             bucket.source_kind = source_kind
+        if isinstance(metadata, Mapping):
+            for mkey, mval in metadata.items():
+                if isinstance(mkey, str) and mval is not None:
+                    bucket.metadata.setdefault(mkey, mval)
         return bucket
 
     def _node(self, wf_id: str, wf_ver: str | None, node_path: str, role: str, origin: str) -> _NodeBucket:
@@ -1021,8 +1125,9 @@ class SurfaceFold:
         *,
         offered: bool,
         indexed: bool = False,
+        metadata: Mapping[str, Any] | None = None,
     ) -> None:
-        sb = self._skill(name, digest, source_kind)
+        sb = self._skill(name, digest, source_kind, metadata=metadata)
         sb.declared_runs.add(run_key)
         if offered:
             sb.offered_runs.add(run_key)
@@ -1063,6 +1168,8 @@ class SurfaceFold:
         *,
         source_map: dict[str, str] | None = None,
         total_prompt_bytes: int | None = None,
+        state: State | None = None,
+        project: str | None = None,
     ) -> None:
         if not skills_list:
             return
@@ -1070,7 +1177,15 @@ class SurfaceFold:
             name = str(row["name"])
             digest = row.get("digest")
             src_kind = (source_map or {}).get(name, "unknown")
-            bucket = self._skill(name, digest, src_kind)
+            row_meta: dict[str, Any] = {}
+            if isinstance(row.get("metadata"), Mapping):
+                row_meta.update(row["metadata"])
+            for mkey in _ROLE_META_KEYS:
+                if mkey in row and row[mkey] is not None:
+                    row_meta.setdefault(mkey, row[mkey])
+            if not row_meta and state is not None and project is not None:
+                row_meta = self._lookup_skill_metadata(state, project, name, digest, src_kind)
+            bucket = self._skill(name, digest, src_kind, metadata=row_meta or None)
             bucket.declared_runs.add(run_key)
             bucket.offered_runs.add(run_key)
             delivery = row.get("delivery")
@@ -1353,16 +1468,22 @@ class SurfaceFold:
         for leaf_path, entries in project_skill_index.items():
             offered = leaf_path in dispatched_leaves
             for entry in entries or ():
-                self._register_skill(str(entry["name"]), entry.get("digest"), "project", run_key, offered=offered, indexed=True)
+                sname = str(entry["name"])
+                sdig = entry.get("digest")
+                smeta = self._lookup_skill_metadata(state, project, sname, sdig, "project")
+                self._register_skill(sname, sdig, "project", run_key, offered=offered, indexed=True, metadata=smeta or None)
         for leaf_path, smap in proj_skill_digests.items():
             srcs = proj_skill_sources.get(leaf_path) or {}
             offered = leaf_path in dispatched_leaves
             for sname, sdig in smap.items():
-                self._register_skill(sname, sdig, srcs.get(sname, "unknown"), run_key, offered=offered)
+                skind = srcs.get(sname, "unknown")
+                smeta = self._lookup_skill_metadata(state, project, sname, sdig, skind)
+                self._register_skill(sname, sdig, skind, run_key, offered=offered, metadata=smeta or None)
         for leaf_path, umap in proj_indexed_unread.items():
             offered = leaf_path in dispatched_leaves
             for sname, sdig in umap.items():
-                self._register_skill(sname, sdig, "project", run_key, offered=offered, indexed=True)
+                smeta = self._lookup_skill_metadata(state, project, sname, sdig, "project")
+                self._register_skill(sname, sdig, "project", run_key, offered=offered, indexed=True, metadata=smeta or None)
 
         recalled_meta_by_key: dict[tuple[str, int, str | None], dict[str, Any]] = {}
         recalled_handles = ((run.get("initial_context") or {}).get("recalled_lessons") or {}).get("handles") or ()
@@ -1507,6 +1628,8 @@ class SurfaceFold:
                         fact.get("skills"),
                         source_map=proj_skill_sources.get(path),
                         total_prompt_bytes=total_prompt_bytes,
+                        state=state,
+                        project=project,
                     )
 
                 raw_node = node_states.get(path)
@@ -1717,7 +1840,9 @@ class SurfaceFold:
         self._observe_prompt_fact(fact, digest_matched=bool(fact and expected_prompt_sha))
         if fact:
             total_prompt_bytes = (fact.get("prompt_sections") or {}).get("total_utf8_bytes")
-            self._observe_skill_structures(run_key, fact.get("skills"), total_prompt_bytes=total_prompt_bytes)
+            self._observe_skill_structures(
+                run_key, fact.get("skills"), total_prompt_bytes=total_prompt_bytes, state=reader, project=owner,
+            )
 
         if has_mcp:
             self._observe_mcp_coverage_for_attempt(
@@ -1934,7 +2059,11 @@ class SurfaceFold:
 
         for b in sorted(self._skills.values(), key=lambda x: (x.skill_id, x.revision or "")):
             role = classify_component_role(
-                b.skill_id, kind="skill", inline_runs=len(b.inline_runs), indexed_runs=len(b.indexed_runs),
+                b.skill_id,
+                kind="skill",
+                inline_runs=len(b.inline_runs),
+                indexed_runs=len(b.indexed_runs),
+                metadata=b.metadata or None,
             )
             skill_base: dict[str, Any] = {
                 "surface": "skill",
@@ -2033,7 +2162,11 @@ class SurfaceFold:
                 "revision": b.revision,
                 "source_kind": b.source_kind,
                 "component_role": classify_component_role(
-                    b.skill_id, kind="skill", inline_runs=len(b.inline_runs), indexed_runs=len(b.indexed_runs),
+                    b.skill_id,
+                    kind="skill",
+                    inline_runs=len(b.inline_runs),
+                    indexed_runs=len(b.indexed_runs),
+                    metadata=b.metadata or None,
                 ),
                 "declared_runs": len(b.declared_runs),
                 "offered_runs": len(b.offered_runs),

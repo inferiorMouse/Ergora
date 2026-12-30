@@ -42,13 +42,27 @@ _MIN_RELIABILITY_RUNS = 3
 _LOW_COMPLETION_RATE = 0.70
 _HIGH_RETRY_RATE = 0.5
 _MIN_UNUSED_GRANT_RUNS = 3
+_MIN_TOPOLOGY_RUNS = 2
+_MIN_TOPOLOGY_LEAVES = 4
+_MIN_TOPOLOGY_SERIAL_DEPTH = 4
+_MIN_TOPOLOGY_READONLY_RATIO = 0.50
+_MIN_REVIEW_INDEPENDENCE_RUNS = 2
+_MIN_SAME_REGIME_ZERO_REJECT_RUNS = 3
+_MIN_REVIEW_FRICTION_RUNS = 3
+_MIN_REVIEW_FRICTION_DISTINCT_TASKS = 2
+_HIGH_REVIEW_REJECTION_RATE = 0.80
+_MIN_REASONING_RUNS = 2
+_MIN_REASONING_TOKENS = 60_000
+_MIN_REASONING_TO_VISIBLE_RATIO = 15.0
 
 
 def _is_number(value: Any) -> TypeGuard[int | float]:
     return type(value) in (int, float) and math.isfinite(value)
 
 
-def _is_budget_timeout(stop_reason: Any) -> bool:
+def _is_budget_timeout(stop_reason: Any, status: Any = None) -> bool:
+    if status == "expired":
+        return True
     sr = str(stop_reason or "").lower()
     return "wall_seconds" in sr or "budget_exhausted" in sr or "wall_timeout" in sr
 
@@ -339,14 +353,43 @@ def derive_opportunities(
         retry_per_done = round(total_failure_retries / completed_for_retries, 6) if completed_for_retries > 0 else None
 
         exec_rate = exec_completed / settled_total if settled_total > 0 else 1.0
+        settled_rows = [r for r in wf_rows if r.get("status") in SETTLED_STATUSES]
+        row_budget_timeouts = sum(
+            1
+            for r in settled_rows
+            if r.get("budget_timeout") is True
+            or _is_budget_timeout(
+                r.get("stop_reason") if "stop_reason" in r else (r.get("summary") or {}).get("stop_reason"),
+                r.get("status"),
+            )
+        )
+        bucket_budget_timeouts = sum(
+            int(b["budget_timeouts"])
+            for b in wf_buckets
+            if type(b.get("budget_timeouts")) is int
+        )
+        if not settled_rows and has_bucket_statuses:
+            budget_timeouts = sum(
+                max(
+                    int(b["budget_timeouts"]) if type(b.get("budget_timeouts")) is int else 0,
+                    int((b.get("status_counts") or {}).get("expired") or 0)
+                    if type((b.get("status_counts") or {}).get("expired")) is int
+                    else 0,
+                )
+                for b in wf_buckets
+            )
+        else:
+            budget_timeouts = max(row_budget_timeouts, bucket_budget_timeouts)
+
         has_low_completion = settled_total >= _MIN_RELIABILITY_RUNS and exec_rate < _LOW_COMPLETION_RATE
         has_high_retries = (
             exec_completed >= 2
             and _is_number(retry_per_done)
             and float(retry_per_done) >= _HIGH_RETRY_RATE
         )
-        if has_low_completion or has_high_retries:
-            settled_rows = [r for r in wf_rows if r.get("status") in SETTLED_STATUSES] or list(wf_rows)
+        has_budget_timeouts = budget_timeouts >= 2
+        if has_low_completion or has_high_retries or has_budget_timeouts:
+            rel_witness_rows = settled_rows or list(wf_rows)
             items.append(_opportunity(
                 project=b_proj,
                 family="recurring_execution_overhead",
@@ -357,8 +400,8 @@ def derive_opportunities(
                 model_id="",
                 key_model_id="",
                 observed=(
-                    f"Workflow {wf} shows execution_completion={exec_completed}/{settled_total} ({exec_rate:.2f}) "
-                    f"and failure_retries_per_completed_run={retry_per_done}."
+                    f"Workflow {wf} shows execution_completion={exec_completed}/{settled_total} ({exec_rate:.2f}), "
+                    f"budget_timeouts={budget_timeouts}, and failure_retries_per_completed_run={retry_per_done}."
                 ),
                 why_it_matters=(
                     "Frequent timeouts, format retries, or manual stops burn wall/token budget and interrupt "
@@ -371,15 +414,296 @@ def derive_opportunities(
                 arms=["incumbent", "simplified", "proposed"],
                 predeclared_criteria="reliability: higher D4 operational_completion_rate / lower non-exploration retries with zero D1-D3 regressions",
                 eligible_runs=settled_total,
-                distinct_tasks=_distinct_task_count(settled_rows),
-                witness_run_ids=[str(r["run_id"]) for r in settled_rows if r.get("run_id")],
+                distinct_tasks=_distinct_task_count(rel_witness_rows),
+                witness_run_ids=[str(r["run_id"]) for r in rel_witness_rows if r.get("run_id")],
                 priority_score=80.0 + (1.0 - exec_rate) * 15.0,
                 metrics={
                     "execution_completed": exec_completed,
                     "settled_runs": settled_total,
                     "total_runs": settled_total,
                     "execution_completion_rate": round(exec_rate, 4),
+                    "budget_timeouts": budget_timeouts,
                     "failure_retries_per_completed_run": retry_per_done,
+                },
+                dismissed_keys=dismissed_keys,
+                max_witnesses=max_witnesses,
+            ))
+
+        # 3b. BS-01: Excess serial bureaucracy / topology bloat (simplification / recurring_execution_overhead)
+        bloated_topology_rows = [
+            r
+            for r in settled_rows
+            if type(r.get("leaf_count")) is int
+            and type(r.get("readonly_leaf_count")) is int
+            and type(r.get("serial_chain_depth")) is int
+            and int(r["leaf_count"]) >= _MIN_TOPOLOGY_LEAVES
+            and int(r["serial_chain_depth"]) >= _MIN_TOPOLOGY_SERIAL_DEPTH
+            and int(r["readonly_leaf_count"]) / int(r["leaf_count"]) >= _MIN_TOPOLOGY_READONLY_RATIO
+        ]
+        if len(settled_rows) >= _MIN_TOPOLOGY_RUNS and len(bloated_topology_rows) >= _MIN_TOPOLOGY_RUNS:
+            rep_leaf_count = int(median(int(r["leaf_count"]) for r in bloated_topology_rows))
+            rep_ro_count = int(median(int(r["readonly_leaf_count"]) for r in bloated_topology_rows))
+            rep_serial_depth = int(median(int(r["serial_chain_depth"]) for r in bloated_topology_rows))
+            ro_ratio = round(rep_ro_count / max(1, rep_leaf_count), 3)
+            items.append(_opportunity(
+                project=b_proj,
+                family="recurring_execution_overhead",
+                objective="simplification",
+                target_surface="workflow",
+                target_id=f"topology:{wf}",
+                workflow_id=wf,
+                model_id="",
+                key_model_id="",
+                observed=(
+                    f"Workflow {wf} ran {len(bloated_topology_rows)} settled run(s) with {rep_leaf_count} leaves, "
+                    f"serial_chain_depth={rep_serial_depth}, and {rep_ro_count}/{rep_leaf_count} ({ro_ratio:.0%}) read-only leaves."
+                ),
+                why_it_matters=(
+                    "Deep serial chains dominated by read-only handoff stages add cold-start latency, repeated context "
+                    "loading, and handoff loss that a collapsed 2-node topology often eliminates."
+                ),
+                uncertainty=(
+                    "Some serial stages enforce intentional trust or isolation boundaries; verify with a paired "
+                    "incumbent-vs-simplified comparison on protected controls before collapsing nodes."
+                ),
+                arms=["incumbent", "simplified"],
+                predeclared_criteria="simplification: collapse to a 2-node topology with fewer nodes/prompt_bytes and zero protected_regressions or D1-D4 regressions",
+                eligible_runs=len(bloated_topology_rows),
+                distinct_tasks=_distinct_task_count(bloated_topology_rows),
+                witness_run_ids=[str(r["run_id"]) for r in bloated_topology_rows if r.get("run_id")],
+                priority_score=76.0 + min(10.0, float(rep_serial_depth)),
+                metrics={
+                    "leaf_count": rep_leaf_count,
+                    "readonly_leaf_count": rep_ro_count,
+                    "readonly_ratio": ro_ratio,
+                    "serial_chain_depth": rep_serial_depth,
+                    "settled_runs": len(bloated_topology_rows),
+                },
+                dismissed_keys=dismissed_keys,
+                max_witnesses=max_witnesses,
+            ))
+
+        # 3c. BS-02: Non-blind / advisory or same-family echo review (capability / assumption_revalidation)
+        writer_reviewer_rows = [r for r in settled_rows if r.get("has_writer_and_reviewer") is True]
+        if len(writer_reviewer_rows) >= _MIN_REVIEW_INDEPENDENCE_RUNS:
+            weakened_rows = [r for r in writer_reviewer_rows if r.get("weakened_review_requirement") is True]
+            reviewed_wr_rows = [
+                r
+                for r in writer_reviewer_rows
+                if r.get("reviewer_completed") is True
+                or (r.get("summary") or {}).get("review_outcome") is not None
+                or (type(r.get("review_requests")) is int and int(r["review_requests"]) > 0)
+            ]
+            same_regime_reviewed = [r for r in reviewed_wr_rows if r.get("same_writer_reviewer_regime") is True]
+            zero_rejections_in_same_regime = (
+                len(same_regime_reviewed) >= _MIN_SAME_REGIME_ZERO_REJECT_RUNS
+                and all(
+                    (r.get("review_requests") or 0) == 0
+                    and (r.get("review_blockers") or 0) == 0
+                    and (r.get("summary") or {}).get("review_outcome") != "request-changes"
+                    for r in same_regime_reviewed
+                )
+            )
+            has_weakened_review = len(weakened_rows) >= _MIN_REVIEW_INDEPENDENCE_RUNS
+            if has_weakened_review or zero_rejections_in_same_regime:
+                ind_witness_rows = weakened_rows if has_weakened_review else same_regime_reviewed
+                reasons: list[str] = []
+                if has_weakened_review:
+                    reasons.append(f"weakened review_requirement (!= 'required') on {len(weakened_rows)} run(s)")
+                if zero_rejections_in_same_regime:
+                    reasons.append(
+                        f"same writer/reviewer model regime with 0 reviewer rejections across {len(same_regime_reviewed)} reviewed run(s)"
+                    )
+                items.append(_opportunity(
+                    project=b_proj,
+                    family="assumption_revalidation",
+                    objective="capability",
+                    target_surface="workflow",
+                    target_id=f"review_independence:{wf}",
+                    workflow_id=wf,
+                    model_id="",
+                    key_model_id="",
+                    observed=(
+                        f"Workflow {wf} pairs writer and reviewer leaves with weakened review independence: "
+                        f"{'; '.join(reasons)}."
+                    ),
+                    why_it_matters=(
+                        "Advisory-only gates or same-model-family reviewers with zero rejections risk rubber-stamping "
+                        "author narratives and missing defects until post-merge quality escapes occur."
+                    ),
+                    uncertainty=(
+                        "Zero rejections can also occur on clean patches; validate required blind diff-only review "
+                        "and cross-family reviewer routing on paired fault and clean-twin controls."
+                    ),
+                    arms=["incumbent", "simplified", "proposed"],
+                    predeclared_criteria="capability: higher defect recall on review_fault controls while keeping clean_false_block_rate == 0",
+                    eligible_runs=len(ind_witness_rows),
+                    distinct_tasks=_distinct_task_count(ind_witness_rows),
+                    witness_run_ids=[str(r["run_id"]) for r in ind_witness_rows if r.get("run_id")],
+                    priority_score=82.0 if has_weakened_review else 74.0,
+                    metrics={
+                        "weakened_review_runs": len(weakened_rows),
+                        "same_regime_reviewed_runs": len(same_regime_reviewed),
+                        "zero_rejections_same_regime": zero_rejections_in_same_regime,
+                    },
+                    dismissed_keys=dismissed_keys,
+                    max_witnesses=max_witnesses,
+                ))
+
+        # 3d. BS-05: Chronic reviewer rejection / potential FBR drag (capability / recurring_execution_overhead)
+        reviewed_settled_rows = [
+            r
+            for r in settled_rows
+            if r.get("reviewer_completed") is True
+            or (r.get("summary") or {}).get("review_outcome") is not None
+            or (type(r.get("review_requests")) is int and int(r["review_requests"]) > 0)
+            or (type(r.get("review_blockers")) is int and int(r["review_blockers"]) > 0)
+        ]
+        rejected_reviewed_rows = [
+            r
+            for r in reviewed_settled_rows
+            if (type(r.get("review_blockers")) is int and int(r["review_blockers"]) > 0)
+            or (r.get("summary") or {}).get("review_outcome") == "request-changes"
+            or (type(r.get("review_requests")) is int and int(r["review_requests"]) > 0)
+        ]
+        reviewed_distinct = _distinct_task_count(reviewed_settled_rows)
+        rejected_distinct = _distinct_task_count(rejected_reviewed_rows)
+        if (
+            len(reviewed_settled_rows) >= _MIN_REVIEW_FRICTION_RUNS
+            and reviewed_distinct >= _MIN_REVIEW_FRICTION_DISTINCT_TASKS
+            and rejected_distinct >= _MIN_REVIEW_FRICTION_DISTINCT_TASKS
+            and len(rejected_reviewed_rows) / len(reviewed_settled_rows) >= _HIGH_REVIEW_REJECTION_RATE
+        ):
+            rej_rate = len(rejected_reviewed_rows) / len(reviewed_settled_rows)
+            total_review_requests = sum(
+                int(r["review_requests"])
+                for r in reviewed_settled_rows
+                if type(r.get("review_requests")) is int
+            )
+            items.append(_opportunity(
+                project=b_proj,
+                family="recurring_execution_overhead",
+                objective="capability",
+                target_surface="workflow",
+                target_id=f"review_friction:{wf}",
+                workflow_id=wf,
+                model_id="",
+                key_model_id="",
+                observed=(
+                    f"Workflow {wf} triggered reviewer blocks/request-changes on "
+                    f"{len(rejected_reviewed_rows)}/{len(reviewed_settled_rows)} ({rej_rate:.0%}) reviewed runs "
+                    f"across {reviewed_distinct} distinct task(s) (review_requests={total_review_requests})."
+                ),
+                why_it_matters=(
+                    "Near-universal reviewer rejection often signals quota-driven or nitpick-heavy review rubrics "
+                    "that inflate clean-twin False Block Rate (FBR) and waste revision rounds."
+                ),
+                uncertainty=(
+                    "A genuinely defective batch of patches can also produce high rejection rates; test the reviewer "
+                    "rubric on clean-twin (review_clean) and fault (review_fault) controls to measure true FBR."
+                ),
+                arms=["incumbent", "simplified", "proposed"],
+                predeclared_criteria="capability: reduce clean-twin False Block Rate (FBR) to 0 without regressing review_fault defect recall",
+                eligible_runs=len(reviewed_settled_rows),
+                distinct_tasks=reviewed_distinct,
+                witness_run_ids=[str(r["run_id"]) for r in rejected_reviewed_rows if r.get("run_id")],
+                priority_score=77.0 + min(10.0, rej_rate * 10.0),
+                metrics={
+                    "reviewed_runs": len(reviewed_settled_rows),
+                    "rejected_runs": len(rejected_reviewed_rows),
+                    "rejection_rate": round(rej_rate, 4),
+                    "review_requests": total_review_requests,
+                },
+                dismissed_keys=dismissed_keys,
+                max_witnesses=max_witnesses,
+            ))
+
+        # 3e. BS-06: Uniform reasoning-token burn (efficiency / recurring_execution_overhead)
+        completed_wf_rows = [r for r in wf_rows if r.get("status") in EXECUTION_COMPLETED_STATUSES]
+        reasoning_total: int | None = None
+        visible_total: int | None = None
+        reasoning_eligible_runs = 0
+        if completed_wf_rows and any(isinstance(r.get("token_coverage"), Mapping) for r in completed_wf_rows):
+            complete_tok_rows = [
+                r
+                for r in completed_wf_rows
+                if isinstance(r.get("token_coverage"), Mapping)
+                and isinstance(r.get("tokens"), Mapping)
+                and (r["token_coverage"].get("reasoning_tokens") or {}).get("complete") is True
+                and (r["token_coverage"].get("visible_output_tokens") or {}).get("complete") is True
+                and type(r["tokens"].get("reasoning_tokens")) is int
+                and type(r["tokens"].get("visible_output_tokens")) is int
+            ]
+            if len(complete_tok_rows) == len(completed_wf_rows) and len(complete_tok_rows) >= _MIN_REASONING_RUNS:
+                reasoning_total = sum(int(r["tokens"]["reasoning_tokens"]) for r in complete_tok_rows)
+                visible_total = sum(int(r["tokens"]["visible_output_tokens"]) for r in complete_tok_rows)
+                reasoning_eligible_runs = len(complete_tok_rows)
+        elif completed_wf_runs >= _MIN_REASONING_RUNS and wf_buckets:
+            bucket_toks = [
+                b.get("tokens")
+                for b in wf_buckets
+                if isinstance(b.get("tokens"), Mapping)
+                and isinstance(b.get("token_coverage"), Mapping)
+                and (b["token_coverage"].get("reasoning_tokens") or {}).get("complete") is True
+                and (b["token_coverage"].get("visible_output_tokens") or {}).get("complete") is True
+            ]
+            if (
+                len(bucket_toks) == len(wf_buckets)
+                and all(
+                    isinstance(t, Mapping)
+                    and type(t.get("reasoning_tokens")) is int
+                    and int(t["reasoning_tokens"]) >= 0
+                    and type(t.get("visible_output_tokens")) is int
+                    and int(t["visible_output_tokens"]) >= 0
+                    for t in bucket_toks
+                )
+            ):
+                reasoning_total = sum(int(t["reasoning_tokens"]) for t in bucket_toks if isinstance(t, Mapping))
+                visible_total = sum(int(t["visible_output_tokens"]) for t in bucket_toks if isinstance(t, Mapping))
+                reasoning_eligible_runs = completed_wf_runs
+
+        if (
+            reasoning_total is not None
+            and visible_total is not None
+            and reasoning_eligible_runs >= _MIN_REASONING_RUNS
+            and reasoning_total >= _MIN_REASONING_TOKENS
+            and reasoning_total / max(1, visible_total) >= _MIN_REASONING_TO_VISIBLE_RATIO
+        ):
+            reason_ratio = reasoning_total / max(1, visible_total)
+            reason_witness_rows = completed_wf_rows or list(wf_rows)
+            items.append(_opportunity(
+                project=b_proj,
+                family="recurring_execution_overhead",
+                objective="efficiency",
+                target_surface="workflow",
+                target_id=f"reasoning_budget:{wf}",
+                workflow_id=wf,
+                model_id="",
+                key_model_id="",
+                observed=(
+                    f"Complete token telemetry on {wf} across {reasoning_eligible_runs} completed run(s) shows "
+                    f"reasoning_tokens={reasoning_total:,} vs visible_output_tokens={visible_total:,} "
+                    f"(ratio {reason_ratio:.1f}x)."
+                ),
+                why_it_matters=(
+                    "Uniformly high reasoning-to-output token ratios indicate potentially over-provisioned "
+                    "reasoning_effort that inflates latency and cost even when runtimes show low dispersion."
+                ),
+                uncertainty=(
+                    "Hard verification or planning tasks may legitimately require deep reasoning; test a lower "
+                    "reasoning_effort arm on independent held-out tasks and protected controls before lowering defaults."
+                ),
+                arms=["incumbent", "simplified", "proposed"],
+                predeclared_criteria="efficiency: lower reasoning_tokens and wall time via lower reasoning_effort with preserved quality and zero protected_regressions",
+                eligible_runs=reasoning_eligible_runs,
+                distinct_tasks=_distinct_task_count(reason_witness_rows),
+                witness_run_ids=[str(r["run_id"]) for r in reason_witness_rows if r.get("run_id")],
+                priority_score=73.0 + min(15.0, reason_ratio / 5.0),
+                metrics={
+                    "reasoning_tokens": reasoning_total,
+                    "visible_output_tokens": visible_total,
+                    "reasoning_to_visible_ratio": round(reason_ratio, 3),
+                    "completed_runs": reasoning_eligible_runs,
                 },
                 dismissed_keys=dismissed_keys,
                 max_witnesses=max_witnesses,
@@ -857,7 +1181,7 @@ def _evaluate_fast_wf_candidates(
         settled_rows = [r for r in wf_rows if r["status"] in SETTLED_STATUSES]
         total = len(settled_rows)
         exec_done = sum(1 for r in settled_rows if r["status"] in EXECUTION_COMPLETED_STATUSES)
-        budget_timeouts = sum(1 for r in settled_rows if _is_budget_timeout(r["stop_reason"]))
+        budget_timeouts = sum(1 for r in settled_rows if _is_budget_timeout(r["stop_reason"], r["status"]))
         witness_rids = [r["run_id"] for r in settled_rows]
         if (
             ((total >= _MIN_RELIABILITY_RUNS and exec_done / total < _LOW_COMPLETION_RATE) or budget_timeouts >= 2)
