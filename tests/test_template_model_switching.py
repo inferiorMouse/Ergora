@@ -1824,3 +1824,40 @@ def test_http_and_graph_wall_limits_are_independent_of_saved_sessions(tmp_path, 
         RoundOptions("standalone", 65536, timeout=86_401)
     with pytest.raises(ValueError):
         CompositionRunPayload(directory="leaf", input_digest="digest", inactivity_timeout=86_401)
+
+
+def test_antigravity_minimum_effort_model_upgrade_clamping_and_omitted_effort():
+    minimum = {"tool": "antigravity-cli", "model": "gemini-4-neon-high", "effort": "high"}
+    assert components.minimum_effort_model(minimum, "xhigh") == "gemini-4-neon-xhigh"
+    assert components.minimum_effort_model(minimum, "high") == "gemini-4-neon-high"
+    assert components.minimum_effort_model(minimum, "medium") == "gemini-4-neon-high"
+    assert components.minimum_effort_model(minimum, "low") == "gemini-4-neon-high"
+    assert components.minimum_effort_model(minimum, None) == "gemini-4-neon-high"
+
+    # Fixed-effort Antigravity slugs satisfy the floor both with explicit effort and when --effort is omitted.
+    components.validate_agent_minimum({"tool": "antigravity-cli", "model": "gemini-4-neon-high"}, minimum)
+    components.validate_agent_minimum({"tool": "antigravity-cli", "model": "gemini-4-neon-high", "effort": "high"}, minimum)
+    components.validate_agent_minimum({"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh"}, minimum)
+    components.validate_agent_minimum({"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}, minimum)
+
+    # Below-floor tiers and conflicting model/effort pairings fail closed.
+    for rejected in (
+        {"tool": "antigravity-cli", "model": "gemini-4-neon-low"},
+        {"tool": "antigravity-cli", "model": "gemini-4-neon-low", "effort": "low"},
+        {"tool": "antigravity-cli", "model": "gemini-4-neon-medium"},
+        {"tool": "antigravity-cli", "model": "gemini-4-neon-high", "effort": "low"},
+        {"tool": "antigravity-cli", "model": "gemini-4-neon-high", "effort": "xhigh"},
+        {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "high"},
+    ):
+        with pytest.raises(ValueError):
+            components.validate_agent_minimum(rejected, minimum)
+
+    # Leaf binding resolution upgrades gemini-4-neon-high -> gemini-4-neon-xhigh on --effort xhigh.
+    leaf = {"role": "reviewer", "backend_request": dict(minimum), "invocation_minimum": dict(minimum)}
+    upgraded, _ = model_routing.resolve_leaf_binding(
+        {"bindings": {"implementer": {"tool": "codex"}}},
+        leaf,
+        model_routing.LeafBindingRequest(effort="xhigh"),
+    )
+    assert upgraded == {"tool": "antigravity-cli", "model": "gemini-4-neon-xhigh", "effort": "xhigh"}
+    components.validate_agent_minimum(upgraded, minimum)

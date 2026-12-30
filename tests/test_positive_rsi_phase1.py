@@ -1538,3 +1538,480 @@ def test_passive_rsi_blind_spots_bs01_bs02_bs05_bs06_and_zero_noise_controls():
         ("reliability", "reliability:slow-review"),
     ]
 
+
+def test_bs06_real_antigravity_xhigh_trace_vs_codex_high():
+    from ergora.agents.backend_adapters.antigravity import AntigravityBackend
+
+    trace = (
+        json.dumps({"event": "init", "conversation_id": "agy-real", "init": {"model": "gemini-4-neon-xhigh"}})
+        + "\n"
+        + json.dumps({
+            "event": "result",
+            "result": {
+                "conversation_id": "agy-real",
+                "model": "gemini-4-neon-xhigh",
+                "usage": {
+                    "input_tokens": 50_000,
+                    "cache_read_tokens": 100_000,
+                    "output_tokens": 22_836,
+                    "thinking_tokens": 21_095,
+                    "total_tokens": 72_836,
+                },
+            },
+        })
+        + "\n"
+    ).encode("utf-8")
+    norm = AntigravityBackend.provider_metrics(trace).normalized_tokens()
+    assert norm["reasoning_tokens"] == 21_095
+    assert norm["visible_output_tokens"] == 1_741
+
+    # 2 real Antigravity xhigh runs (42,190 reasoning / 3,482 visible = 12.12x >= 8.0x) -> fires BS-06!
+    agy_rows = [
+        {
+            "run_id": f"agy-{i}",
+            "project": "demo",
+            "workflow_id": "agy-review",
+            "scale_bucket": "small",
+            "status": "completed",
+            "tokens": {
+                "reasoning_tokens": norm["reasoning_tokens"],
+                "visible_output_tokens": norm["visible_output_tokens"],
+            },
+            "token_coverage": {
+                "reasoning_tokens": {"complete": True, "observed_attempts": 1, "applicable_attempts": 1},
+                "visible_output_tokens": {"complete": True, "observed_attempts": 1, "applicable_attempts": 1},
+            },
+            "summary": {"manifest_digest": f"m-agy-{i}"},
+        }
+        for i in (1, 2)
+    ]
+    agy_rep = _opportunity_index.derive_opportunities([], {}, agy_rows, project="demo")
+    assert [(o["family"], o["objective"], o["target"]["id"]) for o in agy_rep["opportunities"]] == [
+        ("recurring_execution_overhead", "efficiency", "reasoning_budget:agy-review"),
+    ]
+
+    # Codex high baseline (~0.125x reasoning/visible ratio) -> stays completely silent!
+    codex_rows = [
+        {
+            "run_id": f"cdx-{i}",
+            "project": "demo",
+            "workflow_id": "codex-review",
+            "scale_bucket": "small",
+            "status": "completed",
+            "tokens": {"reasoning_tokens": 25_000, "visible_output_tokens": 200_000},
+            "token_coverage": {
+                "reasoning_tokens": {"complete": True, "observed_attempts": 1, "applicable_attempts": 1},
+                "visible_output_tokens": {"complete": True, "observed_attempts": 1, "applicable_attempts": 1},
+            },
+            "summary": {"manifest_digest": f"m-cdx-{i}"},
+        }
+        for i in (1, 2)
+    ]
+    assert _opportunity_index.derive_opportunities([], {}, codex_rows, project="demo")["opportunities"] == []
+
+
+def test_leaf_skew_detector_serial_parallel_reliability_and_zero_noise_controls(base):
+    from datetime import UTC, datetime, timedelta
+
+    from ergora.operations import rsi_observability
+
+    # 1. Serial leaf consuming >=60% of workflow wall time with >=40% timeout rate -> objective="reliability"
+    serial_timeout_rows = [
+        {
+            "run_id": f"ser-to-{i}",
+            "project": "demo",
+            "workflow_id": "serial-pipe",
+            "scale_bucket": "small",
+            "status": "completed" if i == 3 else "failed",
+            "leaf_timings": {
+                "root/plan": {"elapsed_s": 50.0, "attempts": 1, "failed": 0, "timeouts": 0, "failure_retries": 0, "depends_on": []},
+                "root/execute": {
+                    "elapsed_s": 300.0, "attempts": 2 if i < 3 else 1,
+                    "failed": 1 if i < 3 else 0, "timeouts": 1 if i < 3 else 0,
+                    "failure_retries": 0, "depends_on": ["root/plan"],
+                },
+                "root/review": {"elapsed_s": 40.0, "attempts": 1, "failed": 0, "timeouts": 0, "failure_retries": 0, "depends_on": ["root/execute"]},
+            },
+            "summary": {"manifest_digest": f"m-ser-to-{i}"},
+        }
+        for i in (1, 2, 3)
+    ]
+    ser_to_rep = _opportunity_index.derive_opportunities([], {}, serial_timeout_rows, project="demo")
+    skew_ser_to = [o for o in ser_to_rep["opportunities"] if o["target"]["id"].startswith("leaf_skew:")]
+    assert [(o["family"], o["objective"], o["target"]["id"]) for o in skew_ser_to] == [
+        ("recurring_execution_overhead", "reliability", "leaf_skew:serial-pipe:root/execute"),
+    ]
+
+    # 2. Serial leaf consuming >=60% with >=40% non-timeout retry rate -> objective="efficiency"
+    serial_retry_rows = [
+        {
+            "run_id": f"ser-ret-{i}",
+            "project": "demo",
+            "workflow_id": "serial-retry",
+            "scale_bucket": "small",
+            "status": "completed",
+            "leaf_timings": {
+                "root/plan": {"elapsed_s": 40.0, "attempts": 1, "failed": 0, "timeouts": 0, "failure_retries": 0, "depends_on": []},
+                "root/execute": {
+                    "elapsed_s": 250.0, "attempts": 2 if i < 3 else 1,
+                    "failed": 1 if i < 3 else 0, "timeouts": 0,
+                    "failure_retries": 1 if i < 3 else 0, "depends_on": ["root/plan"],
+                },
+            },
+            "summary": {"manifest_digest": f"m-ser-ret-{i}"},
+        }
+        for i in (1, 2, 3)
+    ]
+    ser_ret_rep = _opportunity_index.derive_opportunities([], {}, serial_retry_rows, project="demo")
+    assert [(o["family"], o["objective"], o["target"]["id"]) for o in ser_ret_rep["opportunities"]] == [
+        ("recurring_execution_overhead", "efficiency", "leaf_skew:serial-retry:root/execute"),
+    ]
+
+    # 3. Parallel sibling straggler (>=2.0x median elapsed time vs parallel siblings) -> objective="efficiency"
+    parallel_skew_rows = [
+        {
+            "run_id": f"par-sk-{i}",
+            "project": "demo",
+            "workflow_id": "par-review",
+            "scale_bucket": "small",
+            "status": "completed",
+            "leaf_timings": {
+                "root/arch": {"elapsed_s": 700.0 + i, "attempts": 1, "failed": 0, "timeouts": 0, "failure_retries": 0, "depends_on": []},
+                "root/corr": {"elapsed_s": 260.0 + i, "attempts": 1, "failed": 0, "timeouts": 0, "failure_retries": 0, "depends_on": []},
+                "root/tests": {"elapsed_s": 280.0 + i, "attempts": 1, "failed": 0, "timeouts": 0, "failure_retries": 0, "depends_on": []},
+            },
+            "summary": {"manifest_digest": f"m-par-sk-{i}"},
+        }
+        for i in (1, 2, 3)
+    ]
+    par_sk_rep = _opportunity_index.derive_opportunities([], {}, parallel_skew_rows, project="demo")
+    assert [(o["family"], o["objective"], o["target"]["id"]) for o in par_sk_rep["opportunities"]] == [
+        ("recurring_execution_overhead", "efficiency", "leaf_skew:par-review:root/arch"),
+    ]
+    assert par_sk_rep["opportunities"][0]["metrics"]["parallel_skew_ratio"] >= 2.0
+
+    # 4. Negative controls: healthy balanced parallel workflow, healthy serial workflow (NC-00),
+    #    fast-failing siblings not distorting healthy leaf, and <3 settled runs -> ZERO false positives!
+    healthy_parallel = [
+        {
+            "run_id": f"bal-{i}",
+            "project": "demo",
+            "workflow_id": "balanced-par",
+            "scale_bucket": "small",
+            "status": "completed",
+            "leaf_timings": {
+                "root/a": {"elapsed_s": 310.0, "attempts": 1, "failed": 0, "timeouts": 0, "failure_retries": 0, "depends_on": []},
+                "root/b": {"elapsed_s": 290.0, "attempts": 1, "failed": 0, "timeouts": 0, "failure_retries": 0, "depends_on": []},
+                "root/c": {"elapsed_s": 250.0, "attempts": 1, "failed": 0, "timeouts": 0, "failure_retries": 0, "depends_on": []},
+            },
+            "summary": {"manifest_digest": f"m-bal-{i}"},
+        }
+        for i in (1, 2, 3, 4)
+    ]
+    assert _opportunity_index.derive_opportunities([], {}, healthy_parallel, project="demo")["opportunities"] == []
+
+    healthy_serial = [
+        {
+            "run_id": f"nc00-{i}",
+            "project": "demo",
+            "workflow_id": "healthy-serial",
+            "scale_bucket": "small",
+            "status": "completed",
+            "leaf_timings": {
+                "root/develop": {"elapsed_s": 120.0, "attempts": 1, "failed": 0, "timeouts": 0, "failure_retries": 0, "depends_on": []},
+                "root/review": {"elapsed_s": 40.0, "attempts": 1, "failed": 0, "timeouts": 0, "failure_retries": 0, "depends_on": ["root/develop"]},
+            },
+            "summary": {"manifest_digest": f"m-nc00-{i}"},
+        }
+        for i in (1, 2, 3, 4)
+    ]
+    assert _opportunity_index.derive_opportunities([], {}, healthy_serial, project="demo")["opportunities"] == []
+
+    fast_fail_siblings = [
+        {
+            "run_id": f"ff-{i}",
+            "project": "demo",
+            "workflow_id": "fast-fail-par",
+            "scale_bucket": "small",
+            "status": "failed",
+            "leaf_timings": {
+                "root/broken1": {"elapsed_s": 20.0, "attempts": 1, "failed": 1, "timeouts": 0, "failure_retries": 0, "depends_on": []},
+                "root/broken2": {"elapsed_s": 22.0, "attempts": 1, "failed": 1, "timeouts": 0, "failure_retries": 0, "depends_on": []},
+                "root/ok1": {"elapsed_s": 300.0, "attempts": 1, "failed": 0, "timeouts": 0, "failure_retries": 0, "depends_on": []},
+                "root/ok2": {"elapsed_s": 220.0, "attempts": 1, "failed": 0, "timeouts": 0, "failure_retries": 0, "depends_on": []},
+            },
+            "summary": {"manifest_digest": f"m-ff-{i}"},
+        }
+        for i in (1, 2, 3)
+    ]
+    ff_rep = _opportunity_index.derive_opportunities([], {}, fast_fail_siblings, project="demo")
+    assert not any(o["target"]["id"].startswith("leaf_skew:") for o in ff_rep["opportunities"])
+
+    assert _opportunity_index.derive_opportunities([], {}, parallel_skew_rows[:2], project="demo")["opportunities"] == []
+
+    # 5. End-to-end DB check through rsi_observability.positive_opportunities()
+    state, _, folder = base
+    _seed_project(state, folder, "skewproj")
+    read_only = {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []}
+    base_dt = datetime(2026, 12, 12, 10, 0, tzinfo=UTC)
+    for idx in (1, 2, 3):
+        rid = f"e2{idx:014x}"
+        t0 = base_dt + timedelta(hours=idx)
+        t1 = t0 + timedelta(seconds=620)
+        doc = {
+            "run_id": rid,
+            "project": "skewproj",
+            "workflow": {"id": "e2e-skew", "version": "1.0.0"},
+            "status": "completed",
+            "execution_elapsed_seconds": 620.0,
+            "manifest_digest": f"m-e2e-{idx}",
+            "created_at": t0.isoformat(),
+            "started_at": t0.isoformat(),
+            "finished_at": t1.isoformat(),
+            "updated_at": t1.isoformat(),
+            "round": 1,
+            "fencing_epoch": 1,
+            "initial_context": {"context_files": ["a.py"]},
+            "admission": {"routes": [{"tool": "codex", "model": "gpt-6.3-astra"}], "coverage": {"root_digest": "c" * 64}},
+            "leaves": [
+                {"path": "root/slow", "role": "reviewer", "depends_on": [], "permissions": read_only},
+                {"path": "root/fast", "role": "reviewer", "depends_on": [], "permissions": read_only},
+            ],
+            "node_states": {},
+        }
+        evs = [
+            ("run_started", {"workflow": "e2e-skew"}, 0.0),
+            ("leaf_dispatched", {"node": "root/slow", "agent_run_id": f"sk-{idx}-s", "round": 1, "used_custom_runner": True}, 1.0),
+            ("leaf_dispatched", {"node": "root/fast", "agent_run_id": f"sk-{idx}-f", "round": 1, "used_custom_runner": True}, 1.0),
+            ("leaf_completed", {"node": "root/fast", "agent_run_id": f"sk-{idx}-f", "round": 1, "elapsed_seconds": 150.0, "verdict": "approve"}, 151.0),
+            ("leaf_completed", {"node": "root/slow", "agent_run_id": f"sk-{idx}-s", "round": 1, "elapsed_seconds": 600.0, "verdict": "approve"}, 601.0),
+        ]
+        with state.transaction() as db:
+            db.execute(
+                "INSERT INTO autopilot_runs(run_id, project, status, updated_at, document) VALUES (?,?,?,?,?)",
+                (rid, "skewproj", "completed", t1.isoformat(), json.dumps(doc)),
+            )
+            for seq, (ename, details, off) in enumerate(evs, start=1):
+                ets = (t0 + timedelta(seconds=off)).isoformat()
+                db.execute(
+                    "INSERT INTO autopilot_events(run_id, seq, event, timestamp, document) VALUES (?,?,?,?,?)",
+                    (rid, seq, ename, ets, json.dumps({"run_id": rid, "seq": seq, "event": ename, "timestamp": ets, "details": details})),
+                )
+    e2e_rep = rsi_observability.positive_opportunities(state, project="skewproj", workflow="e2e-skew")
+    assert [(o["family"], o["objective"], o["target"]["id"]) for o in e2e_rep["opportunities"]] == [
+        ("recurring_execution_overhead", "efficiency", "leaf_skew:e2e-skew:root/slow"),
+    ]
+    assert e2e_rep["opportunities"][0]["metrics"]["parallel_skew_ratio"] == 4.0
+
+
+def test_leaf_skew_p2_regressions_topology_pairing_timeouts_timing_and_diagnostics(base):
+    from datetime import UTC, datetime, timedelta
+
+    from ergora.operations import rsi_observability, surface_telemetry
+
+    state, _, folder = base
+    _seed_project(state, folder, "p2proj")
+    read_only = {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []}
+    base_dt = datetime(2026, 12, 15, 10, 0, tzinfo=UTC)
+
+    def _seed_skew_run(rid: str, workflow_id: str, status: str, leaves: list[dict], evs: list[tuple[str, dict, float]], idx: int) -> None:
+        t0 = base_dt + timedelta(hours=idx)
+        t1 = t0 + timedelta(seconds=620)
+        doc = {
+            "run_id": rid,
+            "project": "p2proj",
+            "workflow": {"id": workflow_id, "version": "1.0.0"},
+            "status": status,
+            "execution_elapsed_seconds": 620.0,
+            "manifest_digest": f"m-{workflow_id}-{idx}",
+            "created_at": t0.isoformat(),
+            "started_at": t0.isoformat(),
+            "finished_at": t1.isoformat(),
+            "updated_at": t1.isoformat(),
+            "round": 1,
+            "fencing_epoch": 1,
+            "initial_context": {"context_files": ["a.py"]},
+            "admission": {"routes": [{"tool": "codex", "model": "gpt-6.3-astra"}], "coverage": {"root_digest": "d" * 64}},
+            "leaves": leaves,
+            "node_states": {},
+        }
+        with state.transaction() as db:
+            db.execute(
+                "INSERT INTO autopilot_runs(run_id, project, status, updated_at, document) VALUES (?,?,?,?,?)",
+                (rid, "p2proj", status, t1.isoformat(), json.dumps(doc)),
+            )
+            for seq, (ename, details, off) in enumerate(evs, start=1):
+                ets = (t0 + timedelta(seconds=off)).isoformat()
+                db.execute(
+                    "INSERT INTO autopilot_events(run_id, seq, event, timestamp, document) VALUES (?,?,?,?,?)",
+                    (rid, seq, ename, ets, json.dumps({"run_id": rid, "seq": seq, "event": ename, "timestamp": ets, "details": details})),
+                )
+
+    # P2-01: Serial chain A -> B -> C where intermediate B has 0 attempts must NOT make A and C look parallel.
+    chain_leaves = [
+        {"path": "root/plan", "role": "reviewer", "depends_on": [], "permissions": read_only},
+        {"path": "root/middle", "role": "reviewer", "depends_on": ["root/plan"], "permissions": read_only},
+        {"path": "root/finish", "role": "reviewer", "depends_on": ["root/middle"], "permissions": read_only},
+    ]
+    for idx in (1, 2, 3):
+        _seed_skew_run(
+            f"f201{idx:012x}",
+            "p201-chain",
+            "completed",
+            chain_leaves,
+            [
+                ("run_started", {"workflow": "p201-chain"}, 0.0),
+                ("leaf_dispatched", {"node": "root/plan", "agent_run_id": f"p1-{idx}-a", "round": 1, "used_custom_runner": True}, 1.0),
+                ("leaf_completed", {"node": "root/plan", "agent_run_id": f"p1-{idx}-a", "round": 1, "elapsed_seconds": 100.0}, 101.0),
+                ("leaf_dispatched", {"node": "root/finish", "agent_run_id": f"p1-{idx}-c", "round": 1, "used_custom_runner": True}, 102.0),
+                ("leaf_completed", {"node": "root/finish", "agent_run_id": f"p1-{idx}-c", "round": 1, "elapsed_seconds": 400.0}, 502.0),
+            ],
+            idx,
+        )
+    p201_rep = rsi_observability.positive_opportunities(state, project="p2proj", workflow="p201-chain")
+    assert not any(o["target"]["id"].startswith("leaf_skew:") for o in p201_rep["opportunities"])
+
+    # P2-02: Parallel comparisons require >=3 jointly observed, successful (0-timeout, 0-retry, >0 elapsed) runs.
+    unpaired_parallel_rows = [
+        {
+            "run_id": f"p202-a-{i}",
+            "project": "demo",
+            "workflow_id": "p202-par",
+            "scale_bucket": "small",
+            "status": "completed",
+            "leaf_timings": {
+                "root/a": {"elapsed_s": 400.0, "attempts": 1, "failed": 0, "timeouts": 0, "failure_retries": 0, "depends_on": []},
+                # Run 3 has failure_retries=1 -> only 2 jointly clean runs (<3)
+                "root/b": {"elapsed_s": 100.0, "attempts": 2 if i == 3 else 1, "failed": 0, "timeouts": 0, "failure_retries": 1 if i == 3 else 0, "depends_on": []},
+            },
+            "summary": {"manifest_digest": f"m-p202-a-{i}"},
+        }
+        for i in (1, 2, 3)
+    ]
+    assert _opportunity_index.derive_opportunities([], {}, unpaired_parallel_rows, project="demo")["opportunities"] == []
+
+    disjoint_clean_rows = [
+        {
+            "run_id": f"p202-d-{i}",
+            "project": "demo",
+            "workflow_id": "p202-disjoint",
+            "scale_bucket": "small",
+            "status": "failed",
+            "leaf_timings": {
+                "root/a": {"elapsed_s": 400.0, "attempts": 1, "failed": 0 if i <= 3 else 1, "timeouts": 0, "failure_retries": 0, "depends_on": []},
+                "root/b": {"elapsed_s": 100.0, "attempts": 1, "failed": 1 if i <= 3 else 0, "timeouts": 0, "failure_retries": 0, "depends_on": []},
+            },
+            "summary": {"manifest_digest": f"m-p202-d-{i}"},
+        }
+        for i in range(1, 7)
+    ]
+    disjoint_rep = _opportunity_index.derive_opportunities([], {}, disjoint_clean_rows, project="demo")
+    assert not any(o["target"]["id"].startswith("leaf_skew:") for o in disjoint_rep["opportunities"])
+
+    # P2-03: Early timeouts on root/plan before root/execute is ever dispatched MUST still fire leaf_skew reliability.
+    early_to_leaves = [
+        {"path": "root/plan", "role": "reviewer", "depends_on": [], "permissions": read_only},
+        {"path": "root/execute", "role": "reviewer", "depends_on": ["root/plan"], "permissions": read_only},
+    ]
+    for idx in (1, 2, 3):
+        _seed_skew_run(
+            f"f203{idx:012x}",
+            "p203-early-to",
+            "failed",
+            early_to_leaves,
+            [
+                ("run_started", {"workflow": "p203-early-to"}, 0.0),
+                ("leaf_dispatched", {"node": "root/plan", "agent_run_id": f"p3-{idx}-p", "round": 1, "used_custom_runner": True}, 1.0),
+                ("leaf_failed", {"node": "root/plan", "agent_run_id": f"p3-{idx}-p", "round": 1, "status": "timed_out"}, 301.0),
+            ],
+            10 + idx,
+        )
+    p203_rep = rsi_observability.positive_opportunities(state, project="p2proj", workflow="p203-early-to")
+    p203_skews = [o for o in p203_rep["opportunities"] if o["target"]["id"].startswith("leaf_skew:")]
+    assert [(o["objective"], o["target"]["id"]) for o in p203_skews] == [
+        ("reliability", "leaf_skew:p203-early-to:root/plan"),
+    ]
+    assert p203_skews[0]["metrics"]["timeout_runs"] == 3
+
+    # P2-04 & P2-05: Per-attempt active/wall resolution preserves elapsed time and marks timing_complete explicitly;
+    # missing sibling durations do not inflate serial elapsed_share while independent timeout rate remains usable.
+    t0 = base_dt
+    partial_cls = surface_telemetry.classify_run_events(
+        [
+            {"event": "leaf_dispatched", "details": {"node": "root/plan", "agent_run_id": "a1", "round": 1}, "timestamp": t0.isoformat()},
+            {"event": "leaf_failed", "details": {"node": "root/plan", "agent_run_id": "a1", "round": 1, "status": "timed_out"}, "timestamp": (t0 + timedelta(seconds=300)).isoformat()},
+            {"event": "leaf_dispatched", "details": {"node": "root/plan", "agent_run_id": "a2", "round": 1}, "timestamp": (t0 + timedelta(seconds=301)).isoformat()},
+            {"event": "leaf_completed", "details": {"node": "root/plan", "agent_run_id": "a2", "round": 1, "elapsed_seconds": 50.0}, "timestamp": (t0 + timedelta(seconds=353)).isoformat()},
+            {"event": "leaf_dispatched", "details": {"node": "root/execute", "agent_run_id": "b1", "round": 1}, "timestamp": (t0 + timedelta(seconds=354)).isoformat()},
+            {"event": "leaf_completed", "details": {"node": "root/execute", "agent_run_id": "b1", "round": 1}, "timestamp": (t0 + timedelta(seconds=354)).isoformat()},
+        ],
+        {"root/plan": early_to_leaves[0], "root/execute": early_to_leaves[1]},
+    )
+    partial_facts = rsi_observability._leaf_skew_facts(
+        {"root/plan": early_to_leaves[0], "root/execute": early_to_leaves[1]},
+        partial_cls,
+    )
+    assert partial_facts["root/plan"]["elapsed_s"] == 350.0
+    assert partial_facts["root/plan"]["timing_complete"] is True
+    assert partial_facts["root/execute"]["elapsed_s"] is None
+    assert partial_facts["root/execute"]["timing_complete"] is False
+
+    missing_sib_retry_rows = [
+        {
+            "run_id": f"p205-r-{i}",
+            "project": "demo",
+            "workflow_id": "p205-missing-sib",
+            "scale_bucket": "small",
+            "status": "completed",
+            "leaf_timing_complete": False,
+            "leaf_timings": {
+                "root/plan": {"elapsed_s": 50.0, "attempts": 2, "failed": 1, "timeouts": 0, "failure_retries": 1, "depends_on": [], "timing_complete": True},
+                "root/execute": {"elapsed_s": None, "attempts": 1, "failed": 0, "timeouts": 0, "failure_retries": 0, "depends_on": ["root/plan"], "timing_complete": False},
+            },
+            "summary": {"manifest_digest": f"m-p205-r-{i}"},
+        }
+        for i in (1, 2, 3)
+    ]
+    assert _opportunity_index.derive_opportunities([], {}, missing_sib_retry_rows, project="demo")["opportunities"] == []
+
+    missing_sib_timeout_rows = [
+        {
+            "run_id": f"p205-t-{i}",
+            "project": "demo",
+            "workflow_id": "p205-missing-to",
+            "scale_bucket": "small",
+            "status": "failed" if i < 3 else "completed",
+            "leaf_timing_complete": False,
+            "leaf_timings": {
+                "root/plan": {"elapsed_s": 50.0, "attempts": 1, "failed": 1 if i < 3 else 0, "timeouts": 1 if i < 3 else 0, "failure_retries": 0, "depends_on": [], "timing_complete": True},
+                "root/execute": {"elapsed_s": None, "attempts": 1, "failed": 0, "timeouts": 0, "failure_retries": 0, "depends_on": ["root/plan"], "timing_complete": False},
+            },
+            "summary": {"manifest_digest": f"m-p205-t-{i}"},
+        }
+        for i in (1, 2, 3)
+    ]
+    p205_to_rep = _opportunity_index.derive_opportunities([], {}, missing_sib_timeout_rows, project="demo")
+    p205_skews = [o for o in p205_to_rep["opportunities"] if o["target"]["id"].startswith("leaf_skew:")]
+    assert [(o["objective"], o["target"]["id"]) for o in p205_skews] == [
+        ("reliability", "leaf_skew:p205-missing-to:root/plan"),
+    ]
+    assert p205_skews[0]["metrics"]["elapsed_share"] is None
+
+    # P2-06: Ordinary failures mentioning "wall_seconds" or "timeout" in free text MUST NOT count as timeout_attempts;
+    # canonical failure codes and explicit timeout diagnostics MUST count.
+    p206_leaves = {"root/a": early_to_leaves[0]}
+    p206_cls = surface_telemetry.classify_run_events(
+        [
+            {"event": "leaf_failed", "details": {"node": "root/a", "failure_kind": "invalid_config", "message": "wall_seconds must be > 0"}, "timestamp": t0.isoformat()},
+            {"event": "leaf_failed", "details": {"node": "root/a", "error_code": "test_failure", "error": "test_timeout_handling failed"}, "timestamp": t0.isoformat()},
+            {"event": "leaf_failed", "details": {"node": "root/a", "failure_kind": "wall_timeout", "message": "budget hit"}, "timestamp": t0.isoformat()},
+            {"event": "leaf_failed", "details": {"node": "root/a", "error_code": "budget_timeout", "error": "exceeded"}, "timestamp": t0.isoformat()},
+            {"event": "leaf_failed", "details": {"node": "root/a", "status": "timed_out"}, "timestamp": t0.isoformat()},
+            {"event": "leaf_failed", "details": {"node": "root/a", "error": "Leaf execution timed out after 300s"}, "timestamp": t0.isoformat()},
+            {"event": "leaf_failed", "details": {"node": "root/a", "message": "wall_seconds budget timeout reached"}, "timestamp": t0.isoformat()},
+        ],
+        p206_leaves,
+    )
+    assert p206_cls.failed_attempts["root/a"] == 7
+    assert p206_cls.timeout_attempts["root/a"] == 5
+

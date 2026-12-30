@@ -5,21 +5,17 @@ optional_references:
   - references/optimization-report-template.md
 ---
 
-Follow the active `ergora-evidence-report` contract. Leave `html` as `""` so the host renders the offline HTML report, table of contents, KPI banner, and vector SVG charts deterministically from `markdown`, `kpis`, and `charts`.
+Follow `ergora-evidence-report`: leave `html` as `""` for deterministic host rendering, keep tables right-aligned, and emit structured `kpis` (3-4 cards) plus `charts` (`stacked_bar`, `comparison`, `bar`, `line`) matching `markdown` and originals verbatim.
 
-## Visual Density & Structure
+## Section Checklist
 
-Follow the readability guidance in `ergora-evidence-report` (concise paragraphs, right-aligned numeric table columns, and clean bullets). Emit structured `kpis` (prefer 3-4 headline cards) and `charts` (`stacked_bar` for step timeline share, `comparison` for matched baseline vs candidate, `bar` for top operator hotspots, and `line` for milestone progression whenever evidence supports them). Every number in `kpis` and `charts` must match `markdown` and immutable originals verbatim.
+Omit empty subsections (disclose missing evidence instead of placeholders) and follow `references/optimization-report-template.md` for table layout:
 
-## Recommended Sections
-
-Adapt section order and omit empty subsections when irrelevant, disclosing missing evidence concisely rather than filling placeholders. Cover these topics when supported by granted evidence; see `references/optimization-report-template.md` for an example layout:
-
-1. **Executive KPIs, Hard Invariants & Config Deltas**: Lead with the objective, best supported result, remaining gap, and limits. Separate **Irreducible Hard Invariants & Production-Reality Gates** (hardware budget, contracted workload/useful work, scoring window, parity/quality gates, and checkpoint/eval/real-data gates or unverified-boundary disclosures) from **Baseline Starting Defaults & Candidate Changes** (parallelism, schedule, precision, runtime/image, and pipeline/kernel choices).
-2. **Matched Baseline vs Candidate**: Compare paired, uninstrumented trials by control ID, hardware, data, warmup, scoring window, and rank aggregation. Report spread/uncertainty, peak memory, numerical parity, and disposition. State the FLOP convention, device reference, and scope whenever citing MFU. Keep exploratory profiles, unmeasured edits, and unmatched runs separate.
-3. **Single-Step Timeline Decomposition**: Decompose steady-state step time into GPU active compute, overlapped communication, exposed communication/sync/bubbles, dataloader/host stalls, and forward/backward/optimizer phase shares. Connect bottlenecks to observed overlap and emit a `stacked_bar` chart.
-4. **Core Operator Families & Top Hotspots**: Group dominant kernel and operator families (GEMM, attention, elementwise/norm, collective, optimizer, loss) and list top hotspots with share of step time and bound classification (compute, HBM bandwidth, launch, or comm). Pair with a `bar` chart.
-5. **Module Diagnosis & Memory-Speed Arbitrage**: Separate saturated modules from modules with remaining headroom. Quantify weight, gradient, optimizer, and activation memory peaks alongside recompute, fusion, offloading, or precision arbitrage margins.
-6. **Milestone Progression & Falsified Leads**: Chart chronological measured milestones (`line` chart) and document defeated hypotheses, failed trials, regressions, and discarded directions with root causes.
-7. **Retrospective Reflection & Decision Gaps**: Highlight invalidated assumptions, instrumentation blind spots, and the single next discriminating observation (including cost, owner, and remaining budget).
-8. **Evidence Ledger**: Inventory all immutable inputs, profile traces, raw sample records, quality/parity checks, digests, and unread or unverified scope.
+1. **Executive KPIs, Hard Invariants & Config Deltas** — Objective, best result, gap, limits; separate irreducible hard invariants and production-reality gates (or unverified disclosures) from baseline defaults and candidate changes.
+2. **Matched Baseline vs Candidate** — Paired uninstrumented trials on identical controls with spread, peak memory, parity, disposition, and MFU FLOP/peak convention; explicitly separate matched trials from unmatched exploratory runs/profiles and unmeasured candidate edits.
+3. **Single-Step Timeline Decomposition** — Steady-state GPU compute, overlapped/exposed comm, host/dataloader stalls, and fwd/bwd/opt shares (`stacked_bar`).
+4. **Core Operator Families & Top Hotspots** — Dominant families (GEMM, attention, elementwise/norm, collective, optimizer, loss) and top hotspots by share and bound class (`bar`).
+5. **Module Diagnosis & Memory-Speed Arbitrage** — Saturated vs headroom modules; weight/grad/optimizer/activation peaks and recompute, fusion, offload, or precision margins.
+6. **Milestone Progression & Falsified Leads** — Restrict quantitative `line` progression charts to comparable measured milestones only; log defeated hypotheses, regressions, and discarded leads with root causes.
+7. **Retrospective Reflection & Decision Gaps** — Invalidated assumptions, blind spots, and the next discriminating observation (cost, owner, remaining budget).
+8. **Evidence Ledger** — Immutable inputs, traces, raw samples, parity checks, digests, and unread/unverified scope.

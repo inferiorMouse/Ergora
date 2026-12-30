@@ -70,11 +70,18 @@ def _allowed_tools(mode: str, task_tools: tuple[str, ...] | list[str]) -> frozen
 
 def _task_notice(tools: list[str]) -> str:
     names = ", ".join(sorted(_allowed_tools("task-mcp", tools) - {"finish"}))
+    discovery = [f"mcp_ergora_task_{name}" for name in ("outline", "grep") if name in tools]
+    discovery_hint = (
+        f" Prefer {' / '.join(discovery)} to locate symbols or spans before multi-page mcp_ergora_task_read."
+        if discovery
+        else ""
+    )
     return (f"Ergora task-mcp mode. Use only {names} for scoped read-only resources. "
             "Never call the built-in list_resources or read_resource. "
             "Responses are bounded to fit CLI output limits; paginate with start_line=next_line "
             "(or next_offset / next_cursor), "
-            "and use short selectors like operator-evidence/0001 when reading operator evidence. "
+            "and use short selectors like operator-evidence/0001 when reading operator evidence."
+            f"{discovery_hint} "
             "Do not attempt built-in host, shell, filesystem, network, or subagent tools.")
 
 
@@ -1091,9 +1098,12 @@ class AntigravityBackend(headless.HeadlessCliBackend):
             raise ValueError("Antigravity telemetry belongs to an unknown conversation")
         model = unique_model((fields(opening.get("init")).get("model"), result.get("model")))
         usage = fields(result.get("usage"))
+        raw_thinking = usage.get("thinking_tokens")
+        reasoning_tokens = raw_thinking if type(raw_thinking) is int and raw_thinking >= 0 else None
         return ProviderMetrics(model, TokenUsage(token(usage.get("input_tokens")), token(usage.get("cache_read_tokens")),
             token(usage.get("output_tokens")), False if usage else None), token(usage.get("total_tokens")),
-            cache_write_tokens=usage.get("cache_write_tokens"), total_excludes_cache=True)
+            cache_write_tokens=usage.get("cache_write_tokens"), total_excludes_cache=True,
+            reasoning_tokens=reasoning_tokens)
 
     def __init__(self, binding: dict, options: dict | None = None) -> None:
         super().__init__(binding, options or {})

@@ -743,12 +743,18 @@ def test_binding_requires_an_explicit_provider_and_model(model):
         invocation.validate_binding("reviewer", {**BINDING, "model": model})
 
 
-@pytest.mark.parametrize(("preset", "leaf"), [
-    ("engineering-review", "architecture"), ("ergora-design-council", "reliability"),
-    ("training-optimization-loop", "review"), ("training-optimization-fork", "propose"),
-    ("template-forge", "adversarial-stress-auditor"), ("troubleshoot-loop", "review"), ("evidence-report", "author"),
+@pytest.mark.parametrize(("preset", "leaf", "expected_model", "floor", "below_floor"), [
+    ("engineering-review", "architecture", "gemini-4-neon-xhigh", "xhigh", "high"),
+    ("ergora-design-council", "reliability", "gemini-4-neon-xhigh", "xhigh", "high"),
+    ("training-optimization-loop", "review", "gemini-4-neon-high", "high", "medium"),
+    ("training-optimization-fork", "propose", "gemini-4-neon-xhigh", "xhigh", "high"),
+    ("template-forge", "adversarial-stress-auditor", "gemini-4-neon-xhigh", "xhigh", "high"),
+    ("troubleshoot-loop", "review", "gemini-4-neon-high", "high", "medium"),
+    ("evidence-report", "author", "gemini-4-neon-high", "high", "medium"),
 ])
-def test_pi_admission_on_bundled_gemini_leaves_preserves_switch_and_effort_floor(tmp_path, preset, leaf):
+def test_pi_admission_on_bundled_gemini_leaves_preserves_switch_and_effort_floor(
+    tmp_path, preset, leaf, expected_model, floor, below_floor,
+):
     state, _ = make_project(tmp_path)
     root = workflows.install_preset(state, preset)["root"]
     workflow = workflows.get(state, root["id"], root["version"])["definition"]
@@ -762,10 +768,10 @@ def test_pi_admission_on_bundled_gemini_leaves_preserves_switch_and_effort_floor
     route = _routing.routing_for_leaf(config["routing"], role, leaf_path="root/" + leaf)
     route["reason"] = route.pop("backend_reason")
     doc = run_admission.check_input(state, "demo-proj", source, mode="text-only", **route)
-    assert doc["requested_binding"]["model"] == "gemini-4-neon-xhigh"
+    assert doc["requested_binding"]["model"] == expected_model
     assert doc["binding"] == BINDING and doc["effective_effort"] == "xhigh" and doc["provider_switch_authorized"]
-    with pytest.raises(ValueError, match="at least xhigh"):
-        run_admission.check_input(state, "demo-proj", source, mode="text-only", **{**route, "effort": "high"})
+    with pytest.raises(ValueError, match=f"at least {floor}"):
+        run_admission.check_input(state, "demo-proj", source, mode="text-only", **{**route, "effort": below_floor})
     with pytest.raises(ValueError, match="allow-provider-switch"):
         run_admission.check_input(state, "demo-proj", source, mode="text-only", **{**route, "allow_provider_switch": False})
 
@@ -773,9 +779,10 @@ def test_pi_admission_on_bundled_gemini_leaves_preserves_switch_and_effort_floor
 def test_pi_review_rotation_uses_model_family_and_declared_floor():
     agent = DATA_ROOT / "presets" / "agents" / "ergora-review-triage-reviewer" / "agent.json"
     minimum = json.loads(agent.read_bytes())["invocation_minimum"]
+    catalog.validate_agent_minimum({**BINDING, "effort": "high"}, minimum, allow_provider_switch=True)
     catalog.validate_agent_minimum({**BINDING, "effort": "xhigh"}, minimum, allow_provider_switch=True)
-    with pytest.raises(ValueError, match="at least xhigh"):
-        catalog.validate_agent_minimum({**BINDING, "effort": "high"}, minimum, allow_provider_switch=True)
+    with pytest.raises(ValueError, match="at least high"):
+        catalog.validate_agent_minimum({**BINDING, "effort": "medium"}, minimum, allow_provider_switch=True)
     gpt = {"tool": "codex", "model": "gpt-6.2-sol", "reasoning_effort": "high"}
     graph = {"instances": [{"kind": "agent", "role": "reviewer", "path": f"root/{index}",
                             "backend_request": binding, "invocation_minimum": binding}

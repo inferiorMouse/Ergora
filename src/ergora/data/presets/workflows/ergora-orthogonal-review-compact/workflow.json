@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
   "id": "ergora-orthogonal-review-compact",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "description": "Review small candidates on two parallel paired axes.",
   "resources": [
     {
       "id": "ergora-orthogonal-review-compact-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "260807eb695d0b533ea210931e694eb14684deaeaa24f0a1d1f5c59491af4f04"
+      "sha256": "73151249f2912c5c0b33fcf37048d4ea616c04906e0e6d681eadb6357eea667b"
     }
   ],
   "permissions": {
@@ -43,8 +43,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-structure-quality-reviewer",
-        "version": "1.0.3",
-        "digest": "31ac58782d5a20034f915891030d5adeecb64a487615bbc7d39ef115c319a43f"
+        "version": "1.0.4",
+        "digest": "24fa7320f5bed0362b3457f8b4caa4a83e8483c9db6170f56eedfe3b01f0147c"
       },
       "role": "reviewer",
       "depends_on": [],

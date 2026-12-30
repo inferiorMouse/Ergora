@@ -149,8 +149,8 @@ def _input_cli(state, prepared, command, *args):
 
 
 def _wire_size(payload: dict) -> int:
-    """Count the SDK's indented JSON text including ASCII escapes."""
-    return len(dumps(payload, indent=2, ensure_ascii=True).encode("utf-8"))
+    """Count the server's compact JSON wire text including ASCII escapes."""
+    return len(dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
 
 
 scoped = pytest.fixture(make_scoped)
@@ -2845,7 +2845,7 @@ def test_bounded_task_mcp_responses_stay_within_ceiling(scoped, tmp_path: Path):
         "z_big.txt": b"z" * 120_000,
     }
     assert len(payloads["read/multibyte.txt"]) > 65_536
-    for idx in range(55):
+    for idx in range(80):
         payloads[f"long/{'segment-' * 10}{idx:03d}.txt"] = (f"line-{idx} hit\n" * 4).encode("utf-8")
 
     scope_doc = seal_repo_view(tmp_path, "repo-view", payloads, max_response_bytes=limit)
@@ -4160,7 +4160,7 @@ def test_grep_scoped_path_filtering_pagination_and_security_over_stdio(
     payloads = {
         "README.md": b"intro TOKEN top\n",
         "nav.py": b"# header\ndef f():\n    return 1\npass\n",
-        "src/a.py": "".join(f"a_line_{i:03d} TOKEN value\n" for i in range(1, 45)).encode("utf-8"),
+        "src/a.py": "".join(f"a_line_{i:03d} TOKEN value\n" for i in range(1, 75)).encode("utf-8"),
         "src/sub/b.py": b"sub-1\nsub-2 TOKEN nested\n",
         "src_extra/c.py": b"sibling TOKEN must not match repo/src\n",
         "tests/test_a.py": b"test TOKEN elsewhere\n",
@@ -4173,7 +4173,7 @@ def test_grep_scoped_path_filtering_pagination_and_security_over_stdio(
 
     all_hits, _, _ = collect()
     repo_hits, _, _ = collect("repo")
-    assert all_hits == repo_hits and len(all_hits) == 48
+    assert all_hits == repo_hits and len(all_hits) == 78
 
     # Directory prefix filtering excludes sibling prefix `repo/src_extra/c.py` and never reads outside files.
     other_res = view.contents["repo/tests/test_a.py"]
@@ -4328,7 +4328,7 @@ def test_wave19a_audit_edge_cases_empty_reopen_utf8_bounds(scoped, tmp_path: Pat
     assert raw_byte["next_offset"] == 2
 
     # 3. Non-monotone unread_ranges transition: closing a gap makes 2 complete lines fit even when 1 line exceeds limit.
-    non_mono_body = ("x" * 3_640 + "\n" + "\n" + "z" * 80 + "\n" + "d\n" + "e\n").encode("utf-8")
+    non_mono_body = ("x" * 3_746 + "\n" + "\n" + "z" * 80 + "\n" + "d\n" + "e\n").encode("utf-8")
     nm_input = tmp_path / "non-mono-input"
     prepared = review_input(scoped, nm_input, b"Test non-monotone gap closure.", (OperatorEvidence("gap.txt", non_mono_body),))
     nm_scope_path = tmp_path / "non-mono.scope.json"
@@ -4349,12 +4349,12 @@ def test_wave19a_audit_edge_cases_empty_reopen_utf8_bounds(scoped, tmp_path: Pat
     m2 = nm_view.read(mixed_uri, start_line=2, end_line=2)
     _assert_fields(m2, encoding='base64', unread_ranges=[])
 
-    # 5. Scope admission rejects a 65-CJK-tail unreadable URI but admits a 63-CJK-tail readable UTF-8 URI.
-    long_rel = "/".join(["界" * 80] * 7 + ["界" * 65])
+    # 5. Scope admission rejects a 75-CJK-tail unreadable URI but admits a 73-CJK-tail readable UTF-8 URI.
+    long_rel = "/".join(["界" * 80] * 7 + ["界" * 75])
     unreadable_doc = seal_repo_view(tmp_path, "unreadable-uri", {long_rel: b"X"}, max_response_bytes=4_096)
     with raises(ValueError, match="Task MCP read response metadata exceeds response byte limit"):
         ResourceView(unreadable_doc)
-    readable_rel = "/".join(["界" * 80] * 7 + ["界" * 63])
+    readable_rel = "/".join(["界" * 80] * 7 + ["界" * 73])
     readable_view = ResourceView(
         seal_repo_view(tmp_path, "readable-uri", {readable_rel: b"X"}, max_response_bytes=4_096)
     )
@@ -4830,7 +4830,7 @@ def tail_files():
     return {
         "01_a.txt": b"A" * 99_980 + b"\nTAIL_MARKER_A\n",
         "02_b.txt": b"B" * 99_980 + b"\nTAIL_MARKER_B\n",
-        **{f"03_skip_{idx:02d}_" + "x" * 58 + ".txt": b"S" * 70_000 for idx in range(23)},
+        **{f"03_skip_{idx:02d}_" + "x" * 58 + ".txt": b"S" * 70_000 for idx in range(29)},
         "04_hit.txt": b"EXACT_ONCE_HIT " + b"Z" * 500 + b"\n",
     }
 
@@ -4856,8 +4856,8 @@ def test_git_grep_defers_first_hit_when_skip_records_fill_page(scoped, tmp_path,
     with open_scope(scope) as view:
         first = view.grep("EXACT_ONCE_HIT", cursor=0, max_scan_bytes=65_536)
         assert _wire_size(first) <= 4096 and first["hits"] == []
-        assert len(first["skipped_files"]) == 23
-        assert first["next_cursor"] == 23 * 70_000
+        assert len(first["skipped_files"]) == 29
+        assert first["next_cursor"] == 29 * 70_000
         second = view.grep("EXACT_ONCE_HIT", cursor=first["next_cursor"], max_scan_bytes=65_536)
         assert _wire_size(second) <= 4096
         assert [h["uri"] for h in second["hits"]] == ["repo/04_hit.txt"]

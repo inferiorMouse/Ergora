@@ -97,9 +97,12 @@ def _client_errors(fn):
     @wraps(fn)
     def call(*args, **kwargs):
         try:
-            return fn(*args, **kwargs)
+            result = fn(*args, **kwargs)
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
+        if isinstance(result, dict):
+            return json.dumps(result, separators=(",", ":"), ensure_ascii=True)
+        return result
     return call
 
 
@@ -166,10 +169,10 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
     listing = _LIST_TOOL_DESCRIPTION
     if view.experiments.descriptor is not None:
         listing += " List experiments/ by round and measurement for authorized evidence."
-    server.add_tool(_client_errors(view.list), name="list", description=listing, annotations=annotations)
+    server.add_tool(_client_errors(view.list), name="list", description=listing, annotations=annotations, structured_output=False)
     server.add_tool(_client_errors(read_resource), name="read", description=description, annotations=annotations, structured_output=False)
     if symbol_roots:
-        server.add_tool(_client_errors(view.outline), name="outline", annotations=annotations,
+        server.add_tool(_client_errors(view.outline), name="outline", annotations=annotations, structured_output=False,
                         description=f"On large code files under {symbol_roots}, use outline(path) before read "
                                     "to save context. Pick a qualified symbol or start_line/end_line from the returned spans. "
                                     "Python uses AST. Rust, C++, CUDA (C++ grammar), TS, JS and Go use ast-grep when available. "

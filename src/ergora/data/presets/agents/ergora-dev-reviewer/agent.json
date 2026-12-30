@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-dev-reviewer",
-  "version": "1.0.11",
+  "version": "1.0.12",
   "description": "Independently audit a development outcome against the frozen candidate, host-captured diffs, verification receipts and failure paths.",
   "roles": [
     "reviewer"
@@ -13,8 +13,8 @@
   ],
   "backend": {
     "tool": "antigravity-cli",
-    "model": "gemini-4-neon-xhigh",
-    "effort": "xhigh"
+    "model": "gemini-4-neon-high",
+    "effort": "high"
   },
   "resources": [
     {
@@ -27,12 +27,12 @@
       "id": "ergora-dev-reviewer-skill",
       "kind": "skill",
       "path": "skills/ergora-dev-reviewer",
-      "digest": "c3bf0cd4ad1bf246d2df1171b21c66f8d469a9b0efbbd791473dec514c300730"
+      "digest": "8ca81fb20761aacfa16cec51da2adff96a8ad9748a81c6c5bbd46439ba835b57"
     }
   ],
   "invocation_minimum": {
     "tool": "antigravity-cli",
-    "model": "gemini-4-neon-xhigh",
-    "effort": "xhigh"
+    "model": "gemini-4-neon-high",
+    "effort": "high"
   }
 }

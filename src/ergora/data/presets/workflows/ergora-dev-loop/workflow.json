@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
   "id": "ergora-dev-loop",
-  "version": "1.0.21",
+  "version": "1.0.22",
   "description": "Closed-loop planning, development, and skill-composable troubleshooting pairing an autonomous workspace implementer with an independent host-evidence-bound read-only reviewer.",
   "resources": [
     {
       "id": "ergora-dev-loop-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "dd91c6504fc09b3d0c45b1bd23f04687adabc1e1e260f865a5c0418dad539a12"
+      "sha256": "6994996609c0d2d3c90ea7f162e670225c0f163495112cb063f528f2a7516075"
     }
   ],
   "permissions": {
@@ -47,8 +47,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-dev-implementer",
-        "version": "1.0.15",
-        "digest": "14682054accd11db41f781849b72e264ad67289b95de851e5dcf59dc8580810a"
+        "version": "1.0.16",
+        "digest": "32f4223c3f26b7f0be368fa7699f36c0690d7a2f0a551582d6354336fb79a735"
       },
       "role": "implementer",
       "depends_on": [],
@@ -74,8 +74,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-dev-reviewer",
-        "version": "1.0.11",
-        "digest": "0102935ee9c93d0ca22d7457e6e9a176940bf8096ffd50b302710d7743d2572f"
+        "version": "1.0.12",
+        "digest": "59c1fdab713345d73bc91c7c92effbf76309b67c1283476973a6286e090ffe0f"
       },
       "role": "reviewer",
       "review_requirement": "required",

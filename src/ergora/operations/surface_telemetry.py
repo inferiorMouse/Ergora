@@ -356,6 +356,39 @@ def _amendment_targets(details: dict[str, Any], leaves: dict[str, dict[str, Any]
     return round_num, targets
 
 
+_TIMEOUT_FAILURE_CODES = frozenset({
+    "timeout",
+    "timed_out",
+    "wall_timeout",
+    "leaf_timeout",
+    "budget_exhausted",
+    "budget_timeout",
+    "wall_seconds_timeout",
+})
+_TIMEOUT_DIAGNOSTIC_MARKERS = (
+    "timed out",
+    "timed_out",
+    "wall_seconds budget timeout",
+    "wall_timeout",
+)
+
+
+def _is_timeout_leaf_failure(details: Mapping[str, Any]) -> bool:
+    if details.get("status") == "timed_out":
+        return True
+    for key in ("failure_kind", "error_code", "timeout_reason"):
+        raw = details.get(key)
+        if isinstance(raw, str) and raw.strip().lower() in _TIMEOUT_FAILURE_CODES:
+            return True
+    for key in ("error", "message"):
+        raw = details.get(key)
+        if isinstance(raw, str):
+            lowered = raw.lower()
+            if any(marker in lowered for marker in _TIMEOUT_DIAGNOSTIC_MARKERS):
+                return True
+    return False
+
+
 @dataclass
 class DispatchClassification:
     dispatches: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -366,8 +399,10 @@ class DispatchClassification:
     waits: Counter[str] = field(default_factory=Counter)
     completed_attempts: Counter[str] = field(default_factory=Counter)
     failed_attempts: Counter[str] = field(default_factory=Counter)
+    timeout_attempts: Counter[str] = field(default_factory=Counter)
     attempt_active_durations: dict[str, list[float]] = field(default_factory=lambda: defaultdict(list))
     attempt_wall_durations: dict[str, list[float]] = field(default_factory=lambda: defaultdict(list))
+    attempt_resolved_durations: dict[str, list[float | None]] = field(default_factory=lambda: defaultdict(list))
     agent_active_intervals: list[tuple[datetime, datetime]] = field(default_factory=list)
     tool_active_intervals: list[tuple[datetime, datetime]] = field(default_factory=list)
     leaf_intervals: dict[str, list[tuple[datetime, datetime]]] = field(default_factory=lambda: defaultdict(list))
@@ -441,6 +476,12 @@ def _record_attempt_timing(
         out.attempt_active_durations[path].append(elapsed_f)
     if wall_delta is not None and wall_delta > 0:
         out.attempt_wall_durations[path].append(wall_delta)
+    resolved_dur = (
+        elapsed_f
+        if elapsed_f is not None
+        else (wall_delta if wall_delta is not None and wall_delta > 0 else None)
+    )
+    out.attempt_resolved_durations[path].append(resolved_dur)
 
     placed = (
         elapsed_f is not None
@@ -668,6 +709,8 @@ def classify_run_events(
             if isinstance(aid, str) and aid in out.dispatches:
                 closed_attempts.add(aid)
             out.failed_attempts[path] += 1
+            if _is_timeout_leaf_failure(details):
+                out.timeout_attempts[path] += 1
             _record_attempt_timing(
                 out, path, aid if isinstance(aid, str) else None, details, event_ts, dispatch_ts, is_tool=is_tool,
             )

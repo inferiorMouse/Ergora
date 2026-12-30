@@ -52,8 +52,12 @@ _MIN_REVIEW_FRICTION_RUNS = 3
 _MIN_REVIEW_FRICTION_DISTINCT_TASKS = 2
 _HIGH_REVIEW_REJECTION_RATE = 0.80
 _MIN_REASONING_RUNS = 2
-_MIN_REASONING_TOKENS = 60_000
-_MIN_REASONING_TO_VISIBLE_RATIO = 15.0
+_MIN_REASONING_TOKENS = 40_000
+_MIN_REASONING_TO_VISIBLE_RATIO = 8.0
+_MIN_LEAF_SKEW_RUNS = 3
+_MIN_LEAF_SERIAL_SHARE = 0.60
+_MIN_LEAF_TIMEOUT_RETRY_RATE = 0.40
+_MIN_LEAF_PARALLEL_SKEW_RATIO = 2.0
 
 
 def _is_number(value: Any) -> TypeGuard[int | float]:
@@ -727,6 +731,224 @@ def derive_opportunities(
                 dismissed_keys=dismissed_keys,
                 max_witnesses=max_witnesses,
             ))
+
+        # 3f. Per-leaf latency & timeout skew (efficiency / reliability / recurring_execution_overhead)
+        if len(settled_rows) >= _MIN_LEAF_SKEW_RUNS:
+            topology_nodes: set[str] = set()
+            max_declared_leaves = 0
+            leaf_run_rows: dict[str, list[Mapping[str, Any]]] = defaultdict(list)
+            leaf_elapsed: dict[str, list[float]] = defaultdict(list)
+            complete_leaf_elapsed: dict[str, list[float]] = defaultdict(list)
+            complete_wf_elapsed_for_node: dict[str, float] = defaultdict(float)
+            run_clean_maps: list[dict[str, float]] = []
+            leaf_timeout_runs: Counter[str] = Counter()
+            leaf_timeout_retry_runs: Counter[str] = Counter()
+            leaf_timeout_attempts: Counter[str] = Counter()
+            leaf_retry_attempts: Counter[str] = Counter()
+            leaf_deps: dict[str, set[str]] = defaultdict(set)
+            for r in settled_rows:
+                lt = r.get("leaf_timings")
+                if not isinstance(lt, Mapping):
+                    continue
+                declared_leaf_count = r.get("leaf_count")
+                is_multi_leaf_run = len(lt) >= 2 or (type(declared_leaf_count) is int and declared_leaf_count >= 2)
+                if not is_multi_leaf_run:
+                    continue
+                max_declared_leaves = max(
+                    max_declared_leaves,
+                    len(lt),
+                    int(declared_leaf_count) if type(declared_leaf_count) is int else 0,
+                )
+                attempted_in_run: dict[str, tuple[float | None, bool]] = {}
+                run_clean_map: dict[str, float] = {}
+                for node, info in lt.items():
+                    if not isinstance(node, str) or not node or not isinstance(info, Mapping):
+                        continue
+                    topology_nodes.add(node)
+                    raw_deps = info.get("depends_on")
+                    if isinstance(raw_deps, list | tuple | set | frozenset):
+                        for dep in raw_deps:
+                            if isinstance(dep, str) and dep and dep != node:
+                                leaf_deps[node].add(dep)
+                                topology_nodes.add(dep)
+                    attempts = int(info.get("attempts") or 0) if type(info.get("attempts")) is int else 0
+                    failed = int(info.get("failed") or 0) if type(info.get("failed")) is int else 0
+                    timeouts = int(info.get("timeouts") or 0) if type(info.get("timeouts")) is int else 0
+                    retries = int(info.get("failure_retries") or 0) if type(info.get("failure_retries")) is int else 0
+                    raw_el = info.get("elapsed_s")
+                    parsed_el: float | None = float(raw_el) if _is_number(raw_el) and float(raw_el) >= 0 else None
+                    has_pos_el = parsed_el is not None and parsed_el > 0
+                    attempted = attempts > 0 or failed > 0 or timeouts > 0 or retries > 0 or has_pos_el
+                    if not attempted:
+                        continue
+                    leaf_timing_ok = info.get("timing_complete") is not False and has_pos_el
+                    el_val = parsed_el if (parsed_el is not None and info.get("timing_complete") is not False) else None
+                    attempted_in_run[node] = (el_val, leaf_timing_ok)
+                    leaf_run_rows[node].append(r)
+                    if el_val is not None:
+                        leaf_elapsed[node].append(el_val)
+                    if timeouts > 0:
+                        leaf_timeout_runs[node] += 1
+                        leaf_timeout_attempts[node] += timeouts
+                    if timeouts > 0 or retries > 0:
+                        leaf_timeout_retry_runs[node] += 1
+                        leaf_retry_attempts[node] += retries
+                    if failed == 0 and timeouts == 0 and retries == 0 and leaf_timing_ok and el_val is not None:
+                        run_clean_map[node] = el_val
+                if run_clean_map:
+                    run_clean_maps.append(run_clean_map)
+                run_timing_complete = (
+                    r.get("leaf_timing_complete") is not False
+                    and bool(attempted_in_run)
+                    and all(ok for _, ok in attempted_in_run.values())
+                )
+                if run_timing_complete:
+                    run_total_s = sum(el for el, _ in attempted_in_run.values() if el is not None)
+                    if run_total_s > 0:
+                        for node, (el_val, _) in attempted_in_run.items():
+                            if el_val is not None and el_val > 0:
+                                complete_leaf_elapsed[node].append(el_val)
+                                complete_wf_elapsed_for_node[node] += run_total_s
+
+            if len(topology_nodes) >= 2 or max_declared_leaves >= 2:
+                ancestors: dict[str, set[str]] = {}
+                for node in topology_nodes:
+                    seen_anc: set[str] = set()
+                    stack = [d for d in leaf_deps.get(node, ()) if d in topology_nodes]
+                    while stack:
+                        dep = stack.pop()
+                        if dep not in seen_anc:
+                            seen_anc.add(dep)
+                            stack.extend(d for d in leaf_deps.get(dep, ()) if d in topology_nodes and d not in seen_anc)
+                    ancestors[node] = seen_anc
+
+                for node in sorted(leaf_run_rows):
+                    node_rows = leaf_run_rows[node]
+                    if len(node_rows) < _MIN_LEAF_SKEW_RUNS:
+                        continue
+                    node_samples = leaf_elapsed.get(node, ())
+                    node_med_s = float(median(node_samples)) if node_samples else None
+                    comp_samples = complete_leaf_elapsed.get(node, ())
+                    comp_wf_total = complete_wf_elapsed_for_node.get(node, 0.0)
+                    elapsed_share = (
+                        sum(comp_samples) / comp_wf_total
+                        if len(comp_samples) >= _MIN_LEAF_SKEW_RUNS and comp_wf_total > 0
+                        else None
+                    )
+                    timeout_rate = leaf_timeout_runs[node] / len(node_rows)
+                    timeout_retry_rate = leaf_timeout_retry_runs[node] / len(node_rows)
+
+                    serial_skew = (
+                        elapsed_share is not None
+                        and elapsed_share >= _MIN_LEAF_SERIAL_SHARE
+                        and timeout_retry_rate >= _MIN_LEAF_TIMEOUT_RETRY_RATE
+                    )
+                    timeout_skew = (
+                        leaf_timeout_runs[node] > 0
+                        and timeout_rate >= _MIN_LEAF_TIMEOUT_RETRY_RATE
+                    )
+
+                    pair_cand_medians: list[float] = []
+                    pair_sib_medians: list[float] = []
+                    pair_ratios: list[float] = []
+                    for other in sorted(leaf_run_rows):
+                        if other == node or other in ancestors.get(node, ()) or node in ancestors.get(other, ()):
+                            continue
+                        paired = [
+                            (clean_map[node], clean_map[other])
+                            for clean_map in run_clean_maps
+                            if node in clean_map and other in clean_map
+                        ]
+                        if len(paired) >= _MIN_LEAF_SKEW_RUNS:
+                            cand_med = float(median(c for c, _ in paired))
+                            sib_med = float(median(s for _, s in paired))
+                            if cand_med > 0 and sib_med > 0:
+                                pair_cand_medians.append(cand_med)
+                                pair_sib_medians.append(sib_med)
+                                pair_ratios.append(float(median(c / s for c, s in paired)))
+                    cand_parallel_med_s = float(median(pair_cand_medians)) if pair_cand_medians else None
+                    sibling_med_s = float(median(pair_sib_medians)) if pair_sib_medians else None
+                    parallel_ratio = float(median(pair_ratios)) if pair_ratios else None
+                    parallel_skew = parallel_ratio is not None and parallel_ratio >= _MIN_LEAF_PARALLEL_SKEW_RATIO
+
+                    if not (serial_skew or timeout_skew or parallel_skew):
+                        continue
+
+                    timeouts_dominate = (
+                        timeout_skew
+                        or (
+                            leaf_timeout_runs[node] > 0
+                            and serial_skew
+                            and leaf_timeout_runs[node] * 2 >= leaf_timeout_retry_runs[node]
+                        )
+                    )
+                    skew_objective = "reliability" if timeouts_dominate else "efficiency"
+                    triggers: list[str] = []
+                    if serial_skew and elapsed_share is not None:
+                        triggers.append(
+                            f"consumed {elapsed_share:.0%} of workflow leaf time with "
+                            f"{timeout_retry_rate:.0%} timeout/retry rate ({leaf_timeout_runs[node]} timeout run(s))"
+                        )
+                    elif timeout_skew:
+                        triggers.append(
+                            f"timed out in {leaf_timeout_runs[node]}/{len(node_rows)} ({timeout_rate:.0%}) settled run(s)"
+                        )
+                    if parallel_skew and parallel_ratio is not None and sibling_med_s is not None and cand_parallel_med_s is not None:
+                        triggers.append(
+                            f"median {cand_parallel_med_s:.1f}s vs parallel sibling median {sibling_med_s:.1f}s ({parallel_ratio:.2f}x)"
+                        )
+                    priority = 76.0 + (
+                        min(14.0, timeout_retry_rate * 14.0)
+                        if timeouts_dominate
+                        else min(14.0, ((parallel_ratio or 2.0) - 1.0) * 6.0)
+                    )
+                    items.append(_opportunity(
+                        project=b_proj,
+                        family="recurring_execution_overhead",
+                        objective=skew_objective,
+                        target_surface="nodes",
+                        target_id=f"leaf_skew:{wf}:{node}",
+                        workflow_id=wf,
+                        model_id="",
+                        key_model_id="",
+                        observed=(
+                            f"Leaf {node} in {wf} skewed across {len(node_rows)} settled run(s): "
+                            f"{'; '.join(triggers)}."
+                        ),
+                        why_it_matters=(
+                            "A single straggler or timeout-prone leaf bounds end-to-end wall time, blocks parallel "
+                            "fan-in barriers, and wastes retries without improving balanced sibling leaves."
+                        ),
+                        uncertainty=(
+                            "Skew can reflect legitimately heavier scope or a slower backend/effort route assigned to "
+                            "this leaf; verify with a paired comparison before rebalancing prompts, budgets, or routing."
+                        ),
+                        arms=["incumbent", "simplified", "proposed"],
+                        predeclared_criteria=(
+                            "reliability: eliminate leaf timeout/retry drag with zero quality or D1-D3 regressions"
+                            if skew_objective == "reliability"
+                            else "efficiency: lower straggler leaf wall time and end-to-end latency with preserved quality"
+                        ),
+                        eligible_runs=len(node_rows),
+                        distinct_tasks=_distinct_task_count(node_rows),
+                        witness_run_ids=[str(r["run_id"]) for r in node_rows if r.get("run_id")],
+                        priority_score=priority,
+                        metrics={
+                            "node": node,
+                            "settled_runs": len(node_rows),
+                            "median_elapsed_s": round(node_med_s, 3) if node_med_s is not None else None,
+                            "elapsed_share": round(elapsed_share, 4) if elapsed_share is not None else None,
+                            "timeout_runs": leaf_timeout_runs[node],
+                            "timeout_rate": round(timeout_rate, 4),
+                            "timeout_retry_rate": round(timeout_retry_rate, 4),
+                            "timeout_attempts": leaf_timeout_attempts[node],
+                            "failure_retries": leaf_retry_attempts[node],
+                            "parallel_sibling_median_s": round(sibling_med_s, 3) if sibling_med_s is not None else None,
+                            "parallel_skew_ratio": round(parallel_ratio, 3) if parallel_ratio is not None else None,
+                        },
+                        dismissed_keys=dismissed_keys,
+                        max_witnesses=max_witnesses,
+                    ))
 
     # 2. Family: recurring_execution_overhead — Low cache hit rate (deep-only, bucket-scoped per project)
     for b_proj, wf, scale, bucket in scoped_buckets:

@@ -275,6 +275,42 @@ def test_cache_exclusive_provider_normalizes_native_total():
     assert metrics.total_tokens == 282 and metrics.normalized_tokens()["normalized_total"] == 30496
 
 
+def test_antigravity_provider_metrics_extracts_thinking_tokens():
+    raw = _jsonl([
+        {"event": "init", "conversation_id": "agy-think", "init": {"model": "gemini-4-neon-xhigh"}},
+        {"event": "result", "result": {
+            "conversation_id": "agy-think",
+            "model": "gemini-4-neon-xhigh",
+            "usage": {
+                "input_tokens": 52_000,
+                "cache_read_tokens": 120_000,
+                "output_tokens": 22_836,
+                "thinking_tokens": 21_095,
+                "total_tokens": 74_836,
+            },
+        }},
+    ])
+    metrics = backends.for_binding({"tool": "antigravity-cli"}).provider_metrics(raw)
+    norm = metrics.normalized_tokens()
+    assert metrics.reasoning_tokens == 21_095
+    assert norm["reasoning_tokens"] == 21_095
+    assert norm["visible_output_tokens"] == 1_741
+    assert norm["output_tokens"] == 22_836
+
+    # Non-int, boolean, or negative thinking_tokens are safely ignored (never coerced or crashing)
+    for bad_thinking in (True, False, -1, 12.5, "21095", None):
+        raw_bad = _jsonl([
+            {"event": "init", "conversation_id": "agy-bad"},
+            {"event": "result", "result": {
+                "conversation_id": "agy-bad",
+                "usage": {"input_tokens": 100, "output_tokens": 50, "thinking_tokens": bad_thinking, "total_tokens": 150},
+            }},
+        ])
+        bad_norm = backends.for_binding({"tool": "antigravity-cli"}).provider_metrics(raw_bad).normalized_tokens()
+        assert bad_norm["reasoning_tokens"] is None
+        assert bad_norm["visible_output_tokens"] is None
+
+
 def test_sealed_failed_turn_preserves_usage(tmp_path):
     output = tmp_path / "attempt"
     output.mkdir()

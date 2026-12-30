@@ -723,7 +723,7 @@ def test_engineering_review_orthogonal_compiles_four_parallel_required_leaves(tm
     expected_astra_xhigh = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'xhigh'}
     expected_backends = {
         'root/architecture': expected_gemini,
-        'root/code-quality': expected_gemini,
+        'root/code-quality': {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-high', 'effort': 'high'},
         'root/correctness': expected_astra_xhigh,
         'root/test-quality': expected_astra_xhigh,
     }
@@ -790,7 +790,7 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     assert develop['permissions'] == ws_perms
     assert review['permissions'] == ro_perms
 
-    expected_gemini = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-xhigh', 'effort': 'xhigh'}
+    expected_gemini = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-high', 'effort': 'high'}
     expected_astra_exec_min = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}
     expected_astra_exec = {**expected_astra_exec_min, 'sandbox': 'current-container'}
     for leaf, agent_id, expected_req, expected_min in (
@@ -924,15 +924,16 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
         assert request['prompt_bytes'] == len(compiled)
         assert compiled.endswith(task)
     assert review['ref']['id'] == 'ergora-measurement-reviewer'
-    expected_gemini = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-xhigh', 'effort': 'xhigh'}
+    expected_gemini_xhigh = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-xhigh', 'effort': 'xhigh'}
+    expected_gemini_high = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-high', 'effort': 'high'}
     expected_astra_exec_min = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}
     expected_astra_exec = {**expected_astra_exec_min, 'sandbox': 'current-container'}
-    assert propose['backend_request'] == propose['invocation_minimum'] == expected_gemini
+    assert propose['backend_request'] == propose['invocation_minimum'] == expected_gemini_xhigh
     assert calibrate['backend_request'] == expected_astra_exec
     assert calibrate['invocation_minimum'] == expected_astra_exec_min
     for actor in (propose, calibrate, review):
         assert any(r['id'] == 'ergora-workspace-navigation-skill' for r in actor['resources']) is (actor is calibrate)
-    assert review['backend_request'] == review['invocation_minimum'] == expected_gemini
+    assert review['backend_request'] == review['invocation_minimum'] == expected_gemini_high
     assert propose['permissions'] == {'read': ['definitions'], 'write': [], 'shell': False, 'network': []}
     assert calibrate['permissions'] == {
         'read': ['workspace', 'definitions'], 'write': ['workspace'], 'shell': True, 'network': ['web_search'],
@@ -1060,7 +1061,7 @@ def test_troubleshoot_loop_shares_diagnosis_without_a_separate_planner_or_pre_ed
     assert develop['permissions'] == ws_perms
     assert review['permissions'] == ro_perms
 
-    expected_gemini = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-xhigh', 'effort': 'xhigh'}
+    expected_gemini = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-high', 'effort': 'high'}
     expected_astra_exec_min = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}
     expected_astra_exec = {**expected_astra_exec_min, 'sandbox': 'current-container'}
     for leaf, agent_id, expected_req, expected_min in (
@@ -1099,7 +1100,7 @@ def test_troubleshoot_loop_shares_diagnosis_without_a_separate_planner_or_pre_ed
     assert routes['root/develop']['effective_effort'] == 'high'
     assert routes['root/develop']['mode'] == 'workspace-task-mcp'
     assert routes['root/review']['tool'] == 'antigravity-cli'
-    assert routes['root/review']['model'] == 'gemini-4-neon-xhigh'
+    assert routes['root/review']['model'] == 'gemini-4-neon-high'
     assert routes['root/review']['mode'] == 'task-mcp'
 
     run_dir, loaded = _store.load_run_state(run_state, admitted['run_id'])

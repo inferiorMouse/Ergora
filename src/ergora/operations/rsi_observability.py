@@ -973,6 +973,59 @@ def _review_independence_facts(
     }
 
 
+def _leaf_skew_facts(
+    leaves: Mapping[str, Mapping[str, Any]],
+    classification: surface_telemetry.DispatchClassification | None,
+) -> dict[str, dict[str, Any]]:
+    """Compute compact per-leaf elapsed, retry, timeout, and dependency facts for one run."""
+    if classification is None or len(leaves) < 2:
+        return {}
+    facts: dict[str, dict[str, Any]] = {}
+    for path, leaf in leaves.items():
+        causes = classification.leaf_causes.get(path)
+        dispatched = sum(causes.values()) if causes else 0
+        completed = int(classification.completed_attempts.get(path, 0))
+        failed = int(classification.failed_attempts.get(path, 0))
+        timeouts = int(classification.timeout_attempts.get(path, 0))
+        waits = int(classification.waits.get(path, 0))
+        resolved_durs = classification.attempt_resolved_durations.get(path)
+        if resolved_durs:
+            valid_durs = [d for d in resolved_durs if d is not None]
+            all_closed_timed = len(valid_durs) == len(resolved_durs)
+            closed_count = len(resolved_durs)
+        else:
+            active_durs = classification.attempt_active_durations.get(path) or ()
+            wall_durs = classification.attempt_wall_durations.get(path) or ()
+            if active_durs and (not wall_durs or len(active_durs) == len(wall_durs)):
+                valid_durs = list(active_durs)
+            elif wall_durs:
+                valid_durs = list(wall_durs)
+            else:
+                valid_durs = []
+            closed_count = max(completed + failed + waits, len(valid_durs))
+            all_closed_timed = (len(valid_durs) == closed_count) if closed_count > 0 else True
+        attempts = max(dispatched, closed_count, len(valid_durs))
+        if attempts == 0:
+            elapsed_s: float | None = None
+            timing_complete = True
+        else:
+            has_full_coverage = all_closed_timed and len(valid_durs) >= attempts and len(valid_durs) > 0
+            elapsed_s = round(sum(valid_durs), 6) if has_full_coverage else None
+            timing_complete = bool(has_full_coverage and elapsed_s is not None and elapsed_s > 0)
+        raw_deps = leaf.get("depends_on") or ()
+        deps = sorted(dep for dep in raw_deps if isinstance(dep, str) and dep in leaves and dep != path)
+        facts[path] = {
+            "elapsed_s": elapsed_s,
+            "attempts": attempts,
+            "failed": failed,
+            "timeouts": timeouts,
+            "failure_retries": int(causes.get("failure_retry", 0)) if causes else 0,
+            "depends_on": deps,
+            "timing_complete": timing_complete,
+        }
+    return facts
+
+
 class _PerProjectSurfaceFold:
     """Route Autopilot runs into per-project SurfaceFold instances without cross-project mixing."""
 
@@ -1019,10 +1072,17 @@ def _compute_positive_opportunities(
         classification = usage_slice.get("classification")
         topology_facts = _workflow_topology_facts(leaves, classification)
         review_facts = _review_independence_facts(leaves, usage_slice, classification, row)
+        leaf_facts = _leaf_skew_facts(leaves, classification)
+        attempted_leaf_facts = [info for info in leaf_facts.values() if info["attempts"] > 0]
+        leaf_timing_complete = bool(attempted_leaf_facts) and all(
+            info["timing_complete"] for info in attempted_leaf_facts
+        )
         all_rows.append({
             **row,
             **topology_facts,
             **review_facts,
+            "leaf_timings": leaf_facts,
+            "leaf_timing_complete": leaf_timing_complete,
             "model_regimes": observed_regimes or list(usage_slice.get("admitted_regimes") or ()),
         })
         _accumulate_grant_audit(

@@ -26,8 +26,8 @@ def evidence_labels(details: dict) -> dict:
 
 
 def _serialized_response_bytes(payload: dict) -> int:
-    """Upper bound on MCP JSON tool-output UTF-8 byte length (matches indent=2 wire format)."""
-    return len(json.dumps(payload, indent=2, ensure_ascii=True).encode("utf-8"))
+    """Upper bound on MCP JSON tool-output UTF-8 byte length (matches compact wire format)."""
+    return len(json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
 
 
 def merge_byte_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:

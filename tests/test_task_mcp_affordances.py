@@ -274,7 +274,7 @@ def test_public_search_provider_selection_and_bounds(monkeypatch, provider, env,
     assert calls == [(host, method)] and result["provider"] == provider
     assert result["source_trust"] == "untrusted_external_evidence" and not result["execution_authorized"]
     assert [hit["url"] for hit in result["results"]] == [row["url"]]
-    assert len(json.dumps(result, indent=2).encode()) <= 4096
+    assert len(json.dumps(result, separators=(",", ":")).encode()) <= 4096
     raw = b" " * (web_search._MAX_BODY + 1)
     with pytest.raises(ValueError, match="too large"):
         web_search.search("public", "github", limit=4096, env=env)
@@ -734,3 +734,51 @@ def test_outline_ast_grep_flattens_deep_nested_members_and_null_members(tmp_path
         assert page["parser"] == "ast-grep"
         assert [row["name"] for row in page["symbols"]] == ["ns", "ns.Box", "ns.Box.run"]
         assert view.read("repo/a.cu", symbol="ns.Box.run")["content"] == "  void run() {}\n"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Task MCP stdio server requires Linux")
+def test_compact_task_mcp_wire_framing_and_outline_first_notice(tmp_path, source_task_mcp):
+    from fixtures.task_mcp_support import tool_text
+
+    from ergora.agents.backend_adapters.antigravity import _AGY_MAX_TASK_MCP_RESPONSE_BYTES, _task_notice
+    from ergora.agents.mcp import paging as mcp_paging
+
+    # 1. _task_notice steers antigravity-cli toward outline/grep only when granted.
+    notice_full = _task_notice(["list", "outline", "grep", "read"])
+    assert "mcp_ergora_task_outline" in notice_full and "mcp_ergora_task_grep" in notice_full
+    assert "before multi-page mcp_ergora_task_read" in notice_full
+    notice_outline_only = _task_notice(["list", "outline", "read"])
+    assert "mcp_ergora_task_outline" in notice_outline_only and "mcp_ergora_task_grep" not in notice_outline_only
+    notice_minimal = _task_notice(["list", "read"])
+    assert "mcp_ergora_task_outline" not in notice_minimal and "mcp_ergora_task_grep" not in notice_minimal
+
+    # 2. Compact JSON wire framing over stdio matches _serialized_response_bytes byte-for-byte.
+    doc = seal_repo_view(
+        tmp_path,
+        "compact",
+        {"src/mod.py": b"class Alpha:\n    def beta(self):\n        return 'gamma'\n" * 40},
+        max_response_bytes=_AGY_MAX_TASK_MCP_RESPONSE_BYTES,
+    )
+    scope_path = tmp_path / "compact.scope.json"
+    raw_scope = json.dumps(doc, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    scope_path.write_bytes(raw_scope)
+    frozen = {"path": str(scope_path), "sha256": sha256_bytes(raw_scope)}
+    audit_path = tmp_path / "compact.audit.jsonl"
+
+    async def exercise(stderr):
+        async with stdio_session(launch_server(frozen, audit_path), stderr, limit=_AGY_MAX_TASK_MCP_RESPONSE_BYTES) as session:
+            for tool_name, args in (
+                ("list", {"path": "repo/src"}),
+                ("outline", {"path": "repo/src/mod.py"}),
+                ("grep", {"literal": "beta"}),
+                ("read", {"path": "repo/src/mod.py", "start_line": 1, "end_line": 20}),
+            ):
+                resp = await session.raw_call(tool_name, args)
+                assert not resp.is_error, resp.content
+                text = tool_text(resp)
+                assert "\n" not in text
+                parsed = json.loads(text)
+                assert len(text.encode("utf-8")) == mcp_paging._serialized_response_bytes(parsed)
+                assert len(text.encode("utf-8")) <= _AGY_MAX_TASK_MCP_RESPONSE_BYTES
+
+    run_client(exercise, tmp_path / "compact.stderr")
