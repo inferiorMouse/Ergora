@@ -112,7 +112,7 @@ class ClaudeCodeBackend(AgentBackend):
         if "effort" in self.binding:
             argv += ["--effort", self.binding["effort"]]
         if request.schema:
-            argv += ["--json-schema", json.dumps(request.schema)]
+            argv += ["--json-schema", json.dumps(request.schema, sort_keys=True, separators=(",", ":"))]
         return argv, request.user_message
 
     def read_result(self, output: Path, request: Invocation) -> dict:

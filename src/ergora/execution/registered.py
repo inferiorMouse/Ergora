@@ -12,6 +12,7 @@ from typing import Any
 
 from ergora._paths import IMPORT_ROOT
 from ergora.storage.assets import write_atomic_bytes, write_immutable_record
+from ergora.storage.git import offline_git_command
 
 ROOT = Path(os.environ.get("ERGORA_EXECUTION_INSTALLATION", Path(sys.prefix).parent))
 CONFIG = Path(os.environ.get("AGENTFLOW_CONFIG_DIR", Path.home() / ".config/multi-agent-platform"))
@@ -70,12 +71,13 @@ def environment() -> dict[str, str]:
 
 
 def git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GIT_TERMINAL_PROMPT="0",
+    command, env = offline_git_command(repo, *args, git="/usr/bin/git")
+    c_index = command.index("-C")
+    command[c_index:c_index] = ["-c", "protocol.file.allow=always"]
+    env.update(GIT_ALLOW_PROTOCOL="file",
                GIT_AUTHOR_NAME="Agent Platform", GIT_AUTHOR_EMAIL="agent-platform@localhost",
                GIT_COMMITTER_NAME="Agent Platform", GIT_COMMITTER_EMAIL="agent-platform@localhost")
-    result = subprocess.run(["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "protocol.file.allow=always",
-                             "-C", str(repo), *args], env=env, capture_output=True, text=True, timeout=120)
+    result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=120)
     if check:
         require(result.returncode == 0, f"git {args[0]} failed: {result.stderr[:1500]}")
     return result

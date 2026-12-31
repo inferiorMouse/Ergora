@@ -247,7 +247,7 @@ def freeze(prepared: dict, run_id: str, destination: Path, *, reference_input: b
     encoded = json.dumps(document, sort_keys=True, ensure_ascii=False).encode("utf-8")
     if external_artifacts:
         destination.with_name(run_id + ".queries").mkdir(mode=0o700, exist_ok=True)
-    write_atomic_bytes(destination, encoded, mode=0o600, exclusive=True)
+    write_atomic_bytes(destination, encoded, mode=0o400, exclusive=True)
     return {"path": str(destination), "sha256": hashlib.sha256(encoded).hexdigest(),
             "files": len(entries) + len(document.get("packet_files", {})) + len(external_artifacts or {}) + len((repo_view or {}).get("files", {})),
             "input_digest": prepared["digest"], "instance": leaf["path"]}

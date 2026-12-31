@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import stat
 import tempfile
 from collections.abc import Iterable, Iterator
 from contextlib import suppress
@@ -245,6 +246,23 @@ def outcome(events: Iterable[tuple[int, dict]]) -> tuple[dict | None, tuple[int,
     return final if settled and not error else None, error, warnings
 
 
+def _ensure_pi_readonly_cwd() -> Path:
+    base = Path(tempfile.gettempdir()).resolve()
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    ro_cwd = base / f"ergora-pi-ro-cwd-{uid}"
+    ro_cwd.mkdir(mode=0o500, exist_ok=True)
+    st = ro_cwd.lstat()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError("pi read-only cwd anchor must be a real directory")
+    if hasattr(os, "getuid") and st.st_uid != uid:
+        raise ValueError("pi read-only cwd anchor belongs to another user")
+    if os.name == "posix" and stat.S_IMODE(st.st_mode) != 0o500:
+        os.chmod(ro_cwd, 0o500)
+    if any(ro_cwd.iterdir()):
+        raise ValueError("pi read-only cwd anchor must be empty")
+    return ro_cwd
+
+
 class PiBackend(AgentBackend):
     invocation_modes = ("native", "text-only", "task-mcp")
     guidance = ("Use /login in pi or configure the selected provider's environment credentials.",)
@@ -258,6 +276,7 @@ class PiBackend(AgentBackend):
     def __init__(self, binding: dict, options: dict):
         super().__init__(binding, options)
         self._directories: dict[Path, tempfile.TemporaryDirectory[str]] = {}
+        self._ro_cwds: dict[Path, Path] = {}
 
     def executable(self) -> str:
         return "pi"
@@ -280,15 +299,15 @@ class PiBackend(AgentBackend):
         return 20 * 1024
 
     def invocation_cwd(self, request: Invocation) -> Path:
-        if request.mode != "native" and (directory := self._directories.get(request.protocol)):
-            return Path(directory.name) / "cwd"
+        if request.mode != "native" and (ro_cwd := self._ro_cwds.get(request.protocol)):
+            return ro_cwd
         return request.cwd
 
     def _prepare(self, request: Invocation) -> list[str]:
         system = "Follow the instructions and resource limits in the supplied task."
         if request.schema is not None:
             system += ("\nReturn only one JSON object matching this JSON Schema, without Markdown or code fences.\n"
-                       + json.dumps(request.schema, ensure_ascii=False))
+                       + json.dumps(request.schema, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
         # pi includes its cwd and, by default, its installation path in the model prompt
         # and JSONL. Keep the restricted cwd, profile and system prompt outside run storage.
         directory = tempfile.TemporaryDirectory(prefix="ergora-pi-")
@@ -303,7 +322,7 @@ class PiBackend(AgentBackend):
             profile.mkdir(mode=0o700)
             _copy_profile(profile, self.options.get("env"))
             if request.mode != "native":
-                self.invocation_cwd(request).mkdir(mode=0o700)
+                self._ro_cwds[request.protocol] = _ensure_pi_readonly_cwd()
             if request.mode == "task-mcp":
                 _write_mcp_config(profile, request)
         except BaseException as error:
@@ -336,6 +355,7 @@ class PiBackend(AgentBackend):
         return argv, request.user_message
 
     def cleanup_invocation(self, request: Invocation) -> None:
+        self._ro_cwds.pop(request.protocol, None)
         if directory := self._directories.get(request.protocol):
             try:
                 directory.cleanup()

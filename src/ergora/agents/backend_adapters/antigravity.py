@@ -9,7 +9,6 @@ import stat
 import sys
 import tempfile
 import threading
-from collections.abc import Iterator
 from contextlib import ExitStack, suppress
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
@@ -40,6 +39,7 @@ from ergora.evidence.mcp_cleanup import (
 )
 from ergora.identity import canonical_sha256
 from ergora.runtime import landlock
+from ergora.storage import cleanup
 from ergora.storage.assets import check_input_path, is_link, parse_json, read_regular_bytes, relative_input_path
 
 _AGY_TEXT_ONLY_EVENTS = frozenset({"init", "result", "step_update"})
@@ -144,6 +144,14 @@ _AGY_WORKSPACE_EXEC_CODE = (
     "    gitconfig = os.path.join(orig_home, '.gitconfig')\n"
     "    if os.path.isfile(gitconfig):\n"
     "        os.environ['GIT_CONFIG_GLOBAL'] = gitconfig\n"
+    "for key in list(os.environ):\n"
+    "    upper = key.upper()\n"
+    "    if upper.startswith(('ANTIGRAVITY_', 'LINGZHI_')):\n"
+    "        continue\n"
+    "    if (upper.startswith('AWS_') or upper.endswith(('_API_KEY', '_TOKEN', '_SECRET', '_SECRET_KEY'))\n"
+    "            or upper in ('SSH_AUTH_SOCK', 'GITHUB_TOKEN', 'GITLAB_TOKEN')):\n"
+    "        os.environ.pop(key, None)\n"
+    "os.environ['GIT_TERMINAL_PROMPT'] = '0'\n"
     "os.environ['HOME'] = home\n"
     "os.environ['XDG_CONFIG_HOME'] = os.path.join(home, '.config')\n"
     "os.environ['XDG_DATA_HOME'] = os.path.join(home, '.local', 'share')\n"
@@ -229,9 +237,15 @@ def _agy_workspace_guard_hook_script(blocked_roots: tuple[Path, ...]) -> str:
     )
 
 
-def _write_exclusive_text(path_or_name: Path | str, content: str, *, dir_fd: int | None = None) -> None:
+def _write_exclusive_text(
+    path_or_name: Path | str,
+    content: str,
+    *,
+    dir_fd: int | None = None,
+    mode: int = 0o600,
+) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    fd = os.open(path_or_name, flags, 0o600, dir_fd=dir_fd)
+    fd = os.open(path_or_name, flags, mode, dir_fd=dir_fd)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(content)
@@ -319,12 +333,12 @@ def _stage_isolated_agy_home(iso_home: Path, task_tools: list[str]) -> None:
     for directory in (iso_home, gemini, cli, config):
         directory.mkdir(mode=0o700)
     settings = {"enableTerminalSandbox": False, "toolPermission": "request-review"}
-    _write_exclusive_text(cli / "settings.json", json.dumps(settings) + "\n")
+    _write_exclusive_text(cli / "settings.json", json.dumps(settings) + "\n", mode=0o400)
     name = "ergora-task-mcp"
     hook = config / f"{name}-hook.py"
     reason = _AGY_HOOK_DENY_REASON.format(mode="task-mcp")
-    _write_exclusive_text(hook, _agy_pre_tool_hook_script(_allowed_tools("task-mcp", task_tools), reason))
-    _write_exclusive_text(config / "hooks.json", _agy_hook_config_json(f"{name}-allowlist", hook))
+    _write_exclusive_text(hook, _agy_pre_tool_hook_script(_allowed_tools("task-mcp", task_tools), reason), mode=0o400)
+    _write_exclusive_text(config / "hooks.json", _agy_hook_config_json(f"{name}-allowlist", hook), mode=0o400)
 
 
 def _stage_workspace_agy_home(iso_home: Path, blocked_roots: tuple[Path, ...]) -> None:
@@ -333,10 +347,10 @@ def _stage_workspace_agy_home(iso_home: Path, blocked_roots: tuple[Path, ...]) -
     config = gemini / "config"
     for directory in (iso_home, gemini, cli, config):
         directory.mkdir(mode=0o700)
-    _write_exclusive_text(cli / "settings.json", json.dumps({"enableTerminalSandbox": False}) + "\n")
+    _write_exclusive_text(cli / "settings.json", json.dumps({"enableTerminalSandbox": False}) + "\n", mode=0o400)
     hook = config / "ergora-workspace-guard-hook.py"
-    _write_exclusive_text(hook, _agy_workspace_guard_hook_script((*blocked_roots, iso_home)))
-    _write_exclusive_text(config / "hooks.json", _agy_hook_config_json("ergora-workspace-guard", hook))
+    _write_exclusive_text(hook, _agy_workspace_guard_hook_script((*blocked_roots, iso_home)), mode=0o400)
+    _write_exclusive_text(config / "hooks.json", _agy_hook_config_json("ergora-workspace-guard", hook), mode=0o400)
 
 
 def _workspace_scratch_prefix(protocol_root: Path) -> str:
@@ -372,126 +386,16 @@ def _resolve_isolated_executable(executable: str, ws_root: Path, protocol_root: 
     return resolved
 
 
-def _open_scratch_dir_fd(name: str | Path, *, dir_fd: int | None = None) -> int | None:
-    o_cloexec = getattr(os, "O_CLOEXEC", 0)
-    o_nonblock = getattr(os, "O_NONBLOCK", 0)
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | o_nonblock | o_cloexec
+def _rmtree_readonly_scratch(scratch: Path) -> None:
+    parent_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(name, dir_flags) if dir_fd is None else os.open(name, dir_flags, dir_fd=dir_fd)
-    except PermissionError:
-        o_path = getattr(os, "O_PATH", 0)
-        if not o_path:
-            return None
-        path_flags = o_path | os.O_DIRECTORY | os.O_NOFOLLOW | o_cloexec
-        try:
-            pfd = os.open(name, path_flags) if dir_fd is None else os.open(name, path_flags, dir_fd=dir_fd)
-        except OSError:
-            return None
-        try:
-            proc_fd = f"/proc/self/fd/{pfd}"
-            os.chmod(proc_fd, 0o700)
-            fd = os.open(proc_fd, os.O_RDONLY | os.O_DIRECTORY | o_nonblock | o_cloexec)
-        except OSError:
-            return None
-        finally:
-            os.close(pfd)
-    except OSError:
-        return None
-    try:
-        with suppress(OSError):
-            os.fchmod(fd, 0o700)
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
-
-
-def _ascend_scratch_dir(cur_fd: int, parent_st: os.stat_result, child_name: str, up_flags: int) -> int | None:
-    try:
-        up_fd = os.open("..", up_flags, dir_fd=cur_fd)
-    except OSError:
-        return None
-    finally:
-        os.close(cur_fd)
-    try:
-        if not os.path.samestat(parent_st, os.fstat(up_fd)):
-            os.close(up_fd)
-            return None
-        with suppress(OSError):
-            os.rmdir(child_name, dir_fd=up_fd)
-    except OSError:
-        os.close(up_fd)
-        return None
-    except BaseException:
-        os.close(up_fd)
-        raise
-    return up_fd
-
-
-def _descend_scratch_dir(cur_fd: int, name: str) -> tuple[int, os.stat_result, list[str]] | None:
-    child_fd = _open_scratch_dir_fd(name, dir_fd=cur_fd)
-    if child_fd is None:
-        with suppress(OSError):
-            os.rmdir(name, dir_fd=cur_fd)
-        return None
-    try:
-        cur_st = os.fstat(cur_fd)
-        child_names = os.listdir(child_fd)
-    except OSError:
-        os.close(child_fd)
-        return None
-    except BaseException:
-        os.close(child_fd)
-        raise
-    return child_fd, cur_st, child_names
-
-
-def _clear_scratch_dir_fd(root_fd: int) -> None:
-    """Iteratively clear a scratch directory tree using O(1) open file descriptors."""
-    up_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
-    cur_fd: int | None = root_fd
-    try:
-        stack: list[tuple[os.stat_result, Iterator[str], str]] = []
-        pending: Iterator[str] = iter(os.listdir(cur_fd))
-        while cur_fd is not None:
-            name = next(pending, None)
-            if name is None:
-                if not stack:
-                    return
-                parent_st, parent_pending, child_name = stack.pop()
-                old_fd, cur_fd = cur_fd, None
-                cur_fd = _ascend_scratch_dir(old_fd, parent_st, child_name, up_flags)
-                pending = parent_pending
-                continue
-            try:
-                entry_st = os.lstat(name, dir_fd=cur_fd)
-            except OSError:
-                continue
-            if not stat.S_ISDIR(entry_st.st_mode):
-                with suppress(OSError):
-                    os.unlink(name, dir_fd=cur_fd)
-                continue
-            descended = _descend_scratch_dir(cur_fd, name)
-            if descended is None:
-                continue
-            child_fd, cur_st, child_names = descended
-            old_fd, cur_fd = cur_fd, child_fd
-            os.close(old_fd)
-            stack.append((cur_st, pending, name))
-            pending = iter(child_names)
+        parent_fd = os.open(scratch.parent, parent_flags)
     except OSError:
         return
+    try:
+        cleanup.remove_tree_at(parent_fd, scratch.name)
     finally:
-        if cur_fd is not None:
-            os.close(cur_fd)
-
-
-def _rmtree_readonly_scratch(scratch: Path) -> None:
-    root_fd = _open_scratch_dir_fd(scratch)
-    if root_fd is not None:
-        _clear_scratch_dir_fd(root_fd)
-    with suppress(OSError):
-        os.rmdir(scratch)
+        os.close(parent_fd)
 
 
 def _remove_readonly_scratch_dir(
@@ -742,12 +646,14 @@ def _register_task_mcp(
     if env:
         registration["env"] = env
     try:
-        _write_exclusive_text(config / "mcp_config.json", json.dumps({"mcpServers": {"ergora_task": registration}}) + "\n")
+        _write_exclusive_text(
+            config / "mcp_config.json", json.dumps({"mcpServers": {"ergora_task": registration}}) + "\n", mode=0o400,
+        )
         if register_readonly_agent:
             # agy discovers global agents in its config directory.
             agents = config / "agents"
             agents.mkdir(mode=0o700)
-            _write_exclusive_text(agents / f"{_AGY_TASK_AGENT}.md", _AGY_TASK_AGENT_DEFINITION)
+            _write_exclusive_text(agents / f"{_AGY_TASK_AGENT}.md", _AGY_TASK_AGENT_DEFINITION, mode=0o400)
             (config.parent / "agents").symlink_to("config/agents", target_is_directory=True)
     except BaseException:
         if proxy is not None:
@@ -950,7 +856,7 @@ def _check_landlock_excludes_git_store(
     return scan.check(list(dict.fromkeys(resolved_grants)), _minimal_non_overlapping_roots(store_dirs))
 
 
-_IMMUTABLE_OS_ROOTS = ("/usr", "/bin", "/lib", "/lib64", "/etc", "/proc", "/dev")
+_IMMUTABLE_OS_ROOTS = ("/usr", "/bin", "/lib", "/lib64", *landlock.SYSTEM_ETC_READONLY_PATHS, "/proc", "/dev")
 
 
 def _root_owned_os_roots() -> frozenset[Path]:
@@ -982,8 +888,8 @@ def _task_mcp_landlock(
     mutable = [home / ".gemini/config/projects", *(cli / name for name in ("brain", "cache", "conversations", "mcp"))]
     for directory in mutable:
         directory.mkdir(mode=0o700)
-    system = ("/usr", "/bin", "/lib", "/lib64", "/etc", "/proc", "/dev/random", "/dev/urandom",
-              "/dev/tty", "/dev/zero", "/dev/full", sys.prefix, sys.base_prefix)
+    system = ("/usr", "/bin", "/lib", "/lib64", *landlock.SYSTEM_ETC_READONLY_PATHS, "/proc",
+              "/dev/random", "/dev/urandom", "/dev/tty", "/dev/zero", "/dev/full", sys.prefix, sys.base_prefix)
     readonly_grants: list[Path] = [*readonly, home, *files, *(Path(path) for path in system if Path(path).exists())]
     writable_grants: list[Path | str] = [*mutable, *budgets, audit, "/dev/null"]
     policy = landlock.build_policy(
@@ -1375,9 +1281,10 @@ class AntigravityBackend(headless.HeadlessCliBackend):
                         _agy_pre_tool_hook_script(
                             frozenset({"finish"}), "Ergora text-only mode forbids all external tools",
                         ),
+                        mode=0o400,
                     )
                     script_created = True
-                    _write_exclusive_text("hooks.json", config_json, dir_fd=agents_fd)
+                    _write_exclusive_text("hooks.json", config_json, dir_fd=agents_fd, mode=0o400)
                 finally:
                     os.close(agents_fd)
             except OSError as error:
@@ -1495,7 +1402,7 @@ class AntigravityBackend(headless.HeadlessCliBackend):
         if effort is not None and (model is None or components.antigravity_model_effort_info(model) is None):
             argv.extend(("--effort", effort))
         if request.schema is not None:
-            argv.extend(("--json-schema", json.dumps(request.schema)))
+            argv.extend(("--json-schema", json.dumps(request.schema, sort_keys=True, separators=(",", ":"))))
         argv, prompt = self._mode_argv_and_prompt(request, argv)
         message = {"event": "user", "message": {"content": prompt}}
         return argv, json.dumps(message, ensure_ascii=False) + "\n"

@@ -3,7 +3,7 @@
 import codecs
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from difflib import get_close_matches
 from itertools import count
 from pathlib import Path
@@ -112,7 +112,8 @@ class ResourceView:
             "uri": name,
             "sha256": entry.get("sha256", "0" * 64),
             "size": size,
-            **{k: entry[k] for k in ("commit", "overlay_sha256", "git_object", "packet_sha256") if k in entry},
+            **({k: entry[k] for k in ("commit", "packet_sha256") if k in entry}
+               if entry.get("kind") == "packet_file" else {}),
             "offset": max(0, size - 1),
             "encoding": "utf-8",
             "content": "X" if size else "",
@@ -520,8 +521,15 @@ class ResourceView:
         self._read_spans[canonical] = mcp_paging.merge_byte_spans([*self._read_spans.get(canonical, []), (byte_start, actual_end)])
         return fitted
 
-    def grep(self, literal: str, path: str = "", **options: Unpack[mcp_search.GrepOptions]) -> dict:
-        """Search UTF-8 literal bytes, optionally folding ASCII case and restricting to a repo path prefix.
+    def grep(
+        self,
+        literal: str | None = None,
+        path: str = "",
+        *,
+        literals: Sequence[str] | None = None,
+        **options: Unpack[mcp_search.GrepOptions],
+    ) -> dict:
+        """Search one or more UTF-8 literals (1–8), optionally folding ASCII case and restricting to a repo path prefix.
 
         Cursor counts bytes across the selected sorted repository files. Each hit includes ``uri``,
         byte ``offset``, 1-based ``line``, and a bounded single-line ``preview``.
@@ -530,26 +538,41 @@ class ResourceView:
             raise TypeError(f"Unknown grep options: {sorted(unknown)}")
         if "repo_view" not in self.document:
             raise ValueError("Repository search requires a frozen repository view")
-        if not isinstance(literal, str) or len(literal) > 1024:
-            raise ValueError("Expected a literal of 1–1024 bytes")
+        if literal is not None and literals is not None:
+            raise ValueError("Cannot combine literal and literals")
+        if literal is None and literals is None:
+            raise ValueError("Expected a literal of 1–1024 bytes or literals (1–8 items)")
         ignore_case = options.get("ignore_case", False)
         cursor = options.get("cursor", 0)
         max_scan_bytes = options.get("max_scan_bytes", git_blobs._SCAN_BYTES)
         max_hits = options.get("max_hits", 100)
-        needle = literal.encode("utf-8")
-        if not 1 <= len(needle) <= 1024 or type(ignore_case) is not bool:
+        if type(ignore_case) is not bool:
             raise ValueError("Expected a literal of 1–1024 bytes and a boolean case option")
+        if literal is not None:
+            if not isinstance(literal, str) or len(literal) > 1024:
+                raise ValueError("Expected a literal of 1–1024 bytes")
+            raw_literals = [literal]
+        else:
+            if (not isinstance(literals, list) or not 1 <= len(literals) <= mcp_search.MAX_GREP_LITERALS
+                    or not all(isinstance(item, str) and len(item) <= 1024 for item in literals)):
+                raise ValueError(f"Expected 1–{mcp_search.MAX_GREP_LITERALS} non-empty literals of 1–1024 bytes")
+            raw_literals = literals
+        encoded = [item.encode("utf-8") for item in raw_literals]
+        if any(not 1 <= len(raw) <= 1024 for raw in encoded):
+            raise ValueError("Expected a literal of 1–1024 bytes and a boolean case option")
+        needles = tuple(dict.fromkeys(raw.lower() if ignore_case else raw for raw in encoded))
         selected_uris = mcp_search._select_grep_uris(self.repo_files, mcp_resources._directory_path(path))
         if (pattern := options.get("path_glob")) is not None:
             selected_uris = mcp_search._filter_grep_uris(selected_uris, pattern)
-        contracts.validate(max_scan_bytes, {"type": "integer", "minimum": len(needle), "maximum": git_blobs._SCAN_BYTES}, "Scan bytes")
+        max_needle_len = max(len(needle) for needle in needles)
+        contracts.validate(max_scan_bytes, {"type": "integer", "minimum": max_needle_len, "maximum": git_blobs._SCAN_BYTES}, "Scan bytes")
         contracts.validate(max_hits, {"type": "integer", "minimum": 1, "maximum": 100}, "Hit count")
         total = sum(self.repo_files[uri]["size"] for uri in selected_uris)
         contracts.validate(cursor, {"type": "integer", "minimum": 0, "maximum": total}, "Search cursor")
         query = mcp_search._GrepQuery(
             selected_uris=selected_uris,
             total_bytes=total,
-            needle=needle.lower() if ignore_case else needle,
+            needles=needles,
             ignore_case=ignore_case,
             cursor=cursor,
             max_scan_bytes=max_scan_bytes,

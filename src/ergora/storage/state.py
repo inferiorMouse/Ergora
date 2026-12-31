@@ -56,13 +56,6 @@ _TABLES = {
     "research_proposals": "(id TEXT PRIMARY KEY,project TEXT,document TEXT)",
     "drafts": "(project TEXT,id TEXT,document TEXT,PRIMARY KEY(project,id))",
 }
-_RETIRED_ERG3_TABLES = frozenset({
-    "issue_snapshots",
-    "issue_task_links",
-    "issue_writebacks",
-    "issue_writeback_observations",
-    "candidate_review_links",
-})
 SCHEMA_VERSION = 3
 APPLICATION_ID = 0x45524733  # ASCII 'ERG3', also the connection's writer token
 _CURRENT_HEADER = (SCHEMA_VERSION, APPLICATION_ID)
@@ -280,9 +273,6 @@ def _writer_fences(tables: dict[str, str], token: int) -> dict[str, str]:
 
 
 _EXPECTED_TRIGGERS = _writer_fences(_TABLES, APPLICATION_ID)
-_RETIRED_ERG3_TRIGGERS_BY_TABLE = {
-    table: _writer_fences({table: ""}, APPLICATION_ID) for table in _RETIRED_ERG3_TABLES
-}
 
 
 def _baseline_structure_valid(db: sqlite3.Connection) -> bool:
@@ -298,15 +288,11 @@ def _baseline_structure_valid(db: sqlite3.Connection) -> bool:
     ).fetchone()
     if index is None:
         return False
-    expected_triggers = dict(_EXPECTED_TRIGGERS)
-    for table, retired_triggers in _RETIRED_ERG3_TRIGGERS_BY_TABLE.items():
-        if table in definitions:
-            expected_triggers.update(retired_triggers)
     triggers = {
         row[0]: (row[1] or "")
         for row in db.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name GLOB 'ergora_writer_*'")
     }
-    return triggers == expected_triggers
+    return triggers == _EXPECTED_TRIGGERS
 
 
 def _schema_fingerprint(db: sqlite3.Connection) -> str:

@@ -3389,19 +3389,16 @@ def test_independent_call_stop_during_snapshot_confirms_preparation_cleanup(prep
 @pytest.mark.skipif(sys.platform != 'linux', reason='Task MCP fixed-resource descriptors require Linux')
 def test_independent_call_mcp_preparation_stop_fences_native(prepared, monkeypatch):
     import ergora.agents.mcp.scope as mcp_scope
-    import ergora.agents.mcp.server as task_mcp
     state, _, source = prepared()
     stopped = False
     monkeypatch.setattr(mcp_scope, 'check_available', lambda: None)
 
-    async def stop_probe(*args, **kwargs):
+    def stop_freeze(*args, **kwargs):
         nonlocal stopped
-        assert kwargs['remaining']() == .125
         stopped = True
-        assert kwargs['stop_requested']()
-        raise ValueError('Original parent stopped inside MCP preflight')
+        raise ValueError('Original parent stopped inside MCP preparation')
 
-    monkeypatch.setattr(task_mcp, 'probe', stop_probe)
+    monkeypatch.setattr(mcp_scope, 'freeze', stop_freeze)
     monkeypatch.setattr(agents, 'invoke', lambda *a, **k: pytest.fail('Stopped MCP cannot invoke'))
     run = agent_runs.run_input(state, 'demo', source, mode='task-mcp',
                               stop_requested=lambda: stopped, remaining=lambda: .125)
@@ -3902,10 +3899,10 @@ def test_round_routes_share_nested_order_capacity_and_original_tool_evidence(bas
     from collections import Counter
     from threading import Barrier, Lock
 
+    from fixtures import replay_support as replay
     from fixtures.workflow_support import imported, leaf
 
     from ergora.agents.tools import job_tool
-    from ergora.agents.workflows import replay
     from ergora.autopilot.coordination import engine
     from ergora.graph import kernel
     from ergora.improvement.observer_budget import ObserverBudget

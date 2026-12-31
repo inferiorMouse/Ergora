@@ -62,7 +62,8 @@ def _read_tool_description(max_response_bytes: int) -> str:
 @dataclass(kw_only=True)
 class _GrepArguments:
     """Flat input schema advertised to MCP clients."""
-    literal: str
+    literal: str | None = None
+    literals: list[str] | None = None
     path: str = ""
     path_glob: str | None = None
     ignore_case: bool = False
@@ -101,7 +102,7 @@ def _client_errors(fn):
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
         if isinstance(result, dict):
-            return json.dumps(result, separators=(",", ":"), ensure_ascii=True)
+            return json.dumps(result, separators=(",", ":"), ensure_ascii=False)
         return result
     return call
 
@@ -184,7 +185,8 @@ def _build_server(view: mcp_view.ResourceView, observe=None):
             return view.grep(**arguments)
 
         server.add_tool(_client_errors(grep_resource), name="grep", annotations=annotations, structured_output=False,
-                        description="Search a UTF-8 literal (1–1024 bytes) in pinned repository files. Optional path restricts search to "
+                        description="Search one UTF-8 literal (literal) or up to 8 literals in a single pass (literals, mutually exclusive; "
+                                    "1–1024 bytes each) in pinned repository files. Optional path restricts search to "
                                     "a repo file or directory prefix (e.g. 'repo/src' or 'repo/src/app.py'); omit or pass '' "
                                     "for all repo/ files. path_glob further filters repository-relative paths "
                                     f"(case-sensitive fnmatch, up to {mcp_search.MAX_PATH_GLOB} characters, '*' spans '/', "

@@ -96,14 +96,15 @@ def test_restricted_command_only_stages_allowed_resources(tmp_path, source, mode
         assert {"--no-extensions", "--no-skills", "--no-prompt-templates", "--no-approve",
                 "--no-context-files", "--system-prompt"} <= set(argv)
         system = Path(_option(argv, "--system-prompt")).read_text(encoding="utf-8")
-        assert prompt == call.prompt and json.loads(system.splitlines()[-1]) == SCHEMA
+        assert prompt == call.prompt
+        assert system.splitlines()[-1] == json.dumps(SCHEMA, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         assert adapter.task_prompt_framing_bytes(mode, list(tools)) == 0
         cwd = adapter.invocation_cwd(call)
         assert cwd not in (call.cwd, directory) and not list(cwd.iterdir())
         assert str(source) not in " ".join(argv) + prompt
         if os.name == "posix":
             assert stat.S_IMODE(directory.stat().st_mode) == 0o700
-            assert stat.S_IMODE(cwd.stat().st_mode) == 0o700
+            assert stat.S_IMODE(cwd.stat().st_mode) == 0o500
         expected = {"auth.json", "models.json"}
         for name in expected:
             target = directory / name
@@ -124,7 +125,7 @@ def test_restricted_command_only_stages_allowed_resources(tmp_path, source, mode
         assert {item.name for item in directory.iterdir()} == expected
     finally:
         adapter.cleanup_invocation(call)
-    assert not directory.parent.exists() and not cwd.exists() and (source / "auth.json").is_file()
+    assert not directory.parent.exists() and cwd.exists() and not list(cwd.iterdir()) and (source / "auth.json").is_file()
 
 
 @pytest.mark.parametrize("location", ["runs", "runs/protocol", "cwd"])

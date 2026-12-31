@@ -2721,25 +2721,31 @@ def test_task_mcp_preflight_readback_from_original_audit(tmp_path, monkeypatch, 
                   {"event": "closed"}]
         Path(path).write_text("".join(json.dumps({"pid": process["pid"], "scope_sha256": digest, **e}) + "\n" for e in events))
 
-    async def probe(server, stderr, **kwargs):
-        write_audit(server)
-        return {"initialized": True, "tools": ["list", "read"], "read_only_probe": "succeeded"}
+    async def fail_probe(*args, **kwargs):
+        pytest.fail("Per-attempt preflight probe must not be launched during run_input")
 
     def invoke(*args, task_mcp, **kwargs):
         write_audit(task_mcp)
         return {"status": "succeeded", "returncode": 0}
 
-    monkeypatch.setattr(mcp, "probe", probe)
+    monkeypatch.setattr(mcp, "probe", fail_probe)
     monkeypatch.setattr(agent_runs.agents, "invoke", invoke)
     run = agent_runs.run_input(state, "demo", source, mode="task-mcp")
     assert run["status"] == "succeeded", run.get("error")
     native = run["task_mcp"]
+    assert "preflight" not in native
     scope = json.loads(Path(native["scope"]["path"]).read_bytes())
     assert scope["schema_version"] == (2 if shared_inventory else 1) and scope["tools"] == ["list", "read"]
     def verify():
         return run_delivery.verify_task_mcp_receipt(state, "demo", run["id"], input_digest=run["input_digest"], instance="root/review")
 
+    assert verify()["native"]["ready"] is True
+
+    # Legacy receipts containing an explicit preflight audit still verify fail-closed.
     path = state.root / "runs" / (run["id"] + ".mcp-preflight.jsonl")
+    write_audit({"args": [native["scope"]["sha256"], str(path)]})
+    native["preflight"] = {"initialized": True, "tools": ["list", "read"], "read_only_probe": "succeeded"}
+    run_records._store(state, run)
     raw, digest = path.read_bytes(), native["scope"]["sha256"]
     cleanup = mcp_cleanup.verify_cleanup(raw, digest)
     if shared_inventory:
