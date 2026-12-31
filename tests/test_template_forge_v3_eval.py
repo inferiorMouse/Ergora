@@ -1337,3 +1337,205 @@ def test_template_forge_cli_counterfactual_provider_one_shot_and_decide_retry(
     assert calls == ["implementer", "reviewer"]
     assert resumed["host_check_receipts"][-1]["archive_sha256"] == sha256_bytes(signed_archive.read_bytes())
 
+
+@pytest.mark.skipif(sys.platform != "linux" or not landlock.probe_landlock().supported, reason="Linux Landlock")
+def test_counterfactual_provider_admission_validation_archive_grant_and_temp_cleanup(
+    base, forge_host, tmp_path, monkeypatch, capsys,
+):
+    import tempfile
+
+    from ergora.improvement import template_forge_compare as forge_compare
+    from ergora.interfaces import cli
+    from ergora.interfaces.terminal import counterfactual_provider
+
+    _, reviewer, folder = base
+    deps = folder / "deps"
+    shutil.copytree(wf.EXAMPLES / "agents/architecture-reviewer", deps / "agent" / reviewer["digest"])
+    inc_bundle = wf.write_bundle(folder / "inc-raw", wf.definition("review", [wf.leaf("audit", reviewer)]), "Verbose " * 20)
+    prop_bundle = wf.write_bundle(folder / "prop-raw", wf.definition("review", [wf.leaf("audit", reviewer)]), "Short.")
+
+    state = State(tmp_path / "home")
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"README.md": "Check.\n"})
+    projects.create(state, "demo", repo)
+
+    host_dir = tmp_path / "host-ext"
+    host_dir.mkdir()
+    key_file = host_dir / "host.key"
+    key_file.write_bytes(forge_host.key)
+
+    # (d) Admission-time rejection of invalid manifest/observations/archive BEFORE author-and-pack runs.
+    good_obs = host_dir / "good-obs.json"
+    good_obs.write_text(json.dumps({
+        "observations": {
+            "incumbent": {"hidden": [{"cost_micros": 2, "violations": [], "new_behavior": True, "protected_behavior": True, "regressions": []}]},
+            "proposed": {"hidden": [{"cost_micros": 1, "violations": [], "new_behavior": True, "protected_behavior": True, "regressions": []}]},
+        },
+    }), encoding="utf-8")
+    bad_json_obs = host_dir / "bad-obs.json"
+    bad_json_obs.write_text("{not valid json", encoding="utf-8")
+    incomplete_obs = host_dir / "incomplete-obs.json"
+    incomplete_obs.write_text(json.dumps({"observations": {"incumbent": {}}}), encoding="utf-8")
+    good_manifest = {
+        "objective": "Check delivery",
+        "environment": "cpu",
+        "model_id": "test-model",
+        "routing_id": "offline",
+        "reasoning_mode": "fixed",
+        "effort": "high",
+        "sampling": {},
+        "budget_micros": 100,
+        "wall_seconds": 30,
+        "cases": [{"case_id": "hidden", "input_digest": "9" * 64, "kind": "development"}],
+    }
+    tampered_archive = host_dir / "tampered.json"
+    tampered_archive.write_text(json.dumps({"body": {}, "hmac": "0" * 64}), encoding="utf-8")
+
+    run_cfg = tmp_path / "run.json"
+    run_cfg.write_text(json.dumps({
+        "project": "demo",
+        "workflow": "template-forge",
+        "goal": "Reject broken provider at admission",
+        "workspace_dir": str(repo),
+        "auto_accept": True,
+        "acceptance_command": forge_host.command,
+    }), encoding="utf-8")
+
+    invalid_specs = [
+        ("empty-manifest", {"schema_version": 1, "key_file": str(key_file), "arms": {"incumbent": str(inc_bundle), "proposed": str(prop_bundle)}, "manifest": {}, "observations": str(good_obs)}),
+        ("bad-obs-json", {"schema_version": 1, "key_file": str(key_file), "arms": {"incumbent": str(inc_bundle), "proposed": str(prop_bundle)}, "manifest": good_manifest, "observations": str(bad_json_obs)}),
+        ("missing-obs-case", {"schema_version": 1, "key_file": str(key_file), "arms": {"incumbent": str(inc_bundle), "proposed": str(prop_bundle)}, "manifest": good_manifest, "observations": str(incomplete_obs)}),
+        ("tampered-archive", {"schema_version": 1, "key_file": str(key_file), "arms": {"incumbent": str(inc_bundle), "proposed": str(prop_bundle)}, "archive": str(tampered_archive)}),
+    ]
+    for label, spec_doc in invalid_specs:
+        spec_path = host_dir / f"spec-{label}.json"
+        spec_path.write_text(json.dumps(spec_doc), encoding="utf-8")
+        # Both --preview and live start reject before creating a run or dispatching author-and-pack.
+        assert cli.main([
+            "--home", str(state.root), "run", "start", str(run_cfg),
+            "--preview", "--counterfactual-provider", str(spec_path),
+        ]) == 2
+        capsys.readouterr()
+        assert cli.main([
+            "--home", str(state.root), "run", "start", str(run_cfg),
+            "--counterfactual-provider", str(spec_path),
+        ]) == 2
+        capsys.readouterr()
+    assert not engine.list_runs(state)
+
+    # (b) Archive replay stages raw workflows using the archive's frozen non-default grant.
+    non_default_grant = {
+        "schema_version": 1,
+        "permissions": {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []},
+        "limits": {"depth": 4, "instances": 12, "concurrency": 1, "material_bytes": 131072},
+    }
+    bound_manifest_path = host_dir / "nondefault-manifest.json"
+    bound_manifest_path.write_text(json.dumps({
+        **good_manifest,
+        "run_id": "grant-replay-1",
+        "round": 1,
+        "leaf": "root/author-and-pack",
+        "attempt": "att-1",
+        "head": "b" * 40,
+        "grant": non_default_grant,
+    }), encoding="utf-8")
+    archive_bytes, _ = forge_compare.run_comparison(
+        state,
+        manifest_path=bound_manifest_path,
+        arm_paths={"incumbent": inc_bundle, "proposed": prop_bundle},
+        observations_path=good_obs,
+        key_path=key_file,
+        deps_dir=deps,
+    )
+    archive_file = host_dir / "nondefault-archive.json"
+    archive_file.write_bytes(archive_bytes)
+    archive_spec = host_dir / "nondefault-archive-spec.json"
+    archive_spec.write_text(json.dumps({
+        "schema_version": 1,
+        "key_file": str(key_file),
+        "arms": {"incumbent": str(inc_bundle), "proposed": str(prop_bundle)},
+        "deps_dir": str(deps),
+        "archive": str(archive_file),
+    }), encoding="utf-8")
+
+    # (e) Track temporary staging dirs created by provider and assert cleanup on success AND failure.
+    created_cf_dirs: list[Path] = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def tracking_mkdtemp(*args, **kwargs):
+        created = real_mkdtemp(*args, **kwargs)
+        if kwargs.get("prefix") == "ergora-cf-":
+            created_cf_dirs.append(Path(created))
+        return created
+
+    monkeypatch.setattr(tempfile, "mkdtemp", tracking_mkdtemp)
+    provider = counterfactual_provider.load(archive_spec, {"workspace_dir": str(repo)}, state=state)
+    with provider({"run_id": "grant-replay-1", "round": 1, "leaf": "root/author-and-pack", "attempt": "att-1", "head": "b" * 40}) as plan:
+        assert len(created_cf_dirs) == 1 and created_cf_dirs[0].is_dir()
+        assert plan.manifest.grant == non_default_grant
+        assert plan.stages["incumbent"].digests()["grant"] == non_default_grant
+        assert plan.stages["proposed"].digests()["grant"] == non_default_grant
+        assert plan.archive is not None
+        receipt = forge.host_check_receipt(plan.archive, plan.stages, plan.manifest, key=plan.key)
+        assert receipt["status"] == "passed"
+    assert not created_cf_dirs[0].exists()
+
+    # Failure inside provide(subject) (staging failure) cleans up temp dir immediately.
+    bad_deps = host_dir / "empty-deps"
+    bad_deps.mkdir()
+    failing_spec = host_dir / "failing-stage-spec.json"
+    failing_spec.write_text(json.dumps({
+        "schema_version": 1,
+        "key_file": str(key_file),
+        "arms": {"incumbent": str(inc_bundle), "proposed": str(prop_bundle)},
+        "deps_dir": str(bad_deps),
+        "archive": str(archive_file),
+    }), encoding="utf-8")
+    failing_provider = counterfactual_provider.load(failing_spec, {"workspace_dir": str(repo)}, state=state)
+    with pytest.raises(ValueError):
+        failing_provider({"run_id": "grant-replay-1", "round": 1, "leaf": "root/author-and-pack", "attempt": "att-1", "head": "b" * 40})
+    assert len(created_cf_dirs) == 2 and not created_cf_dirs[1].exists()
+
+    # End-to-end prepare_counterfactual cleans up temp dir on BOTH evaluate success and evaluate failure.
+    live_spec = host_dir / "live-cleanup-spec.json"
+    live_spec.write_text(json.dumps({
+        "schema_version": 1,
+        "key_file": str(key_file),
+        "arms": {
+            "incumbent": str(forge_host.arms["incumbent"].manifest),
+            "proposed": str(forge_host.arms["proposed"].manifest),
+        },
+        "manifest": {**good_manifest, "grant": wf.grant()},
+        "observations": str(good_obs),
+    }), encoding="utf-8")
+    live_provider = counterfactual_provider.load(live_spec, {"workspace_dir": str(repo)}, state=state)
+    completed = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo", "workflow": "template-forge", "goal": "Verify temp cleanup on live run",
+            "workspace_dir": str(repo), "auto_accept": True, "acceptance_command": forge_host.command,
+        },
+        options=engine.StartOptions(
+            leaf_runner=lambda req: {"status": "succeeded", "summary": "OK", **({"verdict": "approve"} if req["leaf"]["role"] == "reviewer" else {})},
+            counterfactual_provider=live_provider,
+        ),
+    )
+    assert completed["status"] == "completed", completed
+    assert len(created_cf_dirs) == 3 and not created_cf_dirs[2].exists()
+
+    # Failure inside _counterfactual.evaluate (archive scope mismatch) also cleans up temp dir in finally.
+    paused = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo", "workflow": "template-forge", "goal": "Verify temp cleanup on evaluate failure",
+            "workspace_dir": str(repo), "auto_accept": True, "acceptance_command": forge_host.command,
+        },
+        options=engine.StartOptions(
+            leaf_runner=lambda req: {"status": "succeeded", "summary": "OK", **({"verdict": "approve"} if req["leaf"]["role"] == "reviewer" else {})},
+            counterfactual_provider=provider,
+        ),
+    )
+    assert paused["status"] == "awaiting_decision" and paused["pending_decision"]["kind"] == "host_check_required"
+    assert len(created_cf_dirs) == 4 and not created_cf_dirs[3].exists()
+
+

@@ -3158,6 +3158,161 @@ def test_exp_compare_cli_end_to_end_verify_adopt_assess_revert_and_fail_closed(f
     assert forge.replay_host_check(bundle_archive.read_bytes(), key=key)["winner_arm"] == "simplified"
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="HostRunner.compare requires Linux Landlock/seccomp")
+def test_exp_compare_declared_arm_digests_grader_validation_and_transitive_preset_closure(forge_builder, capsys, tmp_path):
+    from ergora.definitions import workflows
+    from ergora.improvement import template_forge_compare as forge_compare
+
+    state, build, _, key = forge_builder
+    arms = {
+        "incumbent": build("incumbent", prompt="Verbose legacy prompt. " * 20),
+        "simplified": build("simplified", prompt="Concise."),
+    }
+    inc_digest = arms["incumbent"].digests()["workflow_digest"]
+    cand_digest = arms["simplified"].digests()["workflow_digest"]
+
+    base_manifest = {
+        "run_id": "exp-compare-validation-1",
+        "objective": "Compare incumbent and simplified arms",
+        "improvement_objective": "simplification",
+        "environment": "cpu",
+        "model_id": "codex/gpt-5.4",
+        "routing_id": "route-1",
+        "reasoning_mode": "fixed",
+        "effort": "high",
+        "sampling": {"temperature": 0},
+        "budget_micros": 1000,
+        "wall_seconds": 60.0,
+        "head": "a" * 40,
+        "leaf": "root/author",
+        "attempt": "try-1",
+        "cases": [
+            {"case_id": "fault", "input_digest": "1" * 64, "kind": "review_fault", "oracle": {"required_defects": ["scope"]}, "protected": False, "role": "target"},
+            {"case_id": "clean", "input_digest": "2" * 64, "kind": "review_clean", "oracle": {}, "protected": True, "role": "control"},
+        ],
+    }
+    obs_path = tmp_path / "obs.json"
+    obs_path.write_text(json.dumps({
+        "observations": {
+            "incumbent": {
+                "fault": [{"cost_micros": 2, "violations": [], "decision": "request-changes", "defects": ["scope"], "audited": True}],
+                "clean": [{"cost_micros": 2, "violations": [], "decision": "approve", "defects": [], "audited": True}],
+            },
+            "simplified": {
+                "fault": [{"cost_micros": 1, "violations": [], "decision": "request-changes", "defects": ["scope"], "audited": True}],
+                "clean": [{"cost_micros": 1, "violations": [], "decision": "approve", "defects": [], "audited": True}],
+            },
+        },
+    }), encoding="utf-8")
+    key_path = tmp_path / "host.key"
+    key_path.write_bytes(key)
+
+    def run_with_manifest(doc: dict, name: str, *, code: int = 0):
+        mpath = tmp_path / f"manifest-{name}.json"
+        mpath.write_text(json.dumps(doc), encoding="utf-8")
+        out = tmp_path / f"out-{name}.json"
+        res = _exp(
+            state, capsys,
+            "compare",
+            "--manifest", mpath,
+            "--arm", f"incumbent={arms['incumbent'].manifest}",
+            "--arm", f"simplified={arms['simplified'].manifest}",
+            "--observations", obs_path,
+            "--key-file", key_path,
+            "--out", out,
+            code=code,
+        )
+        return res, out
+
+    # (a) Concrete arm digest mismatch rejected; exact placeholders and concrete matching digests accepted.
+    err_swap, out_swap = run_with_manifest(
+        {**base_manifest, "arms": {
+            "incumbent": {"role": "incumbent", "workflow_digest": cand_digest},
+            "simplified": {"role": "simplified", "workflow_digest": inc_digest},
+        }},
+        "swap",
+        code=2,
+    )
+    assert "workflow_digest mismatch" in err_swap and not out_swap.exists()
+
+    err_bad_placeholder, _ = run_with_manifest(
+        {**base_manifest, "arms": {
+            "incumbent": {"role": "incumbent", "workflow_digest": "<UNRECOGNIZED>"},
+            "simplified": {"role": "simplified", "workflow_digest": "<SIMPLIFIED_WORKFLOW_SHA256>"},
+        }},
+        "bad-ph",
+        code=2,
+    )
+    assert "workflow_digest" in err_bad_placeholder
+
+    err_role_set, _ = run_with_manifest(
+        {**base_manifest, "arms": {
+            "incumbent": {"role": "incumbent", "workflow_digest": inc_digest},
+            "proposed": {"role": "proposed", "workflow_digest": cand_digest},
+        }},
+        "bad-roles",
+        code=2,
+    )
+    assert "do not match supplied arms" in err_role_set
+
+    ok_placeholders, out_ph = run_with_manifest(
+        {**base_manifest, "grader_sha256": "<GRADER_SHA256>", "arms": {
+            "incumbent": {"role": "incumbent", "workflow_digest": "<INCUMBENT_WORKFLOW_SHA256>"},
+            "simplified": {"role": "simplified", "workflow_digest": "<SIMPLIFIED_WORKFLOW_SHA256>"},
+        }},
+        "ok-ph",
+    )
+    assert ok_placeholders["status"] == "passed" and out_ph.is_file()
+
+    ok_concrete, out_conc = run_with_manifest(
+        {**base_manifest, "arms": {
+            "incumbent": {"role": "incumbent", "workflow_digest": inc_digest},
+            "simplified": {"role": "simplified", "workflow_digest": cand_digest},
+        }},
+        "ok-concrete",
+    )
+    assert ok_concrete["status"] == "passed" and out_conc.is_file()
+
+    # (f) Malformed grader_sha256 values are rejected explicitly (never silently replaced).
+    for idx, bad_grader in enumerate((False, 123, None, "", "<invalid", "A" * 64)):
+        err_grader, out_grader = run_with_manifest(
+            {**base_manifest, "grader_sha256": bad_grader},
+            f"bad-grader-{idx}",
+            code=2,
+        )
+        assert "grader_sha256" in err_grader and not out_grader.exists()
+
+    # (c) Nested transitive preset dependency closure (outer workflow -> preset sub-workflow -> preset agents).
+    probe_state = State(tmp_path / "preset-ref-probe")
+    dev_loop = workflows.install_preset(probe_state, "dev-loop")["root"]
+    dev_loop_doc = workflows.get(probe_state, dev_loop["id"], dev_loop["version"])["definition"]
+    outer_doc = {
+        "schema_version": 1,
+        "id": "outer-preset-wrapper",
+        "version": "1.0.0",
+        "description": "Wrap bundled preset workflow to test transitive closure.",
+        "resources": [{"id": "outer-inst", "kind": "instructions", "path": "instructions.md"}],
+        "permissions": dev_loop_doc["permissions"],
+        "limits": dev_loop_doc["limits"],
+        "inputs": ["task"],
+        "outputs": {"result": {"node": "inner", "output": "result"}},
+        "nodes": [wf.child("inner", dev_loop)],
+    }
+    outer_bundle = wf.write_bundle(tmp_path / "outer-bundle", outer_doc, "Wrapper instructions.")
+    empty_state = State(tmp_path / "empty-library-home")
+    staged, _ = forge_compare.stage_arms(
+        {"incumbent": outer_bundle},
+        tmp_path / "transitive-stage",
+        state=empty_state,
+    )
+    digests = staged["incumbent"].digests()
+    closure_ids = {(ref["kind"], ref["id"]) for ref in digests["dependency_closure"]}
+    assert ("workflow", "ergora-dev-loop") in closure_ids
+    assert ("agent", "ergora-dev-implementer") in closure_ids
+    assert ("agent", "ergora-dev-reviewer") in closure_ids
+
+
+
 
 
 

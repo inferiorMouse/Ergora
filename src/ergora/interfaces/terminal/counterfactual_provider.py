@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -96,22 +97,24 @@ def _parse_spec(spec_path: Path, *, workspace: Path | None) -> dict[str, Any]:
 
     observations_path: Path | None = None
     archive_path: Path | None = None
+    manifest_doc: dict[str, Any] | None = None
+    raw_manifest = doc.get("manifest")
     if has_obs:
         raw_obs = doc["observations"]
         if not isinstance(raw_obs, str) or not raw_obs.strip():
             raise ValueError("Counterfactual provider 'observations' must be a file path")
-        observations_path = _resolve_external_path(raw_obs, base=base, workspace=workspace, label="counterfactual observations")
-        _read_external_regular(observations_path, limit=assets.MAX_TREE_BYTES, label="counterfactual observations")
-    else:
-        raw_archive = doc["archive"]
-        if not isinstance(raw_archive, str) or not raw_archive.strip():
-            raise ValueError("Counterfactual provider 'archive' must be a file path")
-        archive_path = _resolve_external_path(raw_archive, base=base, workspace=workspace, label="counterfactual archive")
-        _read_external_regular(archive_path, limit=assets.MAX_TREE_BYTES, label="counterfactual archive")
+        observations_path = _resolve_external_path(
+            raw_obs, base=base, workspace=workspace, label="counterfactual observations",
+        )
+        raw_obs_bytes = _read_external_regular(
+            observations_path, limit=assets.MAX_TREE_BYTES, label="counterfactual observations",
+        )
+        obs_doc = assets.parse_json(
+            raw_obs_bytes.decode("utf-8"), "counterfactual observations", finite=True, bounded=True,
+        )
+        if not isinstance(obs_doc, dict):
+            raise ValueError("Counterfactual observations file must contain a JSON object")
 
-    manifest_doc: dict[str, Any] | None = None
-    raw_manifest = doc.get("manifest")
-    if has_obs:
         if isinstance(raw_manifest, dict):
             manifest_doc = dict(raw_manifest)
         elif isinstance(raw_manifest, str) and raw_manifest.strip():
@@ -125,8 +128,28 @@ def _parse_spec(spec_path: Path, *, workspace: Path | None) -> dict[str, Any]:
             manifest_doc = parsed_m
         else:
             raise ValueError("Counterfactual provider with 'observations' requires 'manifest' (object or file path)")
-    elif raw_manifest is not None:
-        raise ValueError("Counterfactual provider with 'archive' derives its manifest from the signed archive")
+
+        cases, repeats = forge_compare.validate_manifest_document(
+            manifest_doc, arm_roles=arm_paths.keys(), require_subject_fields=False,
+        )
+        forge_compare.validate_observations_document(
+            obs_doc, expected_arms=arm_paths.keys(), expected_cases=cases, repeats=repeats,
+        )
+    else:
+        if raw_manifest is not None:
+            raise ValueError("Counterfactual provider with 'archive' derives its manifest from the signed archive")
+        raw_archive = doc["archive"]
+        if not isinstance(raw_archive, str) or not raw_archive.strip():
+            raise ValueError("Counterfactual provider 'archive' must be a file path")
+        archive_path = _resolve_external_path(raw_archive, base=base, workspace=workspace, label="counterfactual archive")
+        archive_bytes = _read_external_regular(
+            archive_path, limit=assets.MAX_TREE_BYTES, label="counterfactual archive",
+        )
+        archive_manifest = forge_compare.manifest_from_archive(archive_bytes, key=key)
+        if set(arm_paths) != set(archive_manifest.arms):
+            raise ValueError(
+                f"Counterfactual arm roles {sorted(arm_paths)} do not match archive arms {sorted(archive_manifest.arms)}"
+            )
 
     deps_dir: Path | None = None
     if doc.get("deps_dir") is not None:
@@ -175,35 +198,62 @@ def load(spec_path: Path, admission: dict[str, Any], *, state: State | None = No
     deps_dir: Path | None = parsed["deps_dir"]
     timeout: float = parsed["timeout"]
 
-    def provide(subject: dict[str, Any]) -> forge.HostComparison:
+    def provide(subject: dict[str, Any]) -> forge_compare.ManagedHostComparison:
         work_base = Path(tempfile.mkdtemp(prefix="ergora-cf-"))
-        explicit_grant = manifest_doc.get("grant") if isinstance(manifest_doc, dict) else None
-        if explicit_grant is not None and not isinstance(explicit_grant, dict):
-            raise ValueError("Counterfactual manifest 'grant' must be a JSON object")
-        staged_arms, effective_grant = forge_compare.stage_arms(
-            arm_paths,
-            work_base / "arms",
-            grant=explicit_grant,
-            deps_dir=deps_dir,
-            state=state,
-        )
-        if archive_path is not None:
-            archive_bytes = _read_external_regular(
-                archive_path, limit=assets.MAX_TREE_BYTES, label="counterfactual archive",
-            )
-            manifest = forge_compare.manifest_from_archive(archive_bytes, key=key)
-            return forge.HostComparison(manifest, staged_arms, key, archive=archive_bytes)
+        try:
+            if archive_path is not None:
+                archive_bytes = _read_external_regular(
+                    archive_path, limit=assets.MAX_TREE_BYTES, label="counterfactual archive",
+                )
+                manifest = forge_compare.manifest_from_archive(archive_bytes, key=key)
+                arm_grants = {role: dict(pin["grant"]) for role, pin in manifest.arms.items()}
+                staged_arms, _ = forge_compare.stage_arms(
+                    arm_paths,
+                    work_base / "arms",
+                    grant=dict(manifest.grant),
+                    arm_grants=arm_grants,
+                    deps_dir=deps_dir,
+                    state=state,
+                )
+                return forge_compare.ManagedHostComparison(
+                    manifest, staged_arms, key, archive=archive_bytes, cleanup_dir=work_base,
+                )
 
-        if observations_path is None or manifest_doc is None:
-            raise ValueError("Counterfactual provider requires manifest and observations")
-        runner = forge_compare.build_observation_runner(observations_path, work_base / "logs", timeout=timeout)
-        manifest = forge_compare.build_comparison_manifest(
-            manifest_doc,
-            staged_arms,
-            grant=effective_grant,
-            grader_sha256=runner.grader_sha256(),
-            subject_overrides=subject,
-        )
-        return forge.HostComparison(manifest, staged_arms, key, runner=runner)
+            if observations_path is None or manifest_doc is None:
+                raise ValueError("Counterfactual provider requires manifest and observations")
+            explicit_grant = manifest_doc.get("grant")
+            if explicit_grant is not None and not isinstance(explicit_grant, dict):
+                raise ValueError("Counterfactual manifest 'grant' must be a JSON object")
+            staged_arms, effective_grant = forge_compare.stage_arms(
+                arm_paths,
+                work_base / "arms",
+                grant=explicit_grant,
+                deps_dir=deps_dir,
+                state=state,
+            )
+            cases, repeats = forge_compare.validate_manifest_document(
+                manifest_doc, arm_roles=staged_arms.keys(), require_subject_fields=False,
+            )
+            runner = forge_compare.build_observation_runner(
+                observations_path,
+                work_base / "logs",
+                timeout=timeout,
+                expected_arms=staged_arms.keys(),
+                expected_cases=cases,
+                repeats=repeats,
+            )
+            manifest = forge_compare.build_comparison_manifest(
+                manifest_doc,
+                staged_arms,
+                grant=effective_grant,
+                grader_sha256=runner.grader_sha256(),
+                subject_overrides=subject,
+            )
+            return forge_compare.ManagedHostComparison(
+                manifest, staged_arms, key, runner=runner, cleanup_dir=work_base,
+            )
+        except BaseException:
+            shutil.rmtree(work_base, ignore_errors=True)
+            raise
 
     return provide
