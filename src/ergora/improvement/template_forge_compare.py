@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 from collections.abc import Collection, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeGuard
@@ -75,6 +76,11 @@ _SCAFFOLD_METADATA_FIELDS = frozenset({
 _CASE_FIELDS = frozenset({"case_id", "input_digest", "kind", "oracle", "protected", "domain", "role"})
 
 
+def _remove_tree(path: Path) -> None:
+    with suppress(FileNotFoundError):
+        shutil.rmtree(path)
+
+
 @dataclass(frozen=True)
 class ManagedHostComparison(forge.HostComparison):
     """HostComparison owning temporary staging/log directories with explicit cleanup."""
@@ -86,7 +92,7 @@ class ManagedHostComparison(forge.HostComparison):
             return
         arms_dir = self.cleanup_dir / "arms"
         if arms_dir.exists():
-            shutil.rmtree(arms_dir, ignore_errors=True)
+            _remove_tree(arms_dir)
         logs_dir = self.cleanup_dir / "logs"
         has_unconfirmed_slot = False
         if logs_dir.is_dir():
@@ -95,12 +101,18 @@ class ManagedHostComparison(forge.HostComparison):
                     has_unconfirmed_slot = True
                     break
         if not has_unconfirmed_slot:
-            shutil.rmtree(self.cleanup_dir, ignore_errors=True)
+            _remove_tree(self.cleanup_dir)
 
     def __enter__(self) -> ManagedHostComparison:
         return self
 
-    def __exit__(self, *_exc: object) -> None:
+    def __exit__(self, _exc_type: object, exc_val: BaseException | None, _tb: object) -> None:
+        if exc_val is not None:
+            try:
+                self.close()
+            except Exception as cleanup_err:
+                exc_val.add_note(f"Failed to clean up counterfactual staging directory: {cleanup_err}")
+            return
         self.close()
 
 
@@ -454,6 +466,10 @@ def stage_arms(
         if role not in forge._ROLES:
             raise ValueError(f"Unsupported arm role {role!r}; expected one of {', '.join(forge._ROLES)}")
         assets.inventory_tree(path, label=f"Arm {role}", max_directories=500, max_depth=32, reject_symlink_ancestors=True)
+    if arm_grants is not None:
+        missing_grants = sorted(set(arm_paths) - set(arm_grants))
+        if missing_grants:
+            raise ValueError(f"Missing explicit arm_grants for role(s): {', '.join(missing_grants)}")
     effective_grant = _resolve_arm_grant(arm_paths, grant)
     staged: dict[str, forge.StagedArm] = {}
     for role, path in arm_paths.items():
@@ -464,7 +480,7 @@ def stage_arms(
             raise ValueError(f"Arm {role!r} must be a compiled manifest or workflow bundle directory: {path}")
         dest = stage_root / role
         dest.parent.mkdir(parents=True, exist_ok=True)
-        role_grant = dict(arm_grants[role]) if arm_grants is not None and role in arm_grants else effective_grant
+        role_grant = dict(arm_grants[role]) if arm_grants is not None else effective_grant
         if deps_dir is not None:
             staged[role] = forge.StagedWorkflow(path, deps_dir).stage(dest, arm_id=role, role=role, grant=role_grant)
             continue
@@ -475,6 +491,17 @@ def stage_arms(
             workflows.prepare_manifest(temp_home, defn["id"], defn["version"], role_grant, dest)
         staged[role] = forge.StagedArm(arm_id=role, role=role, manifest=dest)
     return staged, effective_grant
+
+
+def observation_grader_sha256(observations_path: Path) -> str:
+    """Compute the pinned HostRunner grader_sha256 for the built-in observation grader without side effects."""
+    obs_resolved = observations_path.resolve()
+    return forge.HostRunner(
+        command=(sys.executable, "-I", "-B", str(OBSERVATION_GRADER_PATH), str(obs_resolved)),
+        logs=Path("."),
+        timeout=1.0,
+        grader_files=(OBSERVATION_GRADER_PATH, obs_resolved),
+    ).grader_sha256()
 
 
 def build_observation_runner(
@@ -563,7 +590,13 @@ def run_comparison(
     """Run HostRunner.compare with pinned observations and return (archive_bytes, summary)."""
     key = read_host_key(key_path)
     manifest_doc = read_json_object(manifest_path, label="Comparison manifest")
-    cases, repeats = validate_manifest_document(manifest_doc, arm_roles=arm_paths.keys(), require_subject_fields=True)
+    expected_grader = observation_grader_sha256(observations_path)
+    cases, repeats = validate_manifest_document(
+        manifest_doc,
+        arm_roles=arm_paths.keys(),
+        require_subject_fields=True,
+        expected_grader_sha256=expected_grader,
+    )
     explicit_grant = manifest_doc.get("grant")
     if explicit_grant is not None and not isinstance(explicit_grant, dict):
         raise ValueError("Comparison manifest 'grant' must be a JSON object")

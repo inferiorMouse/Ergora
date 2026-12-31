@@ -177,7 +177,15 @@ def prepare_counterfactual(ctx: ExecContext, run: dict, reviewer: dict, reserve:
             raise ValueError("No matching independent counterfactual comparison is available")
         try:
             receipt = _counterfactual.evaluate(ctx.state, ctx.run_dir, subject, plan, stop_requested=stopped, reserve=reserve)
-        finally:
+        except BaseException as exc:
+            close = getattr(plan, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception as cleanup_err:
+                    exc.add_note(f"Failed to clean up counterfactual staging directory: {cleanup_err}")
+            raise
+        else:
             close = getattr(plan, "close", None)
             if callable(close):
                 close()

@@ -1405,6 +1405,7 @@ def test_counterfactual_provider_admission_validation_archive_grant_and_temp_cle
         ("empty-manifest", {"schema_version": 1, "key_file": str(key_file), "arms": {"incumbent": str(inc_bundle), "proposed": str(prop_bundle)}, "manifest": {}, "observations": str(good_obs)}),
         ("bad-obs-json", {"schema_version": 1, "key_file": str(key_file), "arms": {"incumbent": str(inc_bundle), "proposed": str(prop_bundle)}, "manifest": good_manifest, "observations": str(bad_json_obs)}),
         ("missing-obs-case", {"schema_version": 1, "key_file": str(key_file), "arms": {"incumbent": str(inc_bundle), "proposed": str(prop_bundle)}, "manifest": good_manifest, "observations": str(incomplete_obs)}),
+        ("mismatched-grader", {"schema_version": 1, "key_file": str(key_file), "arms": {"incumbent": str(inc_bundle), "proposed": str(prop_bundle)}, "manifest": {**good_manifest, "grader_sha256": "0" * 64}, "observations": str(good_obs)}),
         ("tampered-archive", {"schema_version": 1, "key_file": str(key_file), "arms": {"incumbent": str(inc_bundle), "proposed": str(prop_bundle)}, "archive": str(tampered_archive)}),
     ]
     for label, spec_doc in invalid_specs:
@@ -1537,5 +1538,46 @@ def test_counterfactual_provider_admission_validation_archive_grant_and_temp_cle
     )
     assert paused["status"] == "awaiting_decision" and paused["pending_decision"]["kind"] == "host_check_required"
     assert len(created_cf_dirs) == 4 and not created_cf_dirs[3].exists()
+
+    # Incomplete explicit arm_grants is rejected rather than falling back silently.
+    with pytest.raises(ValueError, match="Missing explicit arm_grants"):
+        forge_compare.stage_arms(
+            {"incumbent": inc_bundle, "proposed": prop_bundle},
+            tmp_path / "incomplete-grants-stage",
+            grant=non_default_grant,
+            arm_grants={"incumbent": non_default_grant},
+            deps_dir=deps,
+        )
+
+    # Archive arm-role set mismatch after admission is rejected in provide().
+    simp_obs = host_dir / "simp-obs.json"
+    simp_obs.write_text(json.dumps({
+        "observations": {
+            "incumbent": {"hidden": [{"cost_micros": 2, "violations": [], "new_behavior": True, "protected_behavior": True, "regressions": []}]},
+            "simplified": {"hidden": [{"cost_micros": 1, "violations": [], "new_behavior": True, "protected_behavior": True, "regressions": []}]},
+        },
+    }), encoding="utf-8")
+    simp_manifest_path = host_dir / "simp-manifest.json"
+    simp_manifest_path.write_text(json.dumps({
+        **good_manifest,
+        "run_id": "grant-replay-2",
+        "round": 1,
+        "leaf": "root/author-and-pack",
+        "attempt": "att-2",
+        "head": "c" * 40,
+        "grant": non_default_grant,
+    }), encoding="utf-8")
+    swapped_archive_bytes, _ = forge_compare.run_comparison(
+        state,
+        manifest_path=simp_manifest_path,
+        arm_paths={"incumbent": inc_bundle, "simplified": prop_bundle},
+        observations_path=simp_obs,
+        key_path=key_file,
+        deps_dir=deps,
+    )
+    archive_file.write_bytes(swapped_archive_bytes)
+    with pytest.raises(ValueError, match="do not match archive arms"):
+        provider({"run_id": "grant-replay-2", "round": 1, "leaf": "root/author-and-pack", "attempt": "att-2", "head": "c" * 40})
+    assert len(created_cf_dirs) == 5 and not created_cf_dirs[4].exists()
 
 

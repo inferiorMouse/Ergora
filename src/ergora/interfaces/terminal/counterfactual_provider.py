@@ -129,8 +129,12 @@ def _parse_spec(spec_path: Path, *, workspace: Path | None) -> dict[str, Any]:
         else:
             raise ValueError("Counterfactual provider with 'observations' requires 'manifest' (object or file path)")
 
+        expected_grader = forge_compare.observation_grader_sha256(observations_path)
         cases, repeats = forge_compare.validate_manifest_document(
-            manifest_doc, arm_roles=arm_paths.keys(), require_subject_fields=False,
+            manifest_doc,
+            arm_roles=arm_paths.keys(),
+            require_subject_fields=False,
+            expected_grader_sha256=expected_grader,
         )
         forge_compare.validate_observations_document(
             obs_doc, expected_arms=arm_paths.keys(), expected_cases=cases, repeats=repeats,
@@ -206,6 +210,10 @@ def load(spec_path: Path, admission: dict[str, Any], *, state: State | None = No
                     archive_path, limit=assets.MAX_TREE_BYTES, label="counterfactual archive",
                 )
                 manifest = forge_compare.manifest_from_archive(archive_bytes, key=key)
+                if set(arm_paths) != set(manifest.arms):
+                    raise ValueError(
+                        f"Counterfactual arm roles {sorted(arm_paths)} do not match archive arms {sorted(manifest.arms)}"
+                    )
                 arm_grants = {role: dict(pin["grant"]) for role, pin in manifest.arms.items()}
                 staged_arms, _ = forge_compare.stage_arms(
                     arm_paths,
@@ -252,8 +260,13 @@ def load(spec_path: Path, admission: dict[str, Any], *, state: State | None = No
             return forge_compare.ManagedHostComparison(
                 manifest, staged_arms, key, runner=runner, cleanup_dir=work_base,
             )
-        except BaseException:
-            shutil.rmtree(work_base, ignore_errors=True)
+        except BaseException as exc:
+            try:
+                shutil.rmtree(work_base)
+            except FileNotFoundError:
+                pass
+            except Exception as cleanup_err:
+                exc.add_note(f"Failed to remove counterfactual staging directory {work_base}: {cleanup_err}")
             raise
 
     return provide
