@@ -176,6 +176,8 @@ def paired_ci_gate(
         or min_relative_improvement < 0.0
     ):
         raise ValueError("min_relative_improvement must be a finite number >= 0")
+    if direction == "at_most" and min_relative_improvement >= 1.0:
+        raise ValueError("min_relative_improvement must be < 1.0 for 'at_most'")
     if type(require_paired_ci) is not bool:
         raise ValueError("require_paired_ci must be a boolean")
 
@@ -183,7 +185,11 @@ def paired_ci_gate(
     baseline_mean = statistics.mean(pair[0] for pair in pairs)
     candidate_mean = statistics.mean(pair[1] for pair in pairs)
     mean_ratio = (candidate_mean / baseline_mean) if direction == "at_least" else (baseline_mean / candidate_mean)
-    threshold_ratio = 1.0 + float(min_relative_improvement)
+    threshold_ratio = (
+        (1.0 + float(min_relative_improvement))
+        if direction == "at_least"
+        else (1.0 / (1.0 - float(min_relative_improvement)))
+    )
     if min_relative_improvement > 0.0:
         mean_passed = math.isfinite(mean_ratio) and mean_ratio > threshold_ratio
     else:

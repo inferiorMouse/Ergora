@@ -16,6 +16,7 @@ from ergora.autopilot.state import _checkpoints, _measurement_history, _store, e
 from ergora.autopilot.state._rounds import (
     _capture_exclusion,
     advancement_measurement,
+    has_round_assumption_challenge,
     incumbent_at,
     require_conclusive_check,
     trial_exclusion,
@@ -228,6 +229,7 @@ def sprint_boundary(ctx: ExecContext, run: dict) -> dict | None:
         return None
     candidate = receipt["round_end_head"]
     incumbent = run["working_incumbent_head"]
+    has_challenge = has_round_assumption_challenge(run, writer, run=run)
     if shot["purpose"] == "milestone":
         if writer["last_run_id"] != shot["attempt_id"]:
             return None
@@ -257,7 +259,7 @@ def sprint_boundary(ctx: ExecContext, run: dict) -> dict | None:
             admitted_optimization_sprint=True,
             round_end_head=candidate,
             incumbent_commit=incumbent,
-            has_held_challenge=bool(run.get("sprint_challenge")),
+            has_held_challenge=has_challenge,
             is_final_delivery=run["round"] >= run["config"]["budget"]["max_rounds"] or shots_exhausted,
             needs_reconciliation=bool(run.get("pending_measurement") or run.get("reconciliation")),
             workspace_clean=ws_identity.verified_clean(receipt) and capture_complete(receipt),
@@ -321,7 +323,7 @@ def sprint_boundary(ctx: ExecContext, run: dict) -> dict | None:
         })], on_event=ctx.on_event)
     if not trial_custody.should_skip_milestone_review(
         purpose=shot["purpose"], admitted_optimization_sprint=True, round_end_head=candidate,
-        incumbent_commit=incumbent, has_held_challenge=bool(run.get("sprint_challenge")),
+        incumbent_commit=incumbent, has_held_challenge=has_challenge,
         is_final_delivery=run["round"] >= run["config"]["budget"]["max_rounds"],
         needs_reconciliation=bool(run.get("pending_measurement") or run.get("reconciliation")),
         workspace_clean=ws_identity.verified_clean(receipt) and capture_complete(receipt),

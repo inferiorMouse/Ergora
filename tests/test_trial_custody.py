@@ -484,9 +484,54 @@ def test_comparable_gain_paired_ci_gate_blocks_noisy_phantom_incumbents(directio
         {"min_relative_improvement": float("nan")},
         {"min_relative_improvement": True},
         {"require_paired_ci": 1},
+        *([{"min_relative_improvement": 1.0}, {"min_relative_improvement": 1.5}] if direction == "at_most" else []),
     ):
         with pytest.raises(ValueError, match="min_relative_improvement|require_paired_ci"):
             custody.validate_measurement_contract({**base_grant, **bad_cfg})
+
+
+def test_paired_ci_gate_asymmetric_baseline_relative_bounds_and_monotonic_strengthening():
+    from ergora.autopilot.policy import paired
+
+    # P1 #1: direction="at_most" uses exact baseline-relative ratio 1 / (1 - min_rel) = 1 / 0.9 = 1.1111...
+    # (100, 90.5) is a 9.5% reduction (ratio 1.105 > 1.10 but < 1.1111...) and MUST FAIL both mean and CI gates.
+    for n in (2, 6):
+        s_under = _shot(1, direction="at_most", paired_samples=[[100.0, 90.5]] * n)
+        s_exact = _shot(2, direction="at_most", paired_samples=[[100.0, 90.0]] * n)
+        s_over = _shot(3, direction="at_most", paired_samples=[[100.0, 89.5]] * n)
+        assert custody.comparable_gain(s_under, _admission(s_under, direction="at_most", min_relative_improvement=0.10)) is False
+        assert custody.comparable_gain(s_exact, _admission(s_exact, direction="at_most", min_relative_improvement=0.10)) is False
+        assert custody.comparable_gain(s_over, _admission(s_over, direction="at_most", min_relative_improvement=0.10)) is True
+
+        # direction="at_least" uses 1 + min_rel = 1.10: (100, 109.5) fails, (100, 110.5) passes.
+        s_up_under = _shot(4, direction="at_least", paired_samples=[[100.0, 109.5]] * n)
+        s_up_over = _shot(5, direction="at_least", paired_samples=[[100.0, 110.5]] * n)
+        assert custody.comparable_gain(s_up_under, _admission(s_up_under, direction="at_least", min_relative_improvement=0.10)) is False
+        assert custody.comparable_gain(s_up_over, _admission(s_up_over, direction="at_least", min_relative_improvement=0.10)) is True
+
+    # at_most rejects min_relative_improvement >= 1.0 in paired_ci_gate and fails closed in comparable_gain.
+    with pytest.raises(ValueError, match="at_most"):
+        paired.paired_ci_gate([[100.0, 50.0]] * 6, direction="at_most", min_relative_improvement=1.0)
+    s_bad = _shot(6, direction="at_most", paired_samples=[[100.0, 50.0]] * 6)
+    assert custody.comparable_gain(s_bad, _admission(s_bad, direction="at_most", min_relative_improvement=1.0)) is None
+
+    # P2 #4: Caller overrides can only strengthen, never weaken an admitted contract.
+    noisy_win = [[100.0, 90.0]] * 5 + [[100.0, 102.0]]
+    s_noisy = _shot(7, direction="at_most", paired_samples=noisy_win)
+    c_strict_ci = _admission(s_noisy, direction="at_most", require_paired_ci=True)
+    assert custody.comparable_gain(s_noisy, c_strict_ci, require_paired_ci=False) is False
+    ci_still_enforced = custody.paired_ci_summary(s_noisy, c_strict_ci, require_paired_ci=False)
+    assert ci_still_enforced is not None and ci_still_enforced["enforced"] is True
+
+    s_9pct = _shot(8, direction="at_most", paired_samples=[[100.0, 91.0]] * 6)
+    c_strict_rel = _admission(s_9pct, direction="at_most", min_relative_improvement=0.10)
+    assert custody.comparable_gain(s_9pct, c_strict_rel, min_relative_improvement=0.0) is False
+    assert custody.comparable_gain(s_9pct, c_strict_rel, min_relative_improvement=0.02) is False
+    # Strengthening a loose contract via caller override works monotonically.
+    c_loose = _admission(s_9pct, direction="at_most")
+    assert custody.comparable_gain(s_9pct, c_loose) is True
+    assert custody.comparable_gain(s_9pct, c_loose, min_relative_improvement=0.10) is False
+    assert custody.comparable_gain(s_noisy, _admission(s_noisy, direction="at_most"), require_paired_ci=True) is False
 
 
 def test_milestone_deterministic_non_advancing_skip_truth_table():

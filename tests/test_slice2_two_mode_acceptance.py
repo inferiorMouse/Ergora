@@ -3345,14 +3345,24 @@ def test_deterministic_non_advancing_milestone_fast_settles_without_llm_review(s
     assert ledgers[1]["trajectory"][0]["candidate_disposition"] == "discard_to_incumbent"
     assert ledgers[1]["trajectory"][0]["measured_candidate"] == candidates[0]
 
-    # Cold verification passes cleanly and rejects any forged review_skip tampering.
+    # Cold verification passes cleanly and rejects any forged review_skip tampering (including abandoned_ref!).
     directory, cold = _store.load_run_state(State(state.root), run["run_id"])
     assert cold["working_incumbent_head"] == candidates[1]
     assert not list(directory.glob("*rollback*json"))
-    tampered = json.loads(json.dumps(cold))
-    tampered["round_history"][0]["review_skip"]["working_incumbent_head"] = candidates[0]
+    for field, forged in (
+        ("working_incumbent_head", candidates[0]),
+        ("abandoned_ref", f"refs/ergora/abandoned/{run['run_id']}/r99"),
+        ("abandoned_ref", "refs/heads/main"),
+    ):
+        tampered = json.loads(json.dumps(cold))
+        tampered["round_history"][0]["review_skip"][field] = forged
+        with pytest.raises(ValueError, match="deterministic non-advancing milestone"):
+            _rounds.incumbent_at(tampered, 2, _rounds.trial_slots(tampered))
+    # Cold replay also rejects a review_skip archive if an unmaterialized assumption_challenges entry is present.
+    tampered_challenge = json.loads(json.dumps(cold))
+    tampered_challenge["round_history"][0]["assumption_challenges"] = [{"subject": "parity"}]
     with pytest.raises(ValueError, match="deterministic non-advancing milestone"):
-        _rounds.incumbent_at(tampered, 2, _rounds.trial_slots(tampered))
+        _rounds.incumbent_at(tampered_challenge, 2, _rounds.trial_slots(tampered_challenge))
 
 
 def test_non_advancing_milestone_with_risk_flags_still_runs_llm_review(sprint):
@@ -3370,6 +3380,39 @@ def test_non_advancing_milestone_with_risk_flags_still_runs_llm_review(sprint):
             "model.py": f"loss_scale = 4096\nVALUE = {req['round']}\n",
         })
         return _writer(head, "milestone", "miss")
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    assert reviews == [1, 2]
+    assert "review_skip" not in run["round_history"][0]
+    assert run["working_incumbent_head"] == base
+
+
+def test_non_advancing_milestone_with_unmaterialized_assumption_challenge_still_runs_llm_review(sprint):
+    """An unmaterialized writer assumption_challenge (even if advisory/unholdable) must block milestone fast-settle."""
+    state, repo, base, config = sprint
+    config["budget"]["max_rounds"] = 2
+    config["measurement_contract"]["shot_limit"] = 4
+    reviews = []
+
+    def runner(req):
+        if req["leaf"]["short_path"] == "review":
+            reviews.append(req["round"])
+            return _review(req, "discard_to_incumbent", "request-changes")
+        head = commit_files(repo, f"Challenged {req['round']}", {"model.py": f"VALUE = {200 + req['round']}\n"})
+        ledger = _ledger(req)
+        base_result = measure_request(head, "milestone", configuration="miss")
+        payload = {
+            **json.loads(base_result["artifacts"]["response"]),
+            "assumption_challenge": {
+                "subject": "parity",
+                "contract_sha256": ledger["contract_sha256"],
+                "claim": "Advisory observation on comparison window.",
+                "evidence_refs": [],
+                "requested_change": "Review comparison assumptions.",
+            },
+        }
+        return {"status": "succeeded", "result": {"artifacts": {"response": json.dumps(payload)}}}
 
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
     assert run["status"] == "awaiting_acceptance", run.get("stop_reason")

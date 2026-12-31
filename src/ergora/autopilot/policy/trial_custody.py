@@ -131,8 +131,11 @@ def validate_measurement_contract(raw: dict) -> dict:
     for tol_key in ("max_weight_delta_err", "max_loss_trajectory_err"):
         if tol_key in raw and not _finite_error(raw[tol_key]):
             raise ValueError(f"measurement_contract.{tol_key} must be a finite number >= 0")
-    if "min_relative_improvement" in raw and not _finite_error(raw["min_relative_improvement"]):
-        raise ValueError("measurement_contract.min_relative_improvement must be a finite number >= 0")
+    if "min_relative_improvement" in raw and (
+        not _finite_error(raw["min_relative_improvement"])
+        or (raw["direction"] == "at_most" and raw["min_relative_improvement"] >= 1.0)
+    ):
+        raise ValueError("measurement_contract.min_relative_improvement must be a finite number >= 0 (and < 1 for at_most)")
     if "require_paired_ci" in raw and type(raw["require_paired_ci"]) is not bool:
         raise ValueError("measurement_contract.require_paired_ci must be a boolean")
     result = {"provider": "pinned_local_verifier", "amendable_rules": rules, **raw}
@@ -420,11 +423,19 @@ def _resolve_paired_gate(
     min_relative_improvement: float | None = None,
     require_paired_ci: bool | None = None,
 ) -> tuple[float, bool] | None:
-    raw_min = contract.get("min_relative_improvement", 0.0) if min_relative_improvement is None else min_relative_improvement
-    raw_ci = contract.get("require_paired_ci", False) if require_paired_ci is None else require_paired_ci
-    if not _finite_error(raw_min) or type(raw_ci) is not bool:
+    contract_min = contract.get("min_relative_improvement", 0.0)
+    contract_ci = contract.get("require_paired_ci", False)
+    if not _finite_error(contract_min) or type(contract_ci) is not bool:
         return None
-    return float(raw_min), raw_ci
+    override_min = 0.0 if min_relative_improvement is None else min_relative_improvement
+    override_ci = False if require_paired_ci is None else require_paired_ci
+    if not _finite_error(override_min) or type(override_ci) is not bool:
+        return None
+    effective_min = max(float(contract_min), float(override_min))
+    effective_ci = bool(contract_ci) or bool(override_ci)
+    if contract.get("direction") == "at_most" and effective_min >= 1.0:
+        return None
+    return effective_min, effective_ci
 
 
 def _evaluate_comparable_gain(

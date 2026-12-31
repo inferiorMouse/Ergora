@@ -358,6 +358,34 @@ def verified_trial_settlements(run: dict, receipts: dict) -> list[dict]:
     return settlements
 
 
+def has_round_assumption_challenge(entry: dict, writer: dict, *, run: dict | None = None) -> bool:
+    """Return True if the round or writer attempt carries a held, requested, or raw assumption challenge."""
+    if (
+        entry.get("sprint_challenge")
+        or entry.get("assumption_challenge")
+        or entry.get("assumption_challenges")
+        or writer.get("challenge_requested")
+        or writer.get("assumption_challenge")
+        or writer.get("assumption_challenges")
+    ):
+        return True
+    round_num = entry.get("round")
+    return bool(
+        run is not None
+        and type(round_num) is int
+        and any(
+            d.get("round") == round_num and (d.get("decision_card") or {}).get("kind") == "assumption_challenge"
+            for d in run.get("decision_history", ())
+        )
+    )
+
+
+def _expected_discard_abandoned_refs(run_id: str, round_num: int) -> tuple[str, str]:
+    intent_id = canonical_sha256({"run": run_id, "discard": round_num})[:16]
+    primary = f"refs/ergora/abandoned/{run_id}/r{round_num}"
+    return primary, f"{primary}-{intent_id[:8]}"
+
+
 def _verify_skip(run: dict, entry: dict, slots: graph_contracts.TrialRoles, head: str | None) -> None:
     writer = entry["node_states"][slots.writer]
     reviewer = entry["node_states"][slots.reviewer]
@@ -369,6 +397,7 @@ def _verify_skip(run: dict, entry: dict, slots: graph_contracts.TrialRoles, head
             or reviewer.get("last_run_id") or writer["status"] != "completed"
             or receipt.get("round_start_head") != head):
         raise ValueError("Invalid unchanged exploration archive")
+    has_challenge = has_round_assumption_challenge(entry, writer, run=run)
     reason = skip.get("reason")
     if reason == "clean_unchanged_exploration":
         if (writer["last_run_id"] == shots[-1]["attempt_id"]
@@ -377,7 +406,7 @@ def _verify_skip(run: dict, entry: dict, slots: graph_contracts.TrialRoles, head
                 or not trial_custody.should_skip_milestone_review(
                     purpose=shots[-1]["purpose"], admitted_optimization_sprint=True,
                     round_end_head=receipt.get("round_end_head"), incumbent_commit=head,
-                    has_held_challenge=bool(entry.get("sprint_challenge")),
+                    has_held_challenge=has_challenge,
                     is_final_delivery=entry["round"] >= run["config"]["budget"]["max_rounds"],
                     needs_reconciliation=bool(entry.get("pending_measurement") or entry.get("reconciliation")),
                     workspace_clean=ws_identity.verified_clean(receipt) and capture_complete(receipt),
@@ -399,6 +428,10 @@ def _verify_skip(run: dict, entry: dict, slots: graph_contracts.TrialRoles, head
             for item in run.get("round_history", ())
             if item["round"] <= entry["round"]
         )
+        abandoned_ref = skip.get("abandoned_ref")
+        allowed_abandoned_refs = _expected_discard_abandoned_refs(run["run_id"], entry["round"])
+        if abandoned_ref not in allowed_abandoned_refs:
+            raise ValueError("Invalid deterministic non-advancing milestone archive")
         expected_skip = {
             "reason": "deterministic_non_advancing_milestone",
             "candidate_disposition": "discard_to_incumbent",
@@ -409,10 +442,9 @@ def _verify_skip(run: dict, entry: dict, slots: graph_contracts.TrialRoles, head
             "artifact_sha256": receipt.get("artifact_sha256"),
             "measurement_ref": shot["measurement_ref"],
             "measurement_status": shot["status"],
-            "abandoned_ref": skip.get("abandoned_ref"),
+            "abandoned_ref": abandoned_ref,
         }
         if (writer["last_run_id"] != shot["attempt_id"]
-                or not isinstance(skip.get("abandoned_ref"), str) or not skip["abandoned_ref"]
                 or skip != expected_skip
                 or not isinstance(command, dict)
                 or ws_acceptance.producer_acceptance_verdict(receipt, command, "Trial writer") != "passed"
@@ -424,7 +456,7 @@ def _verify_skip(run: dict, entry: dict, slots: graph_contracts.TrialRoles, head
         if not trial_custody.should_skip_milestone_review(
             purpose=shot["purpose"], admitted_optimization_sprint=True,
             round_end_head=candidate, incumbent_commit=head,
-            has_held_challenge=bool(entry.get("sprint_challenge")),
+            has_held_challenge=has_challenge,
             is_final_delivery=(
                 entry["round"] >= run["config"]["budget"]["max_rounds"]
                 or (type(grant.get("shot_limit")) is int and shots_through >= grant["shot_limit"])
