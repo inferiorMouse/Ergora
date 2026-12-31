@@ -3550,6 +3550,20 @@ class TestContentPolicyFallbackPause:
             stderr_text="error: content_filter.py and safety_policy.json missing\n",
         ) is None
 
+        # Ordinary proxy/CDN/firewall transport blocks without policy/safety context must NEVER trigger classification.
+        assert _classify_content_policy_for(
+            tmp_path / "proxy-block",
+            binding={"tool": "codex", "model": "gpt-5.4"},
+            document={"status": "failed", "returncode": 1},
+            stderr_text="Request blocked by upstream proxy\n",
+        ) is None
+        assert _classify_content_policy_for(
+            tmp_path / "cdn-filter",
+            binding={"tool": "codex", "model": "gpt-5.4"},
+            document={"status": "failed", "returncode": 1},
+            stderr_text="Response filtered by corporate CDN\n",
+        ) is None
+
     def test_mixed_channel_auth_error_in_protocol_blocks_stderr_fallback_for_both_classifiers(
         self, tmp_path: Path,
     ) -> None:

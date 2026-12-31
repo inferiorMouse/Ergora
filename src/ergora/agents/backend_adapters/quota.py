@@ -104,6 +104,8 @@ _CONTENT_POLICY_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "content_filter",
         re.compile(
             r"\b(?:content|prompt|request|response|output|message)\s+(?:was\s+|has\s+been\s+)?(?:flagged|filtered|blocked)\b"
+            r"[^.\n]{0,64}\b(?:policy|policies|safety|moderation|cybersecurity|content\s+filter|safety\s+filter|harmful|abuse|prohibited)\b"
+            r"|\b(?:content|prompt)\s+(?:was\s+|has\s+been\s+)?flagged\b"
             r"|\bblocked\s+by\s+(?:our\s+|the\s+)?(?:content|safety)\s+filter\b"
             r"|\btriggered\s+(?:our\s+|the\s+)?(?:content|safety)\s+filter\b"
             r"|\b(?:(?:error_)?code|reason)\s*[:=]\s*['\"]?(?:content_filter|content_filtered|prohibited_content)['\"]?(?![\w./-])",

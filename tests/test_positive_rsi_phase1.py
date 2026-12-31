@@ -2814,6 +2814,12 @@ def test_scaffold_forge_out_dir_atomic_no_partial_dir_on_write_error(tmp_path, c
     def failing_write_at(directory_fd, name, data):
         calls["n"] += 1
         if calls["n"] == 2:
+            import os
+            partial_fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd)
+            try:
+                os.write(partial_fd, b"partial-bytes")
+            finally:
+                os.close(partial_fd)
             raise OSError("simulated ENOSPC on second file")
         return orig_write_at(directory_fd, name, data)
 

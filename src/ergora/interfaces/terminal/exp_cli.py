@@ -461,14 +461,12 @@ def _write_scaffold_dir(path: Path, scaffold: dict) -> None:
                 return
             os.mkdir(staging_name, mode=0o700, dir_fd=parent_fd)
             published = False
-            written: list[str] = []
             flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
             try:
                 dir_fd = os.open(staging_name, flags, dir_fd=parent_fd)
                 try:
                     for name, data in files:
                         assets.write_exclusive_bytes_at(dir_fd, name, data)
-                        written.append(name)
                     with suppress(OSError):
                         os.fsync(dir_fd)
                 finally:
@@ -485,7 +483,7 @@ def _write_scaffold_dir(path: Path, scaffold: dict) -> None:
                     with suppress(OSError):
                         cleanup_fd = os.open(staging_name, flags, dir_fd=parent_fd)
                         try:
-                            for name in written:
+                            for name, _ in files:
                                 with suppress(OSError):
                                     os.unlink(name, dir_fd=cleanup_fd)
                         finally:
