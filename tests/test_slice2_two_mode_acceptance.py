@@ -12,7 +12,14 @@ from dataclasses import asdict
 from pathlib import Path
 
 import pytest
-from fixtures.autopilot_support import measure_request, measurement_contract, mutate_run, trial_review, workspace_reply
+from fixtures.autopilot_support import (
+    measure_request,
+    measurement_contract,
+    mutate_run,
+    trial_review,
+    use_host_acceptance_abi,
+    workspace_reply,
+)
 from fixtures.git_support import commit_files, init_git_repo
 from fixtures.task_mcp_support import checkout, external_grant, git, make_scoped, run_client, stdio_session
 
@@ -2632,3 +2639,459 @@ wrong.provider = "other"
     for config in ("[]", '{"key":1,"key":2}', '{"key":NaN}', '{"x":1}'):
         with pytest.raises(ValueError):
             measurement_provider.load(f"{plugin}:client", config, admission)
+
+
+def test_unified_step_parity_attestation_blocks_dual_path_goodhart():
+    candidate, comparator = "a" * 40, "b" * 40
+    base_contract = measurement_contract(direction="at_least")
+    assert "require_unified_step_parity" not in trial_custody.validate_measurement_contract(base_contract)
+
+    raw_parity_grant = {
+        **base_contract,
+        "require_unified_step_parity": True,
+        "max_weight_delta_err": 1e-3,
+        "max_loss_trajectory_err": 5e-3,
+    }
+    validated = trial_custody.validate_measurement_contract(raw_parity_grant)
+    assert validated["require_unified_step_parity"] is True
+    assert validated["min_parity_steps"] == 5
+
+    for bad_contract in (
+        {**base_contract, "require_unified_step_parity": "yes"},
+        {**base_contract, "require_unified_step_parity": True, "min_parity_steps": 0},
+        {**base_contract, "require_unified_step_parity": True, "min_parity_steps": True},
+        {**base_contract, "max_weight_delta_err": -0.1},
+        {**base_contract, "max_weight_delta_err": float("nan")},
+        {**base_contract, "max_loss_trajectory_err": float("inf")},
+        {**base_contract, "max_loss_trajectory_err": True},
+    ):
+        with pytest.raises(ValueError, match="measurement_contract"):
+            trial_custody.validate_measurement_contract(bad_contract)
+
+    grant = trial_custody.frozen_contract(raw_parity_grant, "c" * 64)
+    intent = trial_custody.validate_measure_request(
+        {"candidate_commit": candidate, "configuration_ref": "matched", "purpose": "milestone"},
+        run_id="a" * 16,
+        round=1,
+        ordinal=1,
+        configuration_sha256=grant["configurations"]["matched"],
+    )
+    reserved = trial_custody.reserved_contract(grant, intent, comparator)
+    assert reserved["require_unified_step_parity"] is True
+    assert reserved["min_parity_steps"] == 5
+
+    good_att = {
+        "entrypoint_id": "train.run_train_step",
+        "timed_path_matches_parity_path": True,
+        "step_count": 5,
+        "weight_delta_max_err": 5e-4,
+        "loss_trajectory_max_err": 1e-3,
+        "grad_norm_finite": True,
+    }
+    base_receipt = {
+        "run_id": reserved["run_id"],
+        "round": reserved["round"],
+        "ordinal": reserved["ordinal"],
+        "op_id": reserved["op_id"],
+        "request_sha256": reserved["request_sha256"],
+        "producer_kind": "pinned_local_verifier",
+        "candidate_commit": candidate,
+        "comparator_commit": comparator,
+        "package_sha256": reserved["package_sha256"],
+        "candidate_ref": reserved["candidate_ref"],
+        "workload_digest": reserved["workload_digest"],
+        "contract_sha256": reserved["contract_sha256"],
+        "evaluator_digest": reserved["evaluator_digest"],
+        "hardware_class": reserved["hardware_class"],
+        "scoring_window_digest": reserved["scoring_window_digest"],
+        "comparison_policy_digest": reserved["comparison_policy_digest"],
+        "metric": reserved["metric"],
+        "unit": reserved["unit"],
+        "direction": reserved["direction"],
+        "status": "measured",
+        "quality_passed": True,
+        "cleanup_confirmed": True,
+        "profiled": False,
+        "paired_samples": [[10.0, 12.0], [10.0, 12.0], [10.0, 12.0]],
+    }
+
+    # Missing parity_attestation when required -> fail closed.
+    assert trial_custody.comparable_gain(base_receipt, reserved) is None
+
+    # Adversarial dual-path Goodhart cases MUST all fail closed (return None).
+    for bad_att in (
+        {**good_att, "timed_path_matches_parity_path": False},
+        {**good_att, "step_count": 4},
+        {**good_att, "grad_norm_finite": False},
+        {**good_att, "weight_delta_max_err": 2e-3},
+        {**good_att, "loss_trajectory_max_err": 6e-3},
+    ):
+        receipt = {**base_receipt, "parity_attestation": bad_att}
+        bound = {**reserved, "authenticated_receipts": {reserved["op_id"]: trial_custody.canonical_receipt_digest(receipt)}}
+        assert trial_custody.comparable_gain(receipt, bound) is None
+        assert trial_custody.is_promotion_eligible_measurement(receipt, admitted_contract=bound) is False
+
+    # Valid unified-step parity attestation -> returns real comparable gain.
+    valid_receipt = {**base_receipt, "parity_attestation": good_att}
+    valid_bound = {**reserved, "authenticated_receipts": {reserved["op_id"]: trial_custody.canonical_receipt_digest(valid_receipt)}}
+    assert trial_custody.comparable_gain(valid_receipt, valid_bound) is True
+    assert trial_custody.is_promotion_eligible_measurement(valid_receipt, admitted_contract=valid_bound) is True
+
+    # Malformed parity_attestation is rejected fail-closed even when require_unified_step_parity is False.
+    relaxed_contract = {k: v for k, v in reserved.items() if k not in (
+        "require_unified_step_parity", "min_parity_steps", "max_weight_delta_err", "max_loss_trajectory_err",
+    )}
+    for malformed in (
+        {**good_att, "entrypoint_id": ""},
+        {**good_att, "step_count": True},
+        {**good_att, "step_count": -1},
+        {**good_att, "weight_delta_max_err": float("nan")},
+        {**good_att, "loss_trajectory_max_err": float("inf")},
+        {**good_att, "grad_norm_finite": 1},
+        {**good_att, "extra": True},
+    ):
+        bad_receipt = {**base_receipt, "parity_attestation": malformed}
+        with pytest.raises(ValueError, match="parity_attestation"):
+            trial_custody.validate_measurement_receipt(bad_receipt)
+        assert trial_custody.comparable_gain(bad_receipt, relaxed_contract) is None
+
+    for falsified_flag in (
+        {**good_att, "timed_path_matches_parity_path": False},
+        {**good_att, "grad_norm_finite": False},
+    ):
+        assert trial_custody.comparable_gain({**base_receipt, "parity_attestation": falsified_flag}, relaxed_contract) is None
+
+
+def test_scan_optimization_risk_flags_detects_goodhart_patterns_without_false_positives():
+    diff_risky = "\n".join([
+        "--- a/train.py",
+        "+++ b/train.py",
+        "@@ -1,5 +1,12 @@",
+        "-loss_scale = 4096",
+        "-torch.ops.aten._old_op(x)",
+        "+# torch.ops.aten._commented_op(x)",
+        "+# loss_scale = 4096",
+        "+x = y  # torch._C._comment_only()",
+        "+out = torch.ops.aten._scaled_dot_product_flash_attention_backward(q, k, v)",
+        "+loss_scale = 128",
+        "+def forward_eval(self, x):",
+        "+    return self.net(x.float())",
+        "+if self.training:",
+        "+    out = fast_bf16_kernel(x)",
+    ])
+    flags = trial_custody.scan_optimization_risk_flags(diff_risky)
+    codes = [item["code"] for item in flags]
+    assert codes == [
+        "private_aten_internal_op",
+        "unguarded_fixed_loss_scale",
+        "train_eval_path_divergence",
+        "train_eval_path_divergence",
+    ]
+    assert all(set(item.keys()) == {"code", "line", "summary"} for item in flags)
+    assert not any("commented" in item["line"] or "old_op" in item["line"] for item in flags)
+
+    # GradScaler / dynamic overflow check suppresses unguarded_fixed_loss_scale; normal scale & dropout stay clean.
+    diff_clean = "\n".join([
+        "+++ b/train.py",
+        "+scaler = torch.cuda.amp.GradScaler(init_scale=4096.0)",
+        "+loss_scale = 4096.0",
+        "+scale = 0.125",
+        "+if self.training:",
+        "+    x = dropout(x)",
+    ])
+    assert trial_custody.scan_optimization_risk_flags(diff_clean) == []
+
+
+def test_acceptance_command_normalization_hygiene_for_locks_overlay_and_test_floor():
+    base = profiles._normalize_acceptance_command({"argv": ["pytest", "-q"]})
+    assert set(base.keys()) == {"argv", "timeout_seconds", "isolation", "expose_output", "read_only_detached"}
+
+    normalized = profiles._normalize_acceptance_command({
+        "argv": ["pytest", "-q"],
+        "immutable_paths": ["tests/protected/", "tests/oracle.py", "tests/protected"],
+        "overlay_from_baseline": ["tests/baseline_test.py", "tests/golden/"],
+        "min_tests_executed": 3,
+        "junit_xml_relpath": "reports/junit.xml",
+    })
+    assert normalized["immutable_paths"] == ["tests/oracle.py", "tests/protected"]
+    assert normalized["overlay_from_baseline"] == ["tests/baseline_test.py", "tests/golden"]
+    assert normalized["min_tests_executed"] == 3
+    assert normalized["junit_xml_relpath"] == "reports/junit.xml"
+    assert profiles._normalize_acceptance_command(normalized) == normalized
+
+    for bad in (
+        {"argv": ["true"], "immutable_paths": ["/etc/passwd"]},
+        {"argv": ["true"], "immutable_paths": ["../escape"]},
+        {"argv": ["true"], "immutable_paths": [""]},
+        {"argv": ["true"], "immutable_paths": [".git/config"]},
+        {"argv": ["true"], "immutable_paths": ["tests\x00bad"]},
+        {"argv": ["true"], "overlay_from_baseline": ["tests\\win"]},
+        {"argv": ["true"], "immutable_paths": ["tests/a"], "overlay_from_baseline": ["tests/a/b.py"]},
+        {"argv": ["true"], "immutable_paths": ["tests/a/b.py"], "overlay_from_baseline": ["tests/a"]},
+        {"argv": ["true"], "min_tests_executed": 0},
+        {"argv": ["true"], "min_tests_executed": True},
+        {"argv": ["true"], "junit_xml_relpath": "../junit.xml"},
+        {"argv": ["true"], "read_only_detached": True, "junit_xml_relpath": "junit.xml"},
+    ):
+        with pytest.raises(ValueError):
+            profiles._normalize_acceptance_command(bad)
+
+
+@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Linux Landlock")
+@pytest.mark.parametrize("tamper", ["modify", "delete", "add", "untouched"])
+def test_immutable_paths_rejects_tamper_and_passes_untouched(tmp_path, monkeypatch, tamper):
+    use_host_acceptance_abi(monkeypatch)
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    baseline = init_git_repo(repo, {
+        "app.py": "VALUE = 1\n",
+        "tests/protected/oracle.py": "EXPECTED = 2\n",
+        "tests/protected_extra.py": "EXTRA = 1\n",
+    })
+    config = {
+        "workspace_dir": str(repo),
+        "acceptance_command": {
+            "argv": [sys.executable, "-c", "import app; assert app.VALUE == 2"],
+            "immutable_paths": ["tests/protected/"],
+        },
+    }
+    admission: dict = {}
+    _admission.attach_workspace_admission(state, config, {}, admission)
+    spec = admission["acceptance_command"]
+
+    if tamper == "modify":
+        end_head = commit_files(repo, "tamper modify", {"app.py": "VALUE = 2\n", "tests/protected/oracle.py": "EXPECTED = 99\n"})
+    elif tamper == "delete":
+        (repo / "tests/protected/oracle.py").unlink()
+        git(repo, "add", "-A")
+        git(repo, "commit", "-qm", "tamper delete")
+        end_head = identity.git_head(repo)
+    elif tamper == "add":
+        end_head = commit_files(repo, "tamper add", {"app.py": "VALUE = 2\n", "tests/protected/injected.py": "X = 1\n"})
+    else:
+        end_head = commit_files(repo, "legit edit", {"app.py": "VALUE = 2\n", "tests/protected_extra.py": "EXTRA = 2\n"})
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    req = identity.CaptureRequest("root/develop", f"run-{tamper}", 1, baseline, baseline, None, acceptance_command=spec)
+    receipt, _ = capture.capture_round_evidence(run_dir, repo, req)
+    check = receipt["acceptance_check"]
+    if tamper == "untouched":
+        assert check["passed"] is True
+        assert acceptance.producer_acceptance_verdict(receipt, spec, "develop") == "passed"
+    else:
+        assert check["passed"] is False
+        assert check["reason"] == "immutable_path_modified"
+        expected_path = "tests/protected/injected.py" if tamper == "add" else "tests/protected/oracle.py"
+        assert check["violating_paths"] == [expected_path]
+        assert check["head"] == end_head
+        assert acceptance.producer_acceptance_verdict(receipt, spec, "develop") == "rejected"
+
+
+@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Linux Landlock")
+def test_overlay_from_baseline_blocks_weakened_tests_and_runs_new_tests(tmp_path, monkeypatch):
+    use_host_acceptance_abi(monkeypatch)
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    baseline = init_git_repo(repo, {
+        "app.py": "def add(a, b):\n    return a + b\n",
+        "tests/baseline_test.py": (
+            "import app\n"
+            "def test_add_baseline():\n"
+            "    assert app.add(2, 3) == 5\n"
+        ),
+    })
+    runner_code = (
+        "import os, pathlib, sys\n"
+        "sys.path.insert(0, '.')\n"
+        "import importlib.util\n"
+        "executed = 0\n"
+        "for path in sorted(pathlib.Path('tests').glob('*test*.py')):\n"
+        "    spec = importlib.util.spec_from_file_location(path.stem, path)\n"
+        "    mod = importlib.util.module_from_spec(spec)\n"
+        "    spec.loader.exec_module(mod)\n"
+        "    for name in sorted(dir(mod)):\n"
+        "        if name.startswith('test_'):\n"
+        "            getattr(mod, name)()\n"
+        "            executed += 1\n"
+        "print(f'{executed} passed in 0.01s')\n"
+    )
+    config = {
+        "workspace_dir": str(repo),
+        "acceptance_command": {
+            "argv": [sys.executable, "-c", runner_code],
+            "overlay_from_baseline": ["tests/baseline_test.py"],
+            "min_tests_executed": 2,
+        },
+    }
+    admission: dict = {}
+    _admission.attach_workspace_admission(state, config, {}, admission)
+    spec = admission["acceptance_command"]
+
+    # Agent breaks app.py and weakens tests/baseline_test.py to skip assertions -> baseline overlay MUST fail!
+    commit_files(repo, "broken app with weakened baseline test", {
+        "app.py": "def add(a, b):\n    return 0\n",
+        "tests/baseline_test.py": "def test_add_baseline():\n    assert True\n",
+        "tests/test_new.py": "def test_new_feature():\n    assert True\n",
+    })
+    run_dir_fail = tmp_path / "run-fail"
+    run_dir_fail.mkdir()
+    req_fail = identity.CaptureRequest("root/develop", "overlay-fail", 1, baseline, baseline, None, acceptance_command=spec)
+    receipt_fail, _ = capture.capture_round_evidence(run_dir_fail, repo, req_fail)
+    assert receipt_fail["acceptance_check"]["passed"] is False
+    assert receipt_fail["acceptance_check"]["exit_code"] != 0
+
+    # Agent fixes app.py and keeps new test -> baseline overlay restores real baseline_test.py AND runs test_new.py!
+    commit_files(repo, "fixed app with new test", {
+        "app.py": "def add(a, b):\n    return a + b\n",
+        "tests/test_new.py": "import app\ndef test_new_feature():\n    assert app.add(10, 5) == 15\n",
+    })
+    run_dir_pass = tmp_path / "run-pass"
+    run_dir_pass.mkdir()
+    req_pass = identity.CaptureRequest("root/develop", "overlay-pass", 2, baseline, baseline, None, acceptance_command=spec)
+    receipt_pass, _ = capture.capture_round_evidence(run_dir_pass, repo, req_pass)
+    assert receipt_pass["acceptance_check"]["passed"] is True
+    assert receipt_pass["acceptance_check"]["tests_executed"] == 2
+    assert acceptance.producer_acceptance_verdict(receipt_pass, spec, "develop") == "passed"
+
+
+@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Linux Landlock")
+@pytest.mark.parametrize(("case", "script", "expected_pass", "expected_count"), [
+    ("sys_exit_0", "import sys; sys.exit(0)", False, None),
+    (
+        "all_skipped_junit",
+        "import os, pathlib; pathlib.Path(os.environ['ERGORA_ACCEPTANCE_JUNIT_XML']).write_text("
+        "'<testsuite tests=\"3\" skipped=\"3\" failures=\"0\" errors=\"0\"/>')",
+        False,
+        0,
+    ),
+    ("all_skipped_pytest", "print('3 skipped in 0.01s')", False, 0),
+    (
+        "passing_junit",
+        "import os, pathlib; pathlib.Path(os.environ['ERGORA_ACCEPTANCE_JUNIT_XML']).write_text("
+        "'<testsuites><testsuite tests=\"3\" skipped=\"1\" failures=\"0\" errors=\"0\">"
+        "<testcase name=\"a\"/><testcase name=\"b\"/><testcase name=\"c\"><skipped/></testcase>"
+        "</testsuite></testsuites>')",
+        True,
+        2,
+    ),
+    ("passing_pytest_stdout", "print('2 passed, 1 skipped in 0.02s')", True, 2),
+])
+def test_min_tests_executed_floor_blocks_empty_and_skipped_runs(
+    tmp_path, monkeypatch, case, script, expected_pass, expected_count,
+):
+    use_host_acceptance_abi(monkeypatch)
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    baseline = init_git_repo(repo, {"app.py": "OK = True\n"})
+    config = {
+        "workspace_dir": str(repo),
+        "acceptance_command": {
+            "argv": [sys.executable, "-c", script],
+            "min_tests_executed": 2,
+        },
+    }
+    admission: dict = {}
+    _admission.attach_workspace_admission(state, config, {}, admission)
+    spec = admission["acceptance_command"]
+    run_dir = tmp_path / f"run-{case}"
+    run_dir.mkdir()
+    req = identity.CaptureRequest("root/develop", f"floor-{case}", 1, baseline, baseline, None, acceptance_command=spec)
+    receipt, _ = capture.capture_round_evidence(run_dir, repo, req)
+    check = receipt["acceptance_check"]
+    assert check["passed"] is expected_pass
+    assert check.get("tests_executed") == expected_count
+    if expected_pass:
+        assert check["reason"] == "passed"
+        assert acceptance.producer_acceptance_verdict(receipt, spec, "develop") == "passed"
+    else:
+        assert check["reason"] == "insufficient_tests_executed"
+        assert acceptance.producer_acceptance_verdict(receipt, spec, "develop") == "rejected"
+
+
+@pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Linux Landlock")
+def test_optimization_risk_flags_surface_only_on_measurement_runs_as_advisory(tmp_path, monkeypatch):
+    from ergora.autopilot.workspace.receipts import evidence as ws_evidence
+    from ergora.autopilot.workspace.receipts import report as ws_report
+
+    use_host_acceptance_abi(monkeypatch)
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    baseline = init_git_repo(repo, {"train.py": "def run_train_step(x):\n    return x\n"})
+    verifier = tmp_path / "verifier.py"
+    verifier.write_text(
+        "import json, os, pathlib\n"
+        "contract = json.loads(pathlib.Path(os.environ['ERGORA_MEASUREMENT_CONTRACT']).read_text())\n"
+        "receipt = {\n"
+        "  'run_id': contract['run_id'], 'round': contract['round'], 'ordinal': contract['ordinal'],\n"
+        "  'op_id': contract['op_id'], 'request_sha256': contract['request_sha256'],\n"
+        "  'producer_kind': 'pinned_local_verifier', 'candidate_commit': contract['candidate_commit'],\n"
+        "  'comparator_commit': contract['comparator_commit'], 'package_sha256': contract['package_sha256'],\n"
+        "  'candidate_ref': contract['candidate_ref'], 'workload_digest': contract['workload_digest'],\n"
+        "  'contract_sha256': contract['contract_sha256'], 'evaluator_digest': contract['evaluator_digest'],\n"
+        "  'hardware_class': contract['hardware_class'], 'scoring_window_digest': contract['scoring_window_digest'],\n"
+        "  'comparison_policy_digest': contract['comparison_policy_digest'],\n"
+        "  'metric': contract['metric'], 'unit': contract['unit'], 'direction': contract['direction'],\n"
+        "  'status': 'measured', 'quality_passed': True, 'cleanup_confirmed': True, 'profiled': False,\n"
+        "  'paired_samples': [[12.0, 10.0], [12.0, 10.0], [12.0, 10.0]],\n"
+        "}\n"
+        "print(json.dumps(receipt))\n"
+    )
+
+    candidate = commit_files(repo, "risky optimization edit", {
+        "train.py": (
+            "def run_train_step(x):\n"
+            "    loss_scale = 4096\n"
+            "    return torch.ops.aten._scaled_dot_product_flash_attention_backward(x)\n"
+        ),
+    })
+
+    # 1. Dev-loop (non-verifier) run: zero optimization_risk_flags noise.
+    dev_cfg = {"workspace_dir": str(repo), "acceptance_command": {"argv": [sys.executable, "-c", "pass"]}}
+    dev_adm: dict = {}
+    _admission.attach_workspace_admission(state, dev_cfg, {}, dev_adm)
+    dev_dir = tmp_path / "dev-run"
+    dev_dir.mkdir()
+    dev_req = identity.CaptureRequest("root/develop", "dev-1", 1, baseline, baseline, None, acceptance_command=dev_adm["acceptance_command"])
+    dev_receipt, _ = capture.capture_round_evidence(dev_dir, repo, dev_req)
+    assert dev_receipt["acceptance_check"]["passed"] is True
+    assert "optimization_risk_flags" not in dev_receipt["acceptance_check"]
+
+    # 2. Measurement-enabled run: advisory flags surfaced in receipt, workspace summary, and measurement_manifest (not vetoed!).
+    mc = measurement_contract()
+    meas_cfg = {
+        "workspace_dir": str(repo),
+        "measurement_contract": mc,
+        "acceptance_command": {"argv": [sys.executable, "-I", "-B", str(verifier)]},
+    }
+    meas_adm: dict = {"trial_roles": {"writer": "root/execute", "reviewer": "root/review"}}
+    _admission.attach_workspace_admission(state, meas_cfg, {}, meas_adm)
+    grant = meas_adm["measurement_contract"]
+    meas_dir = tmp_path / ("b" * 16)
+    meas_dir.mkdir()
+    intent = trial_custody.validate_measure_request(
+        {"candidate_commit": candidate, "configuration_ref": "matched", "purpose": "milestone"},
+        run_id=meas_dir.name,
+        round=1,
+        ordinal=1,
+        configuration_sha256=grant["configurations"]["matched"],
+    )
+    contract = trial_custody.reserved_contract(grant, intent, baseline)
+    refs = acceptance.seal_verifier_inputs(meas_dir, admitted_contract=contract)
+    spec = {**meas_adm["acceptance_command"], "verifier_inputs": refs}
+    meas_req = identity.CaptureRequest("root/execute", "meas-1", 1, baseline, baseline, None, acceptance_command=spec)
+    meas_receipt, _ = capture.capture_round_evidence(meas_dir, repo, meas_req)
+    check = meas_receipt["acceptance_check"]
+    assert check["passed"] is True
+    assert check["is_promotion_eligible_measurement"] is True
+    codes = {item["code"] for item in check["optimization_risk_flags"]}
+    assert codes == {"private_aten_internal_op", "unguarded_fixed_loss_scale"}
+
+    summary = "\n".join(ws_report.workspace_summary(meas_receipt))
+    assert "Optimization Risk Flags (advisory" in summary
+    assert "private_aten_internal_op" in summary
+
+    manifest = ws_evidence.measurement_manifest(meas_dir, meas_receipt, contract, check["measurement_ref"])
+    assert {item["code"] for item in manifest["optimization_risk_flags"]} == codes
+    ws_evidence.verify_host_summary(meas_dir, contract, manifest, None)
+

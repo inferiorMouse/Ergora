@@ -174,6 +174,7 @@ class AcceptanceLaunch:
     measurement_contract: Path | None = None
     measurement_receipt: Path | None = None
     packager: Path | None = None
+    junit_xml: Path | None = None
 
     def validate_staged(self, argv: list[str]) -> str:
         spec = self.request.acceptance_command or {}
@@ -580,6 +581,8 @@ def _execute_acceptance_subprocess(launch: AcceptanceLaunch, argv: list[str]) ->
             return _AcceptanceExecResult(None, True, True, 0.0, b"", False, b"", False, None, True, False, False)
     marker = f"ergora-accept-{request.agent_run_id}-{uuid.uuid4().hex[:12]}"
     env = _sanitized_acceptance_env(launch.scratch_dir, marker)
+    if launch.junit_xml is not None:
+        env["ERGORA_ACCEPTANCE_JUNIT_XML"] = str(launch.junit_xml)
     if launch.verifier is not None:
         env["ERGORA_MEASURED_CANDIDATE"] = launch.candidate
         env["ERGORA_COMPARATOR_COMMIT"] = request.round_start_head or ""

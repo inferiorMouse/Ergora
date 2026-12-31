@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
+import time
 import uuid
+import xml.etree.ElementTree as ET
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -240,10 +243,25 @@ def producer_acceptance_verdict(
         or acc.get("verifier_sha256") != expected_acc.get("verifier_sha256")
         or acc.get("packager_sha256") != expected_acc.get("packager_sha256")
         or (acc.get("measured_gain") and not expected_acc.get("verifier_sha256"))
+        or acc.get("immutable_paths") != expected_acc.get("immutable_paths")
+        or acc.get("overlay_from_baseline") != expected_acc.get("overlay_from_baseline")
+        or acc.get("min_tests_executed") != expected_acc.get("min_tests_executed")
+        or acc.get("junit_xml_relpath") != expected_acc.get("junit_xml_relpath")
     ):
         raise ValueError(f"{label} lacks matching sealed acceptance_command receipt")
     if acc.get("needs_reconciliation"):
         raise ValueError(f"{label} has unresolved acceptance_command cleanup reconciliation")
+    if (
+        not expected_acc.get("verifier_sha256")
+        and expected_acc.get("immutable_paths")
+        and acc.get("passed") is False
+        and acc.get("reason") == "immutable_path_modified"
+        and isinstance(acc.get("violating_paths"), list)
+        and bool(acc["violating_paths"])
+        and ws_identity.verified_clean(receipt)
+        and receipt.get("post_acceptance_status_ok") is True
+    ):
+        return "rejected"
     profile = ws_sandbox.acceptance_profile(
         expected_acc, measurement_inputs=expected_acc.get("acceptance_profile") == "pinned_offline_verifier",
     )
@@ -281,8 +299,21 @@ def producer_acceptance_verdict(
         and acc.get("post_head") == end_head
     ):
         return "inconclusive"
+    min_tests = expected_acc.get("min_tests_executed")
     if code == 0 and acc.get("passed") is True:
+        if min_tests is not None:
+            observed_tests = acc.get("tests_executed")
+            if type(observed_tests) is not int or observed_tests < min_tests:
+                return "inconclusive"
         return "passed"
+    if (
+        min_tests is not None
+        and code == 0
+        and acc.get("passed") is False
+        and acc.get("reason") == "insufficient_tests_executed"
+        and not expected_acc.get("verifier_sha256")
+    ):
+        return "rejected"
     if (code > 0 and acc.get("passed") is False and acc.get("reason") == f"nonzero_exit:{code}"
             and not expected_acc.get("verifier_sha256")):
         return "rejected"
@@ -342,7 +373,14 @@ def _persist_acceptance_outcome(
 def _acceptance_base_receipt(spec: dict[str, Any], end_head: str | None) -> dict[str, Any]:
     return {
         "argv": list(spec["argv"]),
-        **{k: spec[k] for k in ("verifier_sha256", "packager_sha256", "min_abi") if k in spec},
+        **{
+            k: spec[k]
+            for k in (
+                "verifier_sha256", "packager_sha256", "min_abi",
+                "immutable_paths", "overlay_from_baseline", "min_tests_executed", "junit_xml_relpath",
+            )
+            if k in spec
+        },
         "isolation": str(spec.get("isolation") or "detached-worktree"),
         "timeout_seconds": int(spec["timeout_seconds"]),
         "expose_output": bool(spec.get("expose_output", False)),
@@ -426,6 +464,130 @@ def _check_candidate(resolved_ws: Path, end_head: str, isolation: str, request: 
     return None, pre_ignored
 
 
+_MAX_JUNIT_XML_BYTES = 4 * 1024 * 1024
+_PYTEST_SUMMARY_LINE_RE = re.compile(
+    r"^\s*=*\s*(?:\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?)(?:,\s*)?)+\s+in\s+\d+(?:\.\d+)?s\b.*=*\s*$",
+    re.IGNORECASE,
+)
+_PYTEST_PASSED_RE = re.compile(r"\b(\d+)\s+passed\b", re.IGNORECASE)
+_PYTEST_FAIL_ERR_RE = re.compile(r"\b\d+\s+(?:failed|errors?)\b", re.IGNORECASE)
+_UNITTEST_RAN_RE = re.compile(r"^Ran\s+(\d+)\s+tests?\s+in\s+\d+(?:\.\d+)?s\s*$", re.MULTILINE)
+_UNITTEST_OK_RE = re.compile(r"^OK(?:\s*\(([^)]*)\))?\s*$", re.MULTILINE)
+_UNITTEST_SKIPPED_RE = re.compile(r"\bskipped=(\d+)\b")
+
+
+def _xml_local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _parse_nonneg_int(raw: str | None, *, default: int = 0) -> int | None:
+    if raw is None:
+        return default
+    text = raw.strip()
+    if not text.isdigit():
+        return None
+    return int(text)
+
+
+def _parse_junit_xml_executed(raw: bytes) -> int | None:
+    upper = raw.upper()
+    if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
+        return None
+    try:
+        root = ET.fromstring(raw)
+    except (ET.ParseError, ValueError):
+        return None
+    root_tag = _xml_local_tag(root.tag)
+    if root_tag == "testsuite":
+        suites = [root]
+    elif root_tag == "testsuites":
+        suites = [elem for elem in root.iter() if _xml_local_tag(elem.tag) == "testsuite"]
+        if not suites and "tests" in root.attrib:
+            suites = [root]
+    else:
+        return None
+    total_executed = 0
+    for suite in suites:
+        if "tests" not in suite.attrib:
+            return None
+        tests = _parse_nonneg_int(suite.attrib.get("tests"))
+        skipped = _parse_nonneg_int(suite.attrib.get("skipped"), default=0)
+        disabled = _parse_nonneg_int(suite.attrib.get("disabled"), default=0)
+        failures = _parse_nonneg_int(suite.attrib.get("failures"), default=0)
+        errors = _parse_nonneg_int(suite.attrib.get("errors"), default=0)
+        if any(v is None for v in (tests, skipped, disabled, failures, errors)):
+            return None
+        if tests is None or skipped is None or disabled is None or failures is None or errors is None:
+            return None
+        if failures > 0 or errors > 0:
+            return None
+        cases = [child for child in suite if _xml_local_tag(child.tag) == "testcase"]
+        if cases:
+            if len(cases) != tests:
+                return None
+            if any(any(_xml_local_tag(sub.tag) in ("failure", "error") for sub in case) for case in cases):
+                return None
+            case_skipped = sum(1 for case in cases if any(_xml_local_tag(sub.tag) == "skipped" for sub in case))
+            effective_skipped = max(skipped + disabled, case_skipped)
+        else:
+            effective_skipped = skipped + disabled
+        if effective_skipped > tests:
+            return None
+        total_executed += tests - effective_skipped
+    return total_executed
+
+
+def _read_scratch_junit_xml(scratch_dir: Path, junit_xml_path: Path) -> bytes | None:
+    root = scratch_dir.resolve()
+    cur = junit_xml_path.parent
+    while cur != root:
+        if cur.is_symlink() or not cur.is_relative_to(root):
+            return None
+        cur = cur.parent
+    if not os.path.lexists(junit_xml_path):
+        return None
+    try:
+        with fixed_file(junit_xml_path.parent, junit_xml_path.name, "Acceptance JUnit XML") as (stream, info):
+            if info.st_size > _MAX_JUNIT_XML_BYTES:
+                return None
+            raw = stream.read(_MAX_JUNIT_XML_BYTES + 1)
+    except (OSError, ValueError):
+        return None
+    return None if len(raw) > _MAX_JUNIT_XML_BYTES else raw
+
+
+def _observe_tests_executed(
+    *,
+    scratch_dir: Path,
+    junit_xml_path: Path | None,
+    require_junit: bool,
+    res: ws_sandbox._AcceptanceExecResult,
+) -> int | None:
+    if junit_xml_path is not None and os.path.lexists(junit_xml_path):
+        raw = _read_scratch_junit_xml(scratch_dir, junit_xml_path)
+        return _parse_junit_xml_executed(raw) if raw is not None else None
+    if require_junit:
+        return None
+    if not res.out_trunc:
+        stdout_text = res.out_bytes.decode("utf-8", errors="replace")
+        for line in reversed(stdout_text.splitlines()):
+            if _PYTEST_SUMMARY_LINE_RE.match(line):
+                if _PYTEST_FAIL_ERR_RE.search(line):
+                    return None
+                matched = _PYTEST_PASSED_RE.search(line)
+                return int(matched.group(1)) if matched else 0
+    if not res.err_trunc:
+        stderr_text = res.err_bytes.decode("utf-8", errors="replace")
+        ran = _UNITTEST_RAN_RE.search(stderr_text)
+        ok = _UNITTEST_OK_RE.search(stderr_text)
+        if ran and ok:
+            total = int(ran.group(1))
+            skip_match = _UNITTEST_SKIPPED_RE.search(ok.group(1) or "")
+            skipped = int(skip_match.group(1)) if skip_match else 0
+            return (total - skipped) if skipped <= total else None
+    return None
+
+
 def _run_acceptance_command(
     run_dir: Path,
     request: ws_identity.CaptureRequest,
@@ -451,11 +613,35 @@ def _run_acceptance_command(
     rejected, pre_ignored = _check_candidate(resolved_ws, end_head, isolation, request)
     if rejected:
         return {**base, **rejected}, None
+    immutable_paths = spec.get("immutable_paths") or ()
+    if immutable_paths:
+        baseline_head = request.baseline_head
+        if not isinstance(baseline_head, str) or not ws_identity._HEX_HASH_RE.fullmatch(baseline_head):
+            return {**base, "reason": "immutable_paths_missing_baseline"}, None
+        try:
+            diff_ok, violating, diff_err = ws_objects._diff_commit_tree_prefixes(
+                resolved_ws, baseline_head, end_head, immutable_paths,
+                deadline=deadline, stop_requested=stop_requested,
+            )
+        except ws_identity.CaptureTimeoutError:
+            return {**base, "timed_out": True, "reason": "wall_timeout"}, None
+        if not diff_ok:
+            return {**base, "reason": f"immutable_path_check_failed: {diff_err[:160]}"}, None
+        if violating:
+            return {**base, "reason": "immutable_path_modified", "violating_paths": violating[:64]}, None
+    overlay_paths = spec.get("overlay_from_baseline") or ()
+    if overlay_paths and (
+        not isinstance(request.baseline_head, str) or not ws_identity._HEX_HASH_RE.fullmatch(request.baseline_head)
+    ):
+        return {**base, "reason": "overlay_from_baseline_missing_baseline"}, None
 
     mutated = False
     post_head: str | None = end_head
     post_dirty: list[str] = []
     post_err = ""
+    min_tests = spec.get("min_tests_executed")
+    junit_rel = spec.get("junit_xml_relpath")
+    tests_executed: int | None = None
     scratch_parent = ws_supervision._acceptance_scratch_root(run_dir)
     attempt_token = uuid.uuid4().hex[:12]
     mat_dir = scratch_parent / f"mat-{agent_run_id}-{attempt_token}"
@@ -468,6 +654,8 @@ def _run_acceptance_command(
         try:
             mat_ok, mat_manifest, mat_err = ws_objects._materialize_commit_readonly(
                 resolved_ws, end_head, mat_dir, deadline=deadline, stop_requested=stop_requested,
+                overlay_commit=request.baseline_head if overlay_paths else None,
+                overlay_paths=overlay_paths,
             )
         except ws_identity.CaptureTimeoutError:
             return {**base, "timed_out": True, "reason": "wall_timeout"}, None
@@ -484,14 +672,27 @@ def _run_acceptance_command(
                 raise ValueError(f"Host {role} differs from frozen admission")
             argv[ws_sandbox.host_script_index(argv)] = str(script)
         inputs = _stage_verifier_inputs(run_dir, policy_dir, spec, request, end_head)
+        junit_xml_path: Path | None = None
+        if (min_tests is not None or junit_rel is not None) and base["requested_isolation"] == "strict_acceptance":
+            junit_xml_path = scratch_dir / (junit_rel or "junit.xml")
+            if junit_xml_path.parent != scratch_dir:
+                junit_xml_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         launch = ws_sandbox.AcceptanceLaunch(
             run_dir, request, resolved_ws, mat_dir, scratch_dir, policy_dir, timeout_seconds, end_head,
             verifier=None if packaging else script,
             packager=script if packaging else None,
             measurement_contract=policy_dir / "contract.json" if "contract" in inputs else None,
             measurement_receipt=policy_dir / "receipt.json" if "receipt" in inputs else None,
+            junit_xml=junit_xml_path,
         )
         res = ws_sandbox._execute_acceptance_subprocess(launch, argv)
+        if min_tests is not None:
+            tests_executed = _observe_tests_executed(
+                scratch_dir=scratch_dir,
+                junit_xml_path=junit_xml_path,
+                require_junit=junit_rel is not None,
+                res=res,
+            )
         # Persist terminal outcome durably (never silently suppressed) before post-tree observation.
         _persist_acceptance_outcome(
             run_dir, res, end_head,
@@ -520,12 +721,16 @@ def _run_acceptance_command(
         and res.limit_reason is None
         and res.exit_code == 0
     )
+    if min_tests is not None and passed and (tests_executed is None or tests_executed < min_tests):
+        passed = False
+        reason = "insufficient_tests_executed"
     receipt: dict[str, Any] = {
         **base,
         "workspace_sha256": capture_context["workspace_sha256"],
         "executed": executed,
         "passed": passed,
         "reason": reason,
+        **({"tests_executed": tests_executed} if tests_executed is not None else {}),
         "exit_code": res.exit_code,
         "timed_out": res.timed_out,
         "wall_timed_out": res.wall_timed_out,
@@ -582,6 +787,19 @@ def _run_acceptance_command(
             receipt.update(needs_reconciliation=True, passed=False, evidence_incomplete=True)
             if passed:
                 receipt["reason"] = "measurement_cleanup_unconfirmed"
+        if verifier_comparator and end_head and verifier_comparator != end_head:
+            with suppress(ws_identity.CaptureTimeoutError, OSError, ValueError):
+                diff_ok, diff_text, _, _ = ws_identity._run_git(
+                    resolved_ws,
+                    ["diff", "--no-ext-diff", "--no-textconv", verifier_comparator, end_head, "--"],
+                    max_bytes=ws_identity.MAX_DIFF_BYTES,
+                    deadline=time.monotonic() + ws_manifest._ACCEPTANCE_POST_GRACE_SECONDS,
+                    stop_requested=stop_requested,
+                )
+                if diff_ok and diff_text:
+                    risk_flags = trial_custody.scan_optimization_risk_flags(diff_text)
+                    if risk_flags:
+                        receipt["optimization_risk_flags"] = risk_flags
     if not res.tree_clean or not cleanup_ok:
         receipt["needs_reconciliation"] = True
     if post_dirty:

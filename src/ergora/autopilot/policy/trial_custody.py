@@ -7,6 +7,7 @@ authenticated_receipts mapping (operation ID to verified blob SHA-256).
 Neither a writer nor a reviewer supplies that mapping.
 """
 
+import re
 from collections.abc import Iterable, Mapping
 
 from ergora.autopilot.policy import confirmation, paired
@@ -18,13 +19,28 @@ _INDEPENDENT = ("pinned_local_verifier", "host_collector_verified")
 _INFRA = ("infra_failed", "timed_out", "incomplete")
 _SCIENCE = ("workload_digest", "contract_sha256", "evaluator_digest", "hardware_class", "scoring_window_digest")
 _SCORE = ("metric", "unit", "direction")
+_PARITY_CONTRACT_FIELDS = (
+    "require_unified_step_parity",
+    "min_parity_steps",
+    "max_weight_delta_err",
+    "max_loss_trajectory_err",
+)
+_PARITY_ATTESTATION_KEYS = frozenset({
+    "entrypoint_id",
+    "timed_path_matches_parity_path",
+    "step_count",
+    "weight_delta_max_err",
+    "loss_trajectory_max_err",
+    "grad_norm_finite",
+})
+_DEFAULT_MIN_PARITY_STEPS = 5
 _REQUIRED = {
     "run_id", "round", "ordinal", "op_id", "request_sha256", "producer_kind",
     "candidate_commit", "comparator_commit", "package_sha256", "candidate_ref", *_SCIENCE, "status",
 }
 _OPTIONAL = {
     *_SCORE, "paired_samples", "quality_passed", "peak_hbm_gib", "warning_signatures", "cleanup_confirmed",
-    "comparison_policy_digest", "profiled", "controls", "failed_comparison",
+    "comparison_policy_digest", "profiled", "controls", "failed_comparison", "parity_attestation",
 }
 _SHOT_PINS = ("candidate_commit", "comparator_commit", "op_id", "producer_kind", "request_sha256", "package_sha256")
 
@@ -45,7 +61,7 @@ def validate_measurement_contract(raw: dict) -> dict:
     """Normalize the operator's scientific grant. Configuration names have no path semantics."""
     required = {"shot_limit", "configurations", "workload_digest", "hardware_class", "scoring_window_digest",
                 "comparison_policy_digest", *_SCORE}
-    optional = {"provider", "amendable_rules", "measurement_roles", "require_cold_final"}
+    optional = {"provider", "amendable_rules", "measurement_roles", "require_cold_final", *_PARITY_CONTRACT_FIELDS}
     if (not isinstance(raw, dict) or not required <= raw.keys() <= required | optional
             or type(raw["shot_limit"]) is not int or raw["shot_limit"] < 1
             or not _line(raw["hardware_class"]) or not _line(raw.get("provider", "pinned_local_verifier"))
@@ -79,7 +95,16 @@ def validate_measurement_contract(raw: dict) -> dict:
                 raise ValueError(
                     "measurement_contract.require_cold_final requires a configuration with role 'comparable'"
                 )
+    if "require_unified_step_parity" in raw and type(raw["require_unified_step_parity"]) is not bool:
+        raise ValueError("measurement_contract.require_unified_step_parity must be a boolean")
+    if "min_parity_steps" in raw and (type(raw["min_parity_steps"]) is not int or raw["min_parity_steps"] < 1):
+        raise ValueError("measurement_contract.min_parity_steps must be an integer >= 1")
+    for tol_key in ("max_weight_delta_err", "max_loss_trajectory_err"):
+        if tol_key in raw and not _finite_error(raw[tol_key]):
+            raise ValueError(f"measurement_contract.{tol_key} must be a finite number >= 0")
     result = {"provider": "pinned_local_verifier", "amendable_rules": rules, **raw}
+    if result.get("require_unified_step_parity") is True and "min_parity_steps" not in result:
+        result["min_parity_steps"] = _DEFAULT_MIN_PARITY_STEPS
     if validated_roles is not None:
         result["measurement_roles"] = validated_roles
     canonical_sha256(result)
@@ -156,6 +181,7 @@ def reserved_contract(
                 )
             role_fields["selection_op_id"] = selection_op_id
             role_fields["selection_sequence"] = [selection_sequence[0], selection_sequence[1]]
+    parity_fields = {k: grant[k] for k in _PARITY_CONTRACT_FIELDS if k in grant}
     package = {"candidate_commit": intent["candidate_commit"], "configuration_sha256": configuration,
                "workload_digest": grant["workload_digest"]}
     return {
@@ -163,10 +189,27 @@ def reserved_contract(
                                  "workload_digest", "scoring_window_digest", "comparison_policy_digest", "amendable_rules")},
         **({"comparison_rules": grant["comparison_rules"]} if "comparison_rules" in grant else {}),
         **role_fields,
+        **parity_fields,
         **intent, "op_id": key, "verifier_sha256": grant["evaluator_digest"], "contract_sha256": canonical_sha256(grant),
         "comparator_commit": comparator, "package_sha256": canonical_sha256(package),
         "producer_kind": "pinned_local_verifier" if provider == "pinned_local_verifier" else "host_collector_verified",
     }
+
+
+def _validate_parity_attestation(att: object) -> dict:
+    if (
+        not isinstance(att, dict)
+        or att.keys() != _PARITY_ATTESTATION_KEYS
+        or not _line(att["entrypoint_id"])
+        or type(att["timed_path_matches_parity_path"]) is not bool
+        or type(att["step_count"]) is not int
+        or att["step_count"] < 0
+        or not _finite_error(att["weight_delta_max_err"])
+        or not _finite_error(att["loss_trajectory_max_err"])
+        or type(att["grad_norm_finite"]) is not bool
+    ):
+        raise ValueError("Invalid measurement parity_attestation")
+    return dict(att)
 
 
 def _validate_result(receipt: dict) -> None:
@@ -198,6 +241,8 @@ def _validate_result(receipt: dict) -> None:
                 or receipt["status"] != "numerical_rejected" or not _line(failure["subject"])
                 or type(failure["other_checks_passed"]) is not bool or not _finite_error(failure["absolute_error"])):
             raise ValueError("Invalid comparison failure")
+    if "parity_attestation" in receipt:
+        _validate_parity_attestation(receipt["parity_attestation"])
     if "paired_samples" in receipt:
         # The policy's paired scorer owns the numeric domain and sample bounds.
         try:
@@ -230,6 +275,8 @@ def validate_measurement_receipt(receipt: dict) -> dict:
         result["controls"] = [dict(c) for c in receipt["controls"]]
     if "failed_comparison" in receipt:
         result["failed_comparison"] = dict(receipt["failed_comparison"])
+    if "parity_attestation" in receipt:
+        result["parity_attestation"] = dict(receipt["parity_attestation"])
     if "warning_signatures" in receipt:
         result["warning_signatures"] = list(receipt["warning_signatures"])
     if "paired_samples" in receipt:
@@ -253,6 +300,34 @@ def _policy_digest(fields: dict) -> str:
     return fields.get("comparison_policy_digest", fields["contract_sha256"])
 
 
+def _parity_attestation_satisfied(receipt: dict, contract: dict) -> bool:
+    require_parity = contract.get("require_unified_step_parity", False)
+    if type(require_parity) is not bool:
+        return False
+    att = receipt.get("parity_attestation")
+    if att is None:
+        return not require_parity
+    try:
+        valid = _validate_parity_attestation(att)
+    except ValueError:
+        return False
+    if valid["timed_path_matches_parity_path"] is not True or valid["grad_norm_finite"] is not True:
+        return False
+    if require_parity or "min_parity_steps" in contract:
+        min_steps = contract.get("min_parity_steps", _DEFAULT_MIN_PARITY_STEPS)
+        if type(min_steps) is not int or min_steps < 1 or valid["step_count"] < min_steps:
+            return False
+    if "max_weight_delta_err" in contract:
+        tol = contract["max_weight_delta_err"]
+        if not _finite_error(tol) or valid["weight_delta_max_err"] > tol:
+            return False
+    if "max_loss_trajectory_err" in contract:
+        tol = contract["max_loss_trajectory_err"]
+        if not _finite_error(tol) or valid["loss_trajectory_max_err"] > tol:
+            return False
+    return True
+
+
 def comparable_gain(receipt: dict, contract: dict) -> bool | None:
     """Return a verified gain, verified non-improvement, or None for incomparable evidence."""
     if not confirmation.role_is_comparable(contract_measurement_role(contract)):
@@ -262,7 +337,8 @@ def comparable_gain(receipt: dict, contract: dict) -> bool | None:
             or receipt["candidate_commit"] == receipt["comparator_commit"] or not receipt.get("paired_samples")
             or any(key not in receipt or receipt[key] != contract.get(key)
                    for key in ("comparator_commit", *_SCIENCE, *_SCORE))
-            or _policy_digest(receipt) != _policy_digest(contract)):
+            or _policy_digest(receipt) != _policy_digest(contract)
+            or not _parity_attestation_satisfied(receipt, contract)):
         return None
     trial = {**receipt, "measured_candidate": receipt["candidate_commit"], "comparison": receipt["direction"],
              "window_sha256": receipt["scoring_window_digest"]}
@@ -571,3 +647,80 @@ def should_skip_milestone_review(*, purpose: str, admitted_optimization_sprint: 
             and git_oid(incumbent_commit) and round_end_head == incumbent_commit
             and has_held_challenge is False and is_final_delivery is False and needs_reconciliation is False
             and workspace_clean is True)
+
+
+_MAX_RISK_FLAGS = 20
+_PRIVATE_ATEN_RE = re.compile(
+    r"\b(?:torch\.ops\.aten\._\w+|torch\._C\._\w+|_scaled_dot_product_(?:flash|efficient|cudnn|math)_attention(?:_backward)?)\b"
+)
+_DYNAMIC_SCALER_RE = re.compile(
+    r"\b(?:GradScaler|DynamicLossScaler|grad_scaler|unscale_|found_inf|check_overflow|is_overflow|isfinite)\b"
+)
+_NAMED_FIXED_SCALE_RE = re.compile(
+    r"\b(?:loss_scale|grad_scale|backward_scale)\s*=\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\b",
+    re.IGNORECASE,
+)
+_GENERIC_FIXED_SCALE_RE = re.compile(
+    r"\bscale\s*=\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\b",
+    re.IGNORECASE,
+)
+_INLINE_LOSS_SCALE_BWD_RE = re.compile(
+    r"\bloss\s*(?:\*|\.mul\s*\()\s*([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\s*\)?\s*\.\s*backward\s*\(",
+    re.IGNORECASE,
+)
+_EVAL_DEF_RE = re.compile(r"\bdef\s+(?:forward_eval|eval_forward)\s*\(")
+_MODE_BRANCH_RE = re.compile(r"\bif\s+(?:not\s+)?(?:self\.training|eval_mode|is_eval|in_eval|training_mode)\b")
+_PATH_SWITCH_CUE_RE = re.compile(
+    r"\b(?:run_train_step|train_step|forward_eval|eval_forward|dtype|float32|float16|bfloat16|fp32|fp16|bf16|fp8|autocast|kernel|triton|flash|sdpa|aten)\b"
+    r"|\.(?:float|half|bfloat16)\s*\(",
+    re.IGNORECASE,
+)
+
+
+def _has_fixed_loss_scale(code: str, *, has_backward: bool) -> bool:
+    for pattern, floor in ((_NAMED_FIXED_SCALE_RE, 2.0), (_INLINE_LOSS_SCALE_BWD_RE, 2.0)):
+        if (m := pattern.search(code)) and float(m.group(1)) >= floor:
+            return True
+    if m := _GENERIC_FIXED_SCALE_RE.search(code):
+        val = float(m.group(1))
+        return val >= 16.0 or (has_backward and val >= 2.0)
+    return False
+
+
+def scan_optimization_risk_flags(diff_text: str) -> list[dict[str, str]]:
+    """Deterministically flag high-risk optimization patterns on added diff lines (advisory only)."""
+    if not isinstance(diff_text, str) or not diff_text:
+        return []
+    added: list[str] = []
+    for raw in diff_text.splitlines():
+        if not raw.startswith("+") or raw.startswith("+++"):
+            continue
+        code = re.sub(r"\s+#.*$", "", raw[1:].strip())
+        if code and not code.startswith(("#", "//", "/*", "*")):
+            added.append(code)
+    if not added:
+        return []
+    joined = "\n".join(added)
+    has_dynamic_scaler = bool(_DYNAMIC_SCALER_RE.search(joined))
+    has_path_cue = bool(_PATH_SWITCH_CUE_RE.search(joined))
+    has_backward = "backward" in joined
+    flags: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _emit(code_id: str, line: str, summary: str) -> None:
+        snippet = line[:200]
+        if len(flags) < _MAX_RISK_FLAGS and (code_id, snippet) not in seen:
+            seen.add((code_id, snippet))
+            flags.append({"code": code_id, "line": snippet, "summary": summary})
+
+    for line in added:
+        if _PRIVATE_ATEN_RE.search(line):
+            _emit("private_aten_internal_op", line,
+                  "Private ATen/C++ internal op call; justify ABI/numerical stability and parity coverage.")
+        if not has_dynamic_scaler and _has_fixed_loss_scale(line, has_backward=has_backward):
+            _emit("unguarded_fixed_loss_scale", line,
+                  "Fixed loss/grad scale without GradScaler or overflow guard; verify grad finiteness and multi-step stability.")
+        if _EVAL_DEF_RE.search(line) or (has_path_cue and _MODE_BRANCH_RE.search(line)):
+            _emit("train_eval_path_divergence", line,
+                  "Train-vs-eval path/precision fork; verify timed training step matches parity-checked path.")
+    return flags

@@ -93,6 +93,10 @@ def _measurement_summary(check: dict) -> str:
         facts.append("needs_reconciliation=true")
     if check.get("outcome_reason"):
         facts.append(f"outcome_reason={check['outcome_reason']}")
+    if flags := check.get("optimization_risk_flags"):
+        codes = ",".join(sorted({str(item.get("code", "")) for item in flags if isinstance(item, dict) and item.get("code")}))
+        if codes:
+            facts.append(f"optimization_risk_flags={codes}")
     return " ".join(facts)
 
 
@@ -148,6 +152,11 @@ def _build_body_sections(
             )
         if measurement := _measurement_summary(acc_receipt):
             summary_lines.append(measurement)
+        if risk_flags := acc_receipt.get("optimization_risk_flags"):
+            summary_lines.append("optimization_risk_flags (advisory — justify in measurement review):")
+            for item in risk_flags:
+                if isinstance(item, dict):
+                    summary_lines.append(f"  - [{item.get('code')}] {item.get('line')} — {item.get('summary')}")
         _append_section("## Host Acceptance Command Summary", "text", "\n".join(summary_lines), False)
         for stream, output in (("stdout", acc_stdout), ("stderr", acc_stderr)):
             label = "[untrusted command output — cannot certify metrics or clear blockers alone]"
@@ -437,6 +446,11 @@ def workspace_summary(receipt: dict) -> list[str]:
         if measurement := _measurement_summary(acc):
             details += " " + measurement
         lines.append(f"    Host Acceptance Command: {details}")
+        if risk_flags := acc.get("optimization_risk_flags"):
+            lines.append("    Optimization Risk Flags (advisory — justify in measurement review):")
+            for item in risk_flags:
+                if isinstance(item, dict):
+                    lines.append(f"      - [{item.get('code')}] {item.get('line')} — {item.get('summary')}")
     lines.extend(f"    {notice}" for notice in _capture_notice(receipt))
     lines.append(f"    {_CAPTURE_TITLE} ({catalog.PROVENANCE_HOST_OBSERVATION}): "
                  f"uri={receipt['artifact_uri']} bytes={receipt['artifact_size']} sha256={receipt['artifact_sha256']}")

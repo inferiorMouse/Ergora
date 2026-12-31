@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
 
 from ergora.autopilot.workspace.git import identity as ws_identity
@@ -266,13 +266,99 @@ def _materialized_destination(root_resolved: Path, rel_str: str, dirs: set[Path]
     return dest
 
 
+def _matches_path_prefix(rel_path: str, prefixes: Sequence[str]) -> bool:
+    return any(rel_path == prefix or rel_path.startswith(prefix + "/") for prefix in prefixes)
+
+
+def _diff_commit_tree_prefixes(
+    repo: Path,
+    baseline_commit: str,
+    candidate_commit: str,
+    prefixes: Sequence[str],
+    *,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+) -> tuple[bool, list[str], str]:
+    """Return sorted paths under ``prefixes`` whose existence, mode, or blob OID changed."""
+    if not prefixes or baseline_commit == candidate_commit:
+        return True, [], ""
+    ok, base_entries, err = _list_commit_tree_entries(
+        repo, baseline_commit, deadline=deadline, stop_requested=stop_requested,
+    )
+    if not ok:
+        return False, [], err
+    ok, cand_entries, err = _list_commit_tree_entries(
+        repo, candidate_commit, deadline=deadline, stop_requested=stop_requested,
+    )
+    if not ok:
+        return False, [], err
+    base_map = {rel: (mode, oid) for mode, oid, rel in base_entries if _matches_path_prefix(rel, prefixes)}
+    cand_map = {rel: (mode, oid) for mode, oid, rel in cand_entries if _matches_path_prefix(rel, prefixes)}
+    violating = sorted(
+        path for path in base_map.keys() | cand_map.keys() if base_map.get(path) != cand_map.get(path)
+    )
+    return True, violating, ""
+
+
+def _merge_baseline_overlay_entries(
+    repo: Path,
+    candidate_entries: list[tuple[str, str, str]],
+    overlay_commit: str,
+    overlay_paths: Sequence[str],
+    *,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+) -> tuple[bool, list[tuple[str, str, str]], str]:
+    ok, base_entries, err = _list_commit_tree_entries(
+        repo, overlay_commit, deadline=deadline, stop_requested=stop_requested,
+    )
+    if not ok:
+        return False, [], err
+    matched_base = [(mode, oid, rel) for mode, oid, rel in base_entries if _matches_path_prefix(rel, overlay_paths)]
+    for mode, _, rel in matched_base:
+        if mode == "120000":
+            return False, [], f"Refusing symlink in overlay_from_baseline: {rel!r}"
+    missing_prefixes = [
+        prefix for prefix in overlay_paths if not any(_matches_path_prefix(rel, (prefix,)) for _, _, rel in matched_base)
+    ]
+    if missing_prefixes:
+        return False, [], f"overlay_from_baseline prefix not found in baseline: {missing_prefixes[0]!r}"
+    kept_candidate = [entry for entry in candidate_entries if not _matches_path_prefix(entry[2], overlay_paths)]
+    merged = sorted([*kept_candidate, *matched_base], key=lambda row: row[2])
+    if len(merged) > _MAX_MATERIALIZED_FILES:
+        return False, [], "Merged overlay tree exceeds materialized file limit"
+    all_paths = {rel for _, _, rel in merged}
+    for _, _, rel in merged:
+        parent = rel.rpartition("/")[0]
+        while parent:
+            if parent in all_paths:
+                return False, [], f"Overlay path collides with file/directory boundary: {parent!r}"
+            parent = parent.rpartition("/")[0]
+    return True, merged, ""
+
+
 def _materialize_commit_readonly(
-    repo: Path, commit: str, target_dir: Path, *, deadline: float | None, stop_requested: Callable[[], bool] | None,
+    repo: Path,
+    commit: str,
+    target_dir: Path,
+    *,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+    overlay_commit: str | None = None,
+    overlay_paths: Sequence[str] = (),
 ) -> tuple[bool, dict[str, tuple[str, str]], str]:
     """Materialize a Git commit directly from verified blobs into a read-only directory with no .git metadata."""
     ok, entries, err = _list_commit_tree_entries(repo, commit, deadline=deadline, stop_requested=stop_requested)
     if not ok:
         return False, {}, err
+    if overlay_paths:
+        if not overlay_commit:
+            return False, {}, "overlay_from_baseline requires a frozen baseline commit"
+        ok, entries, err = _merge_baseline_overlay_entries(
+            repo, entries, overlay_commit, overlay_paths, deadline=deadline, stop_requested=stop_requested,
+        )
+        if not ok:
+            return False, {}, err
     ok, blobs, err = _read_commit_blobs(repo, entries, deadline=deadline, stop_requested=stop_requested)
     if not ok:
         return False, {}, err

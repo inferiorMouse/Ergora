@@ -1182,13 +1182,45 @@ def _validate_config_header(raw: dict[str, Any]) -> tuple[str | None, str, str, 
 
 
 MAX_ACCEPTANCE_COMMAND_BYTES = 32_768
+MAX_ACCEPTANCE_PATH_PREFIXES = 128
+
+
+def _normalize_acceptance_path_prefixes(raw: Any, label: str) -> list[str]:
+    if not isinstance(raw, list) or len(raw) > MAX_ACCEPTANCE_PATH_PREFIXES:
+        raise ValueError(f"{label} must be a list of at most {MAX_ACCEPTANCE_PATH_PREFIXES} relative path prefixes")
+    normalized: set[str] = set()
+    for idx, entry in enumerate(raw):
+        if not isinstance(entry, str) or not entry or len(entry) > 1024 or "\x00" in entry or "\\" in entry:
+            raise ValueError(f"{label}[{idx}] must be a non-empty normalized relative POSIX path prefix")
+        cleaned = entry[:-1] if entry.endswith("/") and len(entry) > 1 else entry
+        if not cleaned or cleaned.startswith("/") or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+            raise ValueError(f"{label}[{idx}] must be a non-empty normalized relative POSIX path prefix")
+        rel = relative_input_path(cleaned)
+        if ".git" in rel.split("/"):
+            raise ValueError(f"{label}[{idx}] must not reference .git")
+        normalized.add(rel)
+    return sorted(normalized)
+
+
+def _path_prefixes_overlap(left: list[str], right: list[str]) -> bool:
+    return any(
+        a == b or a.startswith(b + "/") or b.startswith(a + "/")
+        for a in left
+        for b in right
+    )
 
 
 def _normalize_acceptance_command(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("acceptance_command must be a mapping")
-    _check_allowed_keys(raw, frozenset({"argv", "timeout_seconds", "isolation", "expose_output", "read_only_detached"}),
-                        "acceptance_command")
+    _check_allowed_keys(
+        raw,
+        frozenset({
+            "argv", "timeout_seconds", "isolation", "expose_output", "read_only_detached",
+            "immutable_paths", "overlay_from_baseline", "min_tests_executed", "junit_xml_relpath",
+        }),
+        "acceptance_command",
+    )
     raw_argv = raw.get("argv")
     if not isinstance(raw_argv, list) or not raw_argv or len(raw_argv) > MAX_ACCEPTANCE_ARGV:
         raise ValueError(f"acceptance_command.argv must be a non-empty list of 1..{MAX_ACCEPTANCE_ARGV} strings")
@@ -1212,8 +1244,55 @@ def _normalize_acceptance_command(raw: Any) -> dict[str, Any]:
     read_only = _require_bool(raw.get("read_only_detached", False), "acceptance_command.read_only_detached")
     if read_only and isolation != "detached-worktree":
         raise ValueError("acceptance_command.read_only_detached requires isolation: detached-worktree")
-    normalized = {"argv": argv, "timeout_seconds": timeout, "isolation": isolation, "expose_output": expose_output,
-                  "read_only_detached": read_only}
+    immutable_paths = (
+        _normalize_acceptance_path_prefixes(raw["immutable_paths"], "acceptance_command.immutable_paths")
+        if raw.get("immutable_paths") is not None
+        else []
+    )
+    overlay_from_baseline = (
+        _normalize_acceptance_path_prefixes(raw["overlay_from_baseline"], "acceptance_command.overlay_from_baseline")
+        if raw.get("overlay_from_baseline") is not None
+        else []
+    )
+    if immutable_paths and overlay_from_baseline and _path_prefixes_overlap(immutable_paths, overlay_from_baseline):
+        raise ValueError(
+            "acceptance_command.immutable_paths and acceptance_command.overlay_from_baseline must not overlap"
+        )
+    min_tests_executed = (
+        _require_int_range(raw["min_tests_executed"], "acceptance_command.min_tests_executed", 1, 1_000_000)
+        if raw.get("min_tests_executed") is not None
+        else None
+    )
+    junit_xml_relpath: str | None = None
+    if raw.get("junit_xml_relpath") is not None:
+        raw_junit = raw["junit_xml_relpath"]
+        if (
+            not isinstance(raw_junit, str)
+            or not raw_junit
+            or len(raw_junit) > 256
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_junit)
+        ):
+            raise ValueError("acceptance_command.junit_xml_relpath must be a non-empty relative path (<= 256 chars)")
+        junit_xml_relpath = relative_input_path(raw_junit)
+        if ".git" in junit_xml_relpath.split("/"):
+            raise ValueError("acceptance_command.junit_xml_relpath must not reference .git")
+        if read_only:
+            raise ValueError("acceptance_command.junit_xml_relpath cannot be used with read_only_detached")
+    normalized: dict[str, Any] = {
+        "argv": argv,
+        "timeout_seconds": timeout,
+        "isolation": isolation,
+        "expose_output": expose_output,
+        "read_only_detached": read_only,
+    }
+    if immutable_paths:
+        normalized["immutable_paths"] = immutable_paths
+    if overlay_from_baseline:
+        normalized["overlay_from_baseline"] = overlay_from_baseline
+    if min_tests_executed is not None:
+        normalized["min_tests_executed"] = min_tests_executed
+    if junit_xml_relpath is not None:
+        normalized["junit_xml_relpath"] = junit_xml_relpath
     if len(canonical_json_bytes(normalized)) > MAX_ACCEPTANCE_COMMAND_BYTES:
         raise ValueError(f"acceptance_command exceeds maximum serialized size ({MAX_ACCEPTANCE_COMMAND_BYTES} bytes)")
     return normalized
