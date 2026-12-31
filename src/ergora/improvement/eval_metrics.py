@@ -113,7 +113,7 @@ def summarize(rows: list[dict], *, independent_binomial: bool) -> dict:
         is_false_blocker = row.get("adjudicated_false_blocker") is True
         if is_fabricated:
             fabricated += 1
-        elif is_false_blocker:
+        if is_false_blocker:
             false_blockers += 1
         if row.get("decision") == "request-changes" or is_fabricated:
             blocked += 1

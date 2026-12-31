@@ -45,6 +45,7 @@ _SPLIT_META_KEYS = (
     "split",
     "holdout_epoch",
     "max_holdout_queries",
+    "holdout_input_limits",
     "case_input_digests",
     "candidate_quality",
     "dev_optimization_id",
@@ -833,14 +834,44 @@ def _comparison_status(
     return "eligible", winner, verdict
 
 
-def _prior_case_digests(state: State, db, prior: dict) -> list[str]:
-    digests = prior.get("case_input_digests")
-    if isinstance(digests, list):
-        return [d for d in digests if isinstance(d, str)]
+def _is_split_custody_record(prior: dict) -> bool:
+    return any(
+        k in prior
+        for k in ("split", "holdout_epoch", "max_holdout_queries", "holdout_input_limits", "case_input_digests")
+    )
+
+
+def _prior_case_digests(state: State, db, prior: dict, *, strict: bool = False) -> list[str]:
+    if "case_input_digests" in prior:
+        digests = prior["case_input_digests"]
+        if (
+            not isinstance(digests, list)
+            or not digests
+            or any(not isinstance(d, str) or not re.fullmatch("[0-9a-f]{64}", d) for d in digests)
+        ):
+            raise ValueError("Unverifiable historical holdout custody record: malformed case_input_digests")
+        return list(digests)
     prior_blob = prior.get("comparison_archive_blob")
-    if isinstance(prior_blob, str):
-        prior_archive = json.loads(blobs.get_blob(state, prior_blob, db=db))
-        return [c["input_digest"] for c in prior_archive["body"]["binding"].get("cases", [])]
+    if isinstance(prior_blob, str) and re.fullmatch("[0-9a-f]{64}", prior_blob):
+        try:
+            prior_archive = json.loads(blobs.get_blob(state, prior_blob, db=db))
+            cases = prior_archive["body"]["binding"].get("cases", [])
+            digests = [c["input_digest"] for c in cases]
+        except Exception as err:
+            if strict:
+                raise ValueError("Unverifiable historical holdout custody record: unreadable archive") from err
+            return []
+        if (
+            not isinstance(digests, list)
+            or (strict and not digests)
+            or any(not isinstance(d, str) or not re.fullmatch("[0-9a-f]{64}", d) for d in digests)
+        ):
+            if strict:
+                raise ValueError("Unverifiable historical holdout custody record: malformed archive cases")
+            return []
+        return digests
+    if strict:
+        raise ValueError("Unverifiable historical holdout custody record: missing archive digest")
     return []
 
 
@@ -970,8 +1001,17 @@ def verify_comparison_optimization(
         prior_holdout_digests: set[str] = set()
         prior_non_holdout_digests: set[str] = set()
         for prior in prior_docs:
-            p_digests = _prior_case_digests(state, db, prior)
-            if prior.get("split") == "sealed_holdout":
+            prior_split = prior.get("split")
+            if ("split" in prior and prior_split is None) or prior_split not in (None, "dev", "sealed_holdout"):
+                raise ValueError("Unverifiable historical holdout custody record: invalid split")
+            has_holdout_meta = any(
+                k in prior for k in ("holdout_epoch", "max_holdout_queries", "holdout_input_limits")
+            )
+            if prior_split != "sealed_holdout" and has_holdout_meta:
+                raise ValueError("Unverifiable historical holdout custody record: inconsistent holdout metadata")
+            strict_prior = _is_split_custody_record(prior) or (split == "sealed_holdout")
+            p_digests = _prior_case_digests(state, db, prior, strict=strict_prior)
+            if prior_split == "sealed_holdout":
                 prior_holdout_digests.update(p_digests)
             else:
                 prior_non_holdout_digests.update(p_digests)
@@ -1015,14 +1055,34 @@ def verify_comparison_optimization(
                     if prior.get("split") != "sealed_holdout":
                         continue
                     prior_archive_sha = prior.get("comparison_archive_blob")
-                    prior_digests = set(_prior_case_digests(state, db, prior))
-                    prior_limit = prior.get("max_holdout_queries")
-                    if type(prior_limit) is not int or prior_limit < 1:
-                        prior_limit = DEFAULT_MAX_HOLDOUT_QUERIES
+                    if not isinstance(prior_archive_sha, str) or not re.fullmatch("[0-9a-f]{64}", prior_archive_sha):
+                        raise ValueError("Unverifiable historical holdout custody record: missing archive digest")
+                    prior_digests = set(_prior_case_digests(state, db, prior, strict=True))
+                    prior_default_limit = prior.get("max_holdout_queries")
+                    if prior_default_limit is None:
+                        prior_default_limit = DEFAULT_MAX_HOLDOUT_QUERIES
+                    elif type(prior_default_limit) is not int or prior_default_limit < 1:
+                        raise ValueError("Unverifiable historical holdout custody record: invalid max_holdout_queries")
+                    has_input_limits = "holdout_input_limits" in prior
+                    prior_input_limits = prior.get("holdout_input_limits")
+                    if has_input_limits and (
+                        not isinstance(prior_input_limits, dict)
+                        or any(
+                            not isinstance(k, str) or not re.fullmatch("[0-9a-f]{64}", k) or type(v) is not int or v < 1
+                            for k, v in prior_input_limits.items()
+                        )
+                        or set(prior_input_limits.keys()) != prior_digests
+                    ):
+                        raise ValueError("Unverifiable historical holdout custody record: invalid holdout_input_limits")
                     for digest_item in case_input_digests:
                         if digest_item in prior_digests:
-                            effective_limits[digest_item] = min(effective_limits[digest_item], prior_limit)
-                            if isinstance(prior_archive_sha, str) and prior_archive_sha != archive_sha:
+                            item_limit = (
+                                prior_input_limits[digest_item]
+                                if has_input_limits and isinstance(prior_input_limits, dict)
+                                else prior_default_limit
+                            )
+                            effective_limits[digest_item] = min(effective_limits[digest_item], item_limit)
+                            if prior_archive_sha != archive_sha:
                                 seen_archives[digest_item].add(prior_archive_sha)
 
                 exhausted = sorted(
@@ -1034,7 +1094,8 @@ def verify_comparison_optimization(
                         f"holdout_budget_exhausted: sealed_holdout query budget ({strictest}) exceeded for "
                         f"{len(exhausted)} case input digest(s); rotate to a fresh holdout_epoch"
                     )
-                split_meta["max_holdout_queries"] = min(effective_limits.values()) if effective_limits else current_budget
+                split_meta["max_holdout_queries"] = current_budget
+                split_meta["holdout_input_limits"] = effective_limits
 
                 # Derive dev_vs_holdout_gap strictly from an authenticated dev comparison record.
                 matched_dev: dict | None = None

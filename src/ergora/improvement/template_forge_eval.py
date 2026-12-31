@@ -1339,6 +1339,11 @@ def objective_qualification(repeats: Iterable[Iterable[tuple[str | None, bool]]]
     return {"target_passes": dict(totals), "qualification": "qualified" if totals and qualified else "ineligible"}
 
 
+def _row_cost_exact(row: dict) -> Decimal:
+    exact = row.get("normalized_cost_micros_exact")
+    return exact if isinstance(exact, Decimal) else Decimal(row["cost_micros"])
+
+
 def _summary(cases: tuple[CaseSpec, ...], repeats: list[list[dict]], pins: dict) -> dict:
     rows = [row for group in repeats for row in group]
     violations = sum(r["violations"] for r in rows)
@@ -1354,18 +1359,8 @@ def _summary(cases: tuple[CaseSpec, ...], repeats: list[list[dict]], pins: dict)
     if rejected or uncertain:
         qualification["qualification"] = "rejected" if rejected else "inconclusive"
     scores = [_balanced(cases, group) for group in repeats]
-    costs: list[int] = []
-    for group in repeats:
-        if all(isinstance(row.get("normalized_cost_micros_exact"), Decimal) for row in group):
-            repeat_exact = sum((row["normalized_cost_micros_exact"] for row in group), Decimal(0))
-            costs.append(_round_micros(repeat_exact))
-        else:
-            costs.append(sum(row["cost_micros"] for row in group))
-    total_cost_micros = (
-        _round_micros(sum((row["normalized_cost_micros_exact"] for row in rows), Decimal(0)))
-        if rows and all(isinstance(row.get("normalized_cost_micros_exact"), Decimal) for row in rows)
-        else sum(costs)
-    )
+    costs = [_round_micros(sum((_row_cost_exact(row) for row in group), Decimal(0))) for group in repeats]
+    total_cost_micros = _round_micros(sum((_row_cost_exact(row) for row in rows), Decimal(0)))
     contexts = {case.case_id: [group[i].get("measurement_context") for group in repeats]
                 for i, case in enumerate(cases) if any("measurement_context" in group[i] for group in repeats)}
     token_summary: dict[str, Any] = {}
@@ -1382,11 +1377,11 @@ def _summary(cases: tuple[CaseSpec, ...], repeats: list[list[dict]], pins: dict)
                 regime,
                 {
                     "observations": 0, "effective_tokens": 0, "normalized_exact": Decimal(0),
-                    "cost_micros": 0, "_eff_ok": True, "_norm_ok": True,
+                    "cost_exact": Decimal(0), "_eff_ok": True, "_norm_ok": True,
                 },
             )
             bucket["observations"] += 1
-            bucket["cost_micros"] += r["cost_micros"]
+            bucket["cost_exact"] += _row_cost_exact(r)
             if r.get("effective_tokens") is None:
                 bucket["_eff_ok"] = False
             else:
@@ -1400,7 +1395,7 @@ def _summary(cases: tuple[CaseSpec, ...], repeats: list[list[dict]], pins: dict)
                 "observations": b["observations"],
                 "effective_tokens": b["effective_tokens"] if b["_eff_ok"] else None,
                 "normalized_cost_micros": _round_micros(b["normalized_exact"]) if b["_norm_ok"] else None,
-                "cost_micros": _round_micros(b["normalized_exact"]) if b["_norm_ok"] else b["cost_micros"],
+                "cost_micros": _round_micros(b["cost_exact"]),
             }
             for regime, b in sorted(by_regime.items())
         }
@@ -1465,16 +1460,19 @@ def _paired_direction(values: list[float], tolerance: float) -> tuple[int, bool]
 def _same_regime_proven(left: dict, right: dict, a: dict, b: dict, binding: dict) -> bool:
     """Return True only when positive same-vendor/model regime equivalence is established."""
     a_id, b_id = _runtime_identity(a), _runtime_identity(b)
-    if a_id != b_id:
-        return False
     has_token_side = ("by_regime" in left) or ("by_regime" in right) or (binding.get("pricing_table") is not None)
     if not has_token_side:
-        return True
+        if a_id == (None, None) and b_id == (None, None):
+            return True
+        return a_id == b_id and a_id[0] is not None and a_id[1] is not None
+    if a_id != b_id or a_id[0] is None or a_id[1] is None:
+        return False
     if not left.get("regime_complete") or not right.get("regime_complete"):
         return False
     left_regimes = set((left.get("by_regime") or {}).keys())
     right_regimes = set((right.get("by_regime") or {}).keys())
-    return len(left_regimes) == 1 and left_regimes == right_regimes
+    expected_regime = f"{a_id[0]}/{a_id[1]}"
+    return left_regimes == right_regimes == {expected_regime}
 
 
 def _covers(left: dict, right: dict) -> bool:

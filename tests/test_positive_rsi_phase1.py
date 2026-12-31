@@ -3539,6 +3539,52 @@ def test_efficiency_objective_allows_sharper_prompt_with_lower_runtime_cost(forg
     )
     assert v_prop["status"] == "rejected" and v_simp["status"] == "eligible"
 
+    # Per-input ceiling isolation: a tighter limit on input X does NOT leak onto unrelated input Y
+    x_case = forge.CaseSpec("px", "8" * 64, "review_fault", {"required_defects": ["scope"]})
+    y_case = forge.CaseSpec("py", "9" * 64, "review_fault", {"required_defects": ["scope"]})
+    arms_xy = {"incumbent": arms_3["incumbent"], "simplified": arms_3["simplified"]}
+    r_x = make_runner()
+    m_x = _manifest(arms_xy, r_x, cases=(x_case,), improvement_objective="simplification",
+                    split="sealed_holdout", holdout_epoch="ep-x", max_holdout_queries=2, sampling={"seed": 31})
+    _grader(monkeypatch, lambda *_args: {"decision": "request-changes", "defects": ["scope"], "audited": True})
+    arch_x = r_x.compare(arms_xy, m_x, key=key)
+    v_x = rsi_custody.verify_comparison_optimization(
+        state, project="demo", target={"kind": "workflow", "id": "review"},
+        improvement_objective="simplification", incumbent_digest=inc_3,
+        candidate_digest=arms_xy["simplified"].digests()["workflow_digest"],
+        archive_bytes=arch_x, trust_key=key,
+    )
+    assert v_x["holdout_input_limits"] == {x_case.input_digest: 2}
+
+    r_xy = make_runner()
+    m_xy = _manifest(arms_xy, r_xy, cases=(x_case, y_case), improvement_objective="simplification",
+                     split="sealed_holdout", holdout_epoch="ep-xy", max_holdout_queries=5, sampling={"seed": 32})
+    arch_xy = r_xy.compare(arms_xy, m_xy, key=key)
+    v_xy = rsi_custody.verify_comparison_optimization(
+        state, project="demo", target={"kind": "workflow", "id": "review"},
+        improvement_objective="simplification", incumbent_digest=inc_3,
+        candidate_digest=arms_xy["simplified"].digests()["workflow_digest"],
+        archive_bytes=arch_xy, trust_key=key,
+    )
+    assert v_xy["holdout_input_limits"] == {x_case.input_digest: 2, y_case.input_digest: 5}
+    assert v_xy["max_holdout_queries"] == 5
+
+    # Corrupted historical sealed_holdout record fails closed (never silently skipped!)
+    with state.transaction() as db:
+        corrupt_doc = {**v_x, "case_input_digests": "corrupted"}
+        db.execute("UPDATE optimizations SET document=? WHERE id=?", (json.dumps(corrupt_doc), v_x["id"]))
+    r_y2 = make_runner()
+    m_y2 = _manifest(arms_xy, r_y2, cases=(y_case,), improvement_objective="simplification",
+                     split="sealed_holdout", holdout_epoch="ep-y2", max_holdout_queries=5, sampling={"seed": 33})
+    arch_y2 = r_y2.compare(arms_xy, m_y2, key=key)
+    with pytest.raises(ValueError, match="Unverifiable historical holdout custody record"):
+        rsi_custody.verify_comparison_optimization(
+            state, project="demo", target={"kind": "workflow", "id": "review"},
+            improvement_objective="simplification", incumbent_digest=inc_3,
+            candidate_digest=arms_xy["simplified"].digests()["workflow_digest"],
+            archive_bytes=arch_y2, trust_key=key,
+        )
+
 
 
 

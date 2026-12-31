@@ -1831,6 +1831,29 @@ def test_cross_vendor_pricing_table_normalization_and_token_validation(arms, run
     assert r_anon["winner_arm"] is None and r_anon["comparative_verdict"] == "inconclusive"
     assert r_anon["paired_deltas"]["P-I"]["burden_uncertain"] is True
 
+    # Self-reported token_usage regime CANNOT substitute for missing authenticated runtime_config identity
+    _grader(monkeypatch, lambda arm, *_: {**_OK, "cost_micros": 100 if arm == "incumbent" else 50, "token_usage": valid_usage})
+    r_self_rep = forge.host_check_receipt(
+        replace(runner, logs=runner.logs.with_name("cross-self-reported")).compare(arms, _manifest(arms, runner, (_FEATURE,)), key=key),
+        arms, _manifest(arms, runner, (_FEATURE,)), key=key,
+    )
+    assert r_self_rep["winner_arm"] is None and r_self_rep["comparative_verdict"] == "inconclusive"
+    assert r_self_rep["paired_deltas"]["P-I"]["burden_uncertain"] is True
+
+    # Exact Decimal accumulation across mixed normalized + integer observations (0.4 + 0.4 + 1 = 1.8 -> rounds ONCE to 2)
+    from decimal import Decimal
+    mixed_rows = [
+        {"passed": True, "quality_score": 1.0, "controls_intact": True, "completed": True, "inconclusive": False,
+         "violations": 0, "fabricated_allegations": 0, "cost_micros": 0, "normalized_cost_micros_exact": Decimal("0.4")},
+        {"passed": True, "quality_score": 1.0, "controls_intact": True, "completed": True, "inconclusive": False,
+         "violations": 0, "fabricated_allegations": 0, "cost_micros": 0, "normalized_cost_micros_exact": Decimal("0.4")},
+        {"passed": True, "quality_score": 1.0, "controls_intact": True, "completed": True, "inconclusive": False,
+         "violations": 0, "fabricated_allegations": 0, "cost_micros": 1},
+    ]
+    mixed_cases = tuple(replace(_FEATURE, case_id=f"m{i}", input_digest=f"{i}" * 64) for i in range(3))
+    mixed_summary = forge._summary(mixed_cases, [mixed_rows], {})
+    assert mixed_summary["cost_micros"] == 2 and mixed_summary["repeat_cost_micros"] == [2]
+
     # Exact Decimal accumulation without premature per-observation rounding (4 * 0.4 micros = 1.6 -> rounds ONCE to 2)
     frac_pricing = {"codex/gpt-5.4": {"uncached_input": 400.0, "cached_input": 0, "cache_write": 0, "output": 0, "reasoning": 0}}
     frac_cases = tuple(replace(_FEATURE, case_id=f"c{i}", input_digest=f"{i}" * 64) for i in range(4))

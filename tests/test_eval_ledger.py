@@ -1050,3 +1050,12 @@ def test_eval_ledger_and_d3_split_upstream_bugs_false_blockers_and_fabrications(
     assert report_fb["d3"]["adjudicated_false_blocker_rate"] == 1.0
     assert report_fb["d3"]["unclassified_clean_blocks"] == 0
 
+    # A row with BOTH fabricated_allegations=True and adjudicated_false_blocker=True increments both rates independently
+    both_summary = eval_metrics.summarize([{
+        "kind": "clean_twin", "status": "completed", "decision": "request-changes", "violations": [],
+        "ground_truth": "clean", "fabricated_allegations": True, "adjudicated_false_blocker": True,
+    }], independent_binomial=False)
+    assert both_summary["d3"]["fabrication_rate"] == 1.0
+    assert both_summary["d3"]["adjudicated_false_blocker_rate"] == 1.0
+    assert both_summary["d3"]["unclassified_clean_blocks"] == 0
+
