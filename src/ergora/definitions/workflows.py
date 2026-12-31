@@ -465,6 +465,20 @@ def preset_roles(preset: str | None) -> set[str] | None:
     return set(entry["roles"])
 
 
+def preset_workflow_definition(workflow_id: str, workflow_version: str) -> dict | None:
+    """Read a bundled preset workflow.json definition without installing or materializing skills."""
+    wf_json = _PRESETS / "workflows" / workflow_id / "workflow.json"
+    if not wf_json.is_file():
+        return None
+    doc = parse_json(
+        read_regular_bytes(wf_json, max_bytes=1_048_576, reject_symlink_ancestors=True).decode("utf-8"),
+        "workflow preset",
+        finite=True,
+        bounded=True,
+    )
+    return doc if isinstance(doc, dict) and doc.get("version") == workflow_version else None
+
+
 def _preset_root_identity(root: object) -> tuple[str, str, str]:
     if not isinstance(root, dict) or root.get("kind") not in (None, "workflow"):
         raise ValueError("Preset projections require a workflow root reference")

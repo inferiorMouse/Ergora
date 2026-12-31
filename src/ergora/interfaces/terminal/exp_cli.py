@@ -11,7 +11,7 @@ from pathlib import Path
 
 import yaml
 
-from ergora.improvement import incident_clusters, rsi_custody, rsi_feedback
+from ergora.improvement import incident_clusters, rsi_custody, rsi_feedback, template_forge_compare
 from ergora.operations import experience, rsi_observability
 from ergora.stdio import emit_utf8
 from ergora.storage import assets
@@ -24,12 +24,20 @@ def _verify_comparison(state, **options):
     return rsi_custody.verify_comparison_optimization(state, **options)["verification_receipt"]
 
 
+def _compare_arms(state, **options):
+    out_path = options.pop("archive_out")
+    archive, summary = template_forge_compare.run_comparison(state, **options)
+    _write_exclusive_archive(out_path, archive)
+    return {**summary, "out": str(out_path)}
+
+
 _ACTIONS = {
     "list": experience.list_runs, "show": experience.show_run, "failures": experience.cluster_failures,
     "telemetry": rsi_observability.bucketed_telemetry, "audit": rsi_observability.passive_affordance_audit,
     "trajectories": rsi_observability.trajectory_view,
     "opportunities": rsi_observability.positive_opportunities,
     "scaffold-forge": rsi_observability.scaffold_forge_from_opportunity,
+    "compare": _compare_arms,
     "diff": experience.diff_runs, "read": experience.read_ref, "inspect": experience.inspect_incidents,
     "dismiss": rsi_observability.dismiss_advisory, "triage": experience.triage_packet,
     "decisions": rsi_custody.list_optimizations, "history": rsi_custody.optimization_history,
@@ -111,7 +119,7 @@ def register_exp_parser(commands):
 
     scaffold = action(
         "scaffold-forge",
-        "Build an advisory template-forge brief and 3-arm comparison manifest skeleton from an opportunity_key",
+        "Build an advisory template-forge brief and comparison manifest skeleton from an opportunity_key",
     )
     scaffold.add_argument(
         "--opportunity",
@@ -131,6 +139,39 @@ def register_exp_parser(commands):
     scaffold.add_argument(
         "--out", type=Path, metavar="DIR",
         help="Write forge_task.md, comparison_manifest_template.json, and scaffold.json into a new directory (fails closed if it exists)",
+    )
+
+    compare = action(
+        "compare",
+        "Run HostRunner.compare with pinned observations and emit a host-signed comparison archive",
+    )
+    compare.add_argument(
+        "--manifest", dest="manifest_path", type=Path, required=True,
+        help="Comparison manifest JSON file declaring cases, scope, objective, and limits",
+    )
+    compare.add_argument(
+        "--arm", dest="arm_specs", action="append", metavar="ROLE=DIR", required=True,
+        help="Comparison arm role and compiled manifest or workflow bundle directory (repeatable)",
+    )
+    compare.add_argument(
+        "--observations", dest="observations_path", type=Path, required=True,
+        help="Pre-collected case observations JSON file (symlink-safe)",
+    )
+    compare.add_argument(
+        "--key-file", dest="key_path", type=Path, required=True,
+        help="Regular file containing the host HMAC key (32 to 4096 bytes)",
+    )
+    compare.add_argument(
+        "--out", type=Path, required=True,
+        help="New file path for the signed comparison archive (exclusive atomic 0600 write)",
+    )
+    compare.add_argument(
+        "--deps-dir", type=Path,
+        help="Optional staged dependency directory (agent/<digest>, workflow/<digest>) for raw workflow bundles",
+    )
+    compare.add_argument(
+        "--timeout", type=float, default=30.0,
+        help="Seconds per grader observation (default %(default)s)",
     )
 
     diff = action("diff", "Compare two run snapshots")
@@ -325,6 +366,12 @@ def _options(args):
         options["applicability_scope"] = scope
     if args.operation == "scaffold-forge" and args.out is not None:
         _validate_scaffold_out_dir(args.out)
+    if args.operation == "compare":
+        options.pop("project", None)
+        if args.out is None:
+            raise ValueError("exp compare requires --out")
+        options["archive_out"] = _validate_archive_out_path(args.out)
+        options["arm_paths"] = _parse_compare_arms(options.pop("arm_specs"))
     if args.operation == "adopt":
         options["promotion"] = rsi_custody.Promotion(options.pop("verification_receipt"), options.pop("selected_digest"),
                                                      options.pop("operator_approved"))
@@ -402,6 +449,44 @@ def _render(result, home):
             else empty
         )
     return rendered
+
+
+def _parse_compare_arms(specs: list[str]) -> dict[str, Path]:
+    arms: dict[str, Path] = {}
+    for spec in specs:
+        role, sep, raw_path = spec.partition("=")
+        role = role.strip()
+        raw_path = raw_path.strip()
+        if not sep or not role or not raw_path:
+            raise ValueError("--arm requires ROLE=DIR (e.g. --arm incumbent=/path/to/arm)")
+        if role in arms:
+            raise ValueError(f"Duplicate --arm role: {role}")
+        arms[role] = Path(raw_path)
+    return arms
+
+
+def _validate_archive_out_path(path: Path) -> Path:
+    if ".." in path.parts or (path.anchor and not path.is_absolute()) or not path.name:
+        raise ValueError("Archive output path requires a complete path without traversal segments")
+    absolute = path.absolute()
+    for ancestor in (*reversed(absolute.parents), absolute):
+        if os.path.lexists(ancestor) and assets.is_link(ancestor):
+            raise ValueError("Archive output path cannot traverse or target a symbolic link")
+    if os.path.lexists(absolute):
+        raise ValueError("Archive output already exists. Choose a new file")
+    return absolute
+
+
+def _write_exclusive_archive(path: Path, encoded: bytes) -> None:
+    absolute = _validate_archive_out_path(path)
+    with assets.fixed_directory(absolute.parent, "Archive output", create=True) as fd:
+        try:
+            if fd is None:
+                assets.write_atomic_bytes(absolute, encoded, mode=0o600, exclusive=True)
+            else:
+                assets.write_exclusive_bytes_at(fd, absolute.name, encoded)
+        except FileExistsError:
+            raise ValueError("Archive output already exists. Choose a new file") from None
 
 
 def _write_receipt(path, encoded):

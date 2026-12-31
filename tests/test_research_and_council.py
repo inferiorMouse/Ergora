@@ -306,7 +306,7 @@ def test_forge_preview_and_start_authenticate_the_same_spilled_dossier(council_p
 
 
 @pytest.mark.usefixtures("supported_headless_preflight")
-def test_critic_failure_and_missing_family_cannot_open_a_writer(council_project):
+def test_critic_failure_and_missing_family_cannot_open_a_writer(council_project, forge_host):
     state = council_project
     calls = []
 
@@ -315,7 +315,11 @@ def test_critic_failure_and_missing_family_cannot_open_a_writer(council_project)
         return {"status": "failed", "error": "Offline critic unavailable"}
 
     with pytest.raises(ValueError) as stopped:
-        engine.start_run(state, raw_config=_forge(state), options=engine.StartOptions(with_design_council=True, leaf_runner=fail))
+        engine.start_run(
+            state,
+            raw_config=_forge(state, acceptance_command=forge_host.command),
+            options=engine.StartOptions(with_design_council=True, leaf_runner=fail),
+        )
     assert calls and set(calls) == {"inspector"}
     for row in engine.list_runs(state):
         assert row["workflow"].startswith("ergora-design-council")
@@ -331,12 +335,19 @@ def test_critic_failure_and_missing_family_cannot_open_a_writer(council_project)
                                           "routing": routing}, options=engine.StartOptions(leaf_runner=fail))
     assert not calls and all(family in str(error.value) for family in ("gemini", "gpt"))
     with pytest.raises(ValueError) as error:
-        engine.start_run(state, raw_config=_forge(state, routing=routing), options=engine.StartOptions(leaf_runner=fail))
+        engine.start_run(
+            state,
+            raw_config=_forge(state, routing=routing, acceptance_command=forge_host.command),
+            options=engine.StartOptions(leaf_runner=fail),
+        )
     assert not calls and all(family in str(error.value) for family in ("gemini", "gpt"))
     for allowed, missing in (("codex", "gemini"), ("antigravity-cli", "gpt")):
         with pytest.raises(ValueError) as blocked:
-            engine.start_run(state, raw_config=_forge(state, routing={"allowed_backends": [allowed]}),
-                             options=engine.StartOptions(with_design_council=True, leaf_runner=fail))
+            engine.start_run(
+                state,
+                raw_config=_forge(state, routing={"allowed_backends": [allowed]}, acceptance_command=forge_host.command),
+                options=engine.StartOptions(with_design_council=True, leaf_runner=fail),
+            )
         assert not calls and missing in str(blocked.value)
 
 
@@ -471,7 +482,7 @@ def test_council_documents_require_the_evidence_channel_before_research_or_dispa
 
 
 @pytest.mark.usefixtures("supported_headless_preflight", "source_task_mcp")
-def test_operator_feedback_cannot_import_web_evidence_between_admission_and_dispatch(council_project, monkeypatch):
+def test_operator_feedback_cannot_import_web_evidence_between_admission_and_dispatch(council_project, forge_host, monkeypatch):
     state = council_project
     projects.bind(state, "example", "research", {"tool": "urls"}, 1)
     _download(monkeypatch, b"reference")
@@ -494,7 +505,7 @@ def test_operator_feedback_cannot_import_web_evidence_between_admission_and_disp
             engine.append_note(state, queued["run_id"], "Check this", source=evidence)
         assert not engine.inspect_run(state, queued["run_id"])["feedback_notes"]
 
-    run = engine.start_run(state, raw_config=_forge(state), options=engine.StartOptions(
+    run = engine.start_run(state, raw_config=_forge(state, acceptance_command=forge_host.command), options=engine.StartOptions(
         human_gates=("author-and-pack",), leaf_runner=_proposal))
     decision_id = run["pending_decision"]["decision_id"]
     note = "Describe the design-dossier format."
@@ -577,12 +588,13 @@ def test_focus_rejects_changed_oid_and_fresh_research_before_dispatch(council_pr
 
 
 @pytest.mark.usefixtures("source_task_mcp", "supported_headless_preflight")
-def test_forge_recommendation_is_visible_before_spend_and_silent_on_minor_edits(council_project, tmp_path, capsys):
+def test_forge_recommendation_is_visible_before_spend_and_silent_on_minor_edits(council_project, forge_host, tmp_path, capsys):
     from ergora.interfaces import cli
 
     state = council_project
     config = tmp_path / "start.json"
-    config.write_text(json.dumps(_forge(state)))
+    forge_cfg = _forge(state, acceptance_command=forge_host.command)
+    config.write_text(json.dumps(forge_cfg))
     start = ["--home", str(state.root), "run", "start", str(config)]
     assert cli.main([*start, "--preview", "--json"]) == 0
     advice = json.loads(capsys.readouterr().out)["diagnostics"]
@@ -605,10 +617,10 @@ def test_forge_recommendation_is_visible_before_spend_and_silent_on_minor_edits(
     assert not research.listing(state, "example")["runs"]
     for goal in ("Fix a typo in the new workflow", "Change wording about verification", "Add a workflow README",
                  "修改验证文案"):
-        assert not engine.preview_start(state, raw_config=_forge(state, goal=goal))["diagnostics"]
+        assert not engine.preview_start(state, raw_config=_forge(state, goal=goal, acceptance_command=forge_host.command))["diagnostics"]
     for goal in ("Change topology to use a join", "Redesign authorization and isolation", "重新设计验证与验收",
                  "Add a verification stage", "Change the writer permissions"):
-        assert engine.preview_start(state, raw_config=_forge(state, goal=goal))["diagnostics"] == advice
+        assert engine.preview_start(state, raw_config=_forge(state, goal=goal, acceptance_command=forge_host.command))["diagnostics"] == advice
 
 
 @pytest.mark.usefixtures("supported_headless_preflight", "source_task_mcp")

@@ -19,7 +19,7 @@ from ergora.autopilot.coordination import distillation, engine
 from ergora.autopilot.policy import profiles, slice_metrics
 from ergora.configuration import projects
 from ergora.definitions.workflows import presets_by_id
-from ergora.interfaces.terminal import measurement_provider
+from ergora.interfaces.terminal import counterfactual_provider, measurement_provider
 from ergora.interfaces.terminal.exp_cli import maybe_emit_advisory
 from ergora.review import findings as review_findings
 from ergora.review import ledger, tiering
@@ -1058,6 +1058,22 @@ def _run_provider(state: State, args: Any):
     return load(engine.inspect_run(state, args.run_id)["admission"]) if load else None
 
 
+def _counterfactual_provider_loader(state: State, args: Any):
+    spec_path = getattr(args, "counterfactual_provider", None)
+    if spec_path is None:
+        return None
+    if getattr(args, "preview", False):
+        counterfactual_provider.validate_spec(spec_path, workspace_dir=getattr(args, "workspace_dir", None))
+    return partial(counterfactual_provider.load, spec_path, state=state)
+
+
+def _run_counterfactual_provider(state: State, args: Any):
+    spec_path = getattr(args, "counterfactual_provider", None)
+    if spec_path is None:
+        return None
+    return counterfactual_provider.load(spec_path, engine.inspect_run(state, args.run_id)["admission"], state=state)
+
+
 def _handle_start(state: State, args: Any) -> int:
     if bool(args.config is not None) == bool(args.profile is not None):
         raise ValueError("Provide either a config file path or --profile NAME (not both)")
@@ -1071,16 +1087,23 @@ def _handle_start(state: State, args: Any) -> int:
                                                             "workspace_dir", "codex_config", *tiering.REVIEW_OPTIONS)}
     acceptance_args = getattr(args, "acceptance_arg", None)
     acceptance_iso = getattr(args, "acceptance_isolation", None)
+    acceptance_read_only_detached = bool(getattr(args, "acceptance_read_only_detached", False))
     acceptance_timeout = getattr(args, "acceptance_timeout", None)
     acceptance_command: dict[str, Any] | None = None
     if acceptance_args is not None:
         acceptance_command = {"argv": list(acceptance_args)}
         if acceptance_iso is not None:
             acceptance_command["isolation"] = acceptance_iso
+        elif acceptance_read_only_detached:
+            acceptance_command["isolation"] = "detached-worktree"
+        if acceptance_read_only_detached:
+            acceptance_command["read_only_detached"] = True
         if acceptance_timeout is not None:
             acceptance_command["timeout_seconds"] = acceptance_timeout
-    elif acceptance_iso is not None or acceptance_timeout is not None:
-        raise ValueError("--acceptance-isolation and --acceptance-timeout require --acceptance-arg")
+    elif acceptance_iso is not None or acceptance_timeout is not None or acceptance_read_only_detached:
+        raise ValueError(
+            "--acceptance-isolation, --acceptance-read-only-detached, and --acceptance-timeout require --acceptance-arg"
+        )
     overrides.update(human_gates=args.human_gate, auto_accept=True if args.auto_accept else None,
                      inactivity_timeout_seconds=getattr(args, "inactivity_timeout", None),
                      checkpoint_ttl_seconds=args.checkpoint_ttl, evidence_files=args.evidence_file,
@@ -1090,6 +1113,7 @@ def _handle_start(state: State, args: Any) -> int:
                      acceptance_command=acceptance_command)
     overrides.update(_council_arguments(args))
     overrides["measurement_provider_loader"] = _provider_loader(args)
+    overrides["counterfactual_provider_loader"] = _counterfactual_provider_loader(state, args)
     options = engine.bind_start_options(overrides, auto_advance=not args.no_advance, on_event=on_event)
     if getattr(args, "preview", False):
         preview = engine.preview_start(state, profile_name=args.profile, config_path=args.config, options=options)
@@ -1143,7 +1167,13 @@ def _handle_events(state: State, args: Any) -> int:
 def _handle_advance(state: State, args: Any) -> int:
     on_event = _build_stream_callback(bool(getattr(args, "stream", False)), str(getattr(args, "stream_format", "human")))
     runner = engine.retry_failed_run if getattr(args, "retry_failed", False) else engine.advance_run
-    run = runner(state, args.run_id, on_event=on_event, measurement_provider=_run_provider(state, args))
+    run = runner(
+        state,
+        args.run_id,
+        on_event=on_event,
+        measurement_provider=_run_provider(state, args),
+        counterfactual_provider=_run_counterfactual_provider(state, args),
+    )
     return _emit_run(args, run, _execution_exit_code(run))
 
 
@@ -1180,6 +1210,7 @@ def _handle_decide(state: State, args: Any) -> int:
         engine.DecisionOptions(
             note=args.note,
             measurement_provider=_run_provider(state, args),
+            counterfactual_provider=_run_counterfactual_provider(state, args),
             expected_decision_id=args.decision_id,
             auto_advance=not bool(args.no_advance),
             on_event=on_event,

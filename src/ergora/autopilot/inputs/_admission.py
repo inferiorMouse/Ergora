@@ -19,6 +19,7 @@ from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.definitions import evidence_report, graph_contracts, skill_material
 from ergora.definitions import workflows as workflow_definitions
 from ergora.graph import kernel
+from ergora.improvement.template_forge_eval import COUNTERFACTUAL_CHECK
 from ergora.review import findings, preflight, tiering
 from ergora.runtime import landlock
 from ergora.storage import blobs
@@ -725,6 +726,61 @@ def prepare_acceptance_command_plan(
         raise ValueError("measurement_contract requires a pinned host verifier")
     profile = ws_sandbox.acceptance_profile(command, measurement_inputs=has_mc)
     return resolved, command, profile
+
+
+def has_detached_packaging_command(acceptance_command: Mapping[str, Any] | None) -> bool:
+    """Return True when acceptance_command provides a detached-worktree packaging check."""
+    if not isinstance(acceptance_command, Mapping):
+        return False
+    return bool(
+        acceptance_command.get("read_only_detached")
+        or (
+            acceptance_command.get("isolation") == "detached-worktree"
+            and "verifier_sha256" not in acceptance_command
+        )
+    )
+
+
+def counterfactual_admission_diagnostics(
+    *,
+    requires_counterfactual: bool,
+    acceptance_command: Mapping[str, Any] | None,
+    has_counterfactual_provider: bool,
+) -> list[dict[str, Any]]:
+    """Emit an error diagnostic when a counterfactual-gated workflow lacks both provider and detached packaging."""
+    if not requires_counterfactual:
+        return []
+    if has_counterfactual_provider or has_detached_packaging_command(acceptance_command):
+        return []
+    return [{
+        "code": "missing_counterfactual_provider",
+        "severity": "error",
+        "message": (
+            f"Workflow requires host check '{COUNTERFACTUAL_CHECK}', but neither a counterfactual_provider "
+            "nor a read_only_detached acceptance_command was supplied."
+        ),
+        "remediation": (
+            "Supply --counterfactual-provider <SPEC_JSON> or a read_only_detached acceptance_command "
+            "(--acceptance-arg ... --acceptance-read-only-detached or acceptance_command.read_only_detached: true)."
+        ),
+    }]
+
+
+def require_counterfactual_readiness(
+    *,
+    requires_counterfactual: bool,
+    acceptance_command: Mapping[str, Any] | None,
+    has_counterfactual_provider: bool,
+) -> None:
+    """Fail fast before running a counterfactual-gated writer when neither provider nor detached packaging is supplied."""
+    diagnostics = counterfactual_admission_diagnostics(
+        requires_counterfactual=requires_counterfactual,
+        acceptance_command=acceptance_command,
+        has_counterfactual_provider=has_counterfactual_provider,
+    )
+    if diagnostics:
+        diag = diagnostics[0]
+        raise ValueError(f"{diag['message']} {diag['remediation']}")
 
 
 def missing_measurement_provider_diagnostic(

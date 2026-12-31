@@ -100,9 +100,20 @@ def _add_measurement_arguments(parser: Any) -> None:
                         help="Optional JSON object passed to the measurement provider factory")
 
 
+def _add_counterfactual_arguments(parser: Any) -> None:
+    parser.add_argument(
+        "--counterfactual-provider",
+        type=Path,
+        metavar="SPEC_JSON",
+        help="Trusted host-owned declarative JSON comparison provider spec outside workspace_dir "
+             "(binds arms, key_file, and manifest+observations or a pre-signed comparison archive)",
+    )
+
+
 def _register_start_parser(ops: Any) -> None:
     start_cmd = ops.add_parser("start", help="Launch an Autopilot run from a config file or saved profile")
     _add_measurement_arguments(start_cmd)
+    _add_counterfactual_arguments(start_cmd)
     start_cmd.add_argument("config", nargs="?", type=Path, help="Optional YAML/TOML/JSON config file")
     start_cmd.add_argument("--profile", help="Saved Autopilot profile name")
     start_cmd.add_argument("--json", action="store_true", help="Write JSON and use NDJSON for requested progress events")
@@ -152,6 +163,9 @@ def _register_start_parser(ops: Any) -> None:
                                 "use --acceptance-arg=--flag for dash-prefixed tokens)")
     start_cmd.add_argument("--acceptance-isolation", choices=sorted(profiles.VALID_ACCEPTANCE_ISOLATIONS),
                            help="Isolation mode for host acceptance_command (workspace or detached-worktree)")
+    start_cmd.add_argument("--acceptance-read-only-detached", action="store_true",
+                           help="Run host acceptance_command under the read_only_detached packager profile "
+                                "(requires --acceptance-arg; defaults isolation to detached-worktree)")
     start_cmd.add_argument("--acceptance-timeout", type=int, help="Timeout in seconds for host acceptance_command (1-3600)")
     start_cmd.add_argument("--mode", choices=sorted(profiles.VALID_MODES),
                            help="Override leaf execution mode (text-only or task-mcp)")
@@ -177,6 +191,7 @@ def _register_run_parsers(ops: Any) -> None:
     _register_start_parser(ops)
     advance_cmd = ops.add_parser("advance", help="Continue a runnable workflow or retry eligible failed leaves")
     _add_measurement_arguments(advance_cmd)
+    _add_counterfactual_arguments(advance_cmd)
     advance_cmd.add_argument("run_id", help="Autopilot run ID")
     advance_cmd.add_argument(
         "--retry-failed",
@@ -188,6 +203,7 @@ def _register_run_parsers(ops: Any) -> None:
 
     decide_cmd = ops.add_parser("decide", help="Choose an action offered by a pending Autopilot checkpoint")
     _add_measurement_arguments(decide_cmd)
+    _add_counterfactual_arguments(decide_cmd)
     decide_cmd.add_argument("run_id", help="Autopilot run ID")
     decide_cmd.add_argument("action", choices=engine.DECISION_ACTIONS)
     decide_cmd.add_argument("--note", help="Operator feedback or acceptance note (required for revise)")

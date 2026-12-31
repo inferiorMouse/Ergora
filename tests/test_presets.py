@@ -1619,3 +1619,12 @@ def test_evidence_report_and_measurement_reviewer_skill_contracts():
         / "SKILL.md"
     ).read_text(encoding="utf-8")
     assert "measurement_ref" in reviewer_skill and "advance_incumbent" in reviewer_skill and "discard_to_incumbent" in reviewer_skill
+
+    dev_reviewer_skill_path = (
+        presets_root / "agents" / "ergora-dev-reviewer" / "skills" / "ergora-dev-reviewer" / "SKILL.md"
+    )
+    dev_reviewer_bytes = dev_reviewer_skill_path.read_bytes()
+    assert len(dev_reviewer_bytes) <= 2647
+    consequences = dev_reviewer_bytes.decode("utf-8").split("## Check consequences", 1)[1]
+    assert "adversarial execution trace" in consequences
+    assert "passing author tests alone" in consequences
