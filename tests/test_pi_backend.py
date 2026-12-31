@@ -744,7 +744,7 @@ def test_binding_requires_an_explicit_provider_and_model(model):
 
 
 @pytest.mark.parametrize(("preset", "leaf", "expected_model", "floor", "below_floor"), [
-    ("engineering-review", "architecture", "gemini-4-neon-xhigh", "xhigh", "high"),
+    ("engineering-review", "architecture", "gemini-4-neon-high", "high", "medium"),
     ("ergora-design-council", "reliability", "gemini-4-neon-xhigh", "xhigh", "high"),
     ("training-optimization-loop", "review", "gemini-4-neon-high", "high", "medium"),
     ("training-optimization-fork", "propose", "gemini-4-neon-xhigh", "xhigh", "high"),
