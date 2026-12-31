@@ -3314,6 +3314,113 @@ def test_exp_compare_declared_arm_digests_grader_validation_and_transitive_prese
     assert ("agent", "ergora-correctness-test-reviewer") in closure_ids
 
 
+def test_sealed_holdout_query_budget_rotation_and_dev_vs_holdout_gap(forge_builder, monkeypatch):
+    state, build, make_runner, key = forge_builder
+    arms_a = {
+        "incumbent": build("incumbent", prompt="Verbose prompt. " * 15),
+        "simplified": build("simplified", prompt="Concise A."),
+    }
+    arms_b = {
+        "incumbent": arms_a["incumbent"],
+        "simplified": build("simplified", prompt="Concise B."),
+    }
+    arms_c = {
+        "incumbent": arms_a["incumbent"],
+        "simplified": build("simplified", prompt="Concise C."),
+    }
+    arms_d = {
+        "incumbent": arms_a["incumbent"],
+        "simplified": build("simplified", prompt="Concise D."),
+    }
+    inc_digest = arms_a["incumbent"].digests()["workflow_digest"]
+
+    # Validate ComparisonManifest split / holdout_epoch / max_holdout_queries constraints
+    r_bad = make_runner()
+    with pytest.raises(ValueError, match="Unsupported comparison split"):
+        _manifest(arms_a, r_bad, improvement_objective="capability", split="train").document()
+    with pytest.raises(ValueError, match="Invalid holdout_epoch"):
+        _manifest(arms_a, r_bad, improvement_objective="capability", split="dev", holdout_epoch="ep1").document()
+    with pytest.raises(ValueError, match="Invalid max_holdout_queries"):
+        _manifest(arms_a, r_bad, improvement_objective="capability", split="sealed_holdout", max_holdout_queries=0).document()
+
+    eight = [f"d{i}" for i in range(8)]
+    dev_case = forge.CaseSpec("dev-multi", "1" * 64, "review_fault", {"required_defects": eight})
+    holdout_case_1 = forge.CaseSpec("holdout-1", "2" * 64, "review_fault", {"required_defects": eight})
+    holdout_case_2 = forge.CaseSpec("holdout-2", "3" * 64, "review_fault", {"required_defects": eight})
+    primary = forge.CaseSpec("primary", "4" * 64, "review_fault", {"required_defects": ["scope"]})
+    clean = forge.CaseSpec("clean", "5" * 64, "review_clean")
+
+    def run_and_verify(arms_pair, cases, *, split, holdout_epoch=None, max_q=None, cand_defects=6, seed=1, caller_max_q=None):
+        runner = make_runner()
+        opts = {"improvement_objective": "capability", "split": split, "sampling": {"seed": seed}}
+        if holdout_epoch is not None:
+            opts["holdout_epoch"] = holdout_epoch
+        if max_q is not None:
+            opts["max_holdout_queries"] = max_q
+        manifest = _manifest(arms_pair, runner, cases=cases, **opts)
+
+        def grade(arm, case, _repeat):
+            if case.startswith("primary"):
+                return {"decision": "request-changes", "defects": ["scope"], "audited": True}
+            if case.startswith("clean"):
+                return {"decision": "approve", "defects": [], "audited": True}
+            k = cand_defects if arm == "simplified" else 2
+            return {"decision": "request-changes", "defects": eight[:k], "audited": True}
+
+        _grader(monkeypatch, grade)
+        archive = runner.compare(arms_pair, manifest, key=key)
+        cand_digest = arms_pair["simplified"].digests()["workflow_digest"]
+        return rsi_custody.verify_comparison_optimization(
+            state,
+            project="demo",
+            target={"kind": "workflow", "id": "review"},
+            improvement_objective="capability",
+            incumbent_digest=inc_digest,
+            candidate_digest=cand_digest,
+            archive_bytes=archive,
+            trust_key=key,
+            max_holdout_queries=caller_max_q,
+        )
+
+    # 1. Dev verification for candidate A: quality = mean([1.0, 7/8, 1.0]) = 23/24
+    dev_a = run_and_verify(arms_a, (primary, dev_case, clean), split="dev", cand_defects=7, seed=10)
+    assert dev_a["split"] == "dev" and dev_a["status"] == "eligible"
+    assert dev_a["candidate_quality"] == pytest.approx((1.0 + 7 / 8 + 1.0) / 3)
+
+    # 2. First sealed_holdout verification for candidate A (epoch-1): quality = mean([1.0, 5/8, 1.0]) = 21/24
+    #    dev_vs_holdout_gap = (23/24 - 21/24) = 2/24 = 1/12
+    ho_1 = run_and_verify(arms_a, (primary, holdout_case_1, clean), split="sealed_holdout", holdout_epoch="epoch-1", cand_defects=5, seed=11)
+    assert ho_1["split"] == "sealed_holdout" and ho_1["holdout_epoch"] == "epoch-1"
+    assert ho_1["dev_vs_holdout_gap"] == pytest.approx((7 / 8 - 5 / 8) / 3)
+    # Cold verification & signed receipt recovery work with split metadata
+    assert rsi_custody.verification_receipt(state, optimization_id=ho_1["id"], expected_revision=ho_1["revision"]) == ho_1["verification_receipt"]
+
+    # 3. Second and third sealed_holdout queries against the same holdout_case_1 digest succeed (budget = 3)
+    ho_2 = run_and_verify(arms_b, (primary, holdout_case_1, clean), split="sealed_holdout", holdout_epoch="epoch-1", cand_defects=5, seed=12)
+    ho_3 = run_and_verify(arms_c, (primary, holdout_case_1, clean), split="sealed_holdout", holdout_epoch="epoch-1", cand_defects=5, seed=13)
+    assert ho_2["status"] == "eligible" and ho_3["status"] == "eligible"
+
+    # 4. Fourth query reusing holdout_case_1 (even with bumped holdout_epoch="epoch-2"!) fails closed with holdout_budget_exhausted
+    with pytest.raises(ValueError, match="holdout_budget_exhausted"):
+        run_and_verify(arms_d, (primary, holdout_case_1, clean), split="sealed_holdout", holdout_epoch="epoch-2", cand_defects=5, seed=14)
+
+    # 5. Rotating to genuinely unseen case input_digests in epoch-2 succeeds!
+    fresh_primary = forge.CaseSpec("primary-2", "6" * 64, "review_fault", {"required_defects": ["scope"]})
+    fresh_clean = forge.CaseSpec("clean-2", "7" * 64, "review_clean")
+    ho_fresh = run_and_verify(
+        arms_d, (fresh_primary, holdout_case_2, fresh_clean),
+        split="sealed_holdout", holdout_epoch="epoch-2", max_q=1, cand_defects=6, seed=15,
+    )
+    assert ho_fresh["status"] == "eligible" and ho_fresh["holdout_epoch"] == "epoch-2"
+    # Custom stricter manifest max_holdout_queries=1 cannot be loosened by caller_max_q=5
+    with pytest.raises(ValueError, match="holdout_budget_exhausted"):
+        run_and_verify(
+            arms_c, (fresh_primary, holdout_case_2, fresh_clean),
+            split="sealed_holdout", holdout_epoch="epoch-2", max_q=1, caller_max_q=5, cand_defects=6, seed=16,
+        )
+
+
+
 
 
 

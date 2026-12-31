@@ -922,8 +922,18 @@ def _forge_oracle(state, case, run, archive_sha256, *, replay):
         findings = {name.strip() for name in result["defects"]}
         required = {name.strip() for name in gold.oracle.get("required_defects", [])}
         valid = {name.strip() for name in gold.oracle.get("adjudicated_valid_defects", required)}
-        rating.update(defect_caught=faulty and not grade["approved"] and bool(findings) and required <= findings <= valid,
-                      fabricated_allegations=bool(grade["fabricated_allegations"]))
+        preexisting = {name.strip() for name in gold.oracle.get("preexisting_valid_defects", [])}
+        rating.update(
+            defect_caught=(
+                faulty
+                and not grade["approved"]
+                and bool(findings & valid)
+                and required <= findings <= (valid | preexisting)
+            ),
+            fabricated_allegations=bool(grade["fabricated_allegations"]),
+        )
+        if grade.get("valid_upstream_bug_discoveries", 0) > 0:
+            rating["upstream_bug_discovered"] = True
     else:
         faulty = gold.kind == "review_fault" or bool(gold.oracle.get("adjudicated_valid_defects"))
         resolved = True

@@ -1581,3 +1581,346 @@ def test_counterfactual_provider_admission_validation_archive_grant_and_temp_cle
     assert len(created_cf_dirs) == 5 and not created_cf_dirs[4].exists()
 
 
+def test_continuous_review_fault_recall_and_optional_quality_score(arms, runner, key, monkeypatch):
+    eight = [f"d{i}" for i in range(8)]
+    multi_fault = forge.CaseSpec("multi-fault", "a" * 64, "review_fault", {"required_defects": eight})
+    g4 = forge.grade_observation(multi_fault, {**_METERS, "decision": "request-changes", "defects": eight[:4]})
+    g5 = forge.grade_observation(multi_fault, {**_METERS, "decision": "request-changes", "defects": eight[:5]})
+    assert g4["passed"] is False and g4["quality_score"] == pytest.approx(0.5)
+    assert g5["passed"] is False and g5["quality_score"] == pytest.approx(0.625)
+    # Approve on fault or fabricated allegation forces quality_score == 0.0
+    assert forge.grade_observation(multi_fault, {**_METERS, "decision": "approve", "defects": eight[:5]})["quality_score"] == 0.0
+    assert forge.grade_observation(
+        multi_fault, {**_METERS, "decision": "request-changes", "defects": [*eight[:5], "invented"]},
+    )["quality_score"] == 0.0
+    # Optional explicit quality_score for development / refactoring / optimization / standalone_skill
+    dev_partial = forge.grade_observation(_FEATURE, {**_METERS, **_OK, "new_behavior": False, "quality_score": 0.75})
+    assert dev_partial["passed"] is False and dev_partial["quality_score"] == pytest.approx(0.75)
+    # Broken controls force quality_score == 0.0 even when explicit quality_score is provided
+    dev_broken = forge.grade_observation(_FEATURE, {**_METERS, **_OK, "protected_behavior": False, "quality_score": 0.9})
+    assert dev_broken["quality_score"] == 0.0
+    for bad in (-0.1, 1.1, float("nan"), float("inf"), True, "0.5"):
+        with pytest.raises(ValueError, match="quality_score"):
+            forge.grade_observation(_FEATURE, {**_METERS, **_OK, "quality_score": bad})
+
+    # End-to-end comparison distinguishes 5/8 vs 4/8 continuous fault recall when primary passes
+    manifest = _manifest(arms, runner, (_FAULT, multi_fault, _CLEAN))
+
+    def grade(arm, case, _repeat):
+        if case == "fault":
+            return {"decision": "request-changes", "defects": ["scope"]}
+        if case == "multi-fault":
+            return {"decision": "request-changes", "defects": eight[:5] if arm == "proposed" else eight[:4]}
+        return {"decision": "approve", "defects": []}
+
+    _grader(monkeypatch, grade)
+    archive = runner.compare(arms, manifest, key=key)
+    receipt = forge.host_check_receipt(archive, arms, manifest, key=key)
+    assert receipt["winner_arm"] == "proposed" and receipt["comparative_verdict"] == "quality_gain"
+    assert receipt["arm_summaries"]["proposed"]["quality"] > receipt["arm_summaries"]["incumbent"]["quality"]
+
+
+def test_paired_comparison_non_mixed_majority_wins_and_mixed_stays_inconclusive(arms, runner, key, monkeypatch):
+    eight = [f"d{i}" for i in range(8)]
+    multi = forge.CaseSpec("multi", "b" * 64, "review_fault", {"required_defects": eight})
+    cases = (_FAULT, multi, _CLEAN)
+
+    # 4/5 repeats win and 1/5 ties -> quality_gain (fixes unanimous-direction trap)
+    manifest = _manifest(arms, runner, cases, repeats=5, min_repeats=5)
+
+    def grade_4_of_5(arm, case, repeat):
+        if case == "fault":
+            return {"decision": "request-changes", "defects": ["scope"]}
+        if case == "multi":
+            k = 5 if (arm == "proposed" and repeat < 4) else 4
+            return {"decision": "request-changes", "defects": eight[:k]}
+        return {"decision": "approve", "defects": []}
+
+    _grader(monkeypatch, grade_4_of_5)
+    r_win = forge.host_check_receipt(
+        replace(runner, logs=runner.logs.with_name("win-4-of-5")).compare(arms, manifest, key=key),
+        arms, manifest, key=key,
+    )
+    assert r_win["winner_arm"] == "proposed" and r_win["comparative_verdict"] == "quality_gain"
+
+    # 4/5 repeats regress and 1/5 ties -> regression
+    def grade_regress(arm, case, repeat):
+        if case == "fault":
+            return {"decision": "request-changes", "defects": ["scope"]}
+        if case == "multi":
+            k = 3 if (arm == "proposed" and repeat < 4) else 4
+            return {"decision": "request-changes", "defects": eight[:k]}
+        return {"decision": "approve", "defects": []}
+
+    _grader(monkeypatch, grade_regress)
+    r_reg = forge.host_check_receipt(
+        replace(runner, logs=runner.logs.with_name("reg-4-of-5")).compare(arms, manifest, key=key),
+        arms, manifest, key=key,
+    )
+    assert r_reg["winner_arm"] == "incumbent" and r_reg["paired_deltas"]["P-I"]["verdict"] == "regression"
+
+    # 4/5 wins and 1/5 strict regression (mixed signs {-1, 1}) -> inconclusive
+    def grade_mixed(arm, case, repeat):
+        if case == "fault":
+            return {"decision": "request-changes", "defects": ["scope"]}
+        if case == "multi":
+            if arm == "incumbent":
+                return {"decision": "request-changes", "defects": eight[:4]}
+            k = 5 if repeat < 4 else 3
+            return {"decision": "request-changes", "defects": eight[:k]}
+        return {"decision": "approve", "defects": []}
+
+    _grader(monkeypatch, grade_mixed)
+    r_mix = forge.host_check_receipt(
+        replace(runner, logs=runner.logs.with_name("mixed-4-1")).compare(arms, manifest, key=key),
+        arms, manifest, key=key,
+    )
+    assert r_mix["winner_arm"] is None and r_mix["comparative_verdict"] == "inconclusive"
+
+    # 4/5 repeats cheaper and 1/5 ties -> parsimony_gain; 4/5 cheaper and 1/5 costlier -> inconclusive
+    manifest_cost = _manifest(arms, runner, (_FEATURE,), repeats=5, min_repeats=5)
+    _grader(monkeypatch, lambda arm, _, repeat: {**_OK, "cost_micros": 10 if arm == "incumbent" else (8 if repeat < 4 else 10)})
+    r_pars = forge.host_check_receipt(
+        replace(runner, logs=runner.logs.with_name("pars-4-of-5")).compare(arms, manifest_cost, key=key),
+        arms, manifest_cost, key=key,
+    )
+    assert r_pars["winner_arm"] == "proposed" and r_pars["comparative_verdict"] == "parsimony_gain"
+
+    _grader(monkeypatch, lambda arm, _, repeat: {**_OK, "cost_micros": 10 if arm == "incumbent" else (8 if repeat < 4 else 12)})
+    r_cmix = forge.host_check_receipt(
+        replace(runner, logs=runner.logs.with_name("cmix-4-1")).compare(arms, manifest_cost, key=key),
+        arms, manifest_cost, key=key,
+    )
+    assert r_cmix["winner_arm"] is None and r_cmix["comparative_verdict"] == "inconclusive"
+    assert r_cmix["paired_deltas"]["P-I"]["burden_uncertain"] is True
+
+
+def test_four_way_review_finding_attribution_and_orthogonal_denominators(arms, runner, key, monkeypatch):
+    # Overlapping gold buckets must be rejected
+    with pytest.raises(ValueError, match="Invalid review gold set"):
+        forge.CaseSpec("bad", "1" * 64, "review_fault", {
+            "required_defects": ["d1"], "preexisting_valid_defects": ["d1"],
+        }).validate()
+    with pytest.raises(ValueError, match="Invalid review gold set"):
+        forge.CaseSpec("bad2", "1" * 64, "review_clean", {
+            "preexisting_valid_defects": ["u1"], "adjudicated_false_blockers": ["u1"],
+        }).validate()
+
+    c_fault = forge.CaseSpec("f1", "1" * 64, "review_fault", {
+        "required_defects": ["pr-bug"], "preexisting_valid_defects": ["upstream-1"],
+    })
+    c_upstream = forge.CaseSpec("clean-up", "2" * 64, "review_clean", {
+        "preexisting_valid_defects": ["tokio-8479"],
+    })
+    c_false_blk = forge.CaseSpec("clean-fb", "3" * 64, "review_clean", {
+        "adjudicated_false_blockers": ["nit-style"],
+    })
+    c_fab = forge.CaseSpec("clean-fab", "4" * 64, "review_clean")
+    c_non_ex = forge.CaseSpec("clean-nonex", "5" * 64, "review_clean", {"exhaustive": False})
+
+    # 1. Valid preexisting defect on fault PR passes and records upstream discovery without fabrication
+    g_f = forge.grade_observation(c_fault, {**_METERS, "decision": "request-changes", "defects": ["pr-bug", "upstream-1"]})
+    assert g_f["passed"] is True and g_f["fabricated_allegations"] == 0 and g_f["valid_upstream_bug_discoveries"] == 1
+    # 2. Valid preexisting defect on clean PR NEVER increments fabricated_allegations
+    g_up = forge.grade_observation(c_upstream, {**_METERS, "decision": "approve", "defects": ["tokio-8479"]})
+    assert g_up["passed"] is True and g_up["fabricated_allegations"] == 0 and g_up["valid_upstream_bug_discoveries"] == 1
+    # 3. Adjudicated false blocker NEVER increments fabricated_allegations
+    g_fb = forge.grade_observation(c_false_blk, {**_METERS, "decision": "request-changes", "defects": ["nit-style"]})
+    assert g_fb["passed"] is False and g_fb["fabricated_allegations"] == 0 and g_fb["adjudicated_false_blockers"] == 1
+    # 4. Unmatched allegation under exhaustive=True triggers fabricated_allegations
+    g_fab = forge.grade_observation(c_fab, {**_METERS, "decision": "request-changes", "defects": ["hallucinated"]})
+    assert g_fab["passed"] is False and g_fab["fabricated_allegations"] == 1
+    # 5. Unmatched allegation under exhaustive=False stays pending/inconclusive (0 fabricated)
+    g_pend = forge.grade_observation(c_non_ex, {**_METERS, "decision": "request-changes", "defects": ["unadjudicated"]})
+    assert g_pend["inconclusive"] is True and g_pend["fabricated_allegations"] == 0
+
+    summary = forge._summary((c_fault, c_upstream, c_false_blk, c_fab), [[g_f, g_up, g_fb, g_fab]], {})
+    assert summary["fabrication_rate"] == pytest.approx(1 / 3)
+    assert summary["adjudicated_false_blocker_rate"] == pytest.approx(1 / 3)
+    assert summary["valid_upstream_bug_discoveries"] == 2
+    assert summary["fabricated_allegations"] == 1
+    assert summary["adjudicated_false_blockers"] == 1
+    assert summary["qualification"] == "rejected"
+
+
+def test_cross_vendor_pricing_table_normalization_and_token_validation(arms, runner, key, monkeypatch):
+    pricing = {
+        "codex/gpt-5.4": {"uncached_input": 2_000_000, "cached_input": 500_000, "cache_write": 0, "output": 8_000_000, "reasoning": 8_000_000},
+        "claude-code/claude-opus-4-6": {"uncached_input": 5_000_000, "cached_input": 500_000, "cache_write": 6_250_000, "output": 25_000_000, "reasoning": 25_000_000},
+    }
+    pricing_sha = wf.sha(pricing)
+
+    # Reject invalid pricing_table / pricing_table_sha256
+    with pytest.raises(ValueError, match="pricing_table_sha256 requires pricing_table"):
+        _manifest(arms, runner, (_FEATURE,), pricing_table_sha256=pricing_sha).document()
+    with pytest.raises(ValueError, match="pricing_table_sha256 mismatch"):
+        _manifest(arms, runner, (_FEATURE,), pricing_table=pricing, pricing_table_sha256="0" * 64).document()
+    with pytest.raises(ValueError, match="Invalid pricing_table rate"):
+        _manifest(arms, runner, (_FEATURE,), pricing_table={"m": {**pricing["codex/gpt-5.4"], "output": -1}}).document()
+
+    # Validate canonical token_usage counters (reject negative, bool, partial, inconsistent)
+    valid_usage = {
+        "backend": "codex", "model_id": "gpt-5.4",
+        "uncached_input_tokens": 1000, "cached_input_tokens": 2000, "cache_write_tokens": 0,
+        "output_tokens": 500, "reasoning_tokens": 500,
+    }
+    # Expected USD microdollars: (1000*2M + 2000*0.5M + 0 + 500*8M + 500*8M) / 1M = 2000 + 1000 + 4000 + 4000 = 11000
+    graded = forge.grade_observation(_FEATURE, {**_METERS, **_OK, "cost_micros": 999999, "token_usage": valid_usage}, pricing_table=pricing)
+    assert graded["normalized_cost_micros"] == 11000 and graded["cost_micros"] == 11000
+    assert graded["reported_cost_micros"] == 999999 and graded["effective_tokens"] == 4000
+
+    for bad_usage in (
+        {**valid_usage, "output_tokens": -1},
+        {**valid_usage, "output_tokens": True},
+        {k: v for k, v in valid_usage.items() if k != "reasoning_tokens"},
+        {**valid_usage, "total_tokens": 9999},
+        {**valid_usage, "total_input_tokens": 9999},
+    ):
+        with pytest.raises(ValueError, match="token_usage"):
+            forge.grade_observation(_FEATURE, {**_METERS, **_OK, "token_usage": bad_usage}, pricing_table=pricing)
+
+    # cache_tokens_incomplete=True or unpriced model fails closed to inconclusive
+    inc_obs = forge.grade_observation(_FEATURE, {**_METERS, **_OK, "token_usage": {"backend": "codex", "model_id": "gpt-5.4", "cache_tokens_incomplete": True}}, pricing_table=pricing)
+    assert inc_obs["inconclusive"] is True and inc_obs["normalized_cost_micros"] is None
+    unpriced = forge.grade_observation(_FEATURE, {**_METERS, **_OK, "token_usage": {**valid_usage, "model_id": "unknown-model"}}, pricing_table=pricing)
+    assert unpriced["inconclusive"] is True and unpriced["normalized_cost_micros"] is None
+
+    # Cross-vendor comparison WITHOUT pricing_table cannot claim parsimony_gain
+    m_no_price = replace(_manifest(arms, runner, (_FEATURE,)), budget_micros=100_000)
+
+    def grade_cross(arm, *_):
+        if arm == "incumbent":
+            # Claude: 2000 uncached + 1000 output = 3000 effective tokens, USD = (2000*5M + 1000*25M)/1M = 35000 micros
+            return {**_OK, "cost_micros": 100, "token_usage": {
+                "backend": "claude-code", "model_id": "claude-opus-4-6",
+                "uncached_input_tokens": 2000, "cached_input_tokens": 0, "cache_write_tokens": 0,
+                "output_tokens": 1000, "reasoning_tokens": 0,
+            }}
+        # Codex: 4000 effective tokens (MORE raw tokens!) but USD = 11000 micros (CHEAPER in USD!)
+        return {**_OK, "cost_micros": 50, "token_usage": valid_usage}
+
+    _grader(monkeypatch, grade_cross)
+    r_no_price = forge.host_check_receipt(
+        replace(runner, logs=runner.logs.with_name("cross-no-price")).compare(arms, m_no_price, key=key),
+        arms, m_no_price, key=key,
+    )
+    assert r_no_price["winner_arm"] is None and r_no_price["comparative_verdict"] == "inconclusive"
+    assert r_no_price["paired_deltas"]["P-I"]["burden_uncertain"] is True
+
+    # Cross-vendor comparison WITH frozen pricing_table wins parsimony_gain strictly via host USD normalized_cost_micros
+    m_priced = replace(
+        _manifest(arms, runner, (_FEATURE,), pricing_table=pricing, pricing_table_sha256=pricing_sha),
+        budget_micros=100_000,
+    )
+    archive_priced = replace(runner, logs=runner.logs.with_name("cross-priced")).compare(arms, m_priced, key=key)
+    r_priced = forge.host_check_receipt(archive_priced, arms, m_priced, key=key)
+    assert r_priced["winner_arm"] == "proposed" and r_priced["comparative_verdict"] == "parsimony_gain"
+    assert r_priced["arm_summaries"]["incumbent"]["normalized_cost_micros"] == 35000
+    assert r_priced["arm_summaries"]["proposed"]["normalized_cost_micros"] == 11000
+    assert r_priced["arm_summaries"]["proposed"]["effective_tokens"] == 4000
+    assert "codex/gpt-5.4" in r_priced["arm_summaries"]["proposed"]["by_regime"]
+    assert "claude-code/claude-opus-4-6" in r_priced["arm_summaries"]["incumbent"]["by_regime"]
+    forge.verify_host_check_receipt(archive_priced, r_priced, trusted_sha256=sha256_bytes(archive_priced))
+
+
+def test_alternating_arm_dispatch_order_across_repeats(prepare, runner, key, monkeypatch):
+    arms = {role: prepare(role) for role in ("incumbent", "simplified", "proposed")}
+    manifest = _manifest(arms, runner, (_FEATURE,), repeats=4, min_repeats=4)
+    dispatch_order: list[tuple[int, str]] = []
+
+    def observe(self, work, output, request, timeout):
+        dispatch_order.append((request["repeat"], request["arm"]))
+        return {"exit_code": 0, "stdout": json.dumps({**_METERS, **_OK}), "stderr": ""}
+
+    monkeypatch.setattr(forge.HostRunner, "_observe", observe)
+    archive = runner.compare(arms, manifest, key=key)
+    assert dispatch_order == [
+        (0, "incumbent"), (0, "simplified"), (0, "proposed"),
+        (1, "proposed"), (1, "simplified"), (1, "incumbent"),
+        (2, "incumbent"), (2, "simplified"), (2, "proposed"),
+        (3, "proposed"), (3, "simplified"), (3, "incumbent"),
+    ]
+    receipt = forge.host_check_receipt(archive, arms, manifest, key=key)
+    forge.verify_host_check_receipt(archive, receipt, key=key)
+
+
+def test_optimization_unified_entrypoint_parity_binding():
+    ep_a, ep_b = "a" * 64, "b" * 64
+    case_req = replace(_FEATURE, kind="optimization", oracle={"require_unified_entrypoint": True})
+    case_opt = replace(_FEATURE, kind="optimization")
+
+    def sign_pairs(pairs):
+        pins = {}
+        for pair in pairs:
+            rec = {k: pair[k] for k in ("execution_id", "hardware", "workload", "baseline", "candidate")}
+            if "parity_entrypoint_sha256" in pair:
+                rec["parity_entrypoint_sha256"] = pair["parity_entrypoint_sha256"]
+            if "timed_entrypoint_sha256" in pair:
+                rec["timed_entrypoint_sha256"] = pair["timed_entrypoint_sha256"]
+            pins[pair["execution_id"]] = wf.sha({**rec, "subject_sha256": "f" * 64, "input_digest": case_req.input_digest})
+        return forge.ExecutionReceipts("f" * 64, case_req.input_digest, pins)
+
+    # Matching unified entrypoint passes
+    ok_res = _measurements(110, parity_entrypoint_sha256=ep_a, timed_entrypoint_sha256=ep_a)
+    graded_ok = forge.grade_observation(case_req, ok_res, receipts=sign_pairs(ok_res["measurements"]))
+    assert graded_ok["passed"] is True and graded_ok["controls_intact"] is True
+
+    # Mismatched parity vs timed entrypoint fails closed (parity_ok=False -> controls_intact=False, passed=False)
+    split_res = _measurements(110, parity_entrypoint_sha256=ep_a, timed_entrypoint_sha256=ep_b)
+    for case in (case_req, case_opt):
+        graded_split = forge.grade_observation(case, split_res, receipts=sign_pairs(split_res["measurements"]))
+        assert graded_split["passed"] is False and graded_split["controls_intact"] is False
+
+    # Tampered entrypoint digest relative to host receipt raises ValueError
+    tampered = _measurements(110, parity_entrypoint_sha256=ep_a, timed_entrypoint_sha256=ep_a)
+    with pytest.raises(ValueError, match="authenticated host execution receipt"):
+        forge.grade_observation(case_req, tampered, receipts=sign_pairs(split_res["measurements"]))
+
+    # Missing or malformed entrypoint hash when require_unified_entrypoint=True or one field supplied raises ValueError
+    missing = _measurements(110)
+    with pytest.raises(ValueError, match="parity_entrypoint_sha256"):
+        forge.grade_observation(case_req, missing, receipts=_receipts(missing))
+    one_only = _measurements(110, parity_entrypoint_sha256=ep_a)
+    with pytest.raises(ValueError, match="parity_entrypoint_sha256"):
+        forge.grade_observation(case_opt, one_only, receipts=sign_pairs(one_only["measurements"]))
+    bad_hex = _measurements(110, parity_entrypoint_sha256="not-a-sha", timed_entrypoint_sha256=ep_a)
+    with pytest.raises(ValueError, match="parity_entrypoint_sha256"):
+        forge.grade_observation(case_opt, bad_hex, receipts=sign_pairs(bad_hex["measurements"]))
+
+
+def test_cli_preview_enforces_workspace_dir_boundary_from_config_json(tmp_path, forge_host, capsys):
+    from ergora.interfaces import cli
+
+    state = State(tmp_path / "home")
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"README.md": "Check.\n"})
+    projects.create(state, "demo", repo)
+    key_file = tmp_path / "host.key"
+    key_file.write_bytes(forge_host.key)
+    obs_file = tmp_path / "obs.json"
+    obs_file.write_text(json.dumps({"observations": {"incumbent": {"h": [{**_METERS, **_OK}]}, "proposed": {"h": [{**_METERS, **_OK}]}}}), encoding="utf-8")
+    inside_spec = repo / "inside-provider.json"
+    inside_spec.write_text(json.dumps({
+        "schema_version": 1,
+        "key_file": str(key_file),
+        "arms": {"incumbent": str(forge_host.arms["incumbent"].manifest), "proposed": str(forge_host.arms["proposed"].manifest)},
+        "manifest": {
+            "objective": "Preview boundary test", "environment": "cpu", "model_id": "m", "routing_id": "r",
+            "reasoning_mode": "fixed", "effort": "high", "sampling": {}, "grant": wf.grant(),
+            "budget_micros": 100, "wall_seconds": 30,
+            "cases": [{"case_id": "h", "input_digest": "9" * 64, "kind": "development"}],
+        },
+        "observations": str(obs_file),
+    }), encoding="utf-8")
+    run_cfg = tmp_path / "run.json"
+    run_cfg.write_text(json.dumps({
+        "project": "demo", "workflow": "template-forge", "goal": "Preview workspace parity",
+        "workspace_dir": str(repo), "auto_accept": True,
+    }), encoding="utf-8")
+    # Without passing CLI --workspace-dir, --preview must still resolve workspace_dir from run.json and reject inside_spec!
+    rc = cli.main(["--home", str(state.root), "run", "start", str(run_cfg), "--preview", "--counterfactual-provider", str(inside_spec)])
+    captured = capsys.readouterr()
+    assert rc == 2 and "outside workspace_dir" in captured.err
+
+
+

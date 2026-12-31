@@ -40,6 +40,15 @@ _OBJECTIVE_WINS = {
     "reliability": frozenset({"reliability_gain"}),
 }
 _COMPARISON_TARGET_KINDS = frozenset({"workflow", "agent", "skill"})
+DEFAULT_MAX_HOLDOUT_QUERIES = 3
+_SPLIT_META_KEYS = (
+    "split",
+    "holdout_epoch",
+    "max_holdout_queries",
+    "case_input_digests",
+    "candidate_quality",
+    "dev_vs_holdout_gap",
+)
 _DISCRIMINATORS = {"implementation_changed", "mechanism_verified", "capability_added", "prior_eval_defect"}
 _ACTIVE = {"adopted", "observed", "demotion_recommended"}
 _NOISE = {"timestamp", "created_at", "updated_at", "run_id", "run_ids", "agent_run_id", "summary",
@@ -569,7 +578,8 @@ def optimization_history(state, *, optimization_id, after_revision=0, revision=N
             entry = doc if full else {k: doc[k] for k in (
                 "revision", "status", "evidence_kind", "improvement_objective", "winner_arm",
                 "comparative_verdict", "decision_kind", "resolution", "assessment", "cluster_key",
-                "candidate_digest", "selected_digest", "verification_blob", "adopted_at", "reverted_at"
+                "candidate_digest", "selected_digest", "verification_blob", "adopted_at", "reverted_at",
+                "split", "holdout_epoch", "dev_vs_holdout_gap",
             ) if k in doc}
             size = len(canonical_json_bytes(entry)) + 1
             # One full head can itself occupy 64 KiB. Always let the caller retrieve it.
@@ -837,6 +847,8 @@ def verify_comparison_optimization(
     applicability_scope: dict | None = None,
     opportunity_key: str | None = None,
     causal_discriminator: dict | None = None,
+    max_holdout_queries: int | None = None,
+    dev_quality: float | None = None,
 ) -> dict:
     """Authenticate a 2-arm or 3-arm template_forge_eval archive for positive/unhobbling custody."""
     if state.read_only:
@@ -857,6 +869,10 @@ def verify_comparison_optimization(
         raise ValueError("Invalid applicability scope")
     scope = {k: _text(v) for k, v in scope.items()}
     opp_key = _digest(opportunity_key) if opportunity_key is not None else None
+    if max_holdout_queries is not None and (type(max_holdout_queries) is not int or max_holdout_queries < 1):
+        raise ValueError("max_holdout_queries must be a positive integer")
+    if dev_quality is not None and (not _finite_number(dev_quality) or not 0.0 <= float(dev_quality) <= 1.0):
+        raise ValueError("dev_quality must be a finite number in [0.0, 1.0]")
 
     body = template_forge_eval._authenticate(
         archive_bytes, None, key=trust_key, trusted_sha256=trusted_archive_sha256,
@@ -870,6 +886,26 @@ def verify_comparison_optimization(
         incumbent_digest=inc_digest,
         candidate_digest=cand_digest,
         improvement_objective=improvement_objective,
+    )
+
+    binding = body.get("binding") or {}
+    bundles = body.get("bundles") or {}
+    split = binding.get("split")
+    holdout_epoch = binding.get("holdout_epoch")
+    manifest_max_q = binding.get("max_holdout_queries")
+    cand_role = None
+    if winner_arm in ("simplified", "proposed") and cand_digest in _target_arm_digests(bundles.get(winner_arm), target_norm):
+        cand_role = winner_arm
+    else:
+        for role in ("proposed", "simplified"):
+            if cand_digest in _target_arm_digests(bundles.get(role), target_norm):
+                cand_role = role
+                break
+    arm_summaries = host_receipt.get("arm_summaries") or {}
+    cand_quality = (
+        float(arm_summaries[cand_role]["quality"])
+        if cand_role is not None and cand_role in arm_summaries
+        else None
     )
 
     h_key = hypothesis_key(
@@ -888,62 +924,131 @@ def verify_comparison_optimization(
         project, "comparison", target_norm["kind"], target_norm["id"],
         improvement_objective, inc_digest, cand_digest, archive_sha,
     ])
-    receipt_payload = {
-        "evidence_kind": "comparison",
-        "optimization_id": oid,
-        "project": project,
-        "artifact_kind": target_norm["kind"],
-        "target": target_norm,
-        "improvement_objective": improvement_objective,
-        "applicability_scope": scope,
-        "hypothesis_key": h_key,
-        "incumbent_digest": inc_digest,
-        "selected_digest": cand_digest,
-        "comparison_archive_blob": archive_sha,
-        "comparison_manifest_sha256": host_receipt["comparison_manifest_sha256"],
-        "winner_arm": winner_arm,
-        "comparative_verdict": comp_verdict,
-        "verdict": verdict_status,
-        "revision": 1,
-    }
-    key = secrets.token_bytes(32)
-    signed = {**receipt_payload, "signature": _sign(key, receipt_payload)}
-    signed_bytes = _encode(signed)
-    receipt_blob = sha256_bytes(signed_bytes)
-    key_blob = sha256_bytes(key)
 
-    doc = {
-        "id": oid,
-        "project": project,
-        "evidence_kind": "comparison",
-        "artifact_kind": target_norm["kind"],
-        "target": target_norm,
-        "improvement_objective": improvement_objective,
-        "applicability_scope": scope,
-        "hypothesis_key": h_key,
-        "causal_signature": f"comparison:{improvement_objective}",
-        "intervention_class": improvement_objective,
-        "incumbent_digest": inc_digest,
-        "candidate_digest": cand_digest,
-        "winner_arm": winner_arm,
-        "comparative_verdict": comp_verdict,
-        "comparison_archive_blob": archive_sha,
-        "comparison_manifest_sha256": host_receipt["comparison_manifest_sha256"],
-        "verification_blob": receipt_blob,
-        "key_blob": key_blob,
-        "opportunity_key": opp_key,
-        "causal_discriminator": causal_discriminator,
-        "execution_authorized": False,
-        "status": verdict_status,
-        "revision": 1,
-    }
     with state.transaction() as db:
         if db.execute("SELECT 1 FROM optimizations WHERE id=?", (oid,)).fetchone():
             raise ValueError("Comparison optimization already recorded")
-        head = _head(db, doc)
+        head = _head(db, {"project": project, "artifact_kind": target_norm["kind"], "target": target_norm})
         if head and head["selected_digest"] != inc_digest:
             raise ValueError("Incumbent changed since comparison")
         _allowed(state, db, project, h_key, causal_discriminator)
+
+        split_meta: dict = {}
+        if split is not None:
+            case_input_digests = sorted({c["input_digest"] for c in binding.get("cases", [])})
+            split_meta["split"] = split
+            split_meta["case_input_digests"] = case_input_digests
+            if cand_quality is not None:
+                split_meta["candidate_quality"] = cand_quality
+            if split == "sealed_holdout":
+                if manifest_max_q is not None and max_holdout_queries is not None:
+                    budget = min(manifest_max_q, max_holdout_queries)
+                elif max_holdout_queries is not None:
+                    budget = max_holdout_queries
+                elif manifest_max_q is not None:
+                    budget = manifest_max_q
+                else:
+                    budget = DEFAULT_MAX_HOLDOUT_QUERIES
+                if holdout_epoch is not None:
+                    split_meta["holdout_epoch"] = holdout_epoch
+                split_meta["max_holdout_queries"] = budget
+
+                prior_rows = db.execute(
+                    """SELECT document FROM optimizations
+                       WHERE project=? AND id GLOB 'rsi:v1:*'
+                         AND json_extract(document,'$.evidence_kind')='comparison'
+                         AND json_extract(document,'$.artifact_kind')=?
+                         AND json_extract(document,'$.target.id')=?
+                       ORDER BY rowid DESC""",
+                    (project, target_norm["kind"], target_norm["id"]),
+                ).fetchall()
+                prior_counts: dict[str, int] = dict.fromkeys(case_input_digests, 0)
+                resolved_dev_quality: float | None = float(dev_quality) if dev_quality is not None else None
+                for (raw_prior,) in prior_rows:
+                    prior = json.loads(raw_prior)
+                    if prior.get("split") == "sealed_holdout":
+                        prior_digests = prior.get("case_input_digests")
+                        if not isinstance(prior_digests, list):
+                            prior_blob = prior.get("comparison_archive_blob")
+                            if isinstance(prior_blob, str):
+                                prior_archive = json.loads(blobs.get_blob(state, prior_blob, db=db))
+                                prior_digests = sorted(
+                                    {c["input_digest"] for c in prior_archive["body"]["binding"].get("cases", [])}
+                                )
+                            else:
+                                prior_digests = []
+                        seen_in_prior = set(prior_digests)
+                        for digest_item in case_input_digests:
+                            if digest_item in seen_in_prior:
+                                prior_counts[digest_item] += 1
+                    elif (
+                        resolved_dev_quality is None
+                        and prior.get("split") == "dev"
+                        and prior.get("candidate_digest") == cand_digest
+                    ):
+                        pq = prior.get("candidate_quality")
+                        if _finite_number(pq):
+                            resolved_dev_quality = float(pq)
+                exhausted = sorted(d for d, count in prior_counts.items() if count >= budget)
+                if exhausted:
+                    raise ValueError(
+                        f"holdout_budget_exhausted: sealed_holdout query budget ({budget}) exceeded for "
+                        f"{len(exhausted)} case input digest(s); rotate to a fresh holdout_epoch"
+                    )
+                if resolved_dev_quality is not None and cand_quality is not None:
+                    split_meta["dev_vs_holdout_gap"] = resolved_dev_quality - cand_quality
+
+        receipt_payload = {
+            "evidence_kind": "comparison",
+            "optimization_id": oid,
+            "project": project,
+            "artifact_kind": target_norm["kind"],
+            "target": target_norm,
+            "improvement_objective": improvement_objective,
+            "applicability_scope": scope,
+            "hypothesis_key": h_key,
+            "incumbent_digest": inc_digest,
+            "selected_digest": cand_digest,
+            "comparison_archive_blob": archive_sha,
+            "comparison_manifest_sha256": host_receipt["comparison_manifest_sha256"],
+            "winner_arm": winner_arm,
+            "comparative_verdict": comp_verdict,
+            "verdict": verdict_status,
+            "revision": 1,
+            **split_meta,
+        }
+        key = secrets.token_bytes(32)
+        signed = {**receipt_payload, "signature": _sign(key, receipt_payload)}
+        signed_bytes = _encode(signed)
+        receipt_blob = sha256_bytes(signed_bytes)
+        key_blob = sha256_bytes(key)
+
+        doc = {
+            "id": oid,
+            "project": project,
+            "evidence_kind": "comparison",
+            "artifact_kind": target_norm["kind"],
+            "target": target_norm,
+            "improvement_objective": improvement_objective,
+            "applicability_scope": scope,
+            "hypothesis_key": h_key,
+            "causal_signature": f"comparison:{improvement_objective}",
+            "intervention_class": improvement_objective,
+            "incumbent_digest": inc_digest,
+            "candidate_digest": cand_digest,
+            "winner_arm": winner_arm,
+            "comparative_verdict": comp_verdict,
+            "comparison_archive_blob": archive_sha,
+            "comparison_manifest_sha256": host_receipt["comparison_manifest_sha256"],
+            "verification_blob": receipt_blob,
+            "key_blob": key_blob,
+            "opportunity_key": opp_key,
+            "causal_discriminator": causal_discriminator,
+            "execution_authorized": False,
+            "status": verdict_status,
+            "revision": 1,
+            **split_meta,
+        }
         blobs.put_blob(state, archive_bytes, "application/json", db=db)
         blobs.put_blob(state, signed_bytes, "application/json", db=db)
         blobs.put_blob(state, key, db=db)
@@ -986,6 +1091,9 @@ def _authenticate_comparison(state: State, doc: dict, selected: str) -> tuple[st
         "comparative_verdict": doc.get("comparative_verdict"),
         "revision": doc["revision"],
     }
+    for opt_key in _SPLIT_META_KEYS:
+        if opt_key in doc:
+            expected[opt_key] = doc[opt_key]
     if (
         selected != doc["candidate_digest"]
         or doc.get("evidence_kind") != "comparison"
@@ -997,7 +1105,11 @@ def _authenticate_comparison(state: State, doc: dict, selected: str) -> tuple[st
     archive_bytes = blobs.get_blob(state, doc["comparison_archive_blob"])
     body = template_forge_eval._authenticate(archive_bytes, None, trusted_sha256=doc["comparison_archive_blob"])
     replayed = template_forge_eval._host_receipt(body, doc["comparison_archive_blob"])
-    if replayed["comparison_manifest_sha256"] != doc["comparison_manifest_sha256"]:
+    if (
+        replayed["comparison_manifest_sha256"] != doc["comparison_manifest_sha256"]
+        or doc.get("split") != (body.get("binding") or {}).get("split")
+        or doc.get("holdout_epoch") != (body.get("binding") or {}).get("holdout_epoch")
+    ):
         raise ValueError("Comparison verification receipt binding mismatch")
     status, winner_arm, comp_verdict = _comparison_status(
         replayed,

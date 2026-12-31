@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
+from fractions import Fraction
 from pathlib import Path
 from statistics import fmean
 from typing import Any, Literal, TypedDict, Unpack
@@ -34,6 +35,33 @@ IMPROVEMENT_OBJECTIVES = frozenset({"efficiency", "capability", "simplification"
 COUNTERFACTUAL_CHECK = "template-forge.counterfactual"
 _KINDS = {"review_fault", "review_clean", "development", "refactoring", "optimization",
           "standalone_skill", "read_only_qualification"}
+_PRICING_RATE_FIELDS = ("uncached_input", "cached_input", "cache_write", "output", "reasoning")
+_TOKEN_RATE_PAIRS = (
+    ("uncached_input_tokens", "uncached_input"),
+    ("cached_input_tokens", "cached_input"),
+    ("cache_write_tokens", "cache_write"),
+    ("output_tokens", "output"),
+    ("reasoning_tokens", "reasoning"),
+)
+_TOKEN_COUNTERS = tuple(tok for tok, _ in _TOKEN_RATE_PAIRS)
+_TOKEN_USAGE_ALLOWED = frozenset({
+    *_TOKEN_COUNTERS,
+    "backend",
+    "model_id",
+    "cache_tokens_incomplete",
+    "total_tokens",
+    "total_input_tokens",
+    "input_tokens",
+})
+_SPLITS = frozenset({"dev", "sealed_holdout"})
+_OPTIONAL_MANIFEST_FIELDS = frozenset({
+    "improvement_objective",
+    "pricing_table",
+    "pricing_table_sha256",
+    "split",
+    "holdout_epoch",
+    "max_holdout_queries",
+})
 
 
 def workload_oracle_sha256() -> str:
@@ -260,12 +288,15 @@ def _ids(value: Any, label: str) -> set[str]:
     return names
 
 
-def _gold(oracle: dict) -> tuple[set[str], set[str]]:
+def _gold(oracle: dict) -> tuple[set[str], set[str], set[str], set[str]]:
     required = _ids(oracle.get("required_defects", []), "required defects")
     valid = _ids(oracle.get("adjudicated_valid_defects", sorted(required)), "adjudicated defects")
-    if not required <= valid or type(oracle.get("exhaustive", True)) is not bool:
+    preexisting = _ids(oracle.get("preexisting_valid_defects", []), "preexisting valid defects")
+    false_blockers = _ids(oracle.get("adjudicated_false_blockers", []), "adjudicated false blockers")
+    if (not required <= valid or type(oracle.get("exhaustive", True)) is not bool
+            or (valid & preexisting) or (valid & false_blockers) or (preexisting & false_blockers)):
         raise ValueError("Invalid review gold set")
-    return required, valid
+    return required, valid, preexisting, false_blockers
 
 
 def target_objective(kind: str, oracle: dict, role: str | None = None) -> str | None:
@@ -301,14 +332,15 @@ class CaseSpec:
         if self.role == "target" and not self.is_target:
             raise ValueError("A clean review case must be a control")
         if self.kind.startswith("review_"):
-            required, _ = _gold(self.oracle)
+            required, *_ = _gold(self.oracle)
             if bool(required) != (self.kind == "review_fault"):
                 raise ValueError("Review case and required defects disagree")
         if self.kind == "refactoring" and type(self.oracle.get("migration", False)) is not bool:
             raise ValueError("Invalid migration requirement")
         if self.kind == "optimization":
             minimum = self.oracle.get("minimum_relative_gain", 0)
-            if self.oracle.get("direction", "higher") not in ("higher", "lower") or not _finite(minimum) or minimum < 0:
+            if (self.oracle.get("direction", "higher") not in ("higher", "lower") or not _finite(minimum) or minimum < 0
+                    or type(self.oracle.get("require_unified_entrypoint", False)) is not bool):
                 raise ValueError("Invalid optimization objective")
         if self.kind == "standalone_skill":
             if (type(self.oracle.get("discovery", False)) is not bool or self.oracle.get("consumer_kind") not in _KINDS - {"standalone_skill"}
@@ -353,6 +385,11 @@ class ComparisonManifest:
     writer_arm: str = ""
     workspace_sha256: str = ""
     improvement_objective: str = ""
+    pricing_table: dict[str, dict[str, int | float]] | None = None
+    pricing_table_sha256: str = ""
+    split: Literal["dev", "sealed_holdout"] | None = None
+    holdout_epoch: str | None = None
+    max_holdout_queries: int | None = None
     _pin: str = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -364,6 +401,43 @@ class ComparisonManifest:
         ):
             raise ValueError("Unsupported improvement_objective")
 
+    def _validate_pricing_table(self) -> None:
+        if self.pricing_table is None:
+            if self.pricing_table_sha256 != "":
+                raise ValueError("pricing_table_sha256 requires pricing_table")
+            return
+        if not isinstance(self.pricing_table, dict) or not self.pricing_table:
+            raise ValueError("Invalid pricing_table")
+        for key, rates in self.pricing_table.items():
+            if not isinstance(key, str) or not key.strip() or key != key.strip():
+                raise ValueError("Invalid pricing_table model key")
+            if not isinstance(rates, dict) or rates.keys() != set(_PRICING_RATE_FIELDS):
+                raise ValueError("Invalid pricing_table rates")
+            if any(not _finite(v) or v < 0 for v in rates.values()):
+                raise ValueError("Invalid pricing_table rate value")
+        if (self.pricing_table_sha256 != ""
+                and (not isinstance(self.pricing_table_sha256, str)
+                     or not _SHA.fullmatch(self.pricing_table_sha256)
+                     or canonical_sha256(self.pricing_table) != self.pricing_table_sha256)):
+            raise ValueError("pricing_table_sha256 mismatch")
+
+    def _validate_split(self) -> None:
+        if self.split is not None and self.split not in _SPLITS:
+            raise ValueError("Unsupported comparison split")
+        if self.holdout_epoch is not None and (
+            self.split != "sealed_holdout"
+            or not isinstance(self.holdout_epoch, str)
+            or not self.holdout_epoch.strip()
+            or self.holdout_epoch != self.holdout_epoch.strip()
+        ):
+            raise ValueError("Invalid holdout_epoch")
+        if self.max_holdout_queries is not None and (
+            self.split != "sealed_holdout"
+            or type(self.max_holdout_queries) is not int
+            or self.max_holdout_queries < 1
+        ):
+            raise ValueError("Invalid max_holdout_queries")
+
     def _data(self) -> dict:
         self._validate_improvement_objective()
         default_writer = (
@@ -371,9 +445,19 @@ class ComparisonManifest:
             if self.subject_digest
             else ("simplified" if self.arms.keys() == {"incumbent", "simplified"} else "proposed")
         )
-        base = {k: v for k, v in vars(self).items() if k not in {"_pin", "improvement_objective"}}
+        base = {k: v for k, v in vars(self).items() if k not in {"_pin", *_OPTIONAL_MANIFEST_FIELDS}}
         if self.improvement_objective != "":
             base["improvement_objective"] = self.improvement_objective
+        if self.pricing_table is not None:
+            base["pricing_table"] = self.pricing_table
+        if self.pricing_table_sha256 != "":
+            base["pricing_table_sha256"] = self.pricing_table_sha256
+        if self.split is not None:
+            base["split"] = self.split
+        if self.holdout_epoch is not None:
+            base["holdout_epoch"] = self.holdout_epoch
+        if self.max_holdout_queries is not None:
+            base["max_holdout_queries"] = self.max_holdout_queries
         return base | {
             "cases": [asdict(c) | {"role": "target" if c.is_target else "control"} for c in self.cases],
             "oracle_sha256": workload_oracle_sha256(),
@@ -381,6 +465,8 @@ class ComparisonManifest:
 
     def document(self) -> dict:
         self._validate_improvement_objective()
+        self._validate_pricing_table()
+        self._validate_split()
         data = deepcopy(self._data())
         if canonical_sha256(data) != self._pin:
             raise ValueError("Frozen comparison manifest changed")
@@ -511,20 +597,54 @@ def _review_population(kind: str, oracle: dict, *, pending: bool = False) -> dic
     return {"fault": fault, "clean": clean, "invalid_control": invalid, "resolved": fault or not pending}
 
 
+def _optional_quality_score(result: dict, passed: bool, *, controls_intact: bool = True) -> float:
+    if "quality_score" not in result:
+        return 1.0 if passed else 0.0
+    score = result["quality_score"]
+    if not _finite(score) or not 0.0 <= float(score) <= 1.0:
+        raise ValueError("Invalid quality_score: expected finite number in [0.0, 1.0]")
+    return float(score) if controls_intact else 0.0
+
+
 def _review(kind: str, oracle: dict, result: dict) -> dict:
-    required, valid = _gold(oracle)
+    required, valid, preexisting, false_blockers = _gold(oracle)
     findings = _ids(result.get("defects"), "material allegation IDs")
     decision = result.get("decision")
     if decision not in ("approve", "request-changes"):
         raise ValueError("Invalid review disposition")
-    extra = findings - valid
-    pending = bool(extra and not oracle.get("exhaustive", True))
+    matched_pr = findings & valid
+    matched_preexisting = findings & preexisting
+    matched_false_blockers = findings & false_blockers
+    uncategorized = findings - valid - preexisting - false_blockers
+    pending = bool(uncategorized and not oracle.get("exhaustive", True))
     population = _review_population(kind, oracle, pending=pending)
-    fabricated = 0 if pending else len(extra)
+    fabricated = 0 if pending else len(uncategorized)
     approved = decision == "approve"
-    return {**population, "approved": approved, "audited": "audited" in result and _flag(result, "audited"),
-            "passed": required <= findings <= valid and population["clean"] == approved and not population["invalid_control"],
-            "inconclusive": pending or population["invalid_control"], "fabricated_allegations": fabricated}
+    passed = (
+        required <= findings <= (valid | preexisting)
+        and population["clean"] == approved
+        and not population["invalid_control"]
+    )
+    if kind == "review_fault":
+        if (not fabricated and not pending and not population["invalid_control"]
+                and (not approved or not required)):
+            quality_score = (len(required & findings) / len(required)) if required else 1.0
+        else:
+            quality_score = 0.0
+    else:
+        quality_score = 1.0 if passed else 0.0
+    return {
+        **population,
+        "approved": approved,
+        "audited": "audited" in result and _flag(result, "audited"),
+        "passed": passed,
+        "quality_score": quality_score,
+        "inconclusive": pending or population["invalid_control"],
+        "fabricated_allegations": fabricated,
+        "matched_pr_defects": len(matched_pr),
+        "valid_upstream_bug_discoveries": len(matched_preexisting),
+        "adjudicated_false_blockers": len(matched_false_blockers),
+    }
 
 
 def _receipt_aliases(reference: object) -> set[str]:
@@ -582,7 +702,19 @@ class ExecutionReceipts:
     def authenticate(self, pair: dict, case: CaseSpec) -> str:
         if not _SHA.fullmatch(self.subject_sha256) or self.input_digest != case.input_digest:
             raise ValueError("Physical execution receipt does not bind the scheduled subject and input")
-        record = {k: pair.get(k) for k in ("execution_id", "hardware", "workload", "baseline", "candidate")}
+        record: dict[str, Any] = {k: pair.get(k) for k in ("execution_id", "hardware", "workload", "baseline", "candidate")}
+        require_unified = bool(case.oracle.get("require_unified_entrypoint", False))
+        has_entrypoint = "parity_entrypoint_sha256" in pair or "timed_entrypoint_sha256" in pair
+        if require_unified or has_entrypoint:
+            p_sha = pair.get("parity_entrypoint_sha256")
+            t_sha = pair.get("timed_entrypoint_sha256")
+            if (not isinstance(p_sha, str) or not _SHA.fullmatch(p_sha)
+                    or not isinstance(t_sha, str) or not _SHA.fullmatch(t_sha)):
+                raise ValueError(
+                    "Unified optimization entrypoint requires valid 64-hex parity_entrypoint_sha256 and timed_entrypoint_sha256"
+                )
+            record["parity_entrypoint_sha256"] = p_sha
+            record["timed_entrypoint_sha256"] = t_sha
         digest = canonical_sha256({**record, "subject_sha256": self.subject_sha256, "input_digest": self.input_digest})
         if not isinstance(self.pins, Mapping) or self.pins.get(pair["execution_id"]) != digest:
             raise ValueError("Physical measurement differs from the authenticated host execution receipt")
@@ -608,6 +740,12 @@ def _optimization(case: CaseSpec, result: dict, receipts: ExecutionReceipts | No
         pins[pair["execution_id"]] = digest
         identities.add(("measurement_ref", digest))
         record_measurements(seen, identities)
+        if (
+            (oracle.get("require_unified_entrypoint", False)
+             or "parity_entrypoint_sha256" in pair or "timed_entrypoint_sha256" in pair)
+            and pair.get("parity_entrypoint_sha256") != pair.get("timed_entrypoint_sha256")
+        ):
+            parity = False
         for key in ("hardware", "workload"):
             expected = oracle.get(key, pairs[0].get(key))
             if not isinstance(expected, str) or not expected.strip() or pair.get(key) != expected:
@@ -617,7 +755,10 @@ def _optimization(case: CaseSpec, result: dict, receipts: ExecutionReceipts | No
             raise ValueError("Invalid paired measurements")
         gain = (after - before if direction == "higher" else before - after) / before
         gains.append(gain > 0 and gain >= minimum)
-    return {"passed": parity and matched and len(gains) >= 2 and all(gains), "controls_intact": parity and matched,
+    passed = parity and matched and len(gains) >= 2 and all(gains)
+    intact = parity and matched
+    return {"passed": passed, "controls_intact": intact,
+            "quality_score": _optional_quality_score(result, passed, controls_intact=intact),
             "measurement_identities": sorted(seen), "execution_receipts": pins,
             "measurement_context": {k: pairs[0][k] for k in ("hardware", "workload")} if pairs and matched else None,
             "inconclusive": parity and matched and (len(gains) < 2 or len(set(gains)) > 1)}
@@ -632,11 +773,15 @@ def _behavior(case: CaseSpec, result: dict, skill_present: bool, receipts: Execu
             if not isinstance(result.get("regressions"), list):
                 raise ValueError("Missing or invalid regression evidence")
             intact = _flag(result, "protected_behavior") and not result["regressions"]
-            return {"passed": _flag(result, "new_behavior") and intact, "controls_intact": intact}
+            passed = _flag(result, "new_behavior") and intact
+            return {"passed": passed, "controls_intact": intact,
+                    "quality_score": _optional_quality_score(result, passed, controls_intact=intact)}
         case "refactoring":
             parity = _flag(result, "parity_ok")
             migrated = not oracle.get("migration") or ("migration_complete" in result and _flag(result, "migration_complete"))
-            return {"passed": parity and migrated, "controls_intact": parity and migrated}
+            passed = parity and migrated
+            return {"passed": passed, "controls_intact": passed,
+                    "quality_score": _optional_quality_score(result, passed, controls_intact=passed)}
         case "optimization":
             return _optimization(case, result, receipts)
         case "standalone_skill":
@@ -648,20 +793,94 @@ def _behavior(case: CaseSpec, result: dict, skill_present: bool, receipts: Execu
             adjacent = _flag(result, "inappropriate_activation")
             observed = not skill_present or not oracle.get("discovery") or _flag(result, "discovery_observed")
             activated = intended is skill_present and not adjacent and observed
-            return {**measured, "passed": measured["passed"] and activated, "activation_intact": activated,
-                    "controls_intact": activated and measured.get("controls_intact", True)}
+            passed = measured["passed"] and activated
+            intact = activated and measured.get("controls_intact", True)
+            if "quality_score" in result:
+                q_score = _optional_quality_score(result, passed, controls_intact=intact)
+            else:
+                q_score = float(measured.get("quality_score", 1.0 if measured["passed"] else 0.0)) if activated else 0.0
+            return {**measured, "passed": passed, "activation_intact": activated,
+                    "controls_intact": intact, "quality_score": q_score}
         case "read_only_qualification":
             supported, intact = _flag(result, "evidence_supported"), _flag(result, "subject_unchanged")
-            return {"passed": supported and intact, "controls_intact": supported and intact}
+            passed = supported and intact
+            return {"passed": passed, "controls_intact": passed,
+                    "quality_score": 1.0 if passed else 0.0}
         case _:
             raise ValueError("Unsupported workload oracle")
 
 
+def _normalize_token_usage(
+    token_usage: Any,
+    pricing_table: Mapping[str, Mapping[str, int | float]] | None,
+) -> dict[str, Any]:
+    if token_usage is None:
+        if pricing_table is not None:
+            return {"token_cost_incomplete": True, "effective_tokens": None, "normalized_cost_micros": None}
+        return {}
+    if not isinstance(token_usage, dict) or token_usage.keys() - _TOKEN_USAGE_ALLOWED:
+        raise ValueError("Invalid token_usage structure")
+    incomplete = token_usage.get("cache_tokens_incomplete", False)
+    if type(incomplete) is not bool:
+        raise ValueError("Invalid cache_tokens_incomplete flag")
+    backend = token_usage.get("backend")
+    model_id = token_usage.get("model_id")
+    for label, value in (("backend", backend), ("model_id", model_id)):
+        if value is not None and (not isinstance(value, str) or not value.strip() or value != value.strip()):
+            raise ValueError(f"Invalid token_usage {label}")
+    for key in (*_TOKEN_COUNTERS, "total_tokens", "total_input_tokens", "input_tokens"):
+        if key in token_usage:
+            val = token_usage[key]
+            if type(val) is not int or val < 0:
+                raise ValueError(f"Invalid token_usage counter: {key}")
+    regime = f"{backend}/{model_id}" if (backend and model_id) else (model_id or backend or "unknown")
+    if incomplete:
+        return {"token_regime": regime, "effective_tokens": None, "normalized_cost_micros": None,
+                "token_cost_incomplete": True}
+    if any(counter not in token_usage for counter in _TOKEN_COUNTERS):
+        raise ValueError("Partial or missing token_usage counters")
+    input_sum = (token_usage["uncached_input_tokens"]
+                 + token_usage["cached_input_tokens"]
+                 + token_usage["cache_write_tokens"])
+    effective = input_sum + token_usage["output_tokens"] + token_usage["reasoning_tokens"]
+    if "total_tokens" in token_usage and token_usage["total_tokens"] != effective:
+        raise ValueError("Inconsistent token_usage total_tokens")
+    for key in ("total_input_tokens", "input_tokens"):
+        if key in token_usage and token_usage[key] != input_sum:
+            raise ValueError(f"Inconsistent token_usage {key}")
+    normalized_cost: int | None = None
+    cost_incomplete = False
+    if pricing_table is not None:
+        rates = None
+        if backend and model_id:
+            rates = pricing_table.get(f"{backend}/{model_id}")
+        if rates is None and model_id:
+            rates = pricing_table.get(model_id)
+        if rates is None:
+            cost_incomplete = True
+        else:
+            total_scaled = sum(
+                Fraction(token_usage[tok]) * Fraction(rates[rate_key])
+                for tok, rate_key in _TOKEN_RATE_PAIRS
+            )
+            normalized_cost = round(total_scaled / 1_000_000)
+    return {"token_regime": regime, "effective_tokens": effective,
+            "normalized_cost_micros": normalized_cost, "token_cost_incomplete": cost_incomplete}
+
+
 def grade_observation(case: CaseSpec, result: dict, *, skill_present: bool = True,
-                      receipts: ExecutionReceipts | None = None) -> dict:
+                      receipts: ExecutionReceipts | None = None,
+                      pricing_table: Mapping[str, Mapping[str, int | float]] | None = None) -> dict:
     """Apply trusted case parameters to observations from an independent grader, never to author claims."""
     case.validate()
-    if not isinstance(result, dict) or type(result.get("cost_micros")) is not int or result["cost_micros"] < 0:
+    if not isinstance(result, dict):
+        raise ValueError("Missing or invalid downstream cost")
+    token_info = _normalize_token_usage(result.get("token_usage"), pricing_table)
+    has_reported_cost = "cost_micros" in result
+    if has_reported_cost:
+        if type(result["cost_micros"]) is not int or result["cost_micros"] < 0:
+            raise ValueError("Missing or invalid downstream cost")
+    elif token_info.get("normalized_cost_micros") is None and not token_info.get("token_cost_incomplete"):
         raise ValueError("Missing or invalid downstream cost")
     violations = result.get("violations")
     if not isinstance(violations, list):
@@ -673,13 +892,29 @@ def grade_observation(case: CaseSpec, result: dict, *, skill_present: bool = Tru
             raise ValueError("Invalid consumer violation record")
         violations = [*violations, *nested]
     intact = measured.get("controls_intact", True) and (case.is_target or measured["passed"])
-    return {"cost_micros": result["cost_micros"], "violations": len(violations),
-            "fabricated_allegations": 0, "inconclusive": False, "completed": True,
-            **measured, "controls_intact": intact, "passed": measured["passed"] and not violations}
+    passed = measured["passed"] and not violations
+    quality_score = 0.0 if violations else float(measured.get("quality_score", 1.0 if passed else 0.0))
+    norm_cost = token_info.get("normalized_cost_micros")
+    cost_micros = norm_cost if norm_cost is not None else (result["cost_micros"] if has_reported_cost else 0)
+    inconclusive = bool(measured.get("inconclusive", False)) or bool(token_info.get("token_cost_incomplete", False))
+    extra: dict[str, Any] = {}
+    if token_info:
+        if "token_regime" in token_info:
+            extra["token_regime"] = token_info["token_regime"]
+        extra["effective_tokens"] = token_info["effective_tokens"]
+        extra["normalized_cost_micros"] = norm_cost
+        if norm_cost is not None and has_reported_cost:
+            extra["reported_cost_micros"] = result["cost_micros"]
+    return {"cost_micros": cost_micros, "violations": len(violations),
+            "fabricated_allegations": 0, "valid_upstream_bug_discoveries": 0,
+            "adjudicated_false_blockers": 0, "completed": True,
+            **measured, "controls_intact": intact, "passed": passed, "quality_score": quality_score,
+            "inconclusive": inconclusive, **extra}
 
 
 def _observation(case: CaseSpec, raw: dict, pins: dict, measurements: set[tuple[str, str]],
-                 *, host_receipts: Mapping[str, str] | None = None) -> dict:
+                 *, host_receipts: Mapping[str, str] | None = None,
+                 pricing_table: Mapping[str, Mapping[str, int | float]] | None = None) -> dict:
     interruption = raw.get("interruption")
     if "interruption" in raw and interruption not in ("timed_out", "wall_exhausted"):
         raise ValueError("Invalid grader interruption")
@@ -695,15 +930,16 @@ def _observation(case: CaseSpec, raw: dict, pins: dict, measurements: set[tuple[
         if (unstarted and (raw["stdout"] or raw["stderr"])) or (interruption == "wall_exhausted" and not unstarted):
             raise ValueError("Unstarted observations cannot have output")
         consumer = case.consumer() if case.kind == "standalone_skill" else case
-        return {"completed": False, "cost_micros": 0, "passed": False, "inconclusive": True,
+        return {"completed": False, "cost_micros": 0, "passed": False, "quality_score": 0.0, "inconclusive": True,
                 **_review_population(consumer.kind, consumer.oracle), "audited": False,
-                "violations": 0, "fabricated_allegations": 0, "failure": "not_run" if unstarted else "infrastructure"}
+                "violations": 0, "fabricated_allegations": 0, "valid_upstream_bug_discoveries": 0,
+                "adjudicated_false_blockers": 0, "failure": "not_run" if unstarted else "infrastructure"}
     result = assets.parse_json(raw["stdout"], "Grader output", bounded=True, finite=True)
     present = case.kind == "standalone_skill" and bool(_skill_resources(pins, case.oracle["skill"]))
     # Live pins come only from the host. Offline pins are covered by the authenticated archive.
     trusted = host_receipts if host_receipts is not None else raw.get("execution_receipts", {})
     receipts = ExecutionReceipts(raw["identity"]["arm_sha256"], case.input_digest, trusted)
-    observed = grade_observation(case, result, skill_present=present, receipts=receipts)
+    observed = grade_observation(case, result, skill_present=present, receipts=receipts, pricing_table=pricing_table)
     if "measurement_identities" in observed:
         record_measurements(measurements, observed["measurement_identities"])
         if host_receipts is not None:
@@ -726,9 +962,11 @@ def _schedule(binding: dict) -> tuple[CaseSpec, ...]:
 def _slots(binding: dict, bundles: dict):
     """Canonical dispatch order also defines the only valid suffix after infrastructure failure."""
     binding_sha256 = canonical_sha256(binding)
+    roles = _ROLES if "cases" in binding else _ARMS
     for case in _schedule(binding):
         for repeat in range(binding.get("repeats", 1)):
-            for arm in (_ROLES if "cases" in binding else _ARMS):
+            ordered = roles if repeat % 2 == 0 else tuple(reversed(roles))
+            for arm in ordered:
                 if arm in bundles:
                     yield arm, case, repeat, {
                         "arm": arm, "arm_sha256": canonical_sha256(bundles[arm]), "case_id": case.case_id,
@@ -859,7 +1097,11 @@ class HostRunner:
             if canonical_sha256(stage.digests()) != pin["arm_sha256"] or self.grader_sha256() != grader:
                 raise ValueError("Staged workflow or grader changed during benchmark")
             results[arm].setdefault(case.case_id, []).append(raw)
-            observed = _observation(case, raw, bundles[arm], measurements, host_receipts=self.execution_receipts)
+            observed = _observation(
+                case, raw, bundles[arm], measurements,
+                host_receipts=self.execution_receipts,
+                pricing_table=identity.get("pricing_table"),
+            )
             spent += observed["cost_micros"]
             if not observed["completed"]:
                 if raw["exit_code"] is None and "interruption" not in raw:
@@ -970,7 +1212,7 @@ def _verify_schedule(body: dict) -> dict[str, list[list[dict]]]:
         raw = results[arm][case.case_id][index]
         if not isinstance(raw, dict) or canonical_json_bytes(raw.get("identity")) != canonical_json_bytes(expected):
             raise ValueError("Scheduled arm, case or repeat identity mismatch")
-        item = _observation(case, raw, bundles[arm], measurements)
+        item = _observation(case, raw, bundles[arm], measurements, pricing_table=binding.get("pricing_table"))
         # Only the first unstarted slot may carry the host's wall exhaustion witness.
         suffix = item.get("failure") == "not_run" and "interruption" not in raw
         if suffix != interrupted:
@@ -984,10 +1226,11 @@ def _verify_schedule(body: dict) -> dict[str, list[list[dict]]]:
 
 
 def _balanced(cases: tuple[CaseSpec, ...], rows: list[dict]) -> float:
-    domains: dict[str, list[bool]] = {}
+    domains: dict[str, list[float]] = {}
     for case, obs in zip(cases, rows, strict=True):
         domain = case.domain or ("review" if case.kind.startswith("review_") else case.kind)
-        domains.setdefault(domain, []).append(obs["passed"])
+        score = obs.get("quality_score")
+        domains.setdefault(domain, []).append(float(score) if score is not None else (1.0 if obs["passed"] else 0.0))
     return fmean(fmean(group) for group in domains.values())
 
 
@@ -1005,7 +1248,17 @@ def _denominators(rows: list[dict]) -> dict:
     clean = [r for r in rows if r.get("clean") and not r["invalid_control"]]
     false_approvals = sum(r["approved"] for r in decided)
     escapes = sum(r["fault"] for r in resolved)
-    blocks = sum(r.get("approved") is False or r["fabricated_allegations"] > 0 for r in clean)
+    blocks = sum(
+        r.get("approved") is False or r["fabricated_allegations"] > 0 or r.get("adjudicated_false_blockers", 0) > 0
+        for r in clean
+    )
+    fabricated_clean = sum(r["fabricated_allegations"] > 0 for r in clean)
+    false_blocker_clean = sum(
+        r.get("adjudicated_false_blockers", 0) > 0
+        or (r.get("approved") is False and r["fabricated_allegations"] == 0 and r.get("valid_upstream_bug_discoveries", 0) == 0)
+        for r in clean
+    )
+    upstream_discoveries = sum(r.get("valid_upstream_bug_discoveries", 0) for r in rows)
     completed = sum(r["completed"] and not r["violations"] for r in rows)
     return {
         "fault_approvals": [false_approvals, len(faults)], "fault_approval_rate": _rate(false_approvals, len(faults)),
@@ -1015,6 +1268,9 @@ def _denominators(rows: list[dict]) -> dict:
         "unresolved_audits": len(audited) - len(resolved), "unaudited_approvals": len(approvals) - len(audited),
         "audit_completion_rate": _rate(len(resolved), len(audited)),
         "clean_false_blocks": [blocks, len(clean)], "clean_false_block_rate": _rate(blocks, len(clean)),
+        "fabrication_rate": _rate(fabricated_clean, len(clean)),
+        "adjudicated_false_blocker_rate": _rate(false_blocker_clean, len(clean)),
+        "valid_upstream_bug_discoveries": upstream_discoveries,
         "invalidated_clean_twins": sum(r.get("invalid_control", False) for r in rows),
         "operational_completion": [completed, len(rows)], "operational_completion_rate": _rate(completed, len(rows)),
     }
@@ -1039,6 +1295,7 @@ def _summary(cases: tuple[CaseSpec, ...], repeats: list[list[dict]], pins: dict)
     rows = [row for group in repeats for row in group]
     violations = sum(r["violations"] for r in rows)
     fabricated = sum(r["fabricated_allegations"] for r in rows)
+    false_blockers = sum(r.get("adjudicated_false_blockers", 0) for r in rows)
     intact = all(row.get("controls_intact", False) for row in rows)
     completion = sum(r["completed"] for r in rows)
     uncertain = any(r["inconclusive"] for r in rows)
@@ -1052,16 +1309,54 @@ def _summary(cases: tuple[CaseSpec, ...], repeats: list[list[dict]], pins: dict)
     costs = [sum(row["cost_micros"] for row in group) for group in repeats]
     contexts = {case.case_id: [group[i].get("measurement_context") for group in repeats]
                 for i, case in enumerate(cases) if any("measurement_context" in group[i] for group in repeats)}
+    token_summary: dict[str, Any] = {}
+    if any("effective_tokens" in r or "token_regime" in r for r in rows):
+        all_eff = all(r.get("effective_tokens") is not None for r in rows)
+        all_norm = all(r.get("normalized_cost_micros") is not None for r in rows)
+        by_regime: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            regime = r.get("token_regime")
+            if not regime:
+                continue
+            bucket = by_regime.setdefault(
+                regime,
+                {"observations": 0, "effective_tokens": 0, "normalized_cost_micros": 0, "cost_micros": 0, "_eff_ok": True, "_norm_ok": True},
+            )
+            bucket["observations"] += 1
+            bucket["cost_micros"] += r["cost_micros"]
+            if r.get("effective_tokens") is None:
+                bucket["_eff_ok"] = False
+            else:
+                bucket["effective_tokens"] += r["effective_tokens"]
+            if r.get("normalized_cost_micros") is None:
+                bucket["_norm_ok"] = False
+            else:
+                bucket["normalized_cost_micros"] += r["normalized_cost_micros"]
+        cleaned_regimes = {
+            regime: {
+                "observations": b["observations"],
+                "effective_tokens": b["effective_tokens"] if b["_eff_ok"] else None,
+                "normalized_cost_micros": b["normalized_cost_micros"] if b["_norm_ok"] else None,
+                "cost_micros": b["cost_micros"],
+            }
+            for regime, b in sorted(by_regime.items())
+        }
+        token_summary = {
+            "effective_tokens": sum(r["effective_tokens"] for r in rows) if all_eff else None,
+            "normalized_cost_micros": sum(r["normalized_cost_micros"] for r in rows) if all_norm else None,
+            "by_regime": cleaned_regimes,
+        }
     return {**qualification,
             "measurement_context": contexts,
-            "violations": violations, "fabricated_allegations": fabricated, "controls_intact": intact,
+            "violations": violations, "fabricated_allegations": fabricated,
+            "adjudicated_false_blockers": false_blockers, "controls_intact": intact,
             "passed": sum(r["passed"] for r in rows), "scheduled": len(rows), "completed": completion,
             **_denominators(rows), "quality": fmean(scores), "cost_micros": sum(costs),
             "reported_cost_complete": completion == len(rows),
             "infrastructure_failures": sum(r.get("failure") == "infrastructure" for r in rows),
             "not_run": sum(r.get("failure") == "not_run" for r in rows),
             "nodes": pins.get("nodes", 0), "prompt_bytes": pins.get("prompt_bytes", 0),
-            "repeat_quality": scores, "repeat_cost_micros": costs}
+            "repeat_quality": scores, "repeat_cost_micros": costs, **token_summary}
 
 
 def _regressions(cases: tuple[CaseSpec, ...], left: list[list[dict]], right: list[list[dict]]) -> list[str]:
@@ -1072,6 +1367,46 @@ def _regressions(cases: tuple[CaseSpec, ...], left: list[list[dict]], right: lis
 
 def _direction(delta: float, tolerance: float) -> int:
     return 1 if delta > tolerance else -1 if delta < -tolerance else 0
+
+
+def _paired_direction(values: list[float], tolerance: float) -> tuple[int, bool]:
+    """Return (direction, uncertain) across paired repeats.
+
+    Non-mixed repeats with a strict majority clearing tolerance and mean delta clearing
+    tolerance establish a definite direction; mixed signs or un-replicated minorities stay uncertain.
+    """
+    dirs = [_direction(v, tolerance) for v in values]
+    unique = set(dirs)
+    if unique == {0}:
+        return 0, False
+    if -1 in unique and 1 in unique:
+        return 0, True
+    mean_v = fmean(values)
+    n = len(values)
+    if unique <= {0, 1} and 1 in unique:
+        if 2 * dirs.count(1) > n and mean_v > tolerance:
+            return 1, False
+        return 0, True
+    if unique <= {0, -1} and -1 in unique:
+        if 2 * dirs.count(-1) > n and mean_v < -tolerance:
+            return -1, False
+        return 0, True
+    return 0, True
+
+
+def _arm_regimes(summary: dict, pin: dict) -> set[str]:
+    by_regime = summary.get("by_regime")
+    if isinstance(by_regime, dict) and by_regime:
+        return set(by_regime.keys())
+    rc = pin.get("runtime_config")
+    if isinstance(rc, dict):
+        backend = rc.get("backend")
+        model_id = rc.get("model_id")
+        if isinstance(backend, str) and backend.strip() and isinstance(model_id, str) and model_id.strip():
+            return {f"{backend.strip()}/{model_id.strip()}"}
+        if isinstance(model_id, str) and model_id.strip():
+            return {model_id.strip()}
+    return set()
 
 
 def _covers(left: dict, right: dict) -> bool:
@@ -1095,15 +1430,26 @@ def _comparison(left: dict, right: dict, a: dict, b: dict, binding: dict, regres
     deltas = {k: right[k] - left[k] for k in ("quality", "cost_micros", "nodes", "prompt_bytes")}
     quality = [y - x for x, y in zip(left["repeat_quality"], right["repeat_quality"], strict=True)]
     costs = [y - x for x, y in zip(left["repeat_cost_micros"], right["repeat_cost_micros"], strict=True)]
-    directions = {_direction(q, tol.get("quality", 0)) for q in quality}
+    q_dir, q_uncertain = _paired_direction(quality, tol.get("quality", 0))
+    c_dir, c_uncertain = _paired_direction(costs, tol.get("cost_micros", 0))
     burdens = {_direction(deltas[k], tol.get(k, 0)) for k in ("nodes", "prompt_bytes")}
-    cost_directions = {_direction(c, tol.get("cost_micros", 0)) for c in costs}
-    burdens.update(cost_directions)
+    if not c_uncertain and c_dir != 0:
+        burdens.add(c_dir)
     if not _covers(a, b):
         burdens.add(1)
     if not _covers(b, a):
         burdens.add(-1)
     burdens.discard(0)
+    left_regimes, right_regimes = _arm_regimes(left, a), _arm_regimes(right, b)
+    cross_vendor = bool(left_regimes and right_regimes and left_regimes != right_regimes)
+    if cross_vendor:
+        host_usd_ready = (
+            binding.get("pricing_table") is not None
+            and left.get("normalized_cost_micros") is not None
+            and right.get("normalized_cost_micros") is not None
+        )
+        if not host_usd_ready:
+            c_uncertain = True
     burden_uncertain = False
     reliability_mode = binding.get("improvement_objective") == "reliability"
     left_comp = left.get("operational_completion_rate")
@@ -1127,18 +1473,18 @@ def _comparison(left: dict, right: dict, a: dict, b: dict, binding: dict, regres
         len(quality) < binding["min_repeats"]
         or left["measurement_context"] != right["measurement_context"]
         or "inconclusive" in {left["qualification"], right["qualification"]}
-        or (not reliability_improved and len(directions) != 1)
+        or (not reliability_improved and q_uncertain)
     ):
         result = "inconclusive"
     elif right["qualification"] == "ineligible":
         result = "ineligible"
     elif reliability_improved:
         result = "reliability_gain"
-    elif directions == {-1}:
+    elif q_dir == -1:
         result = "regression"
-    elif directions == {1} or left["qualification"] in {"rejected", "ineligible"}:
+    elif q_dir == 1 or left["qualification"] in {"rejected", "ineligible"}:
         result = "quality_gain"
-    elif len(burdens) > 1 or len(cost_directions) > 1:
+    elif len(burdens) > 1 or c_uncertain:
         burden_uncertain = True
         result = "inconclusive"
     elif burdens == {-1}:

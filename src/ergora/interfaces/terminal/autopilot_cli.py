@@ -1063,7 +1063,14 @@ def _counterfactual_provider_loader(state: State, args: Any):
     if spec_path is None:
         return None
     if getattr(args, "preview", False):
-        counterfactual_provider.validate_spec(spec_path, workspace_dir=getattr(args, "workspace_dir", None))
+        workspace_dir = getattr(args, "workspace_dir", None)
+        if workspace_dir is None and (config_path := getattr(args, "config", None)) is not None:
+            raw_cfg = parse_json(read_raw(config_path).decode(), "Run config", finite=True, bounded=True)
+            if isinstance(raw_cfg, dict) and isinstance(raw_cfg.get("workspace_dir"), str) and raw_cfg["workspace_dir"]:
+                workspace_dir = Path(raw_cfg["workspace_dir"])
+        elif isinstance(workspace_dir, str):
+            workspace_dir = Path(workspace_dir)
+        counterfactual_provider.validate_spec(spec_path, workspace_dir=workspace_dir)
     return partial(counterfactual_provider.load, spec_path, state=state)
 
 

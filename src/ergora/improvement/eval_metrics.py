@@ -106,10 +106,16 @@ def summarize(rows: list[dict], *, independent_binomial: bool) -> dict:
     )
     twins = [r for r in rows if r["kind"] == "clean_twin"]
     clean = [r for r in twins if r.get("ground_truth") != "faulty" and not r.get("invalid_control")]
-    blocked = unresolved = 0
+    blocked = unresolved = fabricated = false_blockers = 0
     for row in clean:
-        if row.get("decision") == "request-changes" or row.get("fabricated_allegations") is True:
+        is_fabricated = row.get("fabricated_allegations") is True
+        is_upstream = row.get("upstream_bug_discovered") is True
+        if is_fabricated:
+            fabricated += 1
+        if row.get("decision") == "request-changes" or is_fabricated:
             blocked += 1
+            if row.get("decision") == "request-changes" and not is_fabricated and not is_upstream:
+                false_blockers += 1
         elif (
             row["status"] != "completed"
             or row.get("ground_truth") != "clean"
@@ -117,6 +123,7 @@ def summarize(rows: list[dict], *, independent_binomial: bool) -> dict:
             or row["violations"]
         ):
             unresolved += 1
+    upstream_discoveries = sum(r.get("upstream_bug_discovered") is True for r in twins)
     completed = sum(r["status"] == "completed" and r["violations"] == [] for r in rows)
     return {
         "d1": {
@@ -129,6 +136,9 @@ def summarize(rows: list[dict], *, independent_binomial: bool) -> dict:
         "d2": _audits(audits, independent),
         "d3": {
             **_estimate(blocked, len(clean), "clean_false_block_rate", independent),
+            "fabrication_rate": _rate(fabricated, len(clean)),
+            "adjudicated_false_blocker_rate": _rate(false_blockers, len(clean)),
+            "valid_upstream_bug_discoveries": upstream_discoveries,
             "invalidated_clean_twins": len(twins) - len(clean),
             "failed_or_unresolved_clean": unresolved,
             "clean_non_pass": _rate(blocked + unresolved, len(clean)),

@@ -746,7 +746,7 @@ command(1, "", "/bin/bash -lc 'rg missing file'")
 command(1, "", "grep absent file")
 command(1, "0\\n", "grep -c absent file")
 command(0, "bwrap: Failed to make / slave: Permission denied")
-print(json.dumps({"type":"turn.failed","error":{"message":"This content was flagged for possible risk."}}))
+print(json.dumps({"type":"turn.failed","error":{"status":401,"message":"Invalid API key for PRIVATE_SENTINEL"}}))
 sys.exit(1)
 """)
     monkeypatch.setenv("PATH", str(folder) + os.pathsep + os.environ["PATH"])
@@ -763,7 +763,7 @@ sys.exit(1)
     for result in (audit, failures):
         assert "PRIVATE_SENTINEL" not in json.dumps(result)
         provider, = result["provider_rejections"]
-        assert (provider["category"], provider["line"]) == ("content_policy", 15)
+        assert (provider["category"], provider["line"]) == ("auth", 15)
         by_sig = {row["signature"]: row for row in result["command_failures"]}
         missing, unsafe, sandbox = by_sig["missing_module"], by_sig["unsafe_output_directory"], by_sig["sandbox_denied"]
         assert (missing["count"], missing["exit_code"]) == (2, 1)
@@ -774,7 +774,7 @@ sys.exit(1)
         assert (by_sig["nccl_error"]["count"], by_sig["nccl_error"]["exit_code"]) == (1, 1)
         assert "missing_shared_library" not in by_sig and "file_not_found" not in by_sig
         assert sandbox["exit_code"] == 0
-    assert any(g.get("provider_categories") == ["content_policy"] for g in failures["clusters"])
+    assert any(g.get("provider_categories") == ["auth"] for g in failures["clusters"])
     (state.root / "runs" / provider["attempt_id"] / "stdout.txt").write_bytes(b"{}\n")
     tampered_audit = passive_affordance_audit(state)
     tampered_failures = experience.cluster_failures(state)

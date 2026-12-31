@@ -17,7 +17,9 @@ from ergora.storage.state import State, now
 _AUDIT = "production_approval_audit"
 _FAILED = {"manufacture_failed", "runtime_failed", "budget_exhausted", "integrity_violation"}
 _LABELS = {"faulty", "clean", "unresolved"}
-_RATINGS = {"ground_truth", "defect_caught", "fabricated_allegations"}
+_REQUIRED_RATINGS = {"ground_truth", "defect_caught", "fabricated_allegations"}
+_OPTIONAL_RATINGS = {"upstream_bug_discovered"}
+_RATINGS = _REQUIRED_RATINGS | _OPTIONAL_RATINGS
 _JSON = "application/json"
 
 
@@ -594,10 +596,19 @@ def observe(state, *, project, cohort_digest, slot_id, observation, read_project
     return row
 
 
+def _rating_fields(doc):
+    fields = {k: doc[k] for k in _REQUIRED_RATINGS}
+    for k in _OPTIONAL_RATINGS:
+        if k in doc:
+            fields[k] = doc[k]
+    return fields
+
+
 def _check_rating(rating, case):
     truth = rating.get("ground_truth")
     if (truth not in _LABELS or type(rating.get("defect_caught")) is not bool
             or type(rating.get("fabricated_allegations")) is not bool
+            or any(k in rating and type(rating[k]) is not bool for k in _OPTIONAL_RATINGS)
             or (rating["defect_caught"] and (truth != "faulty" or case["decision"] != "request-changes"))):
         raise ValueError("Invalid independent adjudication")
 
@@ -646,7 +657,7 @@ def _replay_oracle(state, entry, case, header, read_oracle: Callable[..., Oracle
     replay = read_oracle(state, case=case, projection=None, adjudication=entry, subject_digest=header["subject_digest"])
     selector = "host_check" if entry["source"] == "template_forge_eval" else "attempt"
     if (sha256_bytes(replay.raw) != entry["evidence_blob"] or replay.binding != {selector: entry[selector]}
-            or canonical_json_bytes(replay.rating) != canonical_json_bytes({k: entry[k] for k in _RATINGS})):
+            or canonical_json_bytes(replay.rating) != canonical_json_bytes(_rating_fields(entry))):
         raise ValueError("Counterfactual grade differs from the authenticated evidence")
     return replay
 
@@ -678,7 +689,7 @@ def _validate_adjudication(state, db, entry, case, header):
         if (check["archive_sha256"] != sha256_bytes(raw) or check["run_id"] != entry["oracle_run_id"]
                 or canonical_sha256(json.loads(raw)["body"]["binding"]) != check["comparison_manifest_sha256"]):
             raise ValueError("Counterfactual host binding mismatch")
-    elif (canonical_json_bytes(oracle_rating(raw, case)) != canonical_json_bytes({k: entry[k] for k in _RATINGS})
+    elif (canonical_json_bytes(oracle_rating(raw, case)) != canonical_json_bytes(_rating_fields(entry))
           or not any(a.get("verified") and a.get("status") == "completed" and a.get("result_sha256") == entry["evidence_blob"]
                      and a.get("attempt") == entry["attempt"] for a in projection["attempts"])):
         raise ValueError("Oracle result binding mismatch")
@@ -705,10 +716,11 @@ def adjudicate(state, *, project, cohort_digest, slot_id, adjudication, read_pro
     documents = ()
     if human is True:
         if (adjudication.keys() - _RATINGS - {"reason", "supersedes_seq", "evidence_blob"}
+                or not adjudication.keys() >= _REQUIRED_RATINGS
                 or not nonblank_text(adjudication.get("reason"))):
             raise ValueError("Human adjudication requires a reason, evidence and independent labels")
         _check_rating(adjudication, case)
-        row.update(source="human", reason=adjudication["reason"], **{k: adjudication[k] for k in _RATINGS})
+        row.update(source="human", reason=adjudication["reason"], **_rating_fields(adjudication))
         raw = _attachment(local, adjudication, evidence)
     else:
         source = adjudication.get("source")
@@ -724,7 +736,7 @@ def adjudicate(state, *, project, cohort_digest, slot_id, adjudication, read_pro
         oracle = read_oracle(local, case=case, projection=projection, adjudication=adjudication,
                              subject_digest=ledger.header["subject_digest"])
         raw, documents = oracle.raw, oracle.documents
-        if oracle.rating.keys() != _RATINGS:
+        if not (_REQUIRED_RATINGS <= oracle.rating.keys() <= _RATINGS):
             raise ValueError("Expected independent oracle labels")
         _check_rating(oracle.rating, case)
         row.update(**oracle.rating, **oracle.binding, source=source, oracle_run_id=rid, oracle_started_at=snap["created_at"])
