@@ -448,13 +448,29 @@ def _recover_measurement(ctx: ExecContext, run: dict, entry: dict, leaf: dict, o
             # A pin alone is not a grant. The original writer still has to have time to make the first reservation.
             left = min(left, entry["window_deadline"] - started)
         if left <= 0:
+            if (
+                pending is not None
+                and _measurements.has_confirmed_cleanup(ctx, run["run_id"], original)
+                and not ws_recovery.has_pending_acceptance_artifacts(ctx.run_dir)
+            ):
+                return LeafOutcome(
+                    status="timed_out",
+                    summary="No remaining active time to verify original measurement",
+                    timeout_reason="wall_timeout",
+                    needs_reconciliation=False,
+                )
             raise ValueError("No remaining active time to verify original measurement")
         with ws_identity.workspace_lock(ticket.workspace_dir):
             ticket = replace(ticket, hard_timeout_seconds=left, window_deadline=started + left)
+            wait_box: list[float] = []
             try:
-                return _invocation._capture_workspace_outcome(ctx, ticket, outcome, started, stop, recovery=run)
+                return _invocation._capture_workspace_outcome(
+                    ctx, ticket, outcome, started, stop, recovery=run, wait_box=wait_box,
+                )
             finally:
-                _measurements.charge_recovery(ctx, entry, started, resumed=pending is not None)
+                _measurements.charge_recovery(
+                    ctx, entry, started, resumed=pending is not None, excluded_wait=sum(wait_box),
+                )
     except (KeyError, OSError, ValueError) as error:
         return _needs_capture_reconcile_outcome(f"Original measurement requires reconciliation: {error}")
 
@@ -538,9 +554,18 @@ def _save_leaf_result(ctx: ExecContext, run: dict, node: dict, changes: list[tup
         run.update(status="running", reconciliation=None, stop_reason=None)
     pending = run.get("pending_measurement")
     if pending and pending["attempt_id"] == node.get("last_run_id"):
-        if node["status"] != "completed" or not node.get("workspace_receipt"):
+        if node["status"] == "completed" and node.get("workspace_receipt"):
+            _measurements.close(ctx, run, node["workspace_receipt"], changes)
+        elif node["status"] in ("failed", "cancelled"):
+            capture_status = (
+                "cancelled"
+                if node["status"] == "cancelled"
+                else ("timed_out" if node.get("timeout_reason") else "failed")
+            )
+            if not _measurements.close_terminated(ctx, run, capture_status, changes):
+                raise ValueError("Original measurement has no completed workspace receipt")
+        else:
             raise ValueError("Original measurement has no completed workspace receipt")
-        _measurements.close(ctx, run, node["workspace_receipt"], changes)
     else:
         _store.save_run_state(ctx.run_dir, run, changes=changes, on_event=ctx.on_event)
 
@@ -814,7 +839,11 @@ def _apply_reconciled_outcome(ctx, run, leaf, entry, outcome) -> None:
         _external_wait.apply_external_resume(run, leaf["path"], entry, outcome.external_wait_resolved)
     elif outcome.status == "succeeded":
         _commit_promoted_leaf(ctx, run, leaf, entry, outcome)
-    elif tool_nodes.detached(run, leaf["path"]) or _is_retryable_recovered_failure(run, leaf, outcome):
+    elif (
+        tool_nodes.detached(run, leaf["path"])
+        or _is_retryable_recovered_failure(run, leaf, outcome)
+        or (run.get("pending_measurement") and outcome.status in ("failed", "timed_out"))
+    ):
         _commit_recovered_failed_leaf(ctx, run, leaf, outcome)
     else:
         _apply_observed_leaf_result(run, leaf["path"], outcome)
@@ -885,6 +914,10 @@ def commit_single_leaf_in_batch_locked(
         nstate["tool_attempt"] = {"round": ticket.round_num, "input_dir": str(ticket.input_dir), "input_digest": ticket.input_digest,
                                  "agent_run_id": ticket.agent_run_id}
     nstate["elapsed_seconds"] = round(max(0.0, leaf_elapsed), 4)
+    if outcome.external_wait_seconds > 0:
+        run["external_wait_seconds"] = round(
+            float(run.get("external_wait_seconds") or 0.0) + outcome.external_wait_seconds, 4,
+        )
     in_flight = _store.active_in_flight_list(run)
     entry = next((item for item in in_flight if item.get("node") == leaf["path"]), None)
     recorded, outcome = _external_wait.commit_external_wait_locked(ctx, run, leaf, entry, outcome)
@@ -1556,6 +1589,7 @@ class _RoundWindow:
         self.plan = kernel.RoundPlan(opening["leaves"])
         self.frame = kernel.RoundFrame.resume(self.plan, opening["node_states"], opening["config"]["budget"]["max_concurrency"])
         self.started: float | None = None
+        self._excluded_wait_seconds: float = 0.0
         self.tickets: list[DispatchTicket] = []
         self.outcomes: dict[str, LeafOutcome] = {}
         self.rejection: _BackfillRejection | None = None
@@ -1622,7 +1656,7 @@ class _RoundWindow:
     @_records.retry_stale_epoch
     def _commit(self, ctx, ticket, outcome, elapsed):
         _, latest = _store.load_run_state(ctx.state, self.run_id)
-        latest["pending_window_seconds"] = self.elapsed()
+        latest["pending_window_seconds"] = max(latest.get("pending_window_seconds", 0.0), self.elapsed())
         pending = latest.get("pending_measurement")
         try:
             committed = commit_single_leaf_in_batch_locked(ctx, latest, ticket.payload, outcome, elapsed)
@@ -1646,6 +1680,8 @@ class _RoundWindow:
             return kernel.NodeEffects()
         if result.sent:
             outcome, elapsed = result.result()
+            if outcome.external_wait_seconds > 0:
+                self._excluded_wait_seconds += outcome.external_wait_seconds
         else:
             outcome = LeafOutcome(status="cancelled", summary="stopped before leaf dispatch", verdict=None,
                                   output_sha256=None, response_excerpt=None)
@@ -1877,7 +1913,9 @@ class _RoundWindow:
                 ws_stack.close()
 
     def elapsed(self):
-        return max(0.0, measure_tick(self.ctx.clock) - self.started) if self.started is not None else 0.0
+        if self.started is None:
+            return 0.0
+        return max(0.0, measure_tick(self.ctx.clock) - self.started - self._excluded_wait_seconds)
 
     def dispatch(self, ticket, stop_requested):
         return _invocation.execute_dispatch_unlocked(self.ctx, ticket.payload, stop_requested=stop_requested)

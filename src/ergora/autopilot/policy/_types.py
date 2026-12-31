@@ -287,6 +287,7 @@ class LeafOutcome:
     external_wait_resolved: dict[str, Any] | None = None
     external_wait_head: str | None = None
     external_wait_cancelled: bool = False
+    external_wait_seconds: float = 0.0
 
 
 def _read_clock(clock: ClockFn) -> float:

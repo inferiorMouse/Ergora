@@ -33,6 +33,7 @@ from ergora.autopilot.policy._types import (
     measure_tick,
 )
 from ergora.autopilot.state import _events, _measurements, _owner_receipts, _store
+from ergora.autopilot.workspace.execution import recovery as ws_recovery
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
 from ergora.autopilot.workspace.execution import sandbox as ws_sandbox
 from ergora.autopilot.workspace.git import identity as ws_identity
@@ -442,13 +443,30 @@ def store_measurement_receipt(ctx: ExecContext, receipt: dict) -> None:
                 raise ValueError("Measurement receipt differs from the authenticated verifier result")
 
 
+def _capture_deadline(
+    ticket: DispatchTicket,
+    started: float,
+    ctx: ExecContext,
+    *,
+    excluded_wait: float = 0.0,
+) -> float:
+    """Compute local capture wall deadline from remaining active sprint/wall grant, excluding remote provider wait."""
+    active_elapsed = max(0.0, measure_tick(ctx.clock) - started - excluded_wait)
+    deadline = time.monotonic() + max(0.0, ticket.hard_timeout_seconds - active_elapsed)
+    if ticket.window_deadline is not None and ctx.clock is None:
+        deadline = min(deadline, ticket.window_deadline + excluded_wait)
+    return deadline
+
+
 def _capture_workspace_outcome(
     ctx: ExecContext,
     ticket: DispatchTicket,
     outcome: LeafOutcome,
     started: float,
     stop_fn: Callable[[], bool],
-    *, recovery: dict | None = None,
+    *,
+    recovery: dict | None = None,
+    wait_box: list[float] | None = None,
 ) -> LeafOutcome:
     interrupted = outcome.status != "succeeded"
     if (
@@ -457,17 +475,19 @@ def _capture_workspace_outcome(
         or (interrupted and (stop_fn() or not outcome.launched))
     ):
         return outcome
-    capture_deadline = time.monotonic() + max(0.0, ticket.hard_timeout_seconds - max(0.0, measure_tick(ctx.clock) - started))
-    if ticket.window_deadline is not None and ctx.clock is None:
-        capture_deadline = min(capture_deadline, ticket.window_deadline)
+    local_wait: list[float] = wait_box if wait_box is not None else []
+    capture_deadline = _capture_deadline(ticket, started, ctx)
     if interrupted and capture_deadline <= time.monotonic():
         return outcome
     try:
         command = None if interrupted else ticket.acceptance_command
         fields = outcome.trial_fields or {}
         if recovery and recovery.get("pending_measurement"):
-            refs = _measurements.recover_inputs(ctx, recovery, ticket, fields.get("measure_request", {}), stop_fn)
+            refs = _measurements.recover_inputs(
+                ctx, recovery, ticket, fields.get("measure_request", {}), stop_fn, wait_box=local_wait,
+            )
             command = {**(command or {}), "verifier_inputs": refs}
+            capture_deadline = _capture_deadline(ticket, started, ctx, excluded_wait=sum(local_wait))
         elif not interrupted and ticket.measurement_enabled and (prior := _measurements.referenced_check(ctx, ticket, fields)):
             command = {**(command or {}), "reused_check": prior}
         elif not interrupted and "measure_request" in fields:
@@ -475,8 +495,9 @@ def _capture_workspace_outcome(
                 raise ValueError("measure_request requires an admitted grant and remaining active time")
             if fields.get("evidence_incomplete"):
                 raise ValueError("Incomplete writer evidence cannot authorize a measurement")
-            refs = _measurements.submit(ctx, ticket, fields["measure_request"], stop_fn)
+            refs = _measurements.submit(ctx, ticket, fields["measure_request"], stop_fn, wait_box=local_wait)
             command = {**command, "verifier_inputs": refs}
+            capture_deadline = _capture_deadline(ticket, started, ctx, excluded_wait=sum(local_wait))
         elif ticket.measurement_enabled:
             # A plain writer handoff is never authority to spend another shot.
             command = None
@@ -502,18 +523,44 @@ def _capture_workspace_outcome(
         )
         acc_check = receipt.get("acceptance_check")
         store_measurement_receipt(ctx, receipt)
+        remote_wait = round(sum(local_wait), 4)
         if isinstance(acc_check, dict) and acc_check.get("needs_reconciliation") is True:
             msg = f"Host acceptance_command cleanup is unconfirmed: {acc_check.get('reason')}"
             return LeafOutcome(
                 status="failed", summary=msg, verdict=None, output_sha256=None,
                 response_excerpt=None, needs_reconciliation=True, error=msg,
                 workspace_receipt=receipt, workspace_artifact=artifact,
+                external_wait_seconds=remote_wait,
             )
-        return replace(outcome, workspace_receipt=receipt, workspace_artifact=artifact)
+        if (
+            isinstance(acc_check, dict)
+            and acc_check.get("passed") is False
+            and ticket.measurement_enabled
+            and _measurements.has_confirmed_cleanup(ctx, ticket.run_id, ticket.agent_run_id)
+            and not ws_recovery.has_pending_acceptance_artifacts(ctx.run_dir)
+        ):
+            term_status = "timed_out" if acc_check.get("timed_out") or acc_check.get("wall_timed_out") else "failed"
+            term_reason = (
+                ("leaf_timeout" if ticket.leaf_cap_enforced else "wall_timeout")
+                if acc_check.get("wall_timed_out")
+                else ("leaf_timeout" if acc_check.get("timed_out") else None)
+            )
+            msg = f"Host acceptance_command failed after confirmed remote cleanup: {acc_check.get('reason')}"
+            return LeafOutcome(
+                status=term_status, summary=msg, verdict=None, output_sha256=None,
+                response_excerpt=None, needs_reconciliation=False, error=msg,
+                timeout_reason=term_reason,
+                workspace_receipt=receipt, workspace_artifact=artifact,
+                external_wait_seconds=remote_wait,
+            )
+        return replace(outcome, workspace_receipt=receipt, workspace_artifact=artifact, external_wait_seconds=remote_wait)
     except ws_identity.NoSurvivingWork:
-        return outcome
+        return replace(outcome, external_wait_seconds=round(sum(local_wait), 4))
     except _measurements.MeasurementPending as error:
-        return replace(outcome, needs_reconciliation=True, status="waiting_external", summary=str(error))
+        return replace(
+            outcome, needs_reconciliation=True, status="waiting_external", summary=str(error),
+            external_wait_seconds=round(sum(local_wait), 4),
+        )
     except _measurements.MeasurementRequestRejected as error:
         msg = f"Measurement request rejected before reservation: {error}"
         return LeafOutcome(
@@ -528,9 +575,15 @@ def _capture_workspace_outcome(
         reason = "leaf_timeout" if ticket.leaf_cap_enforced else "wall_timeout"
     except (OSError, ValueError) as error:
         status, msg, reason = "failed", f"Host workspace capture failed after native completion: {error}", None
+    confirmed_remote_cleanup = (
+        ticket.measurement_enabled
+        and _measurements.has_confirmed_cleanup(ctx, ticket.run_id, ticket.agent_run_id)
+        and not ws_recovery.has_pending_acceptance_artifacts(ctx.run_dir)
+    )
     return LeafOutcome(
         status=status, summary=msg, verdict=None, output_sha256=None,
-        response_excerpt=None, needs_reconciliation=True, error=msg, timeout_reason=reason,
+        response_excerpt=None, needs_reconciliation=not confirmed_remote_cleanup,
+        error=msg, timeout_reason=reason, external_wait_seconds=round(sum(local_wait), 4),
     )
 
 
@@ -646,7 +699,7 @@ def execute_dispatch_unlocked(
         hb_done.set()
         if hb_worker is not None:
             hb_worker.join(timeout=1.0)
-    elapsed = max(0.0, measure_tick(ctx.clock) - started)
+    elapsed = max(0.0, measure_tick(ctx.clock) - started - outcome.external_wait_seconds)
     if "capability" not in ticket.leaf and outcome.timeout_reason in ticket.timeout_sources:
         detail = f"{outcome.summary} ({ticket.timeout_sources[outcome.timeout_reason]})"
         outcome = replace(outcome, summary=detail, error=detail)

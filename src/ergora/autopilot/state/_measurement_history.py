@@ -147,7 +147,8 @@ def verify(state: State, run: dict, journal: dict, *, directory: Path) -> None:
     grant = run.get("admission", {}).get("measurement_contract")
     if not grant:
         if any(key in row for row in (*run.get("round_history", ()), run)
-               for key in ("shots_spent", "pending_measurement", "trial_measurements", "contract_revisions", "sprint_attempts")):
+               for key in ("shots_spent", "pending_measurement", "trial_measurements", "terminated_measurements",
+                           "contract_revisions", "sprint_attempts")):
             raise ValueError("Measurement history without a frozen grant")
         return
     state.read_query(lambda db: _verify_journal(db, state, run, grant, dict(journal), directory))
@@ -166,16 +167,26 @@ def _verify_journal(db, state: State, run: dict, grant: dict, journal: dict, dir
     for entry in (*run.get("round_history", ()), run):
         writer = run["admission"]["trial_roles"]["writer"]
         retained = entry.get("sprint_attempts", {})
-        rows: list[dict] = list(entry.get("trial_measurements", ()))
+        trial_rows: list[dict] = list(entry.get("trial_measurements", ()))
+        terminated_rows: list[dict] = list(entry.get("terminated_measurements", ()))
         writer_id = entry["node_states"][writer]["last_run_id"]
         if any(shot["attempt_id"] != writer_id and retained.get(shot["attempt_id"], {}).get("node") != writer
-               for shot in rows):
+               for shot in trial_rows):
             raise ValueError("Missing retained measurement writer")
+        tagged: list[tuple[dict, str]] = [
+            *((shot, "trial") for shot in trial_rows),
+            *((shot, "terminated") for shot in terminated_rows),
+        ]
+        if any(type(row.get("ordinal")) is not int or row["ordinal"] < 1 for row, _ in tagged):
+            raise ValueError("Measurement history lacks valid ordinals")
+        tagged.sort(key=lambda item: item[0]["ordinal"])
+        if [row["ordinal"] for row, _ in tagged] != list(range(1, len(tagged) + 1)):
+            raise ValueError("Measurement history ordinals are non-sequential")
         cancelled = entry.get("cancelled_measurement")
         pending = entry.get("pending_measurement") or cancelled
         if pending is not None:
-            rows.append(pending)
-        for ordinal, row in enumerate(rows, 1):
+            tagged.append((pending, "pending"))
+        for ordinal, (row, kind) in enumerate(tagged, 1):
             contract = decode_record(blobs.get_blob(state, row["contract_ref"], db=db))
             op = journal.pop(row["op_id"], None)
             if (not op or op["attempt_id"] != row["attempt_id"] or op["provider"] != grant["provider"]
@@ -238,7 +249,7 @@ def _verify_journal(db, state: State, run: dict, grant: dict, journal: dict, dir
             if configuration not in verified_configs:
                 blobs.get_blob(state, configuration, db=db)
                 verified_configs.add(configuration)
-            if row is pending:
+            if kind == "pending":
                 if cancelled is not None:
                     if cancelled != row or run["status"] != "stopped" or "pending_measurement" in run:
                         raise ValueError("Invalid cancelled measurement")
@@ -248,6 +259,39 @@ def _verify_journal(db, state: State, run: dict, grant: dict, journal: dict, dir
                 if (entry is not run or op["state"] == "succeeded" or version != run.get("revised_contract", grant)
                         or run["node_states"][op["leaf_path"]]["last_run_id"] != op["attempt_id"]):
                     raise ValueError("Pending measurement differs from the original active writer")
+                continue
+            if kind == "terminated":
+                capture_status = row.get("capture_status")
+                if (capture_status not in ("timed_out", "failed", "cancelled")
+                        or op["state"] != capture_status
+                        or not op["external_handle"]
+                        or op["provider"] == "pinned_local_verifier"
+                        or op["result_document"] != {"kind": "measurement_terminated", **row}):
+                    raise ValueError("Missing original terminated measurement")
+                observed, _ = authenticate(state, contract, row["measurement_ref"], db=db)
+                if observed.get("producer_kind") != "host_collector_verified" or observed.get("cleanup_confirmed") is not True:
+                    raise ValueError("Terminated measurement lacks confirmed remote cleanup")
+                summary_ref = row.get("host_summary_ref")
+                if summary_ref is not None:
+                    external_ops.read_host_summary(state, summary_ref, db=db)
+                reservation = {k: row[k] for k in ("op_id", "attempt_id", "contract_ref", "request_sha256", "provider")}
+                expected_terminated = {
+                    **reservation,
+                    "measurement_ref": canonical_sha256(observed),
+                    "status": observed["status"],
+                    "cleanup_confirmed": True,
+                    "capture_status": capture_status,
+                    "round": contract["round"],
+                    "ordinal": contract["ordinal"],
+                    "candidate_commit": contract["candidate_commit"],
+                    "comparator_commit": contract["comparator_commit"],
+                    "configuration_ref": contract["configuration_ref"],
+                    "contract_sha256": contract["contract_sha256"],
+                    "purpose": contract["purpose"],
+                    **({"host_summary_ref": summary_ref} if summary_ref is not None else {}),
+                }
+                if canonical_json_bytes(expected_terminated) != canonical_json_bytes(row):
+                    raise ValueError("Terminated measurement differs from the authenticated result")
                 continue
             if op["state"] != "succeeded" or not op["external_handle"] or op["result_document"] != {"kind": "measurement", **row}:
                 raise ValueError("Missing original terminal measurement")

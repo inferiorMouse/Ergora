@@ -67,14 +67,54 @@ def operation_for_attempt(state: State, run_id: str, attempt_id: str) -> dict | 
     return _operation(rows[0]) if rows else None
 
 
+def _readback_cleanup_confirmed(state: State, db: sqlite3.Connection, row: sqlite3.Row | dict[str, Any]) -> bool:
+    """Return True only when a RUNNING measurement row has a verified readback blob with cleanup_confirmed=True."""
+    if row["op_id"] != row["operation_key"] or row["state"] != RUNNING or not row["external_handle"]:
+        return False
+    raw_doc = row["result_document"]
+    if isinstance(raw_doc, str):
+        try:
+            doc = json.loads(raw_doc)
+        except ValueError:
+            return False
+    elif isinstance(raw_doc, dict):
+        doc = raw_doc
+    else:
+        return False
+    if not isinstance(doc, dict) or doc.get("kind") != "measurement_observed":
+        return False
+    ref = doc.get("measurement_ref")
+    if not isinstance(ref, str) or not sha256(ref):
+        return False
+    try:
+        raw_blob = blobs.get_blob(state, ref, db=db)
+        observed = parse_json(raw_blob.decode("utf-8"), "Measurement receipt", bounded=True, finite=True)
+    except (OSError, ValueError, UnicodeDecodeError, RecursionError, sqlite3.Error):
+        return False
+    return (
+        isinstance(observed, dict)
+        and canonical_sha256(observed) == ref
+        and observed.get("op_id") == row["operation_key"]
+        and observed.get("request_sha256") == row["request_digest"]
+        and observed.get("cleanup_confirmed") is True
+    )
+
+
 def has_unresolved_submission(state: State, run_id: str, attempt_id: str) -> bool:
     """Best-effort status only. Failure reporting must never invoke a provider or wait for a lock."""
     try:
-        return State(state.root, read_only=True).read_query(lambda db: db.execute(
-            "SELECT 1 FROM external_operations WHERE run_id=? AND attempt_id=? AND state IN (?,?,?) "
-            "AND provider != 'pinned_local_verifier' LIMIT 1",
-            (run_id, attempt_id, WAITING, RUNNING, UNKNOWN),
-        ).fetchone() is not None, timeout=0)
+        ro = State(state.root, read_only=True)
+
+        def query(db: sqlite3.Connection) -> bool:
+            rows = db.execute(
+                "SELECT op_id, operation_key, request_digest, state, external_handle, result_document "
+                "FROM external_operations WHERE run_id=? AND attempt_id=? AND state IN (?,?,?) "
+                "AND provider != 'pinned_local_verifier'",
+                (run_id, attempt_id, WAITING, RUNNING, UNKNOWN),
+            ).fetchall()
+            return any(not _readback_cleanup_confirmed(ro, db, row) for row in rows)
+
+        return ro.read_query(query, timeout=0)
     except (OSError, ValueError, sqlite3.Error):
         return False
 
@@ -294,6 +334,41 @@ def settle_measurement_tx(db: sqlite3.Connection, pending: dict, digest: str, re
     if op["provider"] != "pinned_local_verifier" and op.get("result_document") != witness:
         raise ValueError("Conflicting terminal measurement")
     _change(db, op, "succeeded", result=terminal)
+
+
+def terminate_measurement_tx(
+    db: sqlite3.Connection,
+    pending: dict,
+    *,
+    terminal_state: str,
+    digest: str,
+    result: dict,
+) -> None:
+    """Close a measurement whose host capture terminated after explicitly confirmed remote cleanup."""
+    if terminal_state not in ("timed_out", "failed", "cancelled"):
+        raise ValueError(f"Invalid terminated measurement state: {terminal_state!r}")
+    op = _read(db, pending["op_id"])
+    if (op["attempt_id"] != pending["attempt_id"] or op["provider"] != pending["provider"]
+            or op["operation_key"] != pending["op_id"] or op["request_digest"] != pending["request_sha256"]):
+        raise ValueError("Measurement journal differs from its original request")
+    if (result.get("measurement_ref") != digest or result.get("cleanup_confirmed") is not True
+            or any(result.get(key) != value for key, value in pending.items())):
+        raise ValueError("Conflicting or unconfirmed terminated measurement")
+    terminal = {"kind": "measurement_terminated", **result}
+    if op["state"] in SETTLED:
+        if op["state"] != terminal_state or op["result_document"] != terminal:
+            raise ValueError("Conflicting terminal measurement")
+        return
+    if op["state"] != RUNNING or not op["external_handle"] or op["provider"] == "pinned_local_verifier":
+        raise ValueError("Terminated measurement lacks a confirmed remote handle")
+    witness = {"kind": "measurement_observed", "measurement_ref": digest}
+    if "host_summary_ref" in result:
+        if not sha256(result["host_summary_ref"]):
+            raise ValueError("Invalid host summary reference")
+        witness["host_summary_ref"] = result["host_summary_ref"]
+    if op.get("result_document") != witness:
+        raise ValueError("Conflicting terminal measurement")
+    _change(db, op, terminal_state, result=terminal)
 
 
 def job_submit(state: State, *, fencing_epoch, submit: Callable[[str], JobHandle | dict],

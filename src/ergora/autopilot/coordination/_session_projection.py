@@ -190,6 +190,7 @@ def remaining_grant_balances(run: dict[str, Any], *, clock: ClockFn | None = Non
 
     wall_total = _float_or_none(budget.get("wall_seconds"))
     settled_elapsed = _float_or_none(run.get("execution_elapsed_seconds")) or 0.0
+    external_wait = _float_or_none(run.get("external_wait_seconds")) or 0.0
     pending_window = _float_or_none(run.get("pending_window_seconds")) or 0.0
     live_window = _live_active_window_seconds(run, clock=clock)
     active_window = max(pending_window, live_window)
@@ -241,6 +242,7 @@ def remaining_grant_balances(run: dict[str, Any], *, clock: ClockFn | None = Non
     result: dict[str, Any] = {
         "wall_seconds_total": wall_total,
         "wall_seconds_elapsed": settled_elapsed,
+        "external_wait_seconds": round(external_wait, 4),
         "pending_window_seconds": pending_window,
         "active_window_seconds": round(active_window, 4),
         "wall_seconds_effective_elapsed": effective_elapsed,

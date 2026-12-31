@@ -654,3 +654,90 @@ def test_gpu_job_owner_throttles_monitoring_survives_io_error_and_fences_submit(
         patch.setattr(job_tool, "run", lambda *a, **kw: run_calls.append(a))
         assert gpu_job_owner._own(directory, attempt3, time.monotonic() + 60) == {"status": "not_dispatched"}
     assert run_calls == []
+
+
+def test_has_unresolved_submission_respects_confirmed_readback_and_fails_closed(storage):
+    from ergora.identity import canonical_sha256
+
+    run_id = RUN
+    attempt_id = "d" * 32
+    op_key = f"measurement:{run_id}:1:1"
+    request_sha = "1" * 64
+    contract_sha = "2" * 64
+    op = external_ops.begin_external_operation(
+        storage,
+        run_id=run_id,
+        leaf_path="root/execute",
+        attempt_id=attempt_id,
+        operation_key=op_key,
+        request_digest=request_sha,
+        provider="remote-gpu",
+        owner_epoch=owner_epoch(),
+        fencing_epoch=1,
+    )
+    # 1. WAITING without handle -> unresolved.
+    assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
+
+    # 2. RUNNING without readback -> unresolved.
+    handle = JobHandle("remote-gpu", run_id, "remote-gpu", "job-001")
+    op = external_ops.bind_external_handle(storage, op["op_id"], external_handle=handle, fencing_epoch=op["fencing_epoch"])
+    assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
+
+    # 3. RUNNING with op_id == operation_key and readback cleanup_confirmed=False -> still unresolved (fail-closed!).
+    base_receipt = {
+        "op_id": op_key,
+        "request_sha256": request_sha,
+        "status": "timed_out",
+    }
+    with storage.transaction() as db:
+        db.execute("UPDATE external_operations SET op_id=? WHERE op_id=?", (op_key, op["op_id"]))
+    op = external_ops.operation_for_attempt(storage, run_id, attempt_id)
+    assert op is not None
+
+    unconfirmed = {**base_receipt, "cleanup_confirmed": False}
+    op_false = external_ops.record_measurement_readback(storage, op, unconfirmed)
+    assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
+
+    # 4. RUNNING with cleanup_confirmed omitted -> still unresolved (fail-closed!).
+    with storage.transaction() as db:
+        db.execute("UPDATE external_operations SET result_document=NULL WHERE op_id=?", (op_key,))
+    op = external_ops.operation_for_attempt(storage, run_id, attempt_id)
+    assert op is not None
+    external_ops.record_measurement_readback(storage, op, base_receipt)
+    assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
+
+    # 5. RUNNING with cleanup_confirmed=True -> resolved (no false "may still be running" warning!).
+    with storage.transaction() as db:
+        db.execute("UPDATE external_operations SET result_document=NULL WHERE op_id=?", (op_key,))
+    op = external_ops.operation_for_attempt(storage, run_id, attempt_id)
+    assert op is not None
+    confirmed = {**base_receipt, "cleanup_confirmed": True}
+    op_confirmed = external_ops.record_measurement_readback(storage, op, confirmed)
+    digest = canonical_sha256(confirmed)
+    assert op_confirmed["result_document"] == {"kind": "measurement_observed", "measurement_ref": digest}
+    assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is False
+
+    # 6. terminate_measurement_tx enforces cleanup_confirmed=True and transitions cleanly to terminal state.
+    pending = {
+        "op_id": op_key,
+        "attempt_id": attempt_id,
+        "provider": "remote-gpu",
+        "request_sha256": request_sha,
+        "contract_ref": contract_sha,
+    }
+    with pytest.raises(ValueError, match="unconfirmed"), storage.transaction() as db:
+        external_ops.terminate_measurement_tx(
+            db, pending, terminal_state="timed_out", digest=digest,
+            result={**pending, "measurement_ref": digest, "cleanup_confirmed": False},
+        )
+    with storage.transaction() as db:
+        external_ops.terminate_measurement_tx(
+            db, pending, terminal_state="timed_out", digest=digest,
+            result={**pending, "measurement_ref": digest, "cleanup_confirmed": True, "capture_status": "timed_out"},
+        )
+    settled = external_ops.operation_for_attempt(storage, run_id, attempt_id)
+    assert settled is not None and settled["state"] == "timed_out"
+    assert settled["result_document"]["kind"] == "measurement_terminated"
+    assert settled["result_document"]["cleanup_confirmed"] is True
+    assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is False
+    assert op_false["state"] == external_ops.RUNNING
