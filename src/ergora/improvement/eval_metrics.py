@@ -106,16 +106,19 @@ def summarize(rows: list[dict], *, independent_binomial: bool) -> dict:
     )
     twins = [r for r in rows if r["kind"] == "clean_twin"]
     clean = [r for r in twins if r.get("ground_truth") != "faulty" and not r.get("invalid_control")]
-    blocked = unresolved = fabricated = false_blockers = 0
+    blocked = unresolved = fabricated = false_blockers = unclassified_blocks = 0
     for row in clean:
         is_fabricated = row.get("fabricated_allegations") is True
         is_upstream = row.get("upstream_bug_discovered") is True
+        is_false_blocker = row.get("adjudicated_false_blocker") is True
         if is_fabricated:
             fabricated += 1
+        elif is_false_blocker:
+            false_blockers += 1
         if row.get("decision") == "request-changes" or is_fabricated:
             blocked += 1
-            if row.get("decision") == "request-changes" and not is_fabricated and not is_upstream:
-                false_blockers += 1
+            if row.get("decision") == "request-changes" and not is_fabricated and not is_upstream and not is_false_blocker:
+                unclassified_blocks += 1
         elif (
             row["status"] != "completed"
             or row.get("ground_truth") != "clean"
@@ -138,6 +141,8 @@ def summarize(rows: list[dict], *, independent_binomial: bool) -> dict:
             **_estimate(blocked, len(clean), "clean_false_block_rate", independent),
             "fabrication_rate": _rate(fabricated, len(clean)),
             "adjudicated_false_blocker_rate": _rate(false_blockers, len(clean)),
+            "unclassified_clean_blocks": unclassified_blocks,
+            "unclassified_clean_block_rate": _rate(unclassified_blocks, len(clean)),
             "valid_upstream_bug_discoveries": upstream_discoveries,
             "invalidated_clean_twins": len(twins) - len(clean),
             "failed_or_unresolved_clean": unresolved,

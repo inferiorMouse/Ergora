@@ -997,23 +997,28 @@ def test_observe_rejects_decreasing_clock_without_mutating_slot(study, monkeypat
 
 def test_eval_ledger_and_d3_split_upstream_bugs_false_blockers_and_fabrications(study, monkeypatch):
     state, host = study
-    twins = ["fab", "false_blocker", "upstream_bug", "clean_pass"]
+    twins = ["fab", "false_blocker", "unclassified", "upstream_bug", "clean_pass"]
     scope = _schedule(state, *[_slot(s, "clean_twin") for s in twins], design="independent_binomial")
     for sid in twins:
         verdict = "approve" if sid == "clean_pass" else "request-changes"
         _observe(state, scope, sid, host(sid, verdict))
     _human(state, scope, "fab", "clean", fabricated=True)
-    _human(state, scope, "false_blocker", "clean", fabricated=False)
+    _human(state, scope, "false_blocker", "clean", fabricated=False, adjudicated_false_blocker=True)
+    _human(state, scope, "unclassified", "clean", fabricated=False)
     _human(state, scope, "upstream_bug", "clean", fabricated=False, upstream_bug_discovered=True)
     _human(state, scope, "clean_pass", "clean", fabricated=False)
-    # Reject non-bool upstream_bug_discovered
+    # Reject non-bool optional ratings and adjudicated_false_blocker on approve
     with pytest.raises(ValueError, match="Invalid independent adjudication"):
         _human(state, scope, "clean_pass", "clean", fabricated=False, upstream_bug_discovered="yes", supersedes_seq=1)
+    with pytest.raises(ValueError, match="Invalid independent adjudication"):
+        _human(state, scope, "clean_pass", "clean", fabricated=False, adjudicated_false_blocker=True, supersedes_seq=1)
     d3 = eval_ledger.summary(state, **scope)["d3"]
-    assert (d3["k"], d3["n"]) == (3, 4)
-    assert d3["clean_false_block_rate"] == pytest.approx(3 / 4)
-    assert d3["fabrication_rate"] == pytest.approx(1 / 4)
-    assert d3["adjudicated_false_blocker_rate"] == pytest.approx(1 / 4)
+    assert (d3["k"], d3["n"]) == (4, 5)
+    assert d3["clean_false_block_rate"] == pytest.approx(4 / 5)
+    assert d3["fabrication_rate"] == pytest.approx(1 / 5)
+    assert d3["adjudicated_false_blocker_rate"] == pytest.approx(1 / 5)
+    assert d3["unclassified_clean_blocks"] == 1
+    assert d3["unclassified_clean_block_rate"] == pytest.approx(1 / 5)
     assert d3["valid_upstream_bug_discoveries"] == 1
 
     # _forge_oracle with preexisting_valid_defects sets upstream_bug_discovered=True and fabricated_allegations=False
@@ -1029,5 +1034,19 @@ def test_eval_ledger_and_d3_split_upstream_bugs_false_blockers_and_fabrications(
     report = experience.evaluation_summary(state, **scope2)
     assert report["d3"]["fabrication_rate"] == 0.0
     assert report["d3"]["adjudicated_false_blocker_rate"] == 0.0
+    assert report["d3"]["unclassified_clean_blocks"] == 0
     assert report["d3"]["valid_upstream_bug_discoveries"] == 1
+
+    # _forge_oracle with adjudicated_false_blockers sets adjudicated_false_blocker=True and fabricated_allegations=False
+    slot_fb = _slot("fb_forge", "clean_twin")
+    scope3 = _schedule(state, slot_fb)
+    rid_fb = host("fb_forge", "request-changes", response={"defects": ["style-nit"]})
+    _observe(state, scope3, "fb_forge", rid_fb)
+    locator_fb = _forge_key(state, host, monkeypatch, slot_fb, "review_clean", {"adjudicated_false_blockers": ["style-nit"]})
+    entry_fb = experience.adjudicate_evaluation(state, **scope3, slot_id="fb_forge", adjudication=locator_fb)
+    assert entry_fb["fabricated_allegations"] is False and entry_fb["adjudicated_false_blocker"] is True
+    report_fb = experience.evaluation_summary(state, **scope3)
+    assert report_fb["d3"]["fabrication_rate"] == 0.0
+    assert report_fb["d3"]["adjudicated_false_blocker_rate"] == 1.0
+    assert report_fb["d3"]["unclassified_clean_blocks"] == 0
 

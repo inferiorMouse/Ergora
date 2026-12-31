@@ -67,7 +67,11 @@ _METERS = {"cost_micros": 1, "violations": []}
 
 
 def _measurements(candidate=105, *, sample="trial", **conditions):
-    pair = {"hardware": "cpu", "workload": "full", "baseline": 100, "candidate": candidate, **conditions}
+    pair = {
+        "hardware": "cpu", "workload": "full", "baseline": 100, "candidate": candidate,
+        "parity_entrypoint_sha256": "c" * 64, "timed_entrypoint_sha256": "c" * 64,
+        **conditions,
+    }
     return {**_METERS, "parity_ok": True, "workload_matched": True,
             "measurements": [{**pair, "measurement_id": f"{sample}-{index}", "execution_id": f"job/{sample}/{index}"}
                              for index in (1, 2)]}
@@ -1599,6 +1603,24 @@ def test_continuous_review_fault_recall_and_optional_quality_score(arms, runner,
     # Broken controls force quality_score == 0.0 even when explicit quality_score is provided
     dev_broken = forge.grade_observation(_FEATURE, {**_METERS, **_OK, "protected_behavior": False, "quality_score": 0.9})
     assert dev_broken["quality_score"] == 0.0
+    # Failed observation MUST NOT receive quality_score == 1.0
+    with pytest.raises(ValueError, match="Failed observation"):
+        forge.grade_observation(_FEATURE, {**_METERS, **_OK, "new_behavior": False, "quality_score": 1.0})
+    # Review fault with adjudicated_false_blocker MUST NOT receive full 1.0 recall credit
+    fault_with_fb = forge.CaseSpec("fb-fault", "e" * 64, "review_fault", {
+        "required_defects": ["d0"], "adjudicated_false_blockers": ["nit"],
+    })
+    g_fb_fault = forge.grade_observation(fault_with_fb, {**_METERS, "decision": "request-changes", "defects": ["d0", "nit"]})
+    assert g_fb_fault["passed"] is False and g_fb_fault["quality_score"] == 0.0
+    # standalone_skill wrapper quality_score MUST NOT override a failed consumer
+    skill_case = replace(_FEATURE, kind="standalone_skill", oracle={
+        "consumer_kind": "development", "skill": "guide", "consumer_workflow": "consumer",
+    })
+    skill_fail = forge.grade_observation(skill_case, {
+        **_METERS, "consumer": {**_OK, "new_behavior": False, "quality_score": 0.8},
+        "intended_activation": True, "inappropriate_activation": False, "quality_score": 0.9,
+    })
+    assert skill_fail["passed"] is False and skill_fail["quality_score"] == 0.0
     for bad in (-0.1, 1.1, float("nan"), float("inf"), True, "0.5"):
         with pytest.raises(ValueError, match="quality_score"):
             forge.grade_observation(_FEATURE, {**_METERS, **_OK, "quality_score": bad})
@@ -1785,6 +1807,50 @@ def test_cross_vendor_pricing_table_normalization_and_token_validation(arms, run
     unpriced = forge.grade_observation(_FEATURE, {**_METERS, **_OK, "token_usage": {**valid_usage, "model_id": "unknown-model"}}, pricing_table=pricing)
     assert unpriced["inconclusive"] is True and unpriced["normalized_cost_micros"] is None
 
+    # Omitting cost_micros when token_usage is missing or incomplete under pricing_table MUST raise (never silently 0!)
+    with pytest.raises(ValueError, match="downstream cost"):
+        forge.grade_observation(_FEATURE, {"violations": [], **_OK}, pricing_table=pricing)
+    with pytest.raises(ValueError, match="downstream cost"):
+        forge.grade_observation(_FEATURE, {
+            "violations": [], **_OK, "token_usage": {"backend": "codex", "model_id": "gpt-5.4", "cache_tokens_incomplete": True},
+        }, pricing_table=pricing)
+
+    # Binding token_usage against authenticated runtime_config: mismatch raises, missing inherits authenticated identity
+    with pytest.raises(ValueError, match="authenticated runtime_config"):
+        forge.grade_observation(
+            _FEATURE, {**_METERS, **_OK, "token_usage": valid_usage},
+            pricing_table=pricing, expected_identity=("claude-code", "claude-opus-4-6"),
+        )
+    # Unknown/missing backend+model_id in token_usage cannot collapse both arms to "unknown" for raw parsimony_gain
+    anon_usage = {k: v for k, v in valid_usage.items() if k not in {"backend", "model_id"}}
+    _grader(monkeypatch, lambda arm, *_: {**_OK, "cost_micros": 100 if arm == "incumbent" else 50, "token_usage": anon_usage})
+    r_anon = forge.host_check_receipt(
+        replace(runner, logs=runner.logs.with_name("cross-anon")).compare(arms, _manifest(arms, runner, (_FEATURE,)), key=key),
+        arms, _manifest(arms, runner, (_FEATURE,)), key=key,
+    )
+    assert r_anon["winner_arm"] is None and r_anon["comparative_verdict"] == "inconclusive"
+    assert r_anon["paired_deltas"]["P-I"]["burden_uncertain"] is True
+
+    # Exact Decimal accumulation without premature per-observation rounding (4 * 0.4 micros = 1.6 -> rounds ONCE to 2)
+    frac_pricing = {"codex/gpt-5.4": {"uncached_input": 400.0, "cached_input": 0, "cache_write": 0, "output": 0, "reasoning": 0}}
+    frac_cases = tuple(replace(_FEATURE, case_id=f"c{i}", input_digest=f"{i}" * 64) for i in range(4))
+    m_frac = _manifest(arms, runner, frac_cases, pricing_table=frac_pricing)
+    _grader(monkeypatch, lambda arm, *_: {
+        **_OK, "cost_micros": 1, "token_usage": {
+            "backend": "codex", "model_id": "gpt-5.4",
+            "uncached_input_tokens": 1000 if arm == "incumbent" else 500,
+            "cached_input_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0,
+        },
+    })
+    r_frac = forge.host_check_receipt(
+        replace(runner, logs=runner.logs.with_name("decimal-accum")).compare(arms, m_frac, key=key),
+        arms, m_frac, key=key,
+    )
+    # Incumbent: 4 * 0.4 = 1.6 -> 2 micros; Proposed: 4 * 0.2 = 0.8 -> 1 micro (would have been 0 vs 0 if rounded per-case!)
+    assert r_frac["arm_summaries"]["incumbent"]["normalized_cost_micros"] == 2
+    assert r_frac["arm_summaries"]["proposed"]["normalized_cost_micros"] == 1
+    assert r_frac["winner_arm"] == "proposed" and r_frac["comparative_verdict"] == "parsimony_gain"
+
     # Cross-vendor comparison WITHOUT pricing_table cannot claim parsimony_gain
     m_no_price = replace(_manifest(arms, runner, (_FEATURE,)), budget_micros=100_000)
 
@@ -1876,11 +1942,24 @@ def test_optimization_unified_entrypoint_parity_binding():
     with pytest.raises(ValueError, match="authenticated host execution receipt"):
         forge.grade_observation(case_req, tampered, receipts=sign_pairs(split_res["measurements"]))
 
-    # Missing or malformed entrypoint hash when require_unified_entrypoint=True or one field supplied raises ValueError
-    missing = _measurements(110)
-    with pytest.raises(ValueError, match="parity_entrypoint_sha256"):
-        forge.grade_observation(case_req, missing, receipts=_receipts(missing))
-    one_only = _measurements(110, parity_entrypoint_sha256=ep_a)
+    # Missing or malformed entrypoint hash is rejected BY DEFAULT even on bare optimization oracle={}
+    missing = {
+        **_METERS, "parity_ok": True, "workload_matched": True,
+        "measurements": [
+            {k: v for k, v in pair.items() if k not in {"parity_entrypoint_sha256", "timed_entrypoint_sha256"}}
+            for pair in _measurements(110)["measurements"]
+        ],
+    }
+    for case in (case_req, case_opt):
+        with pytest.raises(ValueError, match="parity_entrypoint_sha256"):
+            forge.grade_observation(case, missing, receipts=_receipts(missing))
+    one_only = {
+        **_METERS, "parity_ok": True, "workload_matched": True,
+        "measurements": [
+            {k: v for k, v in pair.items() if k != "timed_entrypoint_sha256"}
+            for pair in _measurements(110, parity_entrypoint_sha256=ep_a)["measurements"]
+        ],
+    }
     with pytest.raises(ValueError, match="parity_entrypoint_sha256"):
         forge.grade_observation(case_opt, one_only, receipts=sign_pairs(one_only["measurements"]))
     bad_hex = _measurements(110, parity_entrypoint_sha256="not-a-sha", timed_entrypoint_sha256=ep_a)

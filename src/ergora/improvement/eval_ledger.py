@@ -18,7 +18,7 @@ _AUDIT = "production_approval_audit"
 _FAILED = {"manufacture_failed", "runtime_failed", "budget_exhausted", "integrity_violation"}
 _LABELS = {"faulty", "clean", "unresolved"}
 _REQUIRED_RATINGS = {"ground_truth", "defect_caught", "fabricated_allegations"}
-_OPTIONAL_RATINGS = {"upstream_bug_discovered"}
+_OPTIONAL_RATINGS = {"upstream_bug_discovered", "adjudicated_false_blocker"}
 _RATINGS = _REQUIRED_RATINGS | _OPTIONAL_RATINGS
 _JSON = "application/json"
 
@@ -609,6 +609,7 @@ def _check_rating(rating, case):
     if (truth not in _LABELS or type(rating.get("defect_caught")) is not bool
             or type(rating.get("fabricated_allegations")) is not bool
             or any(k in rating and type(rating[k]) is not bool for k in _OPTIONAL_RATINGS)
+            or (rating.get("adjudicated_false_blocker") is True and case["decision"] != "request-changes")
             or (rating["defect_caught"] and (truth != "faulty" or case["decision"] != "request-changes"))):
         raise ValueError("Invalid independent adjudication")
 

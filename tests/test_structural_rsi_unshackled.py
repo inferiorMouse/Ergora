@@ -918,6 +918,7 @@ def test_original_run_policy_and_live_runner_preflight_survive_cold_replay(base,
 
 def _training_pairs(task, execution, label):
     return [{"hardware": "test-device", "workload": task, "baseline": 100, "candidate": 105,
+             "parity_entrypoint_sha256": "c" * 64, "timed_entrypoint_sha256": "c" * 64,
              "measurement_id": f"{label}-{task}-{index}", "execution_id": f"job/{execution}/{task}/{index}"}
             for index in (1, 2)]
 

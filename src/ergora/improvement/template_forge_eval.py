@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
-from fractions import Fraction
+from decimal import ROUND_HALF_EVEN, Decimal
 from pathlib import Path
 from statistics import fmean
 from typing import Any, Literal, TypedDict, Unpack
@@ -340,7 +340,7 @@ class CaseSpec:
         if self.kind == "optimization":
             minimum = self.oracle.get("minimum_relative_gain", 0)
             if (self.oracle.get("direction", "higher") not in ("higher", "lower") or not _finite(minimum) or minimum < 0
-                    or type(self.oracle.get("require_unified_entrypoint", False)) is not bool):
+                    or type(self.oracle.get("require_unified_entrypoint", True)) is not bool):
                 raise ValueError("Invalid optimization objective")
         if self.kind == "standalone_skill":
             if (type(self.oracle.get("discovery", False)) is not bool or self.oracle.get("consumer_kind") not in _KINDS - {"standalone_skill"}
@@ -603,7 +603,11 @@ def _optional_quality_score(result: dict, passed: bool, *, controls_intact: bool
     score = result["quality_score"]
     if not _finite(score) or not 0.0 <= float(score) <= 1.0:
         raise ValueError("Invalid quality_score: expected finite number in [0.0, 1.0]")
-    return float(score) if controls_intact else 0.0
+    if not controls_intact:
+        return 0.0
+    if not passed and float(score) >= 1.0:
+        raise ValueError("Failed observation cannot have quality_score == 1.0")
+    return float(score)
 
 
 def _review(kind: str, oracle: dict, result: dict) -> dict:
@@ -626,8 +630,8 @@ def _review(kind: str, oracle: dict, result: dict) -> dict:
         and not population["invalid_control"]
     )
     if kind == "review_fault":
-        if (not fabricated and not pending and not population["invalid_control"]
-                and (not approved or not required)):
+        if (not fabricated and not pending and not matched_false_blockers
+                and not population["invalid_control"] and (not approved or not required)):
             quality_score = (len(required & findings) / len(required)) if required else 1.0
         else:
             quality_score = 0.0
@@ -703,7 +707,7 @@ class ExecutionReceipts:
         if not _SHA.fullmatch(self.subject_sha256) or self.input_digest != case.input_digest:
             raise ValueError("Physical execution receipt does not bind the scheduled subject and input")
         record: dict[str, Any] = {k: pair.get(k) for k in ("execution_id", "hardware", "workload", "baseline", "candidate")}
-        require_unified = bool(case.oracle.get("require_unified_entrypoint", False))
+        require_unified = bool(case.oracle.get("require_unified_entrypoint", True))
         has_entrypoint = "parity_entrypoint_sha256" in pair or "timed_entrypoint_sha256" in pair
         if require_unified or has_entrypoint:
             p_sha = pair.get("parity_entrypoint_sha256")
@@ -741,7 +745,7 @@ def _optimization(case: CaseSpec, result: dict, receipts: ExecutionReceipts | No
         identities.add(("measurement_ref", digest))
         record_measurements(seen, identities)
         if (
-            (oracle.get("require_unified_entrypoint", False)
+            (oracle.get("require_unified_entrypoint", True)
              or "parity_entrypoint_sha256" in pair or "timed_entrypoint_sha256" in pair)
             and pair.get("parity_entrypoint_sha256") != pair.get("timed_entrypoint_sha256")
         ):
@@ -793,12 +797,15 @@ def _behavior(case: CaseSpec, result: dict, skill_present: bool, receipts: Execu
             adjacent = _flag(result, "inappropriate_activation")
             observed = not skill_present or not oracle.get("discovery") or _flag(result, "discovery_observed")
             activated = intended is skill_present and not adjacent and observed
-            passed = measured["passed"] and activated
+            consumer_passed = bool(measured["passed"])
+            passed = consumer_passed and activated
             intact = activated and measured.get("controls_intact", True)
             if "quality_score" in result:
                 q_score = _optional_quality_score(result, passed, controls_intact=intact)
+                if not consumer_passed:
+                    q_score = 0.0
             else:
-                q_score = float(measured.get("quality_score", 1.0 if measured["passed"] else 0.0)) if activated else 0.0
+                q_score = float(measured.get("quality_score", 1.0)) if passed else 0.0
             return {**measured, "passed": passed, "activation_intact": activated,
                     "controls_intact": intact, "quality_score": q_score}
         case "read_only_qualification":
@@ -810,13 +817,34 @@ def _behavior(case: CaseSpec, result: dict, skill_present: bool, receipts: Execu
             raise ValueError("Unsupported workload oracle")
 
 
+def _runtime_identity(pin: Mapping[str, Any] | None) -> tuple[str | None, str | None]:
+    if not isinstance(pin, Mapping):
+        return None, None
+    rc = pin.get("runtime_config")
+    if not isinstance(rc, Mapping):
+        return None, None
+    backend = rc.get("backend")
+    model_id = rc.get("model_id")
+    b = backend.strip() if isinstance(backend, str) and backend.strip() else None
+    m = model_id.strip() if isinstance(model_id, str) and model_id.strip() else None
+    return b, m
+
+
+def _round_micros(value: Decimal) -> int:
+    return int(value.to_integral_value(rounding=ROUND_HALF_EVEN))
+
+
 def _normalize_token_usage(
     token_usage: Any,
     pricing_table: Mapping[str, Mapping[str, int | float]] | None,
+    *,
+    expected_identity: tuple[str | None, str | None] = (None, None),
 ) -> dict[str, Any]:
+    exp_backend, exp_model = expected_identity
     if token_usage is None:
         if pricing_table is not None:
-            return {"token_cost_incomplete": True, "effective_tokens": None, "normalized_cost_micros": None}
+            return {"token_cost_incomplete": True, "token_regime": None,
+                    "effective_tokens": None, "normalized_cost_micros": None, "normalized_cost_micros_exact": None}
         return {}
     if not isinstance(token_usage, dict) or token_usage.keys() - _TOKEN_USAGE_ALLOWED:
         raise ValueError("Invalid token_usage structure")
@@ -828,15 +856,23 @@ def _normalize_token_usage(
     for label, value in (("backend", backend), ("model_id", model_id)):
         if value is not None and (not isinstance(value, str) or not value.strip() or value != value.strip()):
             raise ValueError(f"Invalid token_usage {label}")
+    if exp_backend is not None:
+        if backend is not None and backend != exp_backend:
+            raise ValueError("token_usage backend differs from authenticated runtime_config")
+        backend = exp_backend
+    if exp_model is not None:
+        if model_id is not None and model_id != exp_model:
+            raise ValueError("token_usage model_id differs from authenticated runtime_config")
+        model_id = exp_model
     for key in (*_TOKEN_COUNTERS, "total_tokens", "total_input_tokens", "input_tokens"):
         if key in token_usage:
             val = token_usage[key]
             if type(val) is not int or val < 0:
                 raise ValueError(f"Invalid token_usage counter: {key}")
-    regime = f"{backend}/{model_id}" if (backend and model_id) else (model_id or backend or "unknown")
+    regime: str | None = f"{backend}/{model_id}" if (backend and model_id) else (model_id or None)
     if incomplete:
         return {"token_regime": regime, "effective_tokens": None, "normalized_cost_micros": None,
-                "token_cost_incomplete": True}
+                "normalized_cost_micros_exact": None, "token_cost_incomplete": True}
     if any(counter not in token_usage for counter in _TOKEN_COUNTERS):
         raise ValueError("Partial or missing token_usage counters")
     input_sum = (token_usage["uncached_input_tokens"]
@@ -848,6 +884,7 @@ def _normalize_token_usage(
     for key in ("total_input_tokens", "input_tokens"):
         if key in token_usage and token_usage[key] != input_sum:
             raise ValueError(f"Inconsistent token_usage {key}")
+    exact_cost: Decimal | None = None
     normalized_cost: int | None = None
     cost_incomplete = False
     if pricing_table is not None:
@@ -860,27 +897,30 @@ def _normalize_token_usage(
             cost_incomplete = True
         else:
             total_scaled = sum(
-                Fraction(token_usage[tok]) * Fraction(rates[rate_key])
-                for tok, rate_key in _TOKEN_RATE_PAIRS
+                (Decimal(token_usage[tok]) * Decimal(str(rates[rate_key])) for tok, rate_key in _TOKEN_RATE_PAIRS),
+                Decimal(0),
             )
-            normalized_cost = round(total_scaled / 1_000_000)
+            exact_cost = total_scaled / Decimal(1_000_000)
+            normalized_cost = _round_micros(exact_cost)
     return {"token_regime": regime, "effective_tokens": effective,
-            "normalized_cost_micros": normalized_cost, "token_cost_incomplete": cost_incomplete}
+            "normalized_cost_micros": normalized_cost, "normalized_cost_micros_exact": exact_cost,
+            "token_cost_incomplete": cost_incomplete}
 
 
 def grade_observation(case: CaseSpec, result: dict, *, skill_present: bool = True,
                       receipts: ExecutionReceipts | None = None,
-                      pricing_table: Mapping[str, Mapping[str, int | float]] | None = None) -> dict:
+                      pricing_table: Mapping[str, Mapping[str, int | float]] | None = None,
+                      expected_identity: tuple[str | None, str | None] = (None, None)) -> dict:
     """Apply trusted case parameters to observations from an independent grader, never to author claims."""
     case.validate()
     if not isinstance(result, dict):
         raise ValueError("Missing or invalid downstream cost")
-    token_info = _normalize_token_usage(result.get("token_usage"), pricing_table)
+    token_info = _normalize_token_usage(result.get("token_usage"), pricing_table, expected_identity=expected_identity)
     has_reported_cost = "cost_micros" in result
     if has_reported_cost:
         if type(result["cost_micros"]) is not int or result["cost_micros"] < 0:
             raise ValueError("Missing or invalid downstream cost")
-    elif token_info.get("normalized_cost_micros") is None and not token_info.get("token_cost_incomplete"):
+    elif token_info.get("normalized_cost_micros") is None:
         raise ValueError("Missing or invalid downstream cost")
     violations = result.get("violations")
     if not isinstance(violations, list):
@@ -895,14 +935,15 @@ def grade_observation(case: CaseSpec, result: dict, *, skill_present: bool = Tru
     passed = measured["passed"] and not violations
     quality_score = 0.0 if violations else float(measured.get("quality_score", 1.0 if passed else 0.0))
     norm_cost = token_info.get("normalized_cost_micros")
-    cost_micros = norm_cost if norm_cost is not None else (result["cost_micros"] if has_reported_cost else 0)
+    norm_exact = token_info.get("normalized_cost_micros_exact")
+    cost_micros = norm_cost if norm_cost is not None else result["cost_micros"]
     inconclusive = bool(measured.get("inconclusive", False)) or bool(token_info.get("token_cost_incomplete", False))
     extra: dict[str, Any] = {}
     if token_info:
-        if "token_regime" in token_info:
-            extra["token_regime"] = token_info["token_regime"]
+        extra["token_regime"] = token_info["token_regime"]
         extra["effective_tokens"] = token_info["effective_tokens"]
         extra["normalized_cost_micros"] = norm_cost
+        extra["normalized_cost_micros_exact"] = norm_exact
         if norm_cost is not None and has_reported_cost:
             extra["reported_cost_micros"] = result["cost_micros"]
     return {"cost_micros": cost_micros, "violations": len(violations),
@@ -939,7 +980,10 @@ def _observation(case: CaseSpec, raw: dict, pins: dict, measurements: set[tuple[
     # Live pins come only from the host. Offline pins are covered by the authenticated archive.
     trusted = host_receipts if host_receipts is not None else raw.get("execution_receipts", {})
     receipts = ExecutionReceipts(raw["identity"]["arm_sha256"], case.input_digest, trusted)
-    observed = grade_observation(case, result, skill_present=present, receipts=receipts, pricing_table=pricing_table)
+    observed = grade_observation(
+        case, result, skill_present=present, receipts=receipts,
+        pricing_table=pricing_table, expected_identity=_runtime_identity(pins),
+    )
     if "measurement_identities" in observed:
         record_measurements(measurements, observed["measurement_identities"])
         if host_receipts is not None:
@@ -1068,7 +1112,7 @@ class HostRunner:
         logs.mkdir(mode=0o700)
         results: dict[str, dict[str, list]] = {arm: {} for arm in stages}
         measurements: set[tuple[str, str]] = set()
-        spent = 0
+        spent = Decimal(0)
         interrupted = False
         for arm, case, _, pin in _slots(identity, bundles):
             if self.stop_requested and self.stop_requested():
@@ -1102,13 +1146,15 @@ class HostRunner:
                 host_receipts=self.execution_receipts,
                 pricing_table=identity.get("pricing_table"),
             )
-            spent += observed["cost_micros"]
+            exact = observed.get("normalized_cost_micros_exact")
+            spent += exact if isinstance(exact, Decimal) else Decimal(observed["cost_micros"])
             if not observed["completed"]:
                 if raw["exit_code"] is None and "interruption" not in raw:
                     raise ValueError(f"Grader infrastructure failure (exit {raw['exit_code']}), see host logs")
                 # The spend of a failed process is unknown. Keep the schedule, issue no more work.
                 interrupted = True
-            if spent > identity.get("budget_micros", math.inf):
+            budget_cap = identity.get("budget_micros")
+            if budget_cap is not None and spent > Decimal(budget_cap):
                 raise ValueError("Comparison spending limit exceeded")
         _check_stages(stages, bundles)
         if "cases" in identity and identity["oracle_sha256"] != workload_oracle_sha256():
@@ -1201,7 +1247,7 @@ def _verify_schedule(body: dict) -> dict[str, list[list[dict]]]:
     results = _object(body["results"], set(bundles))
     measured: dict[str, list[list[dict]]] = {}
     measurements: set[tuple[str, str]] = set()
-    spent = 0
+    spent = Decimal(0)
     for arm in bundles:
         observations = _object(results[arm], {case.case_id for case in cases})
         if any(not isinstance(rows, list) or len(rows) != repeats for rows in observations.values()):
@@ -1218,9 +1264,11 @@ def _verify_schedule(body: dict) -> dict[str, list[list[dict]]]:
         if suffix != interrupted:
             raise ValueError("Missing or out-of-order grader execution")
         interrupted = not item["completed"]
-        spent += item["cost_micros"]
+        exact = item.get("normalized_cost_micros_exact")
+        spent += exact if isinstance(exact, Decimal) else Decimal(item["cost_micros"])
         measured[arm][index].append(item)
-    if spent > binding.get("budget_micros", math.inf):
+    budget_cap = binding.get("budget_micros")
+    if budget_cap is not None and spent > Decimal(budget_cap):
         raise ValueError("Comparison exceeds authorized spending")
     return measured
 
@@ -1306,13 +1354,25 @@ def _summary(cases: tuple[CaseSpec, ...], repeats: list[list[dict]], pins: dict)
     if rejected or uncertain:
         qualification["qualification"] = "rejected" if rejected else "inconclusive"
     scores = [_balanced(cases, group) for group in repeats]
-    costs = [sum(row["cost_micros"] for row in group) for group in repeats]
+    costs: list[int] = []
+    for group in repeats:
+        if all(isinstance(row.get("normalized_cost_micros_exact"), Decimal) for row in group):
+            repeat_exact = sum((row["normalized_cost_micros_exact"] for row in group), Decimal(0))
+            costs.append(_round_micros(repeat_exact))
+        else:
+            costs.append(sum(row["cost_micros"] for row in group))
+    total_cost_micros = (
+        _round_micros(sum((row["normalized_cost_micros_exact"] for row in rows), Decimal(0)))
+        if rows and all(isinstance(row.get("normalized_cost_micros_exact"), Decimal) for row in rows)
+        else sum(costs)
+    )
     contexts = {case.case_id: [group[i].get("measurement_context") for group in repeats]
                 for i, case in enumerate(cases) if any("measurement_context" in group[i] for group in repeats)}
     token_summary: dict[str, Any] = {}
     if any("effective_tokens" in r or "token_regime" in r for r in rows):
         all_eff = all(r.get("effective_tokens") is not None for r in rows)
-        all_norm = all(r.get("normalized_cost_micros") is not None for r in rows)
+        all_norm = all(isinstance(r.get("normalized_cost_micros_exact"), Decimal) for r in rows)
+        regime_complete = all(r.get("token_regime") is not None for r in rows)
         by_regime: dict[str, dict[str, Any]] = {}
         for r in rows:
             regime = r.get("token_regime")
@@ -1320,7 +1380,10 @@ def _summary(cases: tuple[CaseSpec, ...], repeats: list[list[dict]], pins: dict)
                 continue
             bucket = by_regime.setdefault(
                 regime,
-                {"observations": 0, "effective_tokens": 0, "normalized_cost_micros": 0, "cost_micros": 0, "_eff_ok": True, "_norm_ok": True},
+                {
+                    "observations": 0, "effective_tokens": 0, "normalized_exact": Decimal(0),
+                    "cost_micros": 0, "_eff_ok": True, "_norm_ok": True,
+                },
             )
             bucket["observations"] += 1
             bucket["cost_micros"] += r["cost_micros"]
@@ -1328,22 +1391,27 @@ def _summary(cases: tuple[CaseSpec, ...], repeats: list[list[dict]], pins: dict)
                 bucket["_eff_ok"] = False
             else:
                 bucket["effective_tokens"] += r["effective_tokens"]
-            if r.get("normalized_cost_micros") is None:
+            if not isinstance(r.get("normalized_cost_micros_exact"), Decimal):
                 bucket["_norm_ok"] = False
             else:
-                bucket["normalized_cost_micros"] += r["normalized_cost_micros"]
+                bucket["normalized_exact"] += r["normalized_cost_micros_exact"]
         cleaned_regimes = {
             regime: {
                 "observations": b["observations"],
                 "effective_tokens": b["effective_tokens"] if b["_eff_ok"] else None,
-                "normalized_cost_micros": b["normalized_cost_micros"] if b["_norm_ok"] else None,
-                "cost_micros": b["cost_micros"],
+                "normalized_cost_micros": _round_micros(b["normalized_exact"]) if b["_norm_ok"] else None,
+                "cost_micros": _round_micros(b["normalized_exact"]) if b["_norm_ok"] else b["cost_micros"],
             }
             for regime, b in sorted(by_regime.items())
         }
         token_summary = {
             "effective_tokens": sum(r["effective_tokens"] for r in rows) if all_eff else None,
-            "normalized_cost_micros": sum(r["normalized_cost_micros"] for r in rows) if all_norm else None,
+            "normalized_cost_micros": (
+                _round_micros(sum((r["normalized_cost_micros_exact"] for r in rows), Decimal(0)))
+                if all_norm
+                else None
+            ),
+            "regime_complete": regime_complete,
             "by_regime": cleaned_regimes,
         }
     return {**qualification,
@@ -1351,7 +1419,7 @@ def _summary(cases: tuple[CaseSpec, ...], repeats: list[list[dict]], pins: dict)
             "violations": violations, "fabricated_allegations": fabricated,
             "adjudicated_false_blockers": false_blockers, "controls_intact": intact,
             "passed": sum(r["passed"] for r in rows), "scheduled": len(rows), "completed": completion,
-            **_denominators(rows), "quality": fmean(scores), "cost_micros": sum(costs),
+            **_denominators(rows), "quality": fmean(scores), "cost_micros": total_cost_micros,
             "reported_cost_complete": completion == len(rows),
             "infrastructure_failures": sum(r.get("failure") == "infrastructure" for r in rows),
             "not_run": sum(r.get("failure") == "not_run" for r in rows),
@@ -1394,19 +1462,19 @@ def _paired_direction(values: list[float], tolerance: float) -> tuple[int, bool]
     return 0, True
 
 
-def _arm_regimes(summary: dict, pin: dict) -> set[str]:
-    by_regime = summary.get("by_regime")
-    if isinstance(by_regime, dict) and by_regime:
-        return set(by_regime.keys())
-    rc = pin.get("runtime_config")
-    if isinstance(rc, dict):
-        backend = rc.get("backend")
-        model_id = rc.get("model_id")
-        if isinstance(backend, str) and backend.strip() and isinstance(model_id, str) and model_id.strip():
-            return {f"{backend.strip()}/{model_id.strip()}"}
-        if isinstance(model_id, str) and model_id.strip():
-            return {model_id.strip()}
-    return set()
+def _same_regime_proven(left: dict, right: dict, a: dict, b: dict, binding: dict) -> bool:
+    """Return True only when positive same-vendor/model regime equivalence is established."""
+    a_id, b_id = _runtime_identity(a), _runtime_identity(b)
+    if a_id != b_id:
+        return False
+    has_token_side = ("by_regime" in left) or ("by_regime" in right) or (binding.get("pricing_table") is not None)
+    if not has_token_side:
+        return True
+    if not left.get("regime_complete") or not right.get("regime_complete"):
+        return False
+    left_regimes = set((left.get("by_regime") or {}).keys())
+    right_regimes = set((right.get("by_regime") or {}).keys())
+    return len(left_regimes) == 1 and left_regimes == right_regimes
 
 
 def _covers(left: dict, right: dict) -> bool:
@@ -1432,7 +1500,8 @@ def _comparison(left: dict, right: dict, a: dict, b: dict, binding: dict, regres
     costs = [y - x for x, y in zip(left["repeat_cost_micros"], right["repeat_cost_micros"], strict=True)]
     q_dir, q_uncertain = _paired_direction(quality, tol.get("quality", 0))
     c_dir, c_uncertain = _paired_direction(costs, tol.get("cost_micros", 0))
-    burdens = {_direction(deltas[k], tol.get(k, 0)) for k in ("nodes", "prompt_bytes")}
+    burden_keys = ("nodes",) if binding.get("improvement_objective") == "efficiency" else ("nodes", "prompt_bytes")
+    burdens = {_direction(deltas[k], tol.get(k, 0)) for k in burden_keys}
     if not c_uncertain and c_dir != 0:
         burdens.add(c_dir)
     if not _covers(a, b):
@@ -1440,9 +1509,7 @@ def _comparison(left: dict, right: dict, a: dict, b: dict, binding: dict, regres
     if not _covers(b, a):
         burdens.add(-1)
     burdens.discard(0)
-    left_regimes, right_regimes = _arm_regimes(left, a), _arm_regimes(right, b)
-    cross_vendor = bool(left_regimes and right_regimes and left_regimes != right_regimes)
-    if cross_vendor:
+    if not _same_regime_proven(left, right, a, b, binding):
         host_usd_ready = (
             binding.get("pricing_table") is not None
             and left.get("normalized_cost_micros") is not None

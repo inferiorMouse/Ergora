@@ -934,6 +934,8 @@ def _forge_oracle(state, case, run, archive_sha256, *, replay):
         )
         if grade.get("valid_upstream_bug_discoveries", 0) > 0:
             rating["upstream_bug_discovered"] = True
+        if grade.get("adjudicated_false_blockers", 0) > 0 and case["decision"] == "request-changes":
+            rating["adjudicated_false_blocker"] = True
     else:
         faulty = gold.kind == "review_fault" or bool(gold.oracle.get("adjudicated_valid_defects"))
         resolved = True

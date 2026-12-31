@@ -3344,15 +3344,27 @@ def test_sealed_holdout_query_budget_rotation_and_dev_vs_holdout_gap(forge_build
         _manifest(arms_a, r_bad, improvement_objective="capability", split="sealed_holdout", max_holdout_queries=0).document()
 
     eight = [f"d{i}" for i in range(8)]
+    # Strictly disjoint input_digests across dev, holdout epoch-1, and holdout epoch-2
+    dev_primary = forge.CaseSpec("primary-dev", "a" * 64, "review_fault", {"required_defects": ["scope"]})
     dev_case = forge.CaseSpec("dev-multi", "1" * 64, "review_fault", {"required_defects": eight})
-    holdout_case_1 = forge.CaseSpec("holdout-1", "2" * 64, "review_fault", {"required_defects": eight})
-    holdout_case_2 = forge.CaseSpec("holdout-2", "3" * 64, "review_fault", {"required_defects": eight})
-    primary = forge.CaseSpec("primary", "4" * 64, "review_fault", {"required_defects": ["scope"]})
-    clean = forge.CaseSpec("clean", "5" * 64, "review_clean")
+    dev_clean = forge.CaseSpec("clean-dev", "b" * 64, "review_clean")
 
-    def run_and_verify(arms_pair, cases, *, split, holdout_epoch=None, max_q=None, cand_defects=6, seed=1, caller_max_q=None):
+    ho1_primary = forge.CaseSpec("primary-ho1", "c" * 64, "review_fault", {"required_defects": ["scope"]})
+    holdout_case_1 = forge.CaseSpec("holdout-1", "2" * 64, "review_fault", {"required_defects": eight})
+    ho1_clean = forge.CaseSpec("clean-ho1", "d" * 64, "review_clean")
+
+    ho2_primary = forge.CaseSpec("primary-ho2", "6" * 64, "review_fault", {"required_defects": ["scope"]})
+    holdout_case_2 = forge.CaseSpec("holdout-2", "3" * 64, "review_fault", {"required_defects": eight})
+    ho2_clean = forge.CaseSpec("clean-ho2", "7" * 64, "review_clean")
+
+    def run_and_verify(
+        arms_pair, cases, *, split, holdout_epoch=None, max_q=None, cand_defects=6, seed=1,
+        caller_max_q=None, dev_opt_id=None, dev_receipt=None,
+    ):
         runner = make_runner()
-        opts = {"improvement_objective": "capability", "split": split, "sampling": {"seed": seed}}
+        opts: dict = {"improvement_objective": "capability", "sampling": {"seed": seed}}
+        if split is not None:
+            opts["split"] = split
         if holdout_epoch is not None:
             opts["holdout_epoch"] = holdout_epoch
         if max_q is not None:
@@ -3380,44 +3392,152 @@ def test_sealed_holdout_query_budget_rotation_and_dev_vs_holdout_gap(forge_build
             archive_bytes=archive,
             trust_key=key,
             max_holdout_queries=caller_max_q,
+            dev_optimization_id=dev_opt_id,
+            dev_receipt_sha256=dev_receipt,
         )
 
     # 1. Dev verification for candidate A: quality = mean([1.0, 7/8, 1.0]) = 23/24
-    dev_a = run_and_verify(arms_a, (primary, dev_case, clean), split="dev", cand_defects=7, seed=10)
+    dev_a = run_and_verify(arms_a, (dev_primary, dev_case, dev_clean), split="dev", cand_defects=7, seed=10)
     assert dev_a["split"] == "dev" and dev_a["status"] == "eligible"
     assert dev_a["candidate_quality"] == pytest.approx((1.0 + 7 / 8 + 1.0) / 3)
 
-    # 2. First sealed_holdout verification for candidate A (epoch-1): quality = mean([1.0, 5/8, 1.0]) = 21/24
-    #    dev_vs_holdout_gap = (23/24 - 21/24) = 2/24 = 1/12
-    ho_1 = run_and_verify(arms_a, (primary, holdout_case_1, clean), split="sealed_holdout", holdout_epoch="epoch-1", cand_defects=5, seed=11)
+    # Split contamination: sealed_holdout reusing dev_case MUST fail closed
+    with pytest.raises(ValueError, match="holdout_split_contamination"):
+        run_and_verify(arms_a, (ho1_primary, dev_case, ho1_clean), split="sealed_holdout", holdout_epoch="epoch-1", cand_defects=5, seed=99)
+
+    # Duplicate input_digest within a single sealed_holdout archive MUST fail closed
+    dup_case = forge.CaseSpec("holdout-dup", holdout_case_1.input_digest, "review_fault", {"required_defects": eight})
+    with pytest.raises(ValueError, match="Duplicate case input_digest"):
+        run_and_verify(arms_a, (ho1_primary, holdout_case_1, dup_case, ho1_clean), split="sealed_holdout", holdout_epoch="epoch-1", cand_defects=5, seed=98)
+
+    # 2. First sealed_holdout verification for candidate A (epoch-1): auto-matches authenticated dev_a & binds dev provenance!
+    ho_1 = run_and_verify(arms_a, (ho1_primary, holdout_case_1, ho1_clean), split="sealed_holdout", holdout_epoch="epoch-1", cand_defects=5, seed=11)
     assert ho_1["split"] == "sealed_holdout" and ho_1["holdout_epoch"] == "epoch-1"
+    assert ho_1["dev_optimization_id"] == dev_a["id"]
+    assert ho_1["dev_receipt_sha256"] == dev_a["verification_blob"]
     assert ho_1["dev_vs_holdout_gap"] == pytest.approx((7 / 8 - 5 / 8) / 3)
-    # Cold verification & signed receipt recovery work with split metadata
+    # Cold verification & signed receipt recovery work with dev provenance binding
     assert rsi_custody.verification_receipt(state, optimization_id=ho_1["id"], expected_revision=ho_1["revision"]) == ho_1["verification_receipt"]
 
+    # Split relabeling attack: dev or unlabeled comparison reusing a sealed_holdout digest MUST fail closed
+    with pytest.raises(ValueError, match="holdout_split_contamination"):
+        run_and_verify(arms_b, (dev_primary, holdout_case_1, dev_clean), split="dev", cand_defects=5, seed=97)
+    with pytest.raises(ValueError, match="holdout_split_contamination"):
+        run_and_verify(arms_b, (dev_primary, holdout_case_1, dev_clean), split=None, cand_defects=5, seed=96)
+
+    # Mismatched explicit dev_optimization_id (candidate A dev record supplied for candidate B) MUST fail closed
+    with pytest.raises(ValueError, match="Dev comparison provenance"):
+        run_and_verify(
+            arms_b, (ho1_primary, holdout_case_1, ho1_clean),
+            split="sealed_holdout", holdout_epoch="epoch-1", cand_defects=5, seed=95,
+            dev_opt_id=dev_a["id"],
+        )
+
     # 3. Second and third sealed_holdout queries against the same holdout_case_1 digest succeed (budget = 3)
-    ho_2 = run_and_verify(arms_b, (primary, holdout_case_1, clean), split="sealed_holdout", holdout_epoch="epoch-1", cand_defects=5, seed=12)
-    ho_3 = run_and_verify(arms_c, (primary, holdout_case_1, clean), split="sealed_holdout", holdout_epoch="epoch-1", cand_defects=5, seed=13)
+    ho_2 = run_and_verify(arms_b, (ho1_primary, holdout_case_1, ho1_clean), split="sealed_holdout", holdout_epoch="epoch-1", cand_defects=5, seed=12)
+    ho_3 = run_and_verify(arms_c, (ho1_primary, holdout_case_1, ho1_clean), split="sealed_holdout", holdout_epoch="epoch-1", cand_defects=5, seed=13)
     assert ho_2["status"] == "eligible" and ho_3["status"] == "eligible"
+    assert "dev_vs_holdout_gap" not in ho_2  # No dev record for candidate B
 
-    # 4. Fourth query reusing holdout_case_1 (even with bumped holdout_epoch="epoch-2"!) fails closed with holdout_budget_exhausted
+    # 4. Fourth query reusing holdout_case_1 (even with bumped epoch AND larger max_holdout_queries=100!) fails closed
     with pytest.raises(ValueError, match="holdout_budget_exhausted"):
-        run_and_verify(arms_d, (primary, holdout_case_1, clean), split="sealed_holdout", holdout_epoch="epoch-2", cand_defects=5, seed=14)
+        run_and_verify(
+            arms_d, (ho1_primary, holdout_case_1, ho1_clean),
+            split="sealed_holdout", holdout_epoch="epoch-2", max_q=100, caller_max_q=100, cand_defects=5, seed=14,
+        )
 
-    # 5. Rotating to genuinely unseen case input_digests in epoch-2 succeeds!
-    fresh_primary = forge.CaseSpec("primary-2", "6" * 64, "review_fault", {"required_defects": ["scope"]})
-    fresh_clean = forge.CaseSpec("clean-2", "7" * 64, "review_clean")
+    # 5. Rotating to genuinely unseen case input_digests in epoch-2 with max_q=1 succeeds,
+    #    and a follow-up with max_q=100 CANNOT renew the exhausted limit=1!
     ho_fresh = run_and_verify(
-        arms_d, (fresh_primary, holdout_case_2, fresh_clean),
+        arms_d, (ho2_primary, holdout_case_2, ho2_clean),
         split="sealed_holdout", holdout_epoch="epoch-2", max_q=1, cand_defects=6, seed=15,
     )
     assert ho_fresh["status"] == "eligible" and ho_fresh["holdout_epoch"] == "epoch-2"
-    # Custom stricter manifest max_holdout_queries=1 cannot be loosened by caller_max_q=5
     with pytest.raises(ValueError, match="holdout_budget_exhausted"):
         run_and_verify(
-            arms_c, (fresh_primary, holdout_case_2, fresh_clean),
-            split="sealed_holdout", holdout_epoch="epoch-2", max_q=1, caller_max_q=5, cand_defects=6, seed=16,
+            arms_c, (ho2_primary, holdout_case_2, ho2_clean),
+            split="sealed_holdout", holdout_epoch="epoch-2", max_q=100, caller_max_q=100, cand_defects=6, seed=16,
         )
+
+
+def test_efficiency_objective_allows_sharper_prompt_with_lower_runtime_cost(forge_builder, monkeypatch):
+    state, build, make_runner, key = forge_builder
+    arms = {
+        "incumbent": build("incumbent", prompt="Short."),
+        "proposed": build("proposed", prompt="Sharper targeted guidance reducing wasted tool turns. " * 4),
+    }
+
+    def grade(arm, case, _repeat):
+        cost = 20 if arm == "proposed" else 80
+        if case == "fault":
+            return {"cost_micros": cost, "decision": "request-changes", "defects": ["scope"], "audited": True}
+        return {"cost_micros": cost, "decision": "approve", "defects": [], "audited": True}
+
+    _grader(monkeypatch, grade)
+    r_eff = make_runner()
+    arch_eff = r_eff.compare(arms, _manifest(arms, r_eff, improvement_objective="efficiency"), key=key)
+    res_eff = rsi_custody.verify_comparison_optimization(
+        state,
+        project="demo",
+        target={"kind": "workflow", "id": "review"},
+        improvement_objective="efficiency",
+        incumbent_digest=arms["incumbent"].digests()["workflow_digest"],
+        candidate_digest=arms["proposed"].digests()["workflow_digest"],
+        archive_bytes=arch_eff,
+        trust_key=key,
+    )
+    assert res_eff["status"] == "eligible" and res_eff["comparative_verdict"] == "parsimony_gain"
+
+    # Simplification STILL blocks prompt_bytes > 0 (mixed burden -> inconclusive, never eligible;
+    # and with quality_gain + prompt_bytes > 0 -> explicitly rejected)
+    r_simp = make_runner()
+    arch_simp = r_simp.compare(arms, _manifest(arms, r_simp, improvement_objective="simplification"), key=key)
+    res_simp = rsi_custody.verify_comparison_optimization(
+        state,
+        project="demo",
+        target={"kind": "workflow", "id": "review"},
+        improvement_objective="simplification",
+        incumbent_digest=arms["incumbent"].digests()["workflow_digest"],
+        candidate_digest=arms["proposed"].digests()["workflow_digest"],
+        archive_bytes=arch_simp,
+        trust_key=key,
+    )
+    assert res_simp["status"] == "inconclusive"
+
+    # 3-arm sealed_holdout archive verified for both challengers counts as ONE holdout query (no double-charge)
+    arms_3 = {
+        "incumbent": build("incumbent", prompt="Medium prompt. " * 10),
+        "simplified": build("simplified", prompt="Short."),
+        "proposed": build("proposed", prompt="Medium prompt. " * 5),
+    }
+    ho3_cases = (
+        forge.CaseSpec("p3", "e" * 64, "review_fault", {"required_defects": ["scope"]}),
+        forge.CaseSpec("c3", "f" * 64, "review_clean"),
+    )
+    r_3 = make_runner()
+    m_3 = _manifest(
+        arms_3, r_3, cases=ho3_cases, improvement_objective="simplification",
+        split="sealed_holdout", holdout_epoch="epoch-3", max_holdout_queries=1,
+    )
+    _grader(monkeypatch, lambda _arm, case, _rep: (
+        {"decision": "request-changes", "defects": ["scope"], "audited": True}
+        if case == "p3" else {"decision": "approve", "defects": [], "audited": True}
+    ))
+    arch_3 = r_3.compare(arms_3, m_3, key=key)
+    inc_3 = arms_3["incumbent"].digests()["workflow_digest"]
+    v_prop = rsi_custody.verify_comparison_optimization(
+        state, project="demo", target={"kind": "workflow", "id": "review"},
+        improvement_objective="simplification", incumbent_digest=inc_3,
+        candidate_digest=arms_3["proposed"].digests()["workflow_digest"],
+        archive_bytes=arch_3, trust_key=key,
+    )
+    v_simp = rsi_custody.verify_comparison_optimization(
+        state, project="demo", target={"kind": "workflow", "id": "review"},
+        improvement_objective="simplification", incumbent_digest=inc_3,
+        candidate_digest=arms_3["simplified"].digests()["workflow_digest"],
+        archive_bytes=arch_3, trust_key=key,
+    )
+    assert v_prop["status"] == "rejected" and v_simp["status"] == "eligible"
 
 
 
