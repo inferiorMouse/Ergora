@@ -1704,9 +1704,18 @@ def _trial_manifest(path, arm):
     return checked
 
 
+def _all_workflow_resources(definition: dict) -> list[tuple[list[dict], dict]]:
+    entries = [(definition["resources"], r) for r in definition["resources"]]
+    for node in definition.get("nodes", ()):
+        if isinstance(node.get("resources"), list):
+            entries.extend((node["resources"], r) for r in node["resources"])
+    return entries
+
+
 def _editable_resources(definition: dict) -> set[str]:
-    return {r["path"] for r in definition["resources"] if r["kind"] == "instructions"} | {
-        r["path"] + "/SKILL.md" for r in definition["resources"] if r["kind"] == "skill"}
+    resources = [r for _, r in _all_workflow_resources(definition)]
+    return {r["path"] for r in resources if r["kind"] == "instructions"} | {
+        r["path"] + "/SKILL.md" for r in resources if r["kind"] == "skill"}
 
 
 def _markdown_body_start(lines: list[str]) -> int:
@@ -1834,14 +1843,20 @@ def scheduled_probes(baseline: Path, candidate: Path, spec: dict, *, simplified:
 
 
 def _update_text_resources(bundle, definition, name, raw, remove_empty) -> None:
+    entries = _all_workflow_resources(definition)
     # A headingless instruction is one unit. Its empty declaration cannot compile.
     if remove_empty:
-        matching = [r for r in definition["resources"] if r["path"] == name]
-        if len(matching) != 1 or matching[0]["kind"] != "instructions":
+        matching = [(container, r) for container, r in entries if r["path"] == name]
+        if not matching or any(r["kind"] != "instructions" for _, r in matching):
             raise ValueError("Empty text would also remove protected material")
-        definition["resources"].remove(matching[0])
+        for container, resource in matching:
+            container.remove(resource)
+        for node in definition.get("nodes", ()):
+            if node.get("resources") == []:
+                del node["resources"]
         (bundle / name).unlink()
-    for resource in definition["resources"]:
+        return
+    for _, resource in entries:
         if resource["path"] == name:
             resource["sha256"] = hashlib.sha256(raw).hexdigest()
         elif resource["path"] + "/SKILL.md" == name:
@@ -1918,6 +1933,19 @@ def _apply_node_patch(state, scratch, definition, patch, slots) -> None:
         raise ValueError("Optional-node operation differs from its before image")
 
 
+def _check_node_resource_rewrite(current_nodes: list[dict], edited_nodes: Any) -> None:
+    if not isinstance(edited_nodes, list) or any(not isinstance(node, dict) for node in edited_nodes):
+        raise ValueError("Invalid observer node list")
+    by_id = {node["id"]: node for node in current_nodes if isinstance(node, dict) and "id" in node}
+    for node in edited_nodes:
+        prior = by_id.get(node.get("id"))
+        if prior is None:
+            if "resources" in node:
+                raise ValueError(f"Observer edit cannot attach node-scoped resources to new node {node.get('id')}")
+        elif node.get("resources") != prior.get("resources"):
+            raise ValueError(f"Observer edit cannot change node-scoped resources on {node.get('id')}")
+
+
 def observer_candidate(state: State | None, manifest: Path, scratch: Path, patch: dict, spec: dict,
                        *, source: dict | None = None) -> dict:
     checked = workflows.inspect_manifest(manifest, material=True)
@@ -1947,8 +1975,10 @@ def observer_candidate(state: State | None, manifest: Path, scratch: Path, patch
             if edit["operation"] == "add":
                 additions.append(spec["optional_nodes"][edit["optional_node"]]["node"])
         elif set(edit) == {"nodes"}:
+            _check_node_resource_rewrite(definition["nodes"], edit["nodes"])
             definition["nodes"] = deepcopy(edit["nodes"])
         elif set(edit) == {"nodes", "outputs"}:
+            _check_node_resource_rewrite(definition["nodes"], edit["nodes"])
             definition.update(deepcopy(edit))
         else:
             raise ValueError("Observer response contains an unsupported edit")

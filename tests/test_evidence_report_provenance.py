@@ -523,9 +523,62 @@ def test_reconcile_report_flags_phantom_citations_and_downgrades_status():
     assert assessed["evidentiary_status"] == "unverified"
 
     redacted = evidence_report.assess_report_sources(doc, frozen_sources=frozen, redact=True)
-    assert redacted["phantom_citations"] == ["S9", "S12"]
+    assert redacted["phantom_citations"] == ["phantom#1", "phantom#2"]
     assert redacted["uncited_sources"] == [{"index": 1}]
     assert redacted["evidentiary_status"] == "unverified"
+
+
+def test_reconcile_report_redacts_private_phantom_ids_and_catches_inline_colon_citations():
+    frozen = {"run/log": "a" * 64}
+    s1 = {"id": "InternalProject1", "reference": "run/log", "identity": "a" * 64, "coverage": "metrics"}
+    doc = report_document(
+        markdown=(
+            "Compare [InternalProject2]: latency improved over [InternalProject1].\n\n"
+            "[InternalProject3]: https://example.invalid/ref-def-ignored\n"
+        ),
+        sources=[s1],
+    )
+    unredacted = evidence_report.assess_report_sources(doc, frozen_sources=frozen)
+    assert unredacted["phantom_citations"] == ["InternalProject2"]
+    assert unredacted["uncited_sources"] == []
+    assert unredacted["evidentiary_status"] == "unverified"
+
+    redacted = evidence_report.assess_report_sources(doc, frozen_sources=frozen, redact=True)
+    assert redacted["phantom_citations"] == ["phantom#1"]
+    assert "InternalProject2" not in json.dumps(redacted)
+    assert redacted["evidentiary_status"] == "unverified"
+
+
+def test_reconcile_report_handles_sentence_periods_and_scientific_notation():
+    frozen = {"run/log": "a" * 64}
+    s1 = {"id": "S1", "reference": "run/log", "identity": "a" * 64, "coverage": "timings"}
+    clean_doc = report_document(
+        markdown="Latency was 12.5. Total tokens processed reached 1,000,000 and drift was 1.5e-3 [S1].",
+        sources=[s1],
+        kpis=[
+            {"label": "Tokens", "value": "1e6"},
+            {"label": "Drift", "value": "0.0015"},
+        ],
+        charts=[
+            {
+                "kind": "bar",
+                "title": "Latency",
+                "unit": "ms",
+                "items": [{"label": "Steady", "value": 12.5}],
+            },
+        ],
+    )
+    clean = evidence_report.assess_report_sources(clean_doc, frozen_sources=frozen)
+    assert clean["evidentiary_status"] == "verified_refs"
+    assert clean["unreconciled_visual_values"] == []
+
+    mismatch_doc = report_document(
+        markdown="Only 1 sample ran under version 3.11.2 [S1].",
+        sources=[s1],
+        kpis=[{"label": "Tokens", "value": "1e6"}],
+    )
+    mismatch = evidence_report.assess_report_sources(mismatch_doc, frozen_sources=frozen)
+    assert mismatch["unreconciled_visual_values"] == [{"field": "kpis[0].value", "value": "1e6"}]
 
 
 def test_reconcile_report_ignores_code_blocks_markdown_links_and_non_citation_brackets():

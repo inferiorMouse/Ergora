@@ -6,7 +6,7 @@ import json
 import math
 import re
 from collections.abc import Iterable, Mapping
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from html import escape, unescape
 from typing import Any
 
@@ -464,18 +464,42 @@ def _frozen_records(
 
 
 _FENCED_CODE_RE = re.compile(r"(?m)^[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n.*?\n[ \t]{0,3}\1[ \t]*$", re.S)
+_REF_DEF_RE = re.compile(
+    r"(?m)^[ \t]{0,3}\[[^\]\n]+\]:[ \t]+(?:<[^>\n]+>|(?:https?://|file://|/|#|\.{1,2}/)\S+)"
+    r"(?:[ \t]+(?:\"[^\"\n]*\"|'[^'\n]*'|\([^)\n]*\)))?[ \t]*$"
+)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
-_BRACKET_REF_RE = re.compile(r"(?<!\!)\[([^\[\]\n]+)\](?![\(:])")
+_BRACKET_REF_RE = re.compile(r"(?<!\!)\[([^\[\]\n]+)\](?!\()")
 _PREFIX_NUM_ID_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*?)\d+$")
-_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_.])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![0-9_.])")
+_NUMBER_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?(?![0-9_]|[eE][+-]?\d|\.\d)"
+)
 
 
 def _canonical_number(raw: str | int | float) -> str:
-    value = Decimal(str(raw).strip().replace(",", "").lstrip("+"))
-    text = format(value, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return "0" if text in ("", "-0") else text
+    try:
+        value = Decimal(str(raw).strip().replace(",", "").lstrip("+"))
+    except InvalidOperation:
+        return str(raw).strip()
+    sign, digits, exp = value.as_tuple()
+    if not isinstance(exp, int):
+        return str(raw).strip()
+    digits_str = "".join(str(d) for d in digits).lstrip("0")
+    if not digits_str:
+        return "0"
+    stripped = digits_str.rstrip("0")
+    exp += len(digits_str) - len(stripped)
+    prefix = "-" if sign else ""
+    adjusted = exp + len(stripped) - 1
+    if abs(adjusted) > 30:
+        mantissa = f"{stripped[0]}.{stripped[1:]}" if len(stripped) > 1 else stripped
+        return f"{prefix}{mantissa}e{adjusted:+d}"
+    if exp >= 0:
+        return f"{prefix}{stripped}{'0' * exp}"
+    split = len(stripped) + exp
+    if split > 0:
+        return f"{prefix}{stripped[:split]}.{stripped[split:]}"
+    return f"{prefix}0.{'0' * (-split)}{stripped}"
 
 
 def _citation_pattern(declared_ids: Iterable[str]) -> re.Pattern[str]:
@@ -502,7 +526,7 @@ def reconcile_report(report: Mapping[str, Any], *, redact: bool = False) -> dict
             declared_positions[sid] = pos
 
     unfenced = _FENCED_CODE_RE.sub("", markdown)
-    prose = _INLINE_CODE_RE.sub("", unfenced)
+    prose = _INLINE_CODE_RE.sub("", _REF_DEF_RE.sub("", unfenced))
     cite_re = _citation_pattern(declared_positions)
     cited: set[str] = set()
     phantom: list[str] = []
@@ -516,6 +540,7 @@ def reconcile_report(report: Mapping[str, Any], *, redact: bool = False) -> dict
             elif cite_re.fullmatch(token) and token not in seen_phantom:
                 seen_phantom.add(token)
                 phantom.append(token)
+    phantom_out = [f"phantom#{index}" for index in range(1, len(phantom) + 1)] if redact else phantom
     uncited: list[Any] = [
         {"index": pos} if redact else sid for sid, pos in declared_positions.items() if sid not in cited
     ]
@@ -539,7 +564,7 @@ def reconcile_report(report: Mapping[str, Any], *, redact: bool = False) -> dict
                     field = f"charts[{c_idx}].items[{i_idx}].{key}"
                     unreconciled.append({"field": field} if redact else {"field": field, "value": item[key]})
     return {
-        "phantom_citations": phantom,
+        "phantom_citations": phantom_out,
         "uncited_sources": uncited,
         "unreconciled_visual_values": unreconciled,
     }

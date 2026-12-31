@@ -1636,3 +1636,64 @@ def test_workflow_replay_cannot_compare_different_physical_workloads():
     report = evaluation.assess_ablation(_POLICY, {"baseline": old, "candidate": new}, [])
     assert report["comparative_verdict"] == "inconclusive"
     assert not report["eligible"] and report["winner_arm"] is None
+
+
+def test_revision_validation_rejects_moving_or_attaching_node_scoped_resources(base, tmp_path):
+    state, _, _ = base
+    source, name = _preset(base, "troubleshoot-loop")
+    before = workflows.inspect_manifest(source, material=True)["composition"]
+    dev_node = next(n for n in before["instances"] if n["path"] == "root/develop")
+    rca = next(r for r in dev_node["resources"] if r["id"] == "ergora-root-cause-diagnosis-skill")
+
+    # 1. Direct validate_revision blocks attaching/moving a node-scoped resource onto a review leaf.
+    leaked = deepcopy(before)
+    review_leaf = next(n for n in leaked["instances"] if n["path"] == "root/review/structure-and-quality")
+    copied_rca = deepcopy(rca)
+    copied_rca["sources"][0]["instance"] = review_leaf["path"]
+    review_leaf["resources"].append(copied_rca)
+    with pytest.raises(ValueError, match="unauthorized node-scoped resources"):
+        graph_contracts.validate_revision(before, leaked)
+
+    # 2. Direct validate_revision blocks dropping a protected node-scoped skill from its owning leaf.
+    stripped = deepcopy(before)
+    stripped_dev = next(n for n in stripped["instances"] if n["path"] == "root/develop")
+    stripped_dev["resources"] = [r for r in stripped_dev["resources"] if r["id"] != "ergora-root-cause-diagnosis-skill"]
+    with pytest.raises(ValueError, match="protected node-scoped resources"):
+        graph_contracts.validate_revision(before, stripped)
+
+    # 3. observer_candidate blocks raw node rewrites that mutate node-scoped resources.
+    root = workflows.inspect_manifest(source)["manifest"]["root"]
+    original_def = workflows.library(source / "assets").get(root["id"], root["version"])["definition"]
+    mutated_nodes = deepcopy(original_def["nodes"])
+    mutated_nodes[0].pop("resources")
+    with pytest.raises(ValueError, match="node-scoped resources"):
+        evaluation.observer_candidate(
+            state, source, tmp_path / "mutated/assets", {"nodes": mutated_nodes}, _suite(name),
+        )
+
+
+def test_ablation_enumerates_and_refreshes_node_scoped_skill_resources(base, tmp_path):
+    state, _, _ = base
+    source, name = _preset(base, "troubleshoot-loop")
+    rca_path = "skills/ergora-root-cause-diagnosis/SKILL.md"
+    spec = {**_suite(name), "editable_text": [rca_path]}
+
+    units = evaluation.ablation_units(source, spec)
+    assert units and all(unit["selector"]["path"] == rca_path for unit in units)
+
+    root = workflows.inspect_manifest(source)["manifest"]["root"]
+    orig_bundle = workflows.library(source / "assets").get(root["id"], root["version"])
+    orig_text = (Path(orig_bundle["path"]) / rca_path).read_text(encoding="utf-8")
+    target_line = orig_text.splitlines()[-1]
+    patch = {"path": rca_path, "before": target_line, "after": target_line + " Record raw timestamps."}
+
+    revised = evaluation.observer_candidate(state, source, tmp_path / "revised/assets", patch, spec)
+    revised_root = revised["manifest"]["root"]
+    revised_bundle = workflows.library(Path(revised["path"]) / "assets").get(revised_root["id"], revised_root["version"])
+    dev_res, = revised_bundle["definition"]["nodes"][0]["resources"]
+    assert dev_res["id"] == "ergora-root-cause-diagnosis-skill"
+    assert dev_res["digest"] != orig_bundle["definition"]["nodes"][0]["resources"][0]["digest"]
+    by_path = {node["path"]: node for node in revised["composition"]["instances"]}
+    assert "Record raw timestamps." in by_path["root/develop"]["prompt"]
+    for review_path in ("root/review/structure-and-quality", "root/review/correctness-and-tests"):
+        assert "ergora-root-cause-diagnosis" not in by_path[review_path]["prompt"]

@@ -873,6 +873,38 @@ def _check_projections(after: dict, old: _Topology, new: _Topology, policy: dict
             raise ValueError("Blind definition exposed outside its isolated projection")
 
 
+def _node_scoped_resources(composition: dict) -> dict[str, set[tuple[str, str, str]]]:
+    """Map each agent leaf path to its parent-workflow node-scoped (resource_id, kind, path) tuples."""
+    scoped: dict[str, set[tuple[str, str, str]]] = {}
+    for node in composition["instances"]:
+        if node["kind"] != "agent":
+            continue
+        leaf_path = node["path"]
+        entries = {
+            (source["resource_id"], resource["kind"], source["path"])
+            for resource in node.get("resources", ())
+            for source in resource.get("sources", ())
+            if source.get("instance") == leaf_path and (source.get("definition") or {}).get("kind") == "workflow"
+        }
+        if entries:
+            scoped[leaf_path] = entries
+    return scoped
+
+
+def _check_node_resources(before: dict, after: dict) -> None:
+    """Prevent revisions from moving, adding, or dropping non-instruction node-scoped workflow resources."""
+    prior = _node_scoped_resources(before)
+    revised = _node_scoped_resources(after)
+    surviving = {node["path"] for node in after["instances"] if node["kind"] == "agent"}
+    for path in surviving:
+        old_entries = prior.get(path, set())
+        new_entries = revised.get(path, set())
+        if new_entries - old_entries:
+            raise ValueError(f"Workflow revision attaches unauthorized node-scoped resources at {path}")
+        if {item for item in old_entries if item[1] != "instructions"} - new_entries:
+            raise ValueError(f"Workflow revision removes protected node-scoped resources at {path}")
+
+
 def validate_revision(
     before: dict,
     after: dict,
@@ -899,6 +931,7 @@ def validate_revision(
     old = verify_compiled_roles(before)
     new = verify_compiled_roles(after)
     _check_leaf_authority(old.leaves, new.leaves, additions)
+    _check_node_resources(before, after)
     _check_projections(
         after, old, new,
         revision_projections(before, projections, source=source, preset_projections=preset_projections),
