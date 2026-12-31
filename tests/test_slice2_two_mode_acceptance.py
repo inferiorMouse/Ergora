@@ -2379,6 +2379,19 @@ def test_failed_acceptance_with_unconfirmed_cleanup_never_falls_through_to_succe
     assert res.status == "failed"
     assert res.needs_reconciliation is True
 
+    # P1 #1 (Round 2): custody projection read error MUST also fail closed (never fall through to succeeded!).
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            _store, "load_run_projection",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError("projection unreadable")),
+        )
+        assert _measurements.has_pending_measurement(ctx, run_id, attempt_id) is True
+        res_err = _invocation._capture_workspace_outcome(
+            ctx, ticket, LeafOutcome(status="succeeded", summary="ok"), 0.0, lambda: False, recovery=waiting,
+        )
+    assert res_err.status == "failed"
+    assert res_err.needs_reconciliation is True
+
 
 @pytest.mark.usefixtures("source_task_mcp")
 @pytest.mark.parametrize("fault_phase", ["submit", "lookup", "collect"])
@@ -2516,6 +2529,24 @@ def test_terminated_measurement_retains_writer_provenance_and_rejects_tampering(
     assert paused["status"] == "awaiting_decision"
     first_attempt = paused["terminated_measurements"][0]["attempt_id"]
     assert first_attempt in paused["terminated_attempts"]
+    assert paused["node_states"]["root/execute"]["last_run_id"] == first_attempt
+
+    # P2 #5 (Round 2): Even while attempt_id == writer_id, missing terminated_attempts or mismatched writer status fails closed!
+    with state.transaction() as db:
+        row = db.execute("SELECT document FROM autopilot_runs WHERE run_id=?", (paused["run_id"],)).fetchone()
+        paused_orig = json.loads(row[0])
+        no_ret = {k: v for k, v in paused_orig.items() if k != "terminated_attempts"}
+        db.execute("UPDATE autopilot_runs SET document=? WHERE run_id=?", (json.dumps(no_ret), paused["run_id"]))
+    with pytest.raises(ValueError, match="Missing retained terminated measurement writer"):
+        _store.load_run_state(State(state.root), paused["run_id"])
+    with state.transaction() as db:
+        bad_status = json.loads(json.dumps(paused_orig))
+        bad_status["node_states"]["root/execute"]["status"] = "completed"
+        db.execute("UPDATE autopilot_runs SET document=? WHERE run_id=?", (json.dumps(bad_status), paused["run_id"]))
+    with pytest.raises(ValueError, match="Terminated writer state differs from its retained snapshot"):
+        _store.load_run_state(State(state.root), paused["run_id"])
+    with state.transaction() as db:
+        db.execute("UPDATE autopilot_runs SET document=? WHERE run_id=?", (json.dumps(paused_orig), paused["run_id"]))
 
     done = engine.decide_run(
         State(state.root),

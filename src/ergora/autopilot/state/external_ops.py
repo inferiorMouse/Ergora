@@ -98,18 +98,21 @@ def verified_cleanup_readback(
     ref = doc.get("measurement_ref")
     if not isinstance(ref, str) or not sha256(ref):
         return None
-    if pending is None:
-        run_row = db.execute("SELECT document FROM autopilot_runs WHERE run_id=?", (row["run_id"],)).fetchone()
-        if run_row is None or not isinstance(run_row[0], str):
-            return None
-        try:
-            run_doc = json.loads(run_row[0])
-        except ValueError:
-            return None
-        raw_pending = run_doc.get("pending_measurement") if isinstance(run_doc, dict) else None
-        if not isinstance(raw_pending, dict):
-            return None
-        pending = raw_pending
+    run_row = db.execute("SELECT document FROM autopilot_runs WHERE run_id=?", (row["run_id"],)).fetchone()
+    if run_row is None or not isinstance(run_row[0], str):
+        return None
+    try:
+        run_doc = json.loads(run_row[0])
+    except ValueError:
+        return None
+    if not isinstance(run_doc, dict):
+        return None
+    stored_pending = run_doc.get("pending_measurement")
+    if not isinstance(stored_pending, dict):
+        return None
+    if pending is not None and pending != stored_pending:
+        return None
+    pending = stored_pending
     if (
         pending.get("op_id") != row["op_id"]
         or pending.get("attempt_id") != row["attempt_id"]
@@ -117,17 +120,45 @@ def verified_cleanup_readback(
         or pending.get("request_sha256") != row["request_digest"]
     ):
         return None
+    grant = run_doc.get("revised_contract") or (run_doc.get("admission") or {}).get("measurement_contract")
+    if not isinstance(grant, dict) or not grant:
+        return None
     contract_ref = pending.get("contract_ref")
     if not isinstance(contract_ref, str) or not sha256(contract_ref):
         return None
     try:
         contract = decode_record(blobs.get_blob(state, contract_ref, db=db))
+        if canonical_sha256(contract) != contract_ref:
+            return None
+        if (
+            contract.get("run_id") != row["run_id"]
+            or contract.get("op_id") != row["op_id"]
+            or contract.get("operation_key") != row["operation_key"]
+            or contract.get("request_sha256") != row["request_digest"]
+            or contract.get("producer_kind") != "host_collector_verified"
+            or contract.get("contract_sha256") != canonical_sha256(grant)
+        ):
+            return None
+        round_num = contract.get("round")
+        ordinal = contract.get("ordinal")
+        config_sha = contract.get("configuration_sha256")
+        if type(round_num) is not int or type(ordinal) is not int or not isinstance(config_sha, str):
+            return None
+        intent = trial_custody.validate_measure_request(
+            {k: contract.get(k) for k in ("candidate_commit", "configuration_ref", "purpose")},
+            run_id=row["run_id"],
+            round=round_num,
+            ordinal=ordinal,
+            configuration_sha256=config_sha,
+        )
+        if intent["operation_key"] != row["operation_key"] or intent["request_sha256"] != row["request_digest"]:
+            return None
         observed = decode_record(blobs.get_blob(state, ref, db=db))
         if trial_custody.canonical_receipt_digest(observed) != ref:
             return None
-    except (OSError, ValueError, UnicodeDecodeError, RecursionError, sqlite3.Error):
+    except (OSError, ValueError, TypeError, KeyError, UnicodeDecodeError, RecursionError, sqlite3.Error):
         return None
-    bound = {**contract, "authenticated_receipts": {contract.get("op_id"): ref}}
+    bound = {**contract, "authenticated_receipts": {contract["op_id"]: ref}}
     if (
         observed.get("producer_kind") != "host_collector_verified"
         or observed.get("cleanup_confirmed") is not True
@@ -149,7 +180,14 @@ def has_unresolved_submission(state: State, run_id: str, attempt_id: str) -> boo
     """Fail-closed status check. Never invokes a provider or waits for a lock."""
     db_file = state.root / "ergora.sqlite3"
     if not db_file.exists() and not db_file.is_symlink():
-        return False
+        # Only treat an absent database as empty when no persisted run/state store exists.
+        run_dir = state.root / "autopilot" / "runs" / run_id
+        return (
+            run_dir.exists()
+            or run_dir.is_symlink()
+            or (state.root / "autopilot").exists()
+            or (state.root / "runs").exists()
+        )
     try:
         ro = State(state.root, read_only=True)
 

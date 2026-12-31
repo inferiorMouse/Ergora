@@ -59,6 +59,14 @@ ClockFn = Callable[[], float]
 EventCallback = Callable[[dict[str, Any]], None]
 
 
+class WaitObserver(Protocol):
+    """Live monotonic enter/exit notifications for remote provider waits."""
+
+    def enter_wait(self, token: str, started: float) -> None: ...
+
+    def exit_wait(self, token: str, ended: float) -> None: ...
+
+
 class MeasurementProvider(Protocol):
     """Host-supplied collector. The writer never supplies a client, handle or receipt."""
 

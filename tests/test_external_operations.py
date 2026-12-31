@@ -656,10 +656,18 @@ def test_gpu_job_owner_throttles_monitoring_survives_io_error_and_fences_submit(
     assert run_calls == []
 
 
-def test_has_unresolved_submission_respects_confirmed_readback_and_fails_closed(storage, monkeypatch):
+def test_has_unresolved_submission_respects_confirmed_readback_and_fails_closed(storage, tmp_path, monkeypatch):
     from ergora.autopilot.policy import trial_custody
     from ergora.identity import canonical_sha256
     from ergora.storage import blobs
+
+    # 0. Brand-new empty home without DB or state dirs -> False; existing run dir without DB -> fail-closed True.
+    fresh_state = State.__new__(State)
+    fresh_state.root = tmp_path / "fresh-empty-home"
+    fresh_state.root.mkdir()
+    assert external_ops.has_unresolved_submission(fresh_state, RUN, "d" * 32) is False
+    (fresh_state.root / "autopilot" / "runs" / RUN).mkdir(parents=True)
+    assert external_ops.has_unresolved_submission(fresh_state, RUN, "d" * 32) is True
 
     run_id = RUN
     attempt_id = "d" * 32
@@ -701,6 +709,7 @@ def test_has_unresolved_submission_respects_confirmed_readback_and_fails_closed(
     with storage.transaction() as db:
         row = db.execute("SELECT document FROM autopilot_runs WHERE run_id=?", (run_id,)).fetchone()
         doc = json.loads(row[0])
+        doc["admission"] = {"measurement_contract": grant}
         doc["pending_measurement"] = pending
         db.execute("UPDATE autopilot_runs SET document=? WHERE run_id=?", (json.dumps(doc), run_id))
 
@@ -759,6 +768,32 @@ def test_has_unresolved_submission_respects_confirmed_readback_and_fails_closed(
     set_readback({**base_receipt, "candidate_commit": "9" * 40, "cleanup_confirmed": True})
     assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
 
+    # 5b. Substituted matching (contract, receipt) pair whose contract differs from row's operation/grant -> fail-closed!
+    alt_intent = trial_custody.validate_measure_request(
+        {"candidate_commit": "7" * 40, "configuration_ref": "matched", "purpose": "trial"},
+        run_id=run_id, round=1, ordinal=2, configuration_sha256=grant["configurations"]["matched"],
+    )
+    alt_contract = trial_custody.reserved_contract(grant, alt_intent, comp)
+    alt_contract_ref = blobs.put_blob(storage, canonical_json_bytes(alt_contract), "application/json")
+    alt_receipt = {
+        **{k: alt_contract[k] for k in base_receipt if k in alt_contract},
+        "status": "timed_out",
+        "cleanup_confirmed": True,
+    }
+    alt_receipt_ref = blobs.put_blob(storage, canonical_json_bytes(alt_receipt), "application/json")
+    with storage.transaction() as db:
+        doc["pending_measurement"] = {**pending, "contract_ref": alt_contract_ref}
+        db.execute("UPDATE autopilot_runs SET document=? WHERE run_id=?", (json.dumps(doc), run_id))
+        db.execute(
+            "UPDATE external_operations SET result_document=? WHERE op_id=?",
+            (json.dumps({"kind": "measurement_observed", "measurement_ref": alt_receipt_ref}), op_key),
+        )
+    assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
+    # Restore original pending_measurement.
+    with storage.transaction() as db:
+        doc["pending_measurement"] = pending
+        db.execute("UPDATE autopilot_runs SET document=? WHERE run_id=?", (json.dumps(doc), run_id))
+
     # 6. Fully authenticated host_collector_verified receipt with cleanup_confirmed=True -> resolved (False).
     confirmed = {**base_receipt, "cleanup_confirmed": True}
     op_confirmed = set_readback(confirmed)
@@ -789,8 +824,11 @@ def test_has_unresolved_submission_respects_confirmed_readback_and_fails_closed(
     assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is False
 
 
-def test_round_window_shared_timeline_excluded_wait_accounting():
+def test_round_window_shared_timeline_excluded_wait_accounting(tmp_path):
+    import threading
+
     from ergora.autopilot.coordination import _scheduler
+    from ergora.autopilot.policy._types import ExecContext
     from ergora.autopilot.state import _measurements
 
     # Overlapping waits are merged (never double-subtracted) and order-independent.
@@ -807,3 +845,44 @@ def test_round_window_shared_timeline_excluded_wait_accounting():
     assert _scheduler._excluded_wait_seconds(12.0, 35.0, waits, active) == pytest.approx(13.0)
     # Fully covered by active sibling -> 0 excluded wait.
     assert _scheduler._excluded_wait_seconds(0.0, 50.0, [(10.0, 30.0)], [(5.0, 35.0)]) == 0.0
+
+    # Live _RoundWindow.elapsed() stays smooth and monotonically non-decreasing during an in-flight remote wait.
+    now_t = [0.0]
+    win = _scheduler._RoundWindow.__new__(_scheduler._RoundWindow)
+    win.ctx = ExecContext(State(tmp_path / "home"), tmp_path / "run", clock=lambda: now_t[0])
+    win.started = 0.0
+    win._timeline_lock = threading.Lock()
+    win._window_gen = 1
+    win._wait_intervals = []
+    win._active_waits = {}
+    win._active_intervals = []
+    win._in_flight_starts = {"root/execute": 0.0}
+    win._in_flight_waits = {}
+    obs = _scheduler._LeafWaitObserver(win, "root/execute", 1)
+
+    now_t[0] = 3.0
+    assert win.elapsed() == pytest.approx(3.0)
+    now_t[0] = 5.0
+    obs.enter_wait("tok-1", 5.0)
+    assert win.elapsed() == pytest.approx(5.0)
+    # Mid-wait ticks MUST remain paused at 5.0 (never spike to 9.0 or drop backwards!).
+    now_t[0] = 9.0
+    assert win.elapsed() == pytest.approx(5.0)
+    # Concurrent active sibling during [10, 12] advances elapsed monotonically to 7.0, then pauses again at 7.0.
+    win._in_flight_starts["root/sibling"] = 10.0
+    now_t[0] = 12.0
+    assert win.elapsed() == pytest.approx(7.0)
+    win._in_flight_starts.pop("root/sibling")
+    win._active_intervals.append((10.0, 12.0))
+    now_t[0] = 14.0
+    assert win.elapsed() == pytest.approx(7.0)
+    now_t[0] = 15.0
+    obs.exit_wait("tok-1", 15.0)
+    assert win.elapsed() == pytest.approx(7.0)
+    now_t[0] = 16.0
+    assert win.elapsed() == pytest.approx(8.0)
+
+    # Stale wait observer from an older window_gen cannot mutate a reset sub-window.
+    win._window_gen = 2
+    obs.enter_wait("stale-tok", 16.0)
+    assert "stale-tok" not in win._active_waits

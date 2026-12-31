@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import shlex
+import uuid
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import asdict
 from pathlib import Path
 
 from ergora.autopilot.policy import confirmation, profiles, trial_custody
-from ergora.autopilot.policy._types import DispatchTicket, ExecContext, measure_tick
+from ergora.autopilot.policy._types import ClockFn, DispatchTicket, ExecContext, WaitObserver, measure_tick
 from ergora.autopilot.state import _measurement_history, _store, external_ops
 from ergora.autopilot.workspace.execution import rollback
 from ergora.autopilot.workspace.git import identity
@@ -28,6 +29,25 @@ class MeasurementRequestRejected(ValueError):
 def _record_wait(wait_intervals: list[tuple[float, float]] | None, start: float, end: float) -> None:
     if wait_intervals is not None and end > start:
         wait_intervals.append((start, end))
+
+
+@contextmanager
+def _track_remote_wait(
+    clock: ClockFn | None,
+    wait_intervals: list[tuple[float, float]] | None,
+    wait_observer: WaitObserver | None,
+):
+    token = uuid.uuid4().hex
+    wait_started = measure_tick(clock)
+    if wait_observer is not None:
+        wait_observer.enter_wait(token, wait_started)
+    try:
+        yield
+    finally:
+        wait_ended = measure_tick(clock)
+        if wait_observer is not None:
+            wait_observer.exit_wait(token, wait_ended)
+        _record_wait(wait_intervals, wait_started, wait_ended)
 
 
 def merged_wait_seconds(intervals: list[tuple[float, float]] | tuple[tuple[float, float], ...]) -> float:
@@ -225,6 +245,7 @@ def _readback(
     stop_requested: Callable[[], bool],
     *,
     wait_intervals: list[tuple[float, float]] | None = None,
+    wait_observer: WaitObserver | None = None,
 ) -> dict:
     if op["state"] != external_ops.RUNNING:
         raise ValueError("Measurement handle is unresolved")
@@ -237,11 +258,8 @@ def _readback(
         receipt, bound = _measurement_history.authenticate(ctx.state, contract, witness["measurement_ref"])
         return acceptance.seal_verifier_inputs(ctx.run_dir, admitted_contract=bound, host_receipt=receipt)
     client = _provider(ctx, op["provider"], run_id=op.get("run_id"))
-    wait_started = measure_tick(ctx.clock)
-    try:
+    with _track_remote_wait(ctx.clock, wait_intervals, wait_observer):
         result = client.collect(handle, stop_requested=stop_requested)
-    finally:
-        _record_wait(wait_intervals, wait_started, measure_tick(ctx.clock))
     if result is None:
         raise MeasurementPending("Waiting for host measurement readback")
     if (not isinstance(result, dict) or not isinstance(result.get("receipt"), dict)
@@ -266,6 +284,7 @@ def submit(
     stop_requested: Callable[[], bool],
     *,
     wait_intervals: list[tuple[float, float]] | None = None,
+    wait_observer: WaitObserver | None = None,
 ) -> dict:
     """Only this inserting call may submit. An exception after commit leaves the reservation intact."""
     run, op, contract = reserve(ctx, ticket, request)
@@ -278,19 +297,20 @@ def submit(
         handle = JobHandle(op["provider"], ticket.run_id, "measurement", ticket.agent_run_id)
     else:
         client = _provider(ctx, op["provider"], run_id=ticket.run_id)
-        wait_started = measure_tick(ctx.clock)
-        try:
+        with _track_remote_wait(ctx.clock, wait_intervals, wait_observer):
             handle = client.submit(op["operation_key"], decode_record(canonical_json_bytes(contract)), config)
-        finally:
-            _record_wait(wait_intervals, wait_started, measure_tick(ctx.clock))
     op = external_ops.bind_external_handle(ctx.state, op["op_id"], external_handle=handle, fencing_epoch=op["fencing_epoch"])
     if op["provider"] == "pinned_local_verifier":
         return acceptance.seal_verifier_inputs(ctx.run_dir, admitted_contract=contract)
-    return _readback(ctx, op, contract, stop_requested, wait_intervals=wait_intervals)
+    return _readback(ctx, op, contract, stop_requested, wait_intervals=wait_intervals, wait_observer=wait_observer)
 
 
 def _original_operation(
-    ctx: ExecContext, run: dict, *, wait_intervals: list[tuple[float, float]] | None = None,
+    ctx: ExecContext,
+    run: dict,
+    *,
+    wait_intervals: list[tuple[float, float]] | None = None,
+    wait_observer: WaitObserver | None = None,
 ) -> dict:
     pending = run["pending_measurement"]
     op = external_ops.operation_for_attempt(ctx.state, run["run_id"], pending["attempt_id"])
@@ -299,11 +319,8 @@ def _original_operation(
         raise ValueError("Measurement differs from original operation")
     if op["state"] == external_ops.WAITING and op["provider"] != "pinned_local_verifier":
         client = _provider(ctx, op["provider"], run_id=run.get("run_id"))
-        wait_started = measure_tick(ctx.clock)
-        try:
+        with _track_remote_wait(ctx.clock, wait_intervals, wait_observer):
             handle = client.lookup(op["operation_key"])
-        finally:
-            _record_wait(wait_intervals, wait_started, measure_tick(ctx.clock))
         if handle is None:
             run_id_q = shlex.quote(str(run.get("run_id") or "RUN_ID"))
             raise ValueError(
@@ -395,6 +412,7 @@ def recover_inputs(
     stop_requested: Callable[[], bool],
     *,
     wait_intervals: list[tuple[float, float]] | None = None,
+    wait_observer: WaitObserver | None = None,
 ) -> dict:
     """Recover a remote handle by the original operation key. Never issue a second submit."""
     pending = run["pending_measurement"]
@@ -435,8 +453,12 @@ def recover_inputs(
         raise ValueError("Recovered measurement differs from the original writer request")
     _check_pin(run, contract)
     return _readback(
-        ctx, _original_operation(ctx, run, wait_intervals=wait_intervals), contract, stop_requested,
+        ctx,
+        _original_operation(ctx, run, wait_intervals=wait_intervals, wait_observer=wait_observer),
+        contract,
+        stop_requested,
         wait_intervals=wait_intervals,
+        wait_observer=wait_observer,
     )
 
 
@@ -459,11 +481,11 @@ def _authenticated_confirmed_cleanup(
 
 
 def has_pending_measurement(ctx: ExecContext, run_id: str, attempt_id: str) -> bool:
-    """Return True when run_id currently holds a pending_measurement for attempt_id."""
+    """Return True when run_id holds a pending_measurement for attempt_id, failing closed on read errors."""
     try:
         _, run = _store.load_run_projection(ctx.state, run_id)
     except (OSError, ValueError):
-        return False
+        return True
     pending = run.get("pending_measurement")
     return isinstance(pending, dict) and pending.get("attempt_id") == attempt_id
 

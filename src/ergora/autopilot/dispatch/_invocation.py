@@ -29,6 +29,7 @@ from ergora.autopilot.policy._types import (
     ExecContext,
     LeafOutcome,
     RunVerificationPolicy,
+    WaitObserver,
     current_epoch,
     measure_tick,
 )
@@ -467,6 +468,7 @@ def _capture_workspace_outcome(
     *,
     recovery: dict | None = None,
     wait_intervals: list[tuple[float, float]] | None = None,
+    wait_observer: WaitObserver | None = None,
 ) -> LeafOutcome:
     interrupted = outcome.status != "succeeded"
     if (
@@ -485,7 +487,8 @@ def _capture_workspace_outcome(
         fields = outcome.trial_fields or {}
         if recovery and recovery.get("pending_measurement"):
             refs = _measurements.recover_inputs(
-                ctx, recovery, ticket, fields.get("measure_request", {}), stop_fn, wait_intervals=local_waits,
+                ctx, recovery, ticket, fields.get("measure_request", {}), stop_fn,
+                wait_intervals=local_waits, wait_observer=wait_observer,
             )
             command = {**(command or {}), "verifier_inputs": refs}
             capture_deadline = _capture_deadline(
@@ -498,7 +501,10 @@ def _capture_workspace_outcome(
                 raise ValueError("measure_request requires an admitted grant and remaining active time")
             if fields.get("evidence_incomplete"):
                 raise ValueError("Incomplete writer evidence cannot authorize a measurement")
-            refs = _measurements.submit(ctx, ticket, fields["measure_request"], stop_fn, wait_intervals=local_waits)
+            refs = _measurements.submit(
+                ctx, ticket, fields["measure_request"], stop_fn,
+                wait_intervals=local_waits, wait_observer=wait_observer,
+            )
             command = {**command, "verifier_inputs": refs}
             capture_deadline = _capture_deadline(
                 ticket, started, ctx, excluded_wait=_measurements.merged_wait_seconds(local_waits),
@@ -628,6 +634,8 @@ def _dispatch_leaf_body(
     current_ticket: DispatchTicket,
     started: float,
     monitor: _AttemptMonitor,
+    *,
+    wait_observer: WaitObserver | None = None,
 ) -> LeafOutcome:
     stop_fn = monitor.stop_requested
     if current_ticket.workspace_dir is not None:
@@ -688,6 +696,10 @@ def _dispatch_leaf_body(
             message = f"Could not seal suspended workspace: {error}"
             return replace(suspended, status="needs_reconciliation", error=message, summary=message, needs_reconciliation=True)
         return suspended
+    if wait_observer is not None:
+        return _capture_workspace_outcome(
+            ctx, capture_ticket, outcome, started, stop_fn, wait_observer=wait_observer,
+        )
     return _capture_workspace_outcome(ctx, capture_ticket, outcome, started, stop_fn)
 
 
@@ -696,6 +708,7 @@ def execute_dispatch_unlocked(
     ticket: DispatchTicket,
     *,
     stop_requested: Callable[[], bool] | None = None,
+    wait_observer: WaitObserver | None = None,
 ) -> tuple[LeafOutcome, float]:
     """Run one pre-dispatched leaf OUTSIDE the coordinator lock so STOP and checkpoint edits never block."""
 
@@ -730,7 +743,7 @@ def execute_dispatch_unlocked(
     monitor = _AttemptMonitor(stop_fn)
     hb_done, hb_worker = _start_heartbeat_worker(ctx, current_ticket, started, monitor)
     try:
-        outcome = _dispatch_leaf_body(ctx, current_ticket, started, monitor)
+        outcome = _dispatch_leaf_body(ctx, current_ticket, started, monitor, wait_observer=wait_observer)
     finally:
         hb_done.set()
         if hb_worker is not None:
