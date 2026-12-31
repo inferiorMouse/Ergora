@@ -22,22 +22,15 @@ from ergora.execution import capabilities
 
 UPSTREAM_HEADING = "Completed Upstream Evidence:"
 _WORKSPACE_ENV_HEADING = "Workspace Execution Environment:"
+_ROUND_STATE_HEADING = "Current Round Execution State:"
 _RETRY_DIAGNOSTIC_HEADING = "Retry Failure Diagnostic:"
 _RETRY_DIAGNOSTIC_PREFIX = "- Retry Diagnostic: "
 _MAX_RETRY_REASON_CHARS = 200
 
 
-def _uses_workspace_shell(run: dict, leaf: dict) -> bool:
-    # Only workspace launchers inherit the writer's environment. Isolated
-    # Antigravity task-mcp resets PATH and has no authorized shell.
-    route = _routing._selected_route(run, leaf["path"]) or {}
-    return (_projections.mode_b_actor(run, leaf)
-            and route.get("mode", "workspace-task-mcp") == "workspace-task-mcp")
-
-
 def freeze_host_workbench(run: dict, leaf: dict) -> None:
     """Probe only for a shell-authorized actor, before initial sizing and dispatch."""
-    if not _uses_workspace_shell(run, leaf):
+    if not _task_context._uses_workspace_shell(run, leaf):
         return
     admission = run["admission"]
     if "host_workbench" not in admission:
@@ -46,12 +39,10 @@ def freeze_host_workbench(run: dict, leaf: dict) -> None:
         )
 
 
-def _workspace_env_prefix_lines(run: dict[str, Any], leaf: dict[str, Any], dispatch_round: int) -> list[str]:
-    # A factual input projection can restrict history without revoking the writer's grant.
+def _workspace_volatile_env_lines(run: dict[str, Any], leaf: dict[str, Any], dispatch_round: int) -> list[str]:
+    """Zone 3: round- and attempt-volatile workspace state (incumbent HEAD, round/budget, campaign_time)."""
     if not ws_identity.workspace_authorized(run["config"], leaf):
         return []
-    ws = run["config"]["workspace_dir"]
-    base_head = run["initial_context"].get("workspace_baseline_head")
     budget = run["config"].get("budget") or {}
     resolved = (run.get("admission", {}).get("resolved_timeouts") or {}).get(leaf["path"]) or {}
     leaf_cap = (resolved.get("leaf_timeout_seconds") or {}).get("value")
@@ -62,39 +53,22 @@ def _workspace_env_prefix_lines(run: dict[str, Any], leaf: dict[str, Any], dispa
         parts.append(f"leaf_timeout_seconds={leaf_cap}")
     if idle_cap:
         parts.append(f"inactivity_timeout_seconds={idle_cap}")
-    workbench = run.get("admission", {}).get("host_workbench") if _uses_workspace_shell(run, leaf) else None
-    experiment = []
-    if slots := trial_slots(run):
-        head, _ = incumbent_at(run, dispatch_round, slots)
-        command = (run.get("admission") or {}).get("acceptance_command") or {}
-        experiment = [
-            f"- Working incumbent HEAD: {head}",
-            ("- The pinned verifier must confirm a matched gain for independent review."
-             if "verifier_sha256" in command else
-             "- No pinned measurement verifier is admitted. Results are unverified and cannot advance the incumbent."),
-        ]
-        if run["admission"].get("measurement_contract"):
-            experiment.append(
-                '- To spend a shot, return in artifacts.response {"measure_request":{"candidate_commit":"<full HEAD>",'
-                '"configuration_ref":"<frozen key>","purpose":"trial"}}. A trial returns to you. Use "milestone" for blind review. '
-                'Finish exploration by returning normally on the clean incumbent.'
-            )
     node = _task_context._round_node_states(run, dispatch_round).get(leaf["path"], {})
     if sample := node.get("campaign_time"):
         parts.extend(f"{key}={sample[key]:.3f}" for key in sorted(sample))
-    return [
-        "",
-        _WORKSPACE_ENV_HEADING,
-        f"- Workspace Directory: {ws}",
-        f"- Baseline Git HEAD: {base_head or '(not a git repository)'}",
-        f"- Execution Budget: {', '.join(parts)}",
-        '- To pause for an existing external job, return artifacts.response JSON '
-        '{"external_wait":{"provider":"<slug>","external_handle":"<job id>","summary":"<status>",'
-        '"resume_hint":"<optional hypothesis and ruled-out paths>"}}. This records a known handle only. '
-        'Obtain authorization and record intent before sending a new operation.',
-        *experiment,
-        *(capabilities.render_host_workbench_lines(workbench) if workbench else []),
-    ]
+    lines = ["", _ROUND_STATE_HEADING]
+    if slots := trial_slots(run):
+        head, _ = incumbent_at(run, dispatch_round, slots)
+        lines.append(f"- Working incumbent HEAD: {head}")
+    lines.append(f"- Execution Budget: {', '.join(parts)}")
+    return lines
+
+
+def _workspace_env_prefix_lines(run: dict[str, Any], leaf: dict[str, Any], dispatch_round: int) -> list[str]:
+    static = _task_context._workspace_static_env_lines(run, leaf)
+    if not static:
+        return []
+    return [*static, *_workspace_volatile_env_lines(run, leaf, dispatch_round)]
 
 
 def _active_retry_context(run: dict[str, Any], leaf: dict[str, Any]) -> tuple[dict[str, Any], str, str] | None:
@@ -208,7 +182,7 @@ def _retry_diagnostic_lines(run: dict[str, Any], leaf: dict[str, Any]) -> list[s
 
 
 def _workspace_task_lines(run: dict[str, Any], leaf: dict[str, Any], round_evidence_dir: Path | None) -> list[str]:
-    ws_lines = _workspace_env_prefix_lines(run, leaf, run["round"])
+    ws_lines = _workspace_volatile_env_lines(run, leaf, run["round"])
     if not ws_lines:
         return []
     if round_evidence_dir is not None:
@@ -299,6 +273,7 @@ def _compose_leaf_task(run, leaf, context, *, compact) -> _routing.LeafTask:
 
     emit("evidence", list(upstream or ()))
     emit("workbench", _workspace_task_lines(run, leaf, round_evidence_dir))
+    emit("workbench", _task_context._resume_handle_lines(run, leaf, run["round"]))
     diag_lines = ["", _RETRY_DIAGNOSTIC_HEADING, _compact_retry_line(run, leaf)] if compact else _retry_diagnostic_lines(run, leaf)
     diag_sha = hashlib.sha256(_task_context._task_bytes(diag_lines)).hexdigest() if diag_lines else None
     emit("retry", diag_lines)
@@ -479,7 +454,7 @@ def verify_leaf_task_prefix(
             raise ValueError(f"Leaf {leaf['path']} blind frozen task differs from its host-projected opening brief")
         return
     expected = expected_opening + (_task_context._task_bytes(upstream) if upstream else b"")
-    ws_lines = _workspace_env_prefix_lines(run, leaf, dispatch_round)
+    ws_lines = _workspace_volatile_env_lines(run, leaf, dispatch_round)
     if ws_lines:
         expected += _task_context._task_bytes(ws_lines)
     if not task.startswith(expected):
@@ -489,6 +464,11 @@ def verify_leaf_task_prefix(
         _, _, tail = tail.partition(b"\n")
     if ws_lines and tail.startswith(b"- Retry Context: "):
         _, _, tail = tail.partition(b"\n")
+    if resume_lines := _task_context._resume_handle_lines(run, leaf, dispatch_round):
+        resume_bytes = _task_context._task_bytes(resume_lines)
+        if not tail.startswith(resume_bytes):
+            raise ValueError(f"Leaf {leaf['path']} frozen task differs from its generated parameters or upstream evidence")
+        tail = tail[len(resume_bytes):]
     tail = _strip_retry_diagnostic_prefix(tail, run, leaf, dispatch_round, attempt_run_id)
     if tail and not tail.startswith((_task_context._task_bytes(["", _projections.ADVISORY_HEADING]), _task_context._task_bytes(["", _projections.FEEDBACK_HEADING]))):
         raise ValueError(f"Leaf {leaf['path']} frozen task differs from its generated parameters or upstream evidence")

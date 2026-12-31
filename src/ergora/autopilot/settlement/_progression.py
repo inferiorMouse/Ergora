@@ -109,6 +109,15 @@ def begin_next_round(
     run["advisory_blocker_handoffs"] = carried
     if "host_check_receipts" in run:
         run["host_check_receipts"] = []
+    if source == "independent-reviewer" or bool(review_blockers):
+        run["feedback_notes"] = [
+            {**existing, "status": "superseded"}
+            if (existing.get("source") == "independent-reviewer"
+                and _projections.binding_note(existing)
+                and (existing.get("round") or 0) < run["round"])
+            else existing
+            for existing in run["feedback_notes"]
+        ]
     if review_blockers:
         run["feedback_notes"].append({
             "round": run["round"], "source": "independent-reviewer", "note": review_blockers, "binding": True,

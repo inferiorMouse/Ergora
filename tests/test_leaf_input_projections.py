@@ -3099,6 +3099,7 @@ def test_owner_recovery_factual_boundary_and_quoted_feedback_heading(projection_
         inventory_root=run_dir,
         leaf_envelope=envelope,
         shared_task_bytes=valid_task.shared_size,
+        compact_sources=valid_task.compact_sources,
     )
     smuggled_opening = {
         **with_note_run,
@@ -5617,3 +5618,138 @@ def test_goal_handoff_preserves_multiline_unicode_and_exclusions_verbatim(
     rendered_blind = _task_context.shared_task_prefix(run, blind_leaf["path"]).decode("utf-8")
     for forbidden in (goal, "优化算子吞吐", "Measure on real hardware", "checkpoint layout", "Explicit exclusions:"):
         assert forbidden not in rendered_blind
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
+def test_static_first_three_zone_prompt_ordering_and_assumption_challenge_gate(tmp_path: Path) -> None:
+    """Compiled prompts order Zone 1 (static + leaf skills) -> Zone 2 (round) -> Zone 3 (attempt-volatile),
+    gate assumption_challenge on non-empty amendable_rules, and unify compact_sources=True."""
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    head = init_model(repo)
+    projects.create(state, "demo", repo)
+    evidence = tmp_path / "metrics.txt"
+    evidence.write_text("baseline latency=12.4ms\n", encoding="utf-8")
+    run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo",
+            "workflow": "dev-loop",
+            "goal": "Stabilize KV-cache prefix across rounds",
+            "workspace_dir": str(repo),
+        },
+        options=engine.StartOptions(auto_advance=False, evidence_files=(evidence,)),
+    )
+    run_dir = _store.run_dir(state, run["run_id"])
+    composition = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True)["composition"]
+    dev_leaf = next(item for item in run["leaves"] if item["path"] == "root/develop")
+
+    # 1. Unified compact_sources=True even when ledger_window is absent.
+    assert "ledger_window" not in (run.get("admission") or {})
+    task_r1 = _tasks.build_leaf_task(run, dev_leaf)
+    assert task_r1.compact_sources is True
+
+    _, prompt_r1 = workflow_definitions.compile_input(
+        composition, dev_leaf["path"], task_r1.content, 262_144,
+        shared_task_bytes=task_r1.shared_size, compact_sources=task_r1.compact_sources,
+    )
+    text_r1 = prompt_r1.decode("utf-8")
+
+    # 2. Zone 1 (static task, operator evidence, static workspace env/external_wait, leaf SKILL.md)
+    #    precedes Zone 2 (upstream/round state) and Zone 3 (round=N/M, campaign_time, resume_handle, retry_diagnostic).
+    r3_run = json.loads(json.dumps(run))
+    r3_run["round"] = 3
+    r3_run["round_history"] = [
+        {"round": 1, "node_states": {dev_leaf["path"]: {"workspace_receipt": {"round_start_head": head, "round_end_head": head}}}},
+        {"round": 2, "node_states": {dev_leaf["path"]: {"workspace_receipt": {"round_start_head": head, "round_end_head": head}}}},
+    ]
+    r3_run["node_states"][dev_leaf["path"]].update(
+        campaign_time={"effective_leaf_seconds": 120.5},
+        resume_handle={"sha256": "a" * 64, "size_bytes": 64},
+        retry_context={"round": 3, "previous_run_id": "1" * 32, "failure_kind": "invalid_result_json", "reason": "bad json"},
+    )
+    task_r3 = _tasks.build_leaf_task(
+        r3_run, dev_leaf, upstream=["", _tasks.UPSTREAM_HEADING, "- upstream round-3 note"],
+    )
+    _, prompt_r3 = workflow_definitions.compile_input(
+        composition, dev_leaf["path"], task_r3.content, 262_144,
+        shared_task_bytes=task_r3.shared_size, compact_sources=task_r3.compact_sources,
+    )
+    text_r3 = prompt_r3.decode("utf-8")
+
+    # Verify byte-identical Zone 1 + leaf local_entries prefix across Round 1 and Round 3 retry!
+    boundary = "Autopilot Run: "
+    assert text_r1.split(boundary)[0] == text_r3.split(boundary)[0]
+    assert "Operator Evidence (" in text_r3.split(boundary)[0]
+    assert "Workspace Execution Environment:" in text_r3.split(boundary)[0]
+    assert "external_wait" in text_r3.split(boundary)[0]
+
+    # Verify strict Zone 1 < Zone 2 < Zone 3 ordering inside Round 3 prompt.
+    idx_zone1_ws = text_r3.index("Workspace Execution Environment:")
+    idx_zone1_leaf_header = text_r3.index("Target Leaf: root/develop")
+    idx_zone2_upstream = text_r3.index(_tasks.UPSTREAM_HEADING)
+    idx_zone3_budget = text_r3.index("- Execution Budget: round=3/")
+    idx_zone3_time = text_r3.index("effective_leaf_seconds=120.500")
+    idx_zone3_resume = text_r3.index("continuation/resume.json")
+    idx_zone3_retry = text_r3.index("Retry Failure Diagnostic:")
+    assert idx_zone1_ws < idx_zone1_leaf_header < idx_zone2_upstream < idx_zone3_budget < idx_zone3_time < idx_zone3_resume < idx_zone3_retry
+
+    # Verify prefix verification succeeds on Round 3 task with resume_handle + retry_diagnostic.
+    _tasks.verify_leaf_task_prefix(
+        task_r3.content, r3_run, dev_leaf, 3, ["", _tasks.UPSTREAM_HEADING, "- upstream round-3 note"],
+    )
+
+    # 3. assumption_challenge prompt gate: emitted ONLY when bool(grant.get("amendable_rules")) is True.
+    rev_leaf = next(item for item in run["leaves"] if item["role"] == "reviewer")
+    opt_run = json.loads(json.dumps(run))
+    opt_run["admission"]["trial_roles"] = {"writer": dev_leaf["path"], "reviewer": rev_leaf["path"]}
+    opt_run["admission"]["measurement_contract"] = {
+        "contract_sha256": "b" * 64, "shot_limit": 3, "configurations": {"default": {}}, "amendable_rules": {},
+    }
+    assert "Optional assumption_challenge fields" not in _task_context.shared_task_prefix(opt_run, dev_leaf["path"]).decode("utf-8")
+    opt_run["admission"]["measurement_contract"]["amendable_rules"] = {"parity": {"kind": "parity_tolerance"}}
+    assert "Optional assumption_challenge fields" in _task_context.shared_task_prefix(opt_run, dev_leaf["path"]).decode("utf-8")
+
+    # 4. read_bound_leaf_task verifies BOTH new static-first dispatches (requiring compact_sources=True)
+    #    AND pre-upgrade historical dispatches (legacy header + ledger_window-gated compact_sources).
+    manifest = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True, include_inventory=True)
+    scoped_ev = _agent_receipts.scoped_evidence(run, dev_leaf["path"])
+    envelope = {
+        "parent_run_id": run["run_id"], "instance": dev_leaf["path"], "dispatch_round": 1,
+        "inputs_extra": {}, "upstream": [],
+    }
+    new_dir = run_dir / "inputs" / "s9001-new-layout"
+    workflow_definitions.stage_manifest_input(
+        manifest, dev_leaf["path"], task_r1.content, new_dir, 262_144,
+        manifest_digest=run["manifest_digest"], inventory_root=run_dir, leaf_envelope=envelope,
+        shared_task_bytes=task_r1.shared_size, compact_sources=True, operator_evidence=scoped_ev,
+    )
+    new_prepared = workflow_definitions.inspect_input(new_dir, material=True, expected_owner=str(run_dir))
+    assert _agent_receipts.read_bound_leaf_task(new_prepared, run, dev_leaf, 1, run_dir)[0] == 1
+    bad_new = json.loads(json.dumps(new_prepared))
+    bad_new["request"].pop("compact_sources", None)
+    with pytest.raises(_agent_receipts.ReceiptVerificationError, match="resource rendering differs from admission"):
+        _agent_receipts.read_bound_leaf_task(bad_new, run, dev_leaf, 1, run_dir)
+
+    legacy_shared = _task_context.shared_task_prefix(run, dev_leaf["path"])
+    legacy_hdr = ("\n".join(_agent_receipts.task_header(run, dev_leaf, 1, legacy=True)) + "\n").encode("utf-8")
+    legacy_task = legacy_shared + legacy_hdr + b"\nLegacy body\n"
+    legacy_dir = run_dir / "inputs" / "s9002-legacy-layout"
+    workflow_definitions.stage_manifest_input(
+        manifest, dev_leaf["path"], legacy_task, legacy_dir, 262_144,
+        manifest_digest=run["manifest_digest"], inventory_root=run_dir, leaf_envelope=envelope,
+        shared_task_bytes=len(legacy_shared), compact_sources=False, operator_evidence=scoped_ev,
+    )
+    legacy_prepared = workflow_definitions.inspect_input(legacy_dir, material=True, expected_owner=str(run_dir))
+    assert _agent_receipts.read_bound_leaf_task(legacy_prepared, run, dev_leaf, 1, run_dir)[0] == 1
+    run_with_window = {**run, "admission": {**run["admission"], "ledger_window": 4}}
+    with pytest.raises(_agent_receipts.ReceiptVerificationError, match="resource rendering differs from admission"):
+        _agent_receipts.read_bound_leaf_task(legacy_prepared, run_with_window, dev_leaf, 1, run_dir)
+    legacy_compact_dir = run_dir / "inputs" / "s9003-legacy-compact"
+    workflow_definitions.stage_manifest_input(
+        manifest, dev_leaf["path"], legacy_task, legacy_compact_dir, 262_144,
+        manifest_digest=run["manifest_digest"], inventory_root=run_dir, leaf_envelope=envelope,
+        shared_task_bytes=len(legacy_shared), compact_sources=True, operator_evidence=scoped_ev,
+    )
+    legacy_compact = workflow_definitions.inspect_input(legacy_compact_dir, material=True, expected_owner=str(run_dir))
+    assert _agent_receipts.read_bound_leaf_task(legacy_compact, run_with_window, dev_leaf, 1, run_dir)[0] == 1

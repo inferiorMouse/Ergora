@@ -21,6 +21,7 @@ from ergora.autopilot.workspace.git import identity as ws_identity
 from ergora.autopilot.workspace.receipts import seal as ws_seal
 from ergora.definitions import evidence_report
 from ergora.definitions.graph_contracts import has_workspace_writer_ancestor
+from ergora.execution import capabilities
 from ergora.improvement import lessons, shared_cases
 from ergora.review import findings as review_findings
 from ergora.review import ledger as review_ledger
@@ -303,7 +304,7 @@ def _context_file_lines(
     return lines
 
 
-def _projected_tail_context_lines(
+def _dynamic_reviewer_projection_lines(
     run: dict[str, Any],
     leaf: dict[str, Any],
     *,
@@ -313,8 +314,6 @@ def _projected_tail_context_lines(
 ) -> list[str]:
     projection = _projections.effective_run_projection(run, leaf)
     lines: list[str] = []
-    lines.extend(_render_source_excerpt_lines(_projections.visible_source_excerpts(run, leaf, projection),
-                                              report=evidence_report.is_evidence_report_leaf(leaf)))
     if leaf.get("role") == "reviewer" and projection.mode != _projections.PROJECTION_REVIEWER_FACTUAL:
         ws_receipts = _settled_workspace_receipts_for_leaf(run, leaf, dispatch_round=dispatch_round)
         for key, facts in _projections.reviewer_packet_facts(run, leaf, ws_receipts).items():
@@ -336,12 +335,35 @@ def _projected_tail_context_lines(
                 host_check_receipts=host_checks,
             )
         )
-    extra = _projections.sanitized_structured_extra(
-        _projections.leaf_inputs_extra(run, leaf), projection,
+    return lines
+
+
+def _static_projected_context_lines(run: dict[str, Any], leaf: dict[str, Any]) -> list[str]:
+    projection = _projections.effective_run_projection(run, leaf)
+    lines = _render_source_excerpt_lines(
+        _projections.visible_source_excerpts(run, leaf, projection),
+        report=evidence_report.is_evidence_report_leaf(leaf),
     )
+    extra = _projections.sanitized_structured_extra(_projections.leaf_inputs_extra(run, leaf), projection)
     if extra:
         lines.extend(["", "Structured Parameters:", json.dumps(extra, sort_keys=True, ensure_ascii=False)])
     return lines
+
+
+def _projected_tail_context_lines(
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    *,
+    dispatch_round: int | None = None,
+    attempt_run_id: str | None = None,
+    live_dispatch: bool = False,
+) -> list[str]:
+    return [
+        *_static_projected_context_lines(run, leaf),
+        *_dynamic_reviewer_projection_lines(
+            run, leaf, dispatch_round=dispatch_round, attempt_run_id=attempt_run_id, live_dispatch=live_dispatch,
+        ),
+    ]
 
 
 def diagnostic_evidence_refs(run: dict, leaf: dict, original: _agent_receipts.VerifiedLeafReceipt) -> set[str]:
@@ -506,7 +528,61 @@ def _delivered_lesson_handles(run: dict[str, Any], leaf: dict[str, Any], project
     return tuple(lessons.handles_for_backend(recalled, route["tool"] if route else None))
 
 
-def _advice_lines(run, leaf, projection, dispatch_round, attempt_run_id):
+def _uses_workspace_shell(run: dict, leaf: dict) -> bool:
+    # Only workspace launchers inherit the writer's environment. Isolated
+    # Antigravity task-mcp resets PATH and has no authorized shell.
+    route = _routing._selected_route(run, leaf["path"]) or {}
+    return (_projections.mode_b_actor(run, leaf)
+            and route.get("mode", "workspace-task-mcp") == "workspace-task-mcp")
+
+
+def _workspace_static_env_lines(run: dict[str, Any], leaf: dict[str, Any]) -> list[str]:
+    if not ws_identity.workspace_authorized(run["config"], leaf):
+        return []
+    ws = run["config"]["workspace_dir"]
+    base_head = run["initial_context"].get("workspace_baseline_head")
+    workbench = run.get("admission", {}).get("host_workbench") if _uses_workspace_shell(run, leaf) else None
+    experiment: list[str] = []
+    if trial_slots(run):
+        command = (run.get("admission") or {}).get("acceptance_command") or {}
+        experiment.append(
+            "- The pinned verifier must confirm a matched gain for independent review."
+            if "verifier_sha256" in command else
+            "- No pinned measurement verifier is admitted. Results are unverified and cannot advance the incumbent."
+        )
+        if run["admission"].get("measurement_contract"):
+            experiment.append(
+                '- To spend a shot, return in artifacts.response {"measure_request":{"candidate_commit":"<full HEAD>",'
+                '"configuration_ref":"<frozen key>","purpose":"trial"}}. A trial returns to you. Use "milestone" for blind review. '
+                'Finish exploration by returning normally on the clean incumbent.'
+            )
+    return [
+        "",
+        "Workspace Execution Environment:",
+        f"- Workspace Directory: {ws}",
+        f"- Baseline Git HEAD: {base_head or '(not a git repository)'}",
+        '- To pause for an existing external job, return artifacts.response JSON '
+        '{"external_wait":{"provider":"<slug>","external_handle":"<job id>","summary":"<status>",'
+        '"resume_hint":"<optional hypothesis and ruled-out paths>"}}. This records a known handle only. '
+        'Obtain authorization and record intent before sending a new operation.',
+        *experiment,
+        *(capabilities.render_host_workbench_lines(workbench) if workbench else []),
+    ]
+
+
+def _resume_handle_lines(run: dict[str, Any], leaf: dict[str, Any], dispatch_round: int | None = None) -> list[str]:
+    projection = _projections.effective_run_projection(run, leaf)
+    node = _round_node_states(run, dispatch_round).get(leaf["path"], {})
+    if (resume := node.get("resume_handle")) and _projections.mode_b_actor(run, leaf, projection):
+        return [
+            "",
+            f"Task MCP: continuation/resume.json contains this sprint's hypotheses, ruled-out paths "
+            f"and operator resolutions (SHA-256 {resume['sha256']}).",
+        ]
+    return []
+
+
+def _static_advice_lines(run, leaf, projection, dispatch_round, attempt_run_id):
     ctx = run["initial_context"]
     recalled = ctx.get("recalled_lessons")
     path = leaf["path"]
@@ -515,8 +591,6 @@ def _advice_lines(run, leaf, projection, dispatch_round, attempt_run_id):
     if run.get("_omit_optional_advice"):
         return []
     lines = []
-    if notice := patch_history_notice(run.get("round_history", []), path, dispatch_round or run["round"]):
-        lines.extend(["", notice])
     if recalled:
         route = _routing._selected_route(run, path)
         if advice := lessons.text_for_backend(recalled, route["tool"] if route else None):
@@ -526,6 +600,29 @@ def _advice_lines(run, leaf, projection, dispatch_round, attempt_run_id):
     if text := shared_cases.render_sibling_pointers(pointers):
         lines.extend(["", text])
     return lines
+
+
+def _round_advice_lines(run, leaf, projection, dispatch_round):
+    if not _projections.mode_b_actor(run, leaf, projection) or run.get("_omit_optional_advice"):
+        return []
+    if notice := patch_history_notice(run.get("round_history", []), leaf["path"], dispatch_round or run["round"]):
+        return ["", notice]
+    return []
+
+
+def _can_emit_repo_view(run: dict, leaf: dict, projection: _projections.LeafProjection, *, refreshed: bool) -> bool:
+    path = leaf["path"]
+    return (
+        not projection.strip_repo_view
+        and not ws_identity.workspace_authorized(run["config"], leaf)
+        and any(
+            route.get("path") == path and (
+                route.get("requested_mode") == "repo-ro" or route.get("repo_view_mode") == "repo-ro"
+                or (refreshed and route.get("mode") == "task-mcp")
+            )
+            for route in run["admission"]["routes"]
+        )
+    )
 
 
 def _append_section_lines(
@@ -566,31 +663,40 @@ def _append_section_lines(
     return True
 
 
-def _context_lines_with_spans(
+def _context_zones_with_spans(
     run: dict,
     path: str,
     *,
     dispatch_round: int | None = None,
     attempt_run_id: str | None = None,
     live_dispatch: bool = False,
-) -> tuple[list[str], list[tuple[str, int]]]:
+    include_dynamic: bool = True,
+) -> tuple[list[str], list[tuple[str, int]], list[str], list[tuple[str, int]]]:
+    """Build Zone 1 (immutable static prefix) and Zone 2 (round-scoped dynamic opening)."""
     ctx = run["initial_context"]
     leaf = _routing._leaf_by_path(run, path)
     projection = _projections.effective_run_projection(run, leaf)
-    lines: list[str] = []
-    spans: list[tuple[str, int]] = []
+    static_lines: list[str] = []
+    static_spans: list[tuple[str, int]] = []
+    dynamic_lines: list[str] = []
+    dynamic_spans: list[tuple[str, int]] = []
+    dyn_has_prior = False
 
-    def emit(section: str, chunk: list[str]) -> None:
-        _append_section_lines(lines, spans, section, chunk, has_prior=True)
+    def emit_static(section: str, chunk: list[str]) -> None:
+        _append_section_lines(static_lines, static_spans, section, chunk, has_prior=True)
+
+    def emit_dynamic(section: str, chunk: list[str]) -> None:
+        nonlocal dyn_has_prior
+        dyn_has_prior = _append_section_lines(dynamic_lines, dynamic_spans, section, chunk, has_prior=dyn_has_prior)
 
     if (leaf.get("role") == "reviewer"
             and projection.mode != _projections.PROJECTION_REVIEWER_FACTUAL and "review_scope" in ctx["extra"]):
-        emit("projection_checklist", ["", f"review_scope: {ctx['extra']['review_scope']}"])
+        emit_static("projection_checklist", ["", f"review_scope: {ctx['extra']['review_scope']}"])
     if projection.mode == _projections.PROJECTION_BLIND_PROBLEM_BRIEF:
-        emit("projection_checklist", list(_projections.render_blind_problem_brief_lines(run)))
-        return lines, spans
+        emit_static("projection_checklist", list(_projections.render_blind_problem_brief_lines(run)))
+        return static_lines, static_spans, dynamic_lines, dynamic_spans
     if projection.mode == _projections.PROJECTION_FACT_RICH_NARRATIVE_BLIND:
-        emit("projection_checklist", list(_projections.render_blind_problem_brief_lines(run, require_admitted=True)))
+        emit_static("projection_checklist", list(_projections.render_blind_problem_brief_lines(run, require_admitted=True)))
         view = None if has_workspace_writer_ancestor(run["leaves"], path) else ctx.get("repo_view")
         route_has_repo = any(
             route.get("path") == path and (
@@ -608,47 +714,87 @@ def _context_lines_with_spans(
             raise ValueError(
                 f"Leaf {path} under fact_rich_narrative_blind lacks an admitted read-only repository view grant"
             )
-        emit("projection_checklist", [
+        emit_static("projection_checklist", [
             "",
             f"Frozen repository: repo/ at {view['commit']} (view {view['sha256']})",
             "Read-only repository snapshot available via Task MCP (`list`, `read`, `grep`, `outline` under `repo/`); "
             "no write, shell, network, `.git`, `.ergora/`, or upstream narrative access.",
         ])
-        return lines, spans
+        return static_lines, static_spans, dynamic_lines, dynamic_spans
+
+    # Zone 1: Immutable static prefix (shared across parallel siblings through Operator Evidence).
     if path == run.get("admission", {}).get("stop_on", {}).get("producer"):
-        emit("projection_checklist", ["", "For a diagnostic stop, cite exact inline context or evidence file names, source excerpt "
-                                      "labels (path Lstart-Lend), or Task MCP URIs you actually read in evidence_refs."])
+        emit_static("projection_checklist", ["", "For a diagnostic stop, cite exact inline context or evidence file names, source excerpt "
+                                             "labels (path Lstart-Lend), or Task MCP URIs you actually read in evidence_refs."])
     if ctx["goal"]:
-        emit("shared_task", ["", "Objective:", ctx["goal"]])
+        emit_static("shared_task", ["", "Objective:", ctx["goal"]])
     if (not _views.is_round_planner(run, leaf) and not _projections.should_render_reviewer_manifest(run, leaf, projection)
             and (brief := _projections.admitted_problem_brief(run))):
-        emit("projection_checklist", ["", "Problem Brief:", json.dumps(brief, sort_keys=True, ensure_ascii=False)])
+        emit_static("projection_checklist", ["", "Problem Brief:", json.dumps(brief, sort_keys=True, ensure_ascii=False)])
     if ctx["task_text"]:
-        emit("shared_task", ["", "Task Instructions:", ctx["task_text"]])
-    emit("projection_checklist", list(_projections.render_acceptance_checklist_lines(run, leaf)))
+        emit_static("shared_task", ["", "Task Instructions:", ctx["task_text"]])
+    emit_static("projection_checklist", list(_projections.render_acceptance_checklist_lines(run, leaf)))
     if ctx["task_file"] and _projections.attachment_entry_visible_for_leaf(
         run, leaf, ctx["task_file"], projection=projection,
     ):
-        emit("shared_task", ["", f"Task File ({ctx['task_file']['source']}):", ctx["task_file"]["text"]])
-    emit("shared_task", _context_file_lines(run, path, projection=projection))
+        emit_static("shared_task", ["", f"Task File ({ctx['task_file']['source']}):", ctx["task_file"]["text"]])
+    emit_static("shared_task", _context_file_lines(run, path, projection=projection))
+    refreshed = _views.planning_inputs(run, leaf, dispatch_round).view_ref
+    static_view = None if (refreshed or has_workspace_writer_ancestor(run["leaves"], path)) else ctx.get("repo_view")
+    if static_view and _can_emit_repo_view(run, leaf, projection, refreshed=False):
+        emit_static("projection_checklist", ["", f"Frozen repository: repo/ at {static_view['commit']} (view {static_view['sha256']})"])
+    emit_static("projection_checklist", _static_projected_context_lines(run, leaf))
+    emit_static("evidence", _operator_evidence_lines(run, path))
+    # Emit leaf-static workbench, advice, and response contracts after the shared operator-evidence prefix
+    # so parallel reviewer leaves keep a byte-identical prefix for cache reuse.
+    emit_static("workbench", _workspace_static_env_lines(run, leaf))
+    emit_static("advice", _static_advice_lines(run, leaf, projection, dispatch_round, attempt_run_id))
+    grant = run["admission"].get("measurement_contract")
+    slots = trial_slots(run)
+    if grant and bool(grant.get("amendable_rules")) and slots and path in (slots.writer, slots.reviewer):
+        emit_static("projection_checklist", ["", "Optional assumption_challenge fields are subject (admitted comparison rule ID), contract_sha256, "
+                                             "claim, evidence_refs (authenticated contradictory control digests) and requested_change. "
+                                             "Cite the held receipt as salvageable_candidate.measurement_ref. Prose alone is advisory."])
+    if slots and slots.reviewer == path:
+        emit_static("projection_checklist", ["", 'Trial review artifacts.response must encode one JSON object with candidate_disposition '
+                                             '(advance_incumbent, discard_to_incumbent or diagnostic_only for unchanged HEAD), '
+                                             'measurement_ref (host measurement_sha256, or null without a measurement for non-advancement), '
+                                             'measured_delta_summary (up to 2048 characters) and falsified_constraints '
+                                             '(array of strings or hypothesis/observation pairs, up to 2048 bytes each). '
+                                             'Limit the response to 32768 bytes. Use request-changes for a verified gain below the target.'])
+    if (
+        review_findings.is_engineering_review_leaf(leaf)
+        and (allowed_axes := review_findings.leaf_axes(run, path)) is not None
+    ):
+        prior_history = ctx.get("prior_review")
+        has_prior_review = bool(
+            prior_history and review_ledger.assigned(
+                prior_history, path,
+                adjudications=ctx.get("prior_adjudications", ()),
+                target_owners=review_tiering.transfer_targets(run),
+            )
+        )
+        emit_static(
+            "projection_checklist",
+            review_findings.render_response_contract_lines(
+                allowed_axes=allowed_axes,
+                allow_checklist=bool(_projections.leaf_acceptance_checklist(run, leaf)),
+                has_prior_review=has_prior_review,
+            ),
+        )
+
+    if not include_dynamic:
+        return static_lines, static_spans, dynamic_lines, dynamic_spans
+
+    # Zone 2: Round-scoped dynamic state emitted after static leaf resources and task_header.
+    if refreshed and _can_emit_repo_view(run, leaf, projection, refreshed=True):
+        emit_dynamic("projection_checklist", ["", f"Frozen repository: repo/ at {refreshed['commit']} (view {refreshed['sha256']})"])
     node = _round_node_states(run, dispatch_round).get(path, {})
     if node.get("experiment_catalog"):
-        emit("evidence", ["Task MCP: list experiments/ for sealed evidence by round and measurement. "
-                          "Read the host receipt or selected untrusted raw bytes as needed."])
-    if (resume := node.get("resume_handle")) and _projections.mode_b_actor(run, leaf, projection):
-        emit("workbench", [f"Task MCP: continuation/resume.json contains this sprint's hypotheses, ruled-out paths "
-                           f"and operator resolutions (SHA-256 {resume['sha256']})."])
-    if run["admission"].get("measurement_contract") and (slots := trial_slots(run)) and path in (slots.writer, slots.reviewer):
-        emit("projection_checklist", ["Optional assumption_challenge fields are subject (admitted comparison rule ID), contract_sha256, "
-                                      "claim, evidence_refs (authenticated contradictory control digests) and requested_change. "
-                                      "Cite the held receipt as salvageable_candidate.measurement_ref. Prose alone is advisory."])
-    if (slots := trial_slots(run)) and slots.reviewer == path:
-        trial_lines = ["", 'Trial review artifacts.response must encode one JSON object with candidate_disposition '
-                       '(advance_incumbent, discard_to_incumbent or diagnostic_only for unchanged HEAD), '
-                       'measurement_ref (host measurement_sha256, or null without a measurement for non-advancement), '
-                       'measured_delta_summary (up to 2048 characters) and falsified_constraints '
-                       '(array of strings or hypothesis/observation pairs, up to 2048 bytes each). '
-                       'Limit the response to 32768 bytes. Use request-changes for a verified gain below the target.']
+        emit_dynamic("evidence", ["", "Task MCP: list experiments/ for sealed evidence by round and measurement. "
+                                  "Read the host receipt or selected untrusted raw bytes as needed."])
+    if slots and slots.reviewer == path:
+        trial_lines: list[str] = []
         writer = _round_node_states(run, dispatch_round).get(slots.writer) or {}
         receipt = writer.get("workspace_receipt") or {}
         current = (receipt.get("acceptance_check") or {}).get("measurement_ref")
@@ -669,51 +815,15 @@ def _context_lines_with_spans(
                                        f"{settled['comparator_commit']}, measurement_sha256={settled['measurement_ref']}. "
                                        "No new gain against self.")
                     break
-        emit("projection_checklist", trial_lines)
+        if trial_lines:
+            emit_dynamic("projection_checklist", ["", *trial_lines])
     if _views.receives_trial_ledger(run, leaf):
-        emit("projection_checklist", list(_projections.trial_ledger_lines(run, leaf, dispatch_round or run["round"], attempt_id=attempt_run_id)))
-    refreshed = _views.planning_inputs(run, leaf, dispatch_round).view_ref
-    view = refreshed or (None if has_workspace_writer_ancestor(run["leaves"], path) else ctx.get("repo_view"))
-    if not projection.strip_repo_view and view and not ws_identity.workspace_authorized(run["config"], leaf) and any(
-        route.get("path") == path and (
-            route.get("requested_mode") == "repo-ro" or route.get("repo_view_mode") == "repo-ro"
-            or (refreshed and route.get("mode") == "task-mcp")
-        )
-        for route in run["admission"]["routes"]
-    ):
-        emit("projection_checklist", ["", f"Frozen repository: repo/ at {view['commit']} (view {view['sha256']})"])
-    emit("evidence", _operator_evidence_lines(run, path))
-    emit("advice", _advice_lines(run, leaf, projection, dispatch_round, attempt_run_id))
-    # Emit leaf-specific response allowlist after the shared operator-evidence prefix
-    # so parallel reviewer leaves keep a byte-identical prefix for cache reuse.
-    if (
-        review_findings.is_engineering_review_leaf(leaf)
-        and (allowed_axes := review_findings.leaf_axes(run, path)) is not None
-    ):
-        prior_history = ctx.get("prior_review")
-        has_prior_review = bool(
-            prior_history and review_ledger.assigned(
-                prior_history, path,
-                adjudications=ctx.get("prior_adjudications", ()),
-                target_owners=review_tiering.transfer_targets(run),
-            )
-        )
-        emit(
-            "projection_checklist",
-            review_findings.render_response_contract_lines(
-                allowed_axes=allowed_axes,
-                allow_checklist=bool(_projections.leaf_acceptance_checklist(run, leaf)),
-                has_prior_review=has_prior_review,
-            ),
-        )
-    emit("projection_checklist", _projected_tail_context_lines(
-        run,
-        leaf,
-        dispatch_round=dispatch_round,
-        attempt_run_id=attempt_run_id,
-        live_dispatch=live_dispatch,
+        emit_dynamic("projection_checklist", list(_projections.trial_ledger_lines(run, leaf, dispatch_round or run["round"], attempt_id=attempt_run_id)))
+    emit_dynamic("projection_checklist", _dynamic_reviewer_projection_lines(
+        run, leaf, dispatch_round=dispatch_round, attempt_run_id=attempt_run_id, live_dispatch=live_dispatch,
     ))
-    return lines, spans
+    emit_dynamic("advice", _round_advice_lines(run, leaf, projection, dispatch_round))
+    return static_lines, static_spans, dynamic_lines, dynamic_spans
 
 
 def _context_lines(
@@ -724,10 +834,10 @@ def _context_lines(
     attempt_run_id: str | None = None,
     live_dispatch: bool = False,
 ) -> list[str]:
-    lines, _ = _context_lines_with_spans(
+    static, _, dynamic, _ = _context_zones_with_spans(
         run, path, dispatch_round=dispatch_round, attempt_run_id=attempt_run_id, live_dispatch=live_dispatch,
     )
-    return lines
+    return [*static, *dynamic]
 
 
 def shared_task_prefix(
@@ -738,8 +848,13 @@ def shared_task_prefix(
     attempt_run_id: str | None = None,
     live_dispatch: bool = False,
 ) -> bytes:
-    context = _context_lines(
-        run, path, dispatch_round=dispatch_round, attempt_run_id=attempt_run_id, live_dispatch=live_dispatch,
+    context, _, _, _ = _context_zones_with_spans(
+        run,
+        path,
+        dispatch_round=dispatch_round,
+        attempt_run_id=attempt_run_id,
+        live_dispatch=live_dispatch,
+        include_dynamic=False,
     )
     return ("\n".join([f"Project: {run['project']}", *context]) + "\n\n").encode("utf-8")
 
@@ -758,27 +873,31 @@ def _opening_task(
     header = _agent_receipts.task_header(
         run, leaf, dispatch_round, max_rounds=int(budget["max_rounds"]),
     )
-    context, ctx_spans = _context_lines_with_spans(
+    static_context, static_spans, dynamic_context, dynamic_spans = _context_zones_with_spans(
         run, leaf["path"], dispatch_round=dispatch_round, attempt_run_id=attempt_run_id, live_dispatch=live_dispatch,
     )
     project_line = f"Project: {run['project']}"
-    rendered_shared = ("\n".join([project_line, *context]) + "\n\n").encode("utf-8")
+    rendered_shared = ("\n".join([project_line, *static_context]) + "\n\n").encode("utf-8")
     shared = shared_task_prefix(
         run, leaf["path"], dispatch_round=dispatch_round, attempt_run_id=attempt_run_id, live_dispatch=live_dispatch,
     )
     header_bytes = _task_bytes(header)
+    dynamic_bytes = _task_bytes(dynamic_context) if dynamic_context else b""
     if shared == rendered_shared:
-        spans: list[tuple[str, int]] = [("shared_task", len(project_line.encode("utf-8"))), *ctx_spans, ("framing", 2)]
+        spans: list[tuple[str, int]] = [("shared_task", len(project_line.encode("utf-8"))), *static_spans, ("framing", 2)]
     else:
         spans = [("shared_task", len(shared))]
     if header_bytes:
         if len(header_bytes) > 1:
             spans.append(("shared_task", len(header_bytes) - 1))
         spans.append(("framing", 1))
+    if dynamic_bytes:
+        spans.extend(dynamic_spans)
+        spans.append(("framing", 1))
     return _routing.LeafTask(
-        shared + header_bytes,
+        shared + header_bytes + dynamic_bytes,
         len(shared),
-        compact_sources=bool((run.get("admission") or {}).get("ledger_window")),
+        compact_sources=True,
         section_spans=tuple(spans),
     )
 

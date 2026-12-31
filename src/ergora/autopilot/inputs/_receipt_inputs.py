@@ -262,14 +262,20 @@ def verify_operator_evidence(run: dict[str, Any], request: dict[str, Any], leaf_
 
 
 def task_header(
-    run: dict[str, Any], leaf: dict[str, Any], dispatch_round: int, *, max_rounds: int | None = None,
+    run: dict[str, Any],
+    leaf: dict[str, Any],
+    dispatch_round: int,
+    *,
+    max_rounds: int | None = None,
+    legacy: bool = False,
 ) -> list[str]:
     effective_max = max_rounds if max_rounds is not None else int(_effective_budget_for_leaf(run, leaf)["max_rounds"])
     run_line = f"Autopilot Run: {run['run_id']} (round {dispatch_round}/{effective_max})"
+    policy_line = f"Projection Policy: {run['projection_policy']}"
     lines = [f"Target Leaf: {leaf['path']} (role={leaf['role']})"]
     if len(run["leaves"]) > 1:
         lines.append(workflow_definitions.LEAF_SCOPE_NOTE.removesuffix("\n"))
-    lines.extend([run_line, f"Projection Policy: {run['projection_policy']}"])
+    lines.extend([run_line, policy_line] if legacy else [policy_line, run_line])
     return lines
 
 
@@ -364,13 +370,23 @@ def read_bound_leaf_task(
     if type(run.get("round")) is not int or type(dispatch_round) is not int or not 1 <= dispatch_round <= run["round"]:
         raise ReceiptVerificationError(path, "has no valid original dispatch round")
     _verify_task_envelope(supplied.get("leaf_envelope"), run, leaf, dispatch_round, eff_budget)
-    header = ("\n".join(task_header(run, leaf, dispatch_round, max_rounds=int(eff_budget["max_rounds"]))) + "\n").encode("utf-8")
-    if bool(request.get("compact_sources")) != bool((run.get("admission") or {}).get("ledger_window")):
-        raise ReceiptVerificationError(path, "resource rendering differs from admission")
+    max_rounds = int(eff_budget["max_rounds"])
+    header = ("\n".join(task_header(run, leaf, dispatch_round, max_rounds=max_rounds)) + "\n").encode("utf-8")
+    legacy_header = (
+        "\n".join(task_header(run, leaf, dispatch_round, max_rounds=max_rounds, legacy=True)) + "\n"
+    ).encode("utf-8")
     shared_size = request.get("shared_task_bytes")
     if type(shared_size) is not int or shared_size <= 0:
         raise ReceiptVerificationError(path, "frozen input lacks its shared task prefix")
-    if not task.startswith(f"Project: {run['project']}\n".encode()) or not task.startswith(header, shared_size):
+    if not task.startswith(f"Project: {run['project']}\n".encode()):
+        raise ReceiptVerificationError(path, "frozen task differs from its Autopilot parent, instance or dispatch round")
+    if task.startswith(header, shared_size):
+        if request.get("compact_sources") is not True:
+            raise ReceiptVerificationError(path, "resource rendering differs from admission")
+    elif task.startswith(legacy_header, shared_size):
+        if bool(request.get("compact_sources")) != bool((run.get("admission") or {}).get("ledger_window")):
+            raise ReceiptVerificationError(path, "resource rendering differs from admission")
+    else:
         raise ReceiptVerificationError(path, "frozen task differs from its Autopilot parent, instance or dispatch round")
     return dispatch_round, task
 
