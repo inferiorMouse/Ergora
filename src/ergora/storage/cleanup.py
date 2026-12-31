@@ -46,6 +46,11 @@ def _open_cleanup_dir_verified(parent_fd: int, name: str, expected_dev: int | No
             with suppress(OSError):
                 os.close(fd)
         return "missing" if isinstance(error, FileNotFoundError) else "error", -1, 0, 0
+    except BaseException:
+        if fd >= 0:
+            with suppress(OSError):
+                os.close(fd)
+        raise
 
 
 def _verified_rmdir_at(parent_fd: int, name: str, expected_dev: int, expected_ino: int) -> bool:

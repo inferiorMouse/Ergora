@@ -57,7 +57,9 @@ def verified_input_scope(state: State, run: dict, prepared: dict, grant_sha256: 
     instance, input_digest = prepared["request"]["instance"], prepared["digest"]
     policy = run["policy"]
     native = run.get("task_mcp")
-    if not isinstance(native, dict) or not all(isinstance(native.get(k), dict) for k in ("scope", "preflight", "native")):
+    if not isinstance(native, dict) or not all(isinstance(native.get(k), dict) for k in ("scope", "native")):
+        raise ValueError("Original Task MCP receipt is incomplete")
+    if "preflight" in native and not isinstance(native["preflight"], dict):
         raise ValueError("Original Task MCP receipt is incomplete")
     path = directory / (run_id + ".scope.json")
     digest = native["scope"].get("sha256")
@@ -78,7 +80,10 @@ def verified_input_scope(state: State, run: dict, prepared: dict, grant_sha256: 
             or native["scope"].get("instance") != instance
             or native["scope"].get("files") != len(scope["files"]) + len(external or {}) + len((repo or {}).get("files", {}))
             or policy.get("capabilities", {}).get("task_mcp", {}).get("tools") != scope["tools"]
-            or native["preflight"].get("tools") != scope["tools"] or native["preflight"].get("initialized") is not True):
+            or ("preflight" in native and (
+                native["preflight"].get("tools") != scope["tools"]
+                or native["preflight"].get("initialized") is not True
+            ))):
         raise ValueError("Task MCP scope differs from the reserved input or frozen grant")
     mcp_scope.verify_input_inventory(prepared, scope, path)
     return path, scope, grant
@@ -113,8 +118,10 @@ def _verify_task_mcp_common(state: State, run: dict, identity: _Dispatch, expect
     if response_limit is not None and "max_response_bytes" in scope and scope["max_response_bytes"] > response_limit:
         raise ValueError("Task MCP scope response limit exceeds backend ceiling")
     mcp_resources.verify_scope_readback(scope, scope_path=path)
-    preflight_path = directory / (run_id + ".mcp-preflight.jsonl")
-    preflight_cleanup = mcp_audit.verify_preflight(preflight_path, digest, scope, native["preflight"])
+    preflight_cleanup = None
+    if "preflight" in native:
+        preflight_path = directory / (run_id + ".mcp-preflight.jsonl")
+        preflight_cleanup = mcp_audit.verify_preflight(preflight_path, digest, scope, native["preflight"])
     audit_path = directory / (run_id + ".mcp-native.jsonl")
     raw = mcp_audit.read_audit(audit_path)
     receipt = mcp_audit.native_receipt(raw, audit_path, digest, expected_tools=scope["tools"])

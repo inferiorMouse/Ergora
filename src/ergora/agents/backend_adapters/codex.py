@@ -657,7 +657,11 @@ class CodexBackend(AgentBackend):
             native_schema = self._output_schema(request.schema)
             if native_schema is not request.schema:
                 schema_path = request.protocol / "codex-schema.json"
-                schema_path.write_text(json.dumps(native_schema), encoding="utf-8", newline="\n")
+                schema_path.write_text(
+                    json.dumps(native_schema, sort_keys=True, separators=(",", ":")),
+                    encoding="utf-8",
+                    newline="\n",
+                )
             argv += ["--output-schema", str(schema_path),
                      "--output-last-message", str(request.protocol / "result.json")]
         elif request.session is not None:

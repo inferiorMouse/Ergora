@@ -1,6 +1,7 @@
 """Search selected repository resources under byte, cold-read and preview limits."""
 
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Any, TypedDict
@@ -12,6 +13,7 @@ from ergora.agents.repository import git_blobs
 
 _GREP_PREVIEW_BYTES = 160
 MAX_PATH_GLOB = 256
+MAX_GREP_LITERALS = 8
 
 
 class GrepOptions(TypedDict, total=False):
@@ -26,11 +28,19 @@ class GrepOptions(TypedDict, total=False):
 class _GrepQuery:
     selected_uris: list[str]
     total_bytes: int
-    needle: bytes
+    needles: tuple[bytes, ...]
     ignore_case: bool
     cursor: int
     max_scan_bytes: int
     max_hits: int
+
+    @property
+    def max_needle_len(self) -> int:
+        return max(len(needle) for needle in self.needles)
+
+    @property
+    def min_needle_len(self) -> int:
+        return min(len(needle) for needle in self.needles)
 
 
 _GIT_GREP_MAX_COLD_READS = 512
@@ -244,6 +254,42 @@ def _filter_grep_uris(uris: list[str], pattern: str) -> list[str]:
     return [uri for uri in uris if fnmatchcase(uri.removeprefix("repo/"), pattern)]
 
 
+def _iter_chunk_matches(
+    searchable: bytes,
+    needles: tuple[bytes, ...],
+    finalized_limit: int,
+) -> Iterator[tuple[int, int]]:
+    """Yield (chunk_index, match_len) strictly for finalized offsets < finalized_limit in ascending order."""
+    if len(needles) == 1:
+        needle = needles[0]
+        nlen = len(needle)
+        find_end = min(len(searchable), finalized_limit + nlen - 1)
+        start = 0
+        while (index := searchable.find(needle, start, find_end)) >= 0:
+            yield index, nlen
+            start = index + 1
+        return
+    find_ends = [min(len(searchable), finalized_limit + len(needle) - 1) for needle in needles]
+    positions = [searchable.find(needle, 0, end) for needle, end in zip(needles, find_ends, strict=True)]
+    while True:
+        best_idx = -1
+        best_len = 0
+        for i, idx in enumerate(positions):
+            if idx < 0:
+                continue
+            nlen = len(needles[i])
+            if best_idx < 0 or idx < best_idx or (idx == best_idx and nlen > best_len):
+                best_idx = idx
+                best_len = nlen
+        if best_idx < 0:
+            return
+        yield best_idx, best_len
+        next_start = best_idx + 1
+        for i, idx in enumerate(positions):
+            if idx == best_idx:
+                positions[i] = searchable.find(needles[i], next_start, find_ends[i])
+
+
 @dataclass
 class RepositorySearch:
     repo_files: dict[str, dict]
@@ -278,14 +324,15 @@ class RepositorySearch:
         query: _GrepQuery,
         state: tuple[Any, Any],
         cursor_bound: int,
+        finalized_limit: int,
     ) -> int | None:
         hits, skipped_files = state
         searchable = ctx.raw.lower() if query.ignore_case else ctx.raw
-        start, prev_line = 0, None
-        while (index := searchable.find(query.needle, start)) >= 0:
+        prev_line = None
+        for index, match_len in _iter_chunk_matches(searchable, query.needles, finalized_limit):
             line_number = _next_line_number(ctx, index, prev_line)
             prev_line = (index, line_number)
-            parts = _grep_preview_parts(ctx, ctx.pos + index, len(query.needle))
+            parts = _grep_preview_parts(ctx, ctx.pos + index, match_len)
             hit = {"uri": uri, "offset": ctx.pos + index, "line": line_number, "preview": parts.render()}
             candidate = {
                 "hits": [*hits, hit], "scanned_bytes": query.max_scan_bytes, "next_cursor": cursor_bound,
@@ -296,9 +343,8 @@ class RepositorySearch:
                     return ctx.pos + index
                 hit = _require_fitted_hit(hit, parts, (query.max_scan_bytes, cursor_bound, self.max_response_bytes))
             hits.append(hit)
-            start = index + 1
             if len(hits) == query.max_hits:
-                return ctx.pos + start
+                return ctx.pos + index + 1
         return None
 
     def _load_git_search_blob(
@@ -333,9 +379,11 @@ class RepositorySearch:
         hits, skipped_files, counters = state
         size = self.repo_files[uri]["size"]
         pos = max(0, query.cursor - base)
+        min_len = query.min_needle_len
+        max_len = query.max_needle_len
         if pos >= size:
             return None
-        if query.max_scan_bytes - counters[0] < len(query.needle):
+        if pos + min_len <= size and query.max_scan_bytes - counters[0] < min(max_len, size - pos):
             return base + pos
         resource = mcp_resources.repo_resource(self.contents, uri)
         full_blob = None
@@ -353,23 +401,29 @@ class RepositorySearch:
             reason = "exceeds_max_scan_bytes" if prefix is None else "binary"
             recorded = self._record_skip(uri, reason, (hits, skipped_files, counters[0]), (query.max_scan_bytes, cursor_bound))
             return None if recorded else base + pos
-        while pos + len(query.needle) <= size:
-            width = min(git_blobs._PAGE_BYTES, size - pos, query.max_scan_bytes - counters[0])
-            if width < len(query.needle):
-                break
+        while pos + min_len <= size:
+            rem = query.max_scan_bytes - counters[0]
+            if rem < min(max_len, size - pos):
+                return base + pos
+            width = min(git_blobs._PAGE_BYTES, size - pos, rem)
             if full_blob is not None:
                 raw = full_blob[pos:pos + width]
             else:
                 _prune_block_cache(block_cache, pos)
                 raw = resource.read_cached(pos, pos + width, block_cache)
             counters[0] += width
+            eof_chunk = pos + width >= size
+            finalized_limit = width if eof_chunk else width - max_len + 1
             stop_at = self._scan_chunk_hits(
-                uri, _ChunkContext(resource, raw, pos, block_cache, full_blob), query, (hits, skipped_files), cursor_bound,
+                uri, _ChunkContext(resource, raw, pos, block_cache, full_blob), query, (hits, skipped_files),
+                cursor_bound, finalized_limit,
             )
             if stop_at is not None:
                 return base + stop_at
-            pos += width - len(query.needle) + 1
-        return base + pos if pos + len(query.needle) <= size else None
+            if eof_chunk:
+                return None
+            pos += finalized_limit
+        return None
 
     def page(self, query: _GrepQuery):
         hits: list[dict] = []

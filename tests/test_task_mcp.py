@@ -149,8 +149,8 @@ def _input_cli(state, prepared, command, *args):
 
 
 def _wire_size(payload: dict) -> int:
-    """Count the server's compact JSON wire text including ASCII escapes."""
-    return len(dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
+    """Count the server's compact UTF-8 JSON wire text."""
+    return len(dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
 
 
 scoped = pytest.fixture(make_scoped)
@@ -435,7 +435,7 @@ def test_antigravity_task_mcp_private_registration_and_hook(prepared, tmp_path, 
         private = scratch / "home/.gemini"
         config = private / "config"
         registry = config / "mcp_config.json"
-        assert stat.S_IMODE(registry.stat().st_mode) == 0o600 and not registry.is_symlink()
+        assert stat.S_IMODE(registry.stat().st_mode) == 0o400 and not registry.is_symlink()
         assert _read_json(registry) == {"mcpServers": {"ergora_task": {
             **server, "enabledTools": ["list", "read"], "tools": {"list": {"eager": True}, "read": {"eager": True}},
             "timeoutSeconds": 10,
@@ -575,7 +575,8 @@ emit("result", conversation_id="test", status="SUCCESS", num_turns=1, response=r
     assert all(("relative_path" if shared else "asset_path") in file for file in document["files"].values())
     receipt = run["task_mcp"]["native"]
     audit = Path(receipt["receipt"])
-    assert run["task_mcp"]["preflight"]["initialized"]
+    assert "preflight" not in run["task_mcp"]
+    assert stat.S_IMODE(Path(scope["path"]).stat().st_mode) == 0o400
     assert receipt == verify_native(audit, scope["sha256"]) and receipt["ready"]
     coverage = verify_reads(document, audit.read_bytes())["attachments"]
     assert coverage and all(item["covered_bytes"] == item["size"] for item in coverage.values())
@@ -604,6 +605,7 @@ def test_antigravity_task_mcp_refuses_unbound_files_before_launch(snapshot_scope
     if change == "command":
         server["command"] = "/bin/sh"
     elif change == "scope-digest":
+        path.chmod(0o600)
         path.write_bytes(path.read_bytes() + b" ")
     else:
         entry = next(iter(_read_json(path)["files"].values()))
@@ -731,20 +733,28 @@ def test_native_transport_failure_cannot_be_hidden_by_a_valid_result_but_resourc
     assert run == run_inspection.runs(State(state.root), "demo")[0]
 
 
-def test_broken_optional_sdk_import_is_a_finished_failure_before_model_call(scoped, monkeypatch, capsys):
+@mark.parametrize("failure_mode", ["import-error", "init-error"])
+def test_broken_optional_sdk_import_is_a_finished_failure_before_model_call(scoped, monkeypatch, capsys, failure_mode):
     state, prepared, _ = scoped
-    original = builtins.__import__
+    if failure_mode == "import-error":
+        # Even when find_spec succeeds, a failing import of mcp.server.stdio must fail before model launch.
+        original = builtins.__import__
 
-    def imported(name, *args, **kwargs):
-        if name == "mcp.client.stdio":
-            raise ModuleNotFoundError("Injected missing SDK submodule")
-        return original(name, *args, **kwargs)
+        def broken_import(name, *args, **kwargs):
+            if name == "mcp.server.stdio":
+                raise ModuleNotFoundError("Injected broken SDK submodule")
+            return original(name, *args, **kwargs)
 
-    monkeypatch.setattr(builtins, "__import__", imported)
+        monkeypatch.setattr(builtins, "__import__", broken_import)
+        expected = "working mcp 2.3.0"
+    else:
+        monkeypatch.setattr(task_mcp, "_build_server", lambda _view: (_ for _ in ()).throw(RuntimeError("boom init")))
+        expected = "server initialization failed: boom init"
+
     monkeypatch.setattr(processes, "run", lambda *a, **k: pytest.fail("Broken SDK must not call the model"))
     assert _input_cli(state, prepared, "run-input", "--mode", "task-mcp") == 1
     run = loads(capsys.readouterr().out)
-    assert run["status"] == "failed" and run["finished"] and "working mcp 2.3.0" in run["error"]
+    assert run["status"] == "failed" and run["finished"] and expected in run["error"]
     assert run == run_inspection.runs(State(state.root), "demo")[0]
 
 
@@ -796,12 +806,11 @@ def test_replaced_scope_links_and_fifo_fail_without_blocking(scope, tmp_path, ki
 def test_interrupt_during_preflight_is_a_durable_cancelled_run(scoped, monkeypatch, capsys):
     state, prepared, _ = scoped
 
-    async def interrupted(configuration, stderr, *, stop_requested, remaining):
-        assert 0 < remaining() <= MAX_AGENT_WALL_SECONDS
+    def interrupted(*args, **kwargs):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(task_mcp, "probe", interrupted)
-    monkeypatch.setattr(processes, "run", lambda *a, **k: pytest.fail("Interrupted preflight must not call the model"))
+    monkeypatch.setattr(mcp_scope, "freeze", interrupted)
+    monkeypatch.setattr(processes, "run", lambda *a, **k: pytest.fail("Interrupted preparation must not call the model"))
     assert _input_cli(state, prepared, "run-input", "--mode", "task-mcp") == 1
     run = loads(capsys.readouterr().out)
     assert run["status"] == "cancelled" and run["finished"]
@@ -1352,6 +1361,7 @@ def test_snapshot_rejects_symlink_above_runs(scoped, snapshot_scope, operation: 
     if operation == "load":
         # An inline scope has no asset reads that could mask an unsafe scope-file open.
         _, _, inline = scoped
+        path.chmod(0o600)
         path.write_bytes(Path(inline["path"]).read_bytes())
         digest = inline["sha256"]
     elif operation == "freeze":
@@ -2354,12 +2364,6 @@ def test_scoped_run_and_owner_readback_over_stdio(scoped, mounted_resources, tmp
                       next(iter(changes)), "Task MCP attempt differs from the original run, round or leaf input")
         with raises(ValueError, match=reason):
             verify(**changes)
-    probe_audit = Path(run["task_mcp"]["preflight"]["receipt"]["receipt"])
-    probe_raw = probe_audit.read_bytes()
-    probe_audit.write_bytes(b"\n".join(probe_raw.splitlines()[:-1]) + b"\n")
-    with raises(ValueError, match="closed lifecycle"):
-        verify()
-    probe_audit.write_bytes(probe_raw)
     raw = audit.read_bytes()
     events = parse_audit_events(raw, "Native operations")
     operations = [e["operation"] for e in events if e.get("method") == "tools/call"]
@@ -3412,11 +3416,11 @@ def test_resource_view_rejects_oversized_list_entry_beyond_page_zero_and_null_wi
         "inlined_in_prompt": False,
     }
     base_len_1 = _wire_size({"files": [base_entry], "next_offset": 1})
-    # Pick a URI with Unicode characters so escaped JSON length lands 1 byte under 4096 for next_offset=1
+    # Pick a URI with 4-byte UTF-8 emoji so compact UTF-8 JSON length lands 1 byte under 4096 for next_offset=1
     # and 2 bytes over 4096 for next_offset=null/1000 (within the 1100-char schema propertyNames limit).
     pad_needed = 4_095 - base_len_1
-    u_count, ascii_rem = divmod(pad_needed, 6)
-    uri = "ext/" + ("\u00e9" * u_count) + ("a" * ascii_rem)
+    u_count, ascii_rem = divmod(pad_needed, 4)
+    uri = "ext/" + ("😀" * u_count) + ("a" * ascii_rem)
     assert len(uri) <= 1100
     tight_entry = {**base_entry, "uri": uri}
     assert _wire_size({"files": [tight_entry], "next_offset": 1}) == 4_095
@@ -3697,8 +3701,7 @@ def test_grep_long_single_line_utf8_malformed_edges_and_binary_stay_within_ceili
 @mark.parametrize(
     ("limit", "rel_path"),
     [
-        (4_096, "/".join(["界" * 60] * 10)),
-        (9_216, "/".join(["😀" * 60] * 12)),
+        (4_096, "/".join(["😀" * 60] * 14)),
     ],
 )
 @mark.parametrize("match_at_end", [False, True])
@@ -3927,7 +3930,7 @@ def _check_line_snapping(view, scope_doc, limit, multiline_utf8, long_single_utf
                 )
             next_line = page["next_line"]
             pages += 1
-        assert pages >= 3 and bytes(reassembled) == multiline_utf8
+        assert pages >= (2 if page_limit == 9_216 else 3) and bytes(reassembled) == multiline_utf8
 
     # Bounded end_line request truncates cleanly to complete lines before requested end_line.
     sub_page = view.read("repo/multiline.txt", start_line=10, end_line=350)
@@ -4349,12 +4352,13 @@ def test_wave19a_audit_edge_cases_empty_reopen_utf8_bounds(scoped, tmp_path: Pat
     m2 = nm_view.read(mixed_uri, start_line=2, end_line=2)
     _assert_fields(m2, encoding='base64', unread_ranges=[])
 
-    # 5. Scope admission rejects a 75-CJK-tail unreadable URI but admits a 73-CJK-tail readable UTF-8 URI.
-    long_rel = "/".join(["界" * 80] * 7 + ["界" * 75])
+    # 5. Scope admission rejects an oversized UTF-8 URI whose read envelope exceeds 4096 B,
+    # while admitting a slightly shorter UTF-8 URI that fits within 4096 B.
+    long_rel = "/".join(["😀" * 60] * 16 + ["😀" * 20])
     unreadable_doc = seal_repo_view(tmp_path, "unreadable-uri", {long_rel: b"X"}, max_response_bytes=4_096)
-    with raises(ValueError, match="Task MCP read response metadata exceeds response byte limit"):
+    with raises(ValueError, match="Task (resource|MCP read response) metadata exceeds"):
         ResourceView(unreadable_doc)
-    readable_rel = "/".join(["界" * 80] * 7 + ["界" * 73])
+    readable_rel = "/".join(["😀" * 60] * 16)
     readable_view = ResourceView(
         seal_repo_view(tmp_path, "readable-uri", {readable_rel: b"X"}, max_response_bytes=4_096)
     )
@@ -6445,3 +6449,171 @@ def test_codex_task_mcp_allows_code_mode_exec_wait_and_rejects_other_tools(tmp_p
         (output / "stdout.txt").write_text("\n".join(dumps(ev) for ev in bad_events) + "\n", encoding="utf-8")
         with pytest.raises(ValueError, match="outside the Task MCP grant"):
             backend.read_result(output, request)
+
+
+def test_mcp_utf8_ensure_ascii_false_and_slim_read_envelope(scoped, tmp_path):
+    _, prepared, _ = scoped
+    repo_dir = tmp_path / "utf8-repo"
+    repo_dir.mkdir()
+    run_git(repo_dir, "init", "-q")
+    run_git(repo_dir, "config", "user.email", "t@example.invalid")
+    run_git(repo_dir, "config", "user.name", "Test")
+    zh = "中文性能分析：核心指标与吞吐量验证。\n" * 40
+    (repo_dir / "notes.md").write_text(zh, encoding="utf-8")
+    run_git(repo_dir, "add", "notes.md")
+    run_git(repo_dir, "commit", "-qm", "init")
+    commit = run_git(repo_dir, "rev-parse", "HEAD").strip()
+    view_desc = materialize_repo_view(repo_dir, commit, tmp_path / "repo-snap")
+    scope_path = tmp_path / "utf8.scope.json"
+    frozen = freeze_scope(prepared, "a" * 32, scope_path, repo_view=view_desc, max_response_bytes=4096)
+    assert stat.S_IMODE(scope_path.stat().st_mode) == 0o400
+    with ResourceView.load(scope_path, frozen["sha256"]) as view:
+        page = view.read("repo/notes.md")
+        # Redundant per-chunk hashes are stripped from model-facing read() while sha256 stays for audit/integrity.
+        assert "sha256" in page
+        for stripped in ("commit", "overlay_sha256", "git_object", "packet_sha256"):
+            assert stripped not in page
+        # Server wire encoding emits raw UTF-8 instead of 6-byte \uXXXX escapes.
+        wrapped = task_mcp._client_errors(lambda: page)
+        wire = wrapped()
+        assert "中文性能分析" in wire and "\\u4e2d" not in wire
+        assert len(wire.encode("utf-8")) <= 4096
+
+
+def test_mcp_multi_literal_grep_single_pass_overlap_and_resume(scoped, tmp_path):
+    _, prepared, _ = scoped
+    repo_dir = tmp_path / "ml-repo"
+    repo_dir.mkdir()
+    run_git(repo_dir, "init", "-q")
+    run_git(repo_dir, "config", "user.email", "t@example.invalid")
+    run_git(repo_dir, "config", "user.name", "Test")
+    # Place hits across a 64 KiB chunk boundary with differing literal lengths (short vs long) and same-offset tie.
+    pad = "x" * (65536 - 5)
+    body = "alpha_start\n" + pad + "foobar_boundary\n" + "BETA_END\n"
+    (repo_dir / "code.py").write_text(body, encoding="utf-8")
+    run_git(repo_dir, "add", "code.py")
+    run_git(repo_dir, "commit", "-qm", "init")
+    commit = run_git(repo_dir, "rev-parse", "HEAD").strip()
+    view_desc = materialize_repo_view(repo_dir, commit, tmp_path / "ml-snap")
+    scope_path = tmp_path / "ml.scope.json"
+    frozen = freeze_scope(prepared, "b" * 32, scope_path, repo_view=view_desc)
+    with ResourceView.load(scope_path, frozen["sha256"]) as view:
+        # Validation checks
+        with raises(ValueError, match="Cannot combine literal and literals"):
+            view.grep(literal="alpha", literals=["beta"])
+        with raises(ValueError, match="Expected a literal"):
+            view.grep()
+        with raises(ValueError, match="1–8"):
+            view.grep(literals=[])
+        with raises(ValueError, match="1–8"):
+            view.grep(literals=[f"k{i}" for i in range(9)])
+
+        # Multi-literal single pass with case-insensitive matching and overlapping same-offset needles ("foo" vs "foobar")
+        res = view.grep(literals=["alpha_start", "foo", "foobar_boundary", "beta_end"], ignore_case=True)
+        assert res["next_cursor"] is None
+        assert len(res["hits"]) == 3
+        assert [h["line"] for h in res["hits"]] == [1, 2, 3]
+        assert "alpha_start" in res["hits"][0]["preview"]
+        assert "foobar_boundary" in res["hits"][1]["preview"]
+        assert "BETA_END" in res["hits"][2]["preview"]
+
+        # Pagination resume with max_hits=1 produces the exact same ordered hits with zero duplicates/gaps.
+        collected, cursor = [], 0
+        while True:
+            page = view.grep(
+                literals=["alpha_start", "foo", "foobar_boundary", "beta_end"],
+                ignore_case=True,
+                cursor=cursor,
+                max_hits=1,
+            )
+            collected.extend(page["hits"])
+            if page["next_cursor"] is None:
+                break
+            cursor = page["next_cursor"]
+        assert collected == res["hits"]
+
+
+@mark.parametrize(
+    ("literals", "payload"),
+    [
+        # Bug 1: ["abc", "b"] where chunk ends in "ab" and next chunk starts with "c" (at 64 KiB boundary & small chunks).
+        (["abc", "b"], ("." * (65536 - 2) + "abc" + "." * 10 + "ab" + "c" + "b" + "abc").encode("utf-8")),
+        # Bug 2: ["a", "abc"] straddling "a | bc" across chunk boundary and scan-budget boundaries.
+        (["a", "abc"], ("." * (65536 - 1) + "abc" + "a" + "abc" + "." * 5 + "ab" + "a").encode("utf-8")),
+        # Multiple overlapping lengths across chunk boundary + EOF tail.
+        (["ab", "abc", "bc", "c"], ("." * (65536 - 2) + "abccba" + "abc" * 5 + "ab").encode("utf-8")),
+    ],
+)
+def test_mcp_multi_literal_grep_chunk_boundary_equivalence(tmp_path, literals, payload):
+    # Compute exact single-buffer reference: for every offset, emit longest matching literal once in ascending offset order.
+    needles = [lit.encode("utf-8") for lit in literals]
+    expected_offsets = []
+    for off in range(len(payload)):
+        matched = [len(n) for n in needles if payload.startswith(n, off)]
+        if matched:
+            expected_offsets.append(off)
+
+    # Check both default response budget and tight 4096-byte response budget across scan/hit pagination matrices.
+    reference_hits = None
+    for resp_limit in (65_536, 4_096):
+        scope_doc = seal_repo_view(
+            tmp_path,
+            f"boundary-{resp_limit}-{len(payload)}",
+            {"data.txt": payload},
+            max_response_bytes=resp_limit,
+        )
+        with ResourceView(scope_doc) as view:
+            if resp_limit == 65_536:
+                reference = view.grep(literals=literals)
+                assert reference["next_cursor"] is None
+                reference_hits = reference["hits"]
+                assert [h["offset"] for h in reference_hits] == expected_offsets
+
+            for max_hits, max_scan_bytes in (
+                (1, 65_536),
+                (1, 4_096),
+                (2, 5_000),
+                (100, 65_536),
+                (100, 17_000),
+                (1, 65_535),
+                (1, 11),
+            ):
+                collected, cursor = [], 0
+                for _ in range(10_000):
+                    page = view.grep(
+                        literals=literals,
+                        cursor=cursor,
+                        max_hits=max_hits,
+                        max_scan_bytes=max_scan_bytes,
+                    )
+                    collected.extend(page["hits"])
+                    if page["next_cursor"] is None:
+                        break
+                    assert page["next_cursor"] > cursor
+                    cursor = page["next_cursor"]
+                else:
+                    pytest.fail("Pagination did not terminate")
+                assert [h["offset"] for h in collected] == expected_offsets
+                assert collected == reference_hits
+
+
+def test_readonly_leaves_share_stable_0500_ro_cwd(scoped, monkeypatch):
+    state, prepared, _ = scoped
+    observed_cwds = []
+
+    def fake_invoke(binding, role, prompt, cwd, output, *args, **kwargs):
+        observed_cwds.append(cwd)
+        output.mkdir(parents=True, exist_ok=True)
+        result_path = output / "result.json"
+        raw = dumps({"summary": "ok", "decision": "approve", "artifacts": {"response": "done"}}).encode("utf-8")
+        result_path.write_bytes(raw)
+        return {"status": "succeeded", "returncode": 0, "result_sha256": hashlib.sha256(raw).hexdigest()}
+
+    monkeypatch.setattr(agents, "invoke", fake_invoke)
+    for _ in range(2):
+        run = agent_runs.run_input(state, "demo", Path(prepared["path"]), mode="text-only", backend="codex")
+        assert run["status"] == "succeeded", run.get("error")
+    assert len(observed_cwds) == 2
+    assert observed_cwds[0] == observed_cwds[1] == state.root / "ro-cwd"
+    assert stat.S_IMODE(observed_cwds[0].stat().st_mode) == 0o500
+    assert list(observed_cwds[0].iterdir()) == []

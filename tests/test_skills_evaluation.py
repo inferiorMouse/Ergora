@@ -1171,8 +1171,10 @@ def test_observer_reopens_original_job_without_provider_access(observer_run):
     ("job", "missing"), ("job", "foreign"), ("job", "command"),
 ], indirect=["observer_run"])
 def test_benchmark_replay_rejects_malformed_job_inputs(observer_run, change, monkeypatch, tmp_path):
+    from fixtures import replay_support as replay
+
     from ergora.agents.tools import job_tool
-    from ergora.agents.workflows import graph_execution, replay
+    from ergora.agents.workflows import graph_execution
     from ergora.autopilot.coordination import observer_input
     from ergora.improvement.observer_budget import ObserverBudget
 
@@ -1298,9 +1300,9 @@ def test_readonly_paired_replay_requires_producer_port(observer_run):
 def test_paired_trial_and_offline_readback(observer_run, mode, monkeypatch, capsys, tmp_path):
     from hashlib import sha256
 
+    from fixtures import replay_support as replay
     from fixtures import workflow_support as ws
 
-    from ergora.agents.workflows import replay
     from ergora.autopilot.coordination import observer_input
     from ergora.definitions import workflows
     from ergora.improvement import observer_budget
@@ -1483,9 +1485,9 @@ def test_replay_and_preview_use_public_agent_interfaces():
 def test_replay_waits_for_inflight_token_refund(base, monkeypatch):
     from threading import Event
 
+    from fixtures import replay_support as replay
     from fixtures.workflow_support import definition, grant, imported, leaf
 
-    from ergora.agents.workflows import replay
     from ergora.definitions import workflows
     from ergora.graph import kernel
     from ergora.improvement.observer_budget import ObserverBudget

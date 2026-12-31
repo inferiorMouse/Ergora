@@ -22,7 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
@@ -207,16 +207,29 @@ _READ_ONLY_FILE_MASK = FS_EXECUTE | FS_READ_FILE
 _READ_WRITE_DIR_MASK = _ABI_V3_FS_MASK
 _READ_WRITE_FILE_MASK = FS_EXECUTE | FS_READ_FILE | FS_WRITE_FILE | FS_TRUNCATE
 
+SYSTEM_ETC_READONLY_PATHS: tuple[str, ...] = (
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/ssl",
+    "/etc/ca-certificates",
+    "/etc/resolv.conf",
+    "/etc/hosts",
+    "/etc/nsswitch.conf",
+    "/etc/localtime",
+    "/etc/passwd",
+    "/etc/group",
+)
+
 _DEFAULT_SYSTEM_READONLY_PATHS: tuple[str, ...] = (
     "/usr",
     "/lib",
     "/lib64",
     "/bin",
     "/sbin",
-    "/etc",
+    *SYSTEM_ETC_READONLY_PATHS,
     "/proc",
     "/sys",
-    "/run",
     "/dev",
 )
 
@@ -313,15 +326,12 @@ class LandlockPolicy:
     writable_paths: tuple[Path, ...] = ()
     readonly_paths: tuple[Path, ...] = ()
     required_paths: tuple[Path, ...] = ()
-    network_isolated: bool = False
     restrict_tcp_network: bool = False
     min_abi: int = 1
 
     def __post_init__(self) -> None:
         if self.mode not in ISOLATION_MODES:
             raise ValueError(f"Unsupported isolation mode {self.mode!r}; choose from {', '.join(ISOLATION_MODES)}")
-        if self.network_isolated:
-            raise ValueError("Ergora Landlock isolation does not restrict network access; network_isolated must be False")
         if self.mode == "landlock-workspace" and self.workspace is None:
             raise ValueError("landlock-workspace isolation mode requires an explicit workspace path")
         if type(self.min_abi) is not int or self.min_abi < 1:
@@ -337,7 +347,6 @@ class LandlockPolicy:
             "writable_paths": [str(path) for path in self.writable_paths],
             "readonly_paths": [str(path) for path in self.readonly_paths],
             "required_paths": [str(path) for path in self.required_paths],
-            "network_isolated": False,
         }
         if self.restrict_tcp_network or self.min_abi > 1:
             payload["restrict_tcp_network"] = self.restrict_tcp_network
@@ -351,8 +360,6 @@ class LandlockPolicy:
         schema_version = payload.get("schema_version", 1)
         if type(schema_version) is not int or schema_version != 1:
             raise ValueError("Unsupported Landlock policy schema_version")
-        if payload.get("network_isolated", False) is not False:
-            raise ValueError("Landlock policy network_isolated must be False")
         restrict_tcp = payload.get("restrict_tcp_network", False)
         if type(restrict_tcp) is not bool:
             raise ValueError("Landlock policy restrict_tcp_network must be a bool")
@@ -370,7 +377,6 @@ class LandlockPolicy:
             writable_paths=writable,
             readonly_paths=readonly,
             required_paths=required,
-            network_isolated=False,
             restrict_tcp_network=restrict_tcp,
             min_abi=min_abi,
         )
@@ -544,7 +550,6 @@ def build_policy(
             writable_paths=extra_rw,
             readonly_paths=extra_ro,
             required_paths=tuple(dict.fromkeys(required)),
-            network_isolated=False,
         )
 
     writable_items: list[str | Path] = []
@@ -570,7 +575,6 @@ def build_policy(
         writable_paths=writable,
         readonly_paths=readonly,
         required_paths=tuple(dict.fromkeys(required)),
-        network_isolated=False,
     )
 
 
@@ -714,7 +718,6 @@ def build_acceptance_policy(
         writable_paths=writable,
         readonly_paths=readonly,
         required_paths=required,
-        network_isolated=False,
         restrict_tcp_network=restrict_tcp_network,
         min_abi=min_abi,
     )
@@ -780,7 +783,6 @@ def _enforce_ruleset(policy: LandlockPolicy, probe: LandlockProbe) -> dict[str, 
         "handled_access_net": handled_net,
         "writable_paths": added_rw,
         "readonly_paths": added_ro,
-        "network_isolated": False,
         "tcp_network_restricted": bool(handled_net),
     }
 
@@ -1092,7 +1094,7 @@ def apply_acceptance_seccomp(*, read_only: bool = False) -> dict[str, Any]:
 def apply_landlock(policy: LandlockPolicy) -> dict[str, Any]:
     """Apply a LandlockPolicy to the current process (irreversible once enforced)."""
     if policy.mode == "off":
-        return {"mode": "off", "enforced": False, "network_isolated": False}
+        return {"mode": "off", "enforced": False}
     probe = probe_landlock()
     if policy.mode == "advisory":
         return {
@@ -1101,22 +1103,10 @@ def apply_landlock(policy: LandlockPolicy) -> dict[str, Any]:
             "probe": probe.to_dict(),
             "planned_writable": [str(path) for path in policy.writable_paths],
             "planned_readonly": [str(path) for path in policy.readonly_paths],
-            "network_isolated": False,
         }
     if not probe.supported:
         raise RuntimeError(f"Requested {policy.mode} isolation cannot be enforced: {probe.reason}")
     return _enforce_ruleset(policy, probe)
-
-
-def make_preexec_fn(policy: LandlockPolicy) -> Callable[[], None] | None:
-    """Return a child preexec callback for enforcing Landlock, or None when not enforcing."""
-    if policy.mode in ("off", "advisory"):
-        return None
-
-    def _apply() -> None:
-        apply_landlock(policy)
-
-    return _apply
 
 
 def acceptance_tier(observed_abi: int) -> int:

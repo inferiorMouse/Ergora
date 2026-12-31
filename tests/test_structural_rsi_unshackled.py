@@ -9,12 +9,12 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from fixtures import replay_support as replay
 from fixtures import workflow_support as wf
 from fixtures.autopilot_support import ForgeHost, install_training_dag
 from fixtures.git_support import commit_files, init_git_repo
 from fixtures.review_support import install_review_fork
 
-from ergora.agents.workflows import replay
 from ergora.autopilot.coordination import _scheduler, engine
 from ergora.autopilot.state import _projections, _store
 from ergora.configuration import projects, validation

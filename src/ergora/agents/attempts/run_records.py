@@ -86,7 +86,7 @@ def _record_pre_launch_stage_timing(
 
 def _seal_failed_reads(state: State, document: dict) -> None:
     native = document.get("task_mcp")
-    if not native or "native" in native or "preflight" not in native:
+    if not native or "native" in native or "scope" not in native:
         return
     audit = state.root / "runs" / (document["id"] + ".mcp-native.jsonl")
     # Failure can precede server startup. Never replace the original error with a missing receipt.

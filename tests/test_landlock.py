@@ -129,17 +129,16 @@ def test_probe_and_policy_validation_and_roundtrip(tmp_path):
     extra = tmp_path / "coord"
     extra.mkdir()
     policy = landlock.build_policy("landlock-relaxed", workspace=ws, extra_writable_paths=[extra])
-    assert policy.network_isolated is False
     assert ws.resolve() in policy.writable_paths
     assert extra.resolve() in policy.writable_paths
+    assert Path("/run") not in policy.readonly_paths
+    assert Path("/etc") not in policy.readonly_paths
     assert landlock.LandlockPolicy.from_dict(policy.to_dict()) == policy
 
     with pytest.raises(ValueError, match="Unsupported isolation mode"):
         landlock.build_policy("bubblewrap", workspace=ws)
     with pytest.raises(ValueError, match="requires an explicit workspace"):
         landlock.build_policy("landlock-workspace")
-    with pytest.raises(ValueError, match="network_isolated must be False"):
-        landlock.LandlockPolicy(mode="landlock-relaxed", workspace=ws, network_isolated=True)
     with pytest.raises(ValueError, match="sequence of paths"):
         landlock.build_policy("landlock-relaxed", workspace=ws, extra_writable_paths=str(extra))  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="Invalid path"):
@@ -156,15 +155,13 @@ def test_off_and_advisory_modes_do_not_enforce_and_wrap_is_noop(tmp_path):
     ws = tmp_path / "ws"
     ws.mkdir()
     off_policy = landlock.build_policy("off", workspace=ws)
-    assert landlock.apply_landlock(off_policy) == {"mode": "off", "enforced": False, "network_isolated": False}
-    assert landlock.make_preexec_fn(off_policy) is None
+    assert landlock.apply_landlock(off_policy) == {"mode": "off", "enforced": False}
     assert landlock.wrap_command(["echo", "hi"], off_policy) == ["echo", "hi"]
 
     adv_policy = landlock.build_policy("advisory", workspace=ws)
     receipt = landlock.apply_landlock(adv_policy)
-    assert receipt["mode"] == "advisory" and receipt["enforced"] is False and receipt["network_isolated"] is False
+    assert receipt["mode"] == "advisory" and receipt["enforced"] is False
     assert str(ws.resolve()) in receipt["planned_writable"]
-    assert landlock.make_preexec_fn(adv_policy) is None
     assert landlock.wrap_command(["echo", "hi"], adv_policy) == ["echo", "hi"]
 
 
@@ -261,11 +258,10 @@ def test_kernel_enforces_landlock_workspace_blocks_ambient_tmp_and_supports_pree
     tmp_probe = Path("/tmp") / f"ergora-landlock-ws-probe-{os.getpid()}.txt"
     child_cmd = [sys.executable, "-c", _CHILD_PROBE_SCRIPT, str(ws), str(collab), str(ro_dir), str(forbidden), str(tmp_probe)]
     proc = subprocess.run(
-        child_cmd,
+        landlock.wrap_command(child_cmd, policy),
         capture_output=True,
         text=True,
         env=_child_env(),
-        preexec_fn=landlock.make_preexec_fn(policy),
         check=True,
         timeout=30,
     )
@@ -501,7 +497,6 @@ def test_acceptance_policy_minimal_roots_isolated_python_and_abi4_tcp_restrictio
     policy = landlock.build_acceptance_policy(scratch, extra_readonly_paths=(checkout,))
     assert policy.min_abi == 4
     assert policy.restrict_tcp_network is True
-    assert policy.network_isolated is False
     assert scratch.resolve() in policy.writable_paths
     assert checkout.resolve() in policy.readonly_paths
     for sensitive in (Path("/etc"), Path("/run"), Path("/sys"), Path.home()):

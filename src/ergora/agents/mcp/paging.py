@@ -27,7 +27,7 @@ def evidence_labels(details: dict) -> dict:
 
 def _serialized_response_bytes(payload: dict) -> int:
     """Upper bound on MCP JSON tool-output UTF-8 byte length (matches compact wire format)."""
-    return len(json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
+    return len(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
 
 
 def merge_byte_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -139,7 +139,8 @@ def _read_payload(ctx: _ReadContext, chunk: bytes, *, binary: bool = False, line
         "uri": ctx.uri,
         "sha256": ctx.details["sha256"],
         "size": ctx.size,
-        **{k: ctx.details[k] for k in ("commit", "overlay_sha256", "git_object", "packet_sha256") if k in ctx.details},
+        **({k: ctx.details[k] for k in ("commit", "packet_sha256") if k in ctx.details}
+           if ctx.details.get("kind") == "packet_file" else {}),
         **evidence_labels(ctx.details),
         "offset": ctx.offset,
         "encoding": "base64" if binary else "utf-8",

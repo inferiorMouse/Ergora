@@ -1,11 +1,11 @@
 """Invoke an admitted Agent, account for time and settle its original result."""
 
-import asyncio
 import copy
 import hashlib
 import math
 import os
 import shutil
+import stat
 import sys
 import time
 import uuid
@@ -300,6 +300,19 @@ def run_workspace(state: State, project_id: str, source: Path, cwd: Path, author
         result_schema=result_schema, env=env, codex_bin=codex_bin, supervised=supervised, workspace=cwd)
 
 
+def _ensure_readonly_cwd(state_root: Path) -> Path:
+    ro_cwd = state_root / "ro-cwd"
+    ro_cwd.mkdir(mode=0o500, exist_ok=True)
+    st = ro_cwd.lstat()
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError("Read-only CWD anchor must be a real directory")
+    if os.name == "posix" and stat.S_IMODE(st.st_mode) != 0o500:
+        os.chmod(ro_cwd, 0o500)
+    if any(ro_cwd.iterdir()):
+        raise ValueError("Read-only CWD anchor must be empty")
+    return ro_cwd
+
+
 def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, result_schema, env,
                   codex_bin, supervised, workspace=None, workspace_lock_fd=None, stop_requested=None, remaining=None,
                   record_lifecycle=False, deadline=None, cancel_before_launch=False, check_unstarted_stop=False,
@@ -399,6 +412,7 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
         scope = None
         native_audit = None
         if mode in ("task-mcp", "workspace-task-mcp"):
+            mcp_scope.check_available()
             adapter = agent_backends.for_binding(document["binding"])
             scope = mcp_scope.freeze(
                 saved, run_id, output.with_name(run_id + ".scope.json"), reference_input=True,
@@ -408,20 +422,20 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
             scope.update({k: document[k] for k in ("scope_grant_sha256", "wall_grant_sha256", "native_input_sha256")
                           if k in document})
             active()
+            task_mcp.verify_runtime_ready(Path(scope["path"]), scope["sha256"])
+            active()
             document["task_mcp"] = {"scope": scope}
             run_records._store(state, document)
-            preflight = task_mcp.launch(scope, output.with_name(run_id + ".mcp-preflight.jsonl"))
-            document["task_mcp"]["preflight"] = asyncio.run(task_mcp.probe(
-                preflight, output.with_name(run_id + ".mcp-preflight.stderr"),
-                **({'stop_requested': stop_requested, 'remaining': wall_remaining} if deadline is not None else
-                   {'stop_requested': stop_requested} if stop_requested is not None else {})))
-            active()
             native_audit = output.with_name(run_id + ".mcp-native.jsonl")
         document["status"] = "running"
         run_records._store(state, document)
-        working = workspace if workspace is not None else output.with_name(run_id + ".cwd")
-        if workspace is None:
+        if workspace is not None:
+            working = workspace
+        elif mode == "text-only" and document["binding"]["tool"] == "antigravity-cli":
+            working = output.with_name(run_id + ".cwd")
             working.mkdir(mode=0o700)
+        else:
+            working = _ensure_readonly_cwd(state.root)
         active()
         if record_lifecycle:
             document['invocation_entered'] = True

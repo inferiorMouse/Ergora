@@ -230,8 +230,8 @@ def test_antigravity_text_only_enforces_pre_tool_hook_and_prefixes_transport_pro
 
     if os.name != "nt":
         assert stat.S_IMODE((cwd_text / ".agents").stat().st_mode) == 0o700
-        assert stat.S_IMODE(hooks_path.stat().st_mode) == 0o600
-        assert stat.S_IMODE((proto_text / "agy-text-only-hook.py").stat().st_mode) == 0o600
+        assert stat.S_IMODE(hooks_path.stat().st_mode) == 0o400
+        assert stat.S_IMODE((proto_text / "agy-text-only-hook.py").stat().st_mode) == 0o400
 
     # Refuses non-empty cwd (including repeated call in same cwd) and symlinked cwd with zero leftover files.
     proto_retry = tmp_path / "proto-retry"
@@ -645,7 +645,8 @@ def test_antigravity_task_mcp_isolated_launcher_and_settings(tmp_path, supported
     iso_cli = scratch_dir / "home" / ".gemini" / "antigravity-cli"
     iso_config = iso_cli.parent / "config"
     assert saved_policy["mode"] == "landlock-workspace"
-    assert saved_policy["network_isolated"] is False
+    assert "/etc" not in saved_policy["readonly_paths"]
+    assert "/run" not in saved_policy["readonly_paths"]
     assert not scratch_dir.is_relative_to(proto_ok.resolve())
     assert str(fake_agy.resolve()) in argv
     assert str(cwd.resolve()) in saved_policy["readonly_paths"]
@@ -661,6 +662,11 @@ def test_antigravity_task_mcp_isolated_launcher_and_settings(tmp_path, supported
     assert (iso_cli / "antigravity-oauth-token").read_bytes() == b"tok-secret\n"
     assert not (iso_cli / "antigravity-oauth-token").is_symlink()
     assert stat.S_IMODE((iso_cli / "antigravity-oauth-token").stat().st_mode) == 0o400
+    assert stat.S_IMODE((iso_cli / "settings.json").stat().st_mode) == 0o400
+    assert stat.S_IMODE((iso_config / "hooks.json").stat().st_mode) == 0o400
+    assert stat.S_IMODE((iso_config / "ergora-task-mcp-hook.py").stat().st_mode) == 0o400
+    assert stat.S_IMODE((iso_config / "mcp_config.json").stat().st_mode) == 0o400
+    assert stat.S_IMODE((iso_config / "agents" / "ergora-task-mcp.md").stat().st_mode) == 0o400
     hooks = json.loads((iso_config / "hooks.json").read_text(encoding="utf-8"))
     command = hooks["ergora-task-mcp-allowlist"]["PreToolUse"][0]["hooks"][0]["command"]
     assert shlex.split(command)[:3] == [sys.executable, "-I", "-B"]
@@ -679,6 +685,38 @@ def test_antigravity_workspace_launcher_disables_bytecode(tmp_path, antigravity_
     argv, _ = adapter.command(request)
     try:
         assert argv[:4] == [sys.executable, "-I", "-B", "-c"]
+        # Verify ambient secret env vars are scrubbed while preserving Antigravity/Lingzhi vars and GIT_TERMINAL_PROMPT=0.
+        probe_home = tmp_path / "probe-home"
+        probe_tmp = tmp_path / "probe-tmp"
+        probe_home.mkdir()
+        probe_tmp.mkdir()
+        probe_env = {
+            **os.environ,
+            "OPENAI_API_KEY": "sk-secret",
+            "GITHUB_TOKEN": "ghp_secret",
+            "AWS_SECRET_ACCESS_KEY": "aws-secret",
+            "CUSTOM_SECRET": "shh",
+            "SSH_AUTH_SOCK": "/tmp/agent.sock",
+            "LINGZHI_API_KEY": "keep-lingzhi",
+            "ANTIGRAVITY_TOKEN": "keep-agy",
+        }
+        proc = subprocess.run(
+            [
+                sys.executable, "-I", "-B", "-c", antigravity._AGY_WORKSPACE_EXEC_CODE,
+                str(probe_home), str(probe_tmp),
+                sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))",
+            ],
+            env=probe_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        child_env = json.loads(proc.stdout)
+        for scrubbed in ("OPENAI_API_KEY", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "CUSTOM_SECRET", "SSH_AUTH_SOCK"):
+            assert scrubbed not in child_env
+        assert child_env["LINGZHI_API_KEY"] == "keep-lingzhi"
+        assert child_env["ANTIGRAVITY_TOKEN"] == "keep-agy"  # noqa: S105
+        assert child_env["GIT_TERMINAL_PROMPT"] == "0"
     finally:
         adapter.cleanup_invocation(request)
 

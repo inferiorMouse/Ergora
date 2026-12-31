@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import errno
 import hashlib
 import os
 import re
@@ -24,6 +23,7 @@ from ergora.storage.assets import (
     read_regular_bytes,
     write_atomic_bytes,
 )
+from ergora.storage.cleanup import remove_tree_at
 from ergora.storage.state import file_lock
 
 if os.name == "posix":
@@ -98,7 +98,6 @@ def _lock_repo_fd(repo_fd: int) -> Iterator[None]:
 
 
 def _rm_entry_fd(parent_fd: int, entry_name: str) -> None:
-    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
     try:
         st = os.lstat(entry_name, dir_fd=parent_fd)
     except FileNotFoundError:
@@ -107,30 +106,7 @@ def _rm_entry_fd(parent_fd: int, entry_name: str) -> None:
         with suppress(FileNotFoundError):
             os.unlink(entry_name, dir_fd=parent_fd)
         return
-    try:
-        child_fd = os.open(entry_name, flags, dir_fd=parent_fd)
-    except FileNotFoundError:
-        return
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-            with suppress(FileNotFoundError):
-                os.unlink(entry_name, dir_fd=parent_fd)
-            return
-        raise
-    try:
-        os.fchmod(child_fd, 0o700)
-        with os.scandir(child_fd) as entries_iter:
-            entries = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries_iter]
-        for child_name, is_dir in entries:
-            if is_dir:
-                _rm_entry_fd(child_fd, child_name)
-            else:
-                with suppress(FileNotFoundError):
-                    os.unlink(child_name, dir_fd=child_fd)
-    finally:
-        os.close(child_fd)
-    with suppress(FileNotFoundError):
-        os.rmdir(entry_name, dir_fd=parent_fd)
+    remove_tree_at(parent_fd, entry_name, expected_dev=st.st_dev, expected_ino=st.st_ino)
 
 
 def _read_regular_fd(repo_fd: int, name: str, max_bytes: int) -> bytes:
