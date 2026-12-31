@@ -3,6 +3,7 @@
 import json
 import os
 import shlex
+import shutil
 import sqlite3
 import sys
 from contextlib import suppress
@@ -441,29 +442,56 @@ def _write_scaffold_dir(path: Path, scaffold: dict) -> None:
             (json.dumps(scaffold, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"),
         ),
     )
+    staging_name = assets.make_publish_temp_name(absolute.name)
+    staging_path = absolute.parent / staging_name
     try:
         with assets.fixed_directory(absolute.parent, "Scaffold output", create=True) as parent_fd:
             if parent_fd is None:
+                staging_path.mkdir(mode=0o700, exist_ok=False)
                 try:
-                    absolute.mkdir(mode=0o700, exist_ok=False)
+                    for name, data in files:
+                        assets.write_atomic_bytes(staging_path / name, data, mode=0o600, exclusive=True)
+                    try:
+                        assets.rename_exclusive(staging_path, absolute)
+                    except FileExistsError:
+                        raise ValueError("Scaffold output directory already exists. Choose a new directory") from None
+                except BaseException:
+                    shutil.rmtree(staging_path, ignore_errors=True)
+                    raise
+                return
+            os.mkdir(staging_name, mode=0o700, dir_fd=parent_fd)
+            published = False
+            written: list[str] = []
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+            try:
+                dir_fd = os.open(staging_name, flags, dir_fd=parent_fd)
+                try:
+                    for name, data in files:
+                        assets.write_exclusive_bytes_at(dir_fd, name, data)
+                        written.append(name)
+                    with suppress(OSError):
+                        os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+                try:
+                    assets.rename_exclusive(Path(staging_name), Path(absolute.name), dir_fd=parent_fd)
                 except FileExistsError:
                     raise ValueError("Scaffold output directory already exists. Choose a new directory") from None
-                for name, data in files:
-                    assets.write_atomic_bytes(absolute / name, data, mode=0o600, exclusive=True)
-                return
-            try:
-                os.mkdir(absolute.name, mode=0o700, dir_fd=parent_fd)
-            except FileExistsError:
-                raise ValueError("Scaffold output directory already exists. Choose a new directory") from None
-            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-            dir_fd = os.open(absolute.name, flags, dir_fd=parent_fd)
-            try:
-                for name, data in files:
-                    assets.write_exclusive_bytes_at(dir_fd, name, data)
+                published = True
                 with suppress(OSError):
-                    os.fsync(dir_fd)
+                    assets.fsync_directory(absolute.parent)
             finally:
-                os.close(dir_fd)
+                if not published:
+                    with suppress(OSError):
+                        cleanup_fd = os.open(staging_name, flags, dir_fd=parent_fd)
+                        try:
+                            for name in written:
+                                with suppress(OSError):
+                                    os.unlink(name, dir_fd=cleanup_fd)
+                        finally:
+                            os.close(cleanup_fd)
+                    with suppress(OSError):
+                        os.rmdir(staging_name, dir_fd=parent_fd)
     except OSError as error:
         raise ValueError(f"Cannot write scaffold output directory: {error}") from error
 

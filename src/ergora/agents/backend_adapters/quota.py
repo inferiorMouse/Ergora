@@ -92,40 +92,39 @@ _CONTENT_POLICY_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "content_policy_violation",
         re.compile(
-            r"\bcontent_policy_violation\b"
-            r"|\bcontent\s+policy\s+violation\b"
+            r"\bcontent\s+policy\s+violation\b"
             r"|\bviolat(?:es?|ed|ing)\s+(?:our\s+|the\s+)?(?:content|usage|safety|acceptable\s+use)\s+polic(?:y|ies)\b"
-            r"|\b(?:rejected|blocked|refused|flagged)\s+(?:by|due\s+to|under|for|as\s+a\s+result\s+of)\s+"
-            r"(?:our\s+|the\s+)?(?:content|usage|safety)\s+polic(?:y|ies)\b",
+            r"|\b(?:rejected|blocked|refused|flagged|denied)\s+(?:by|due\s+to|under|for|as\s+a\s+result\s+of)\s+"
+            r"(?:our\s+|the\s+)?(?:content|usage|safety)\s+polic(?:y|ies)\b"
+            r"|\b(?:(?:error_)?code|reason)\s*[:=]\s*['\"]?(?:content_policy_violation|usage_policy_violation)['\"]?(?![\w./-])",
             re.IGNORECASE,
         ),
     ),
     (
         "content_filter",
         re.compile(
-            r"\bcontent_filter(?:ed)?\b"
-            r"|\bcontent\s+(?:was\s+)?(?:flagged|filtered|blocked)\b"
-            r"|\bblocked\s+by\s+(?:the\s+)?(?:content|safety)\s+filter\b"
-            r"|\bprohibited_content\b",
+            r"\b(?:content|prompt|request|response|output|message)\s+(?:was\s+|has\s+been\s+)?(?:flagged|filtered|blocked)\b"
+            r"|\bblocked\s+by\s+(?:our\s+|the\s+)?(?:content|safety)\s+filter\b"
+            r"|\btriggered\s+(?:our\s+|the\s+)?(?:content|safety)\s+filter\b"
+            r"|\b(?:(?:error_)?code|reason)\s*[:=]\s*['\"]?(?:content_filter|content_filtered|prohibited_content)['\"]?(?![\w./-])",
             re.IGNORECASE,
         ),
     ),
     (
         "cybersecurity",
         re.compile(
-            r"\bcybersecurity[_ ](?:policy|violation|block|refusal|filter|safeguards?)\b"
-            r"|\bcybersecurity\b[^.\n]{0,80}\b(?:policy|policies|safety|filter|blocked|flagged|refused|rejected|restricted|limited|violation|risk|concerns?|reasons?|safeguards?)\b"
-            r"|\b(?:policy|policies|safety|filter|blocked|flagged|refused|rejected|restricted|limited|violation|risk|concerns?|reasons?|safeguards?)\b[^.\n]{0,80}\bcybersecurity\b",
+            r"\b(?:rejected|blocked|refused|flagged|limited|restricted|denied)\b[^.\n]{0,80}\bcybersecurity\b"
+            r"|\bcybersecurity\b[^.\n]{0,80}\b(?:rejected|blocked|refused|flagged|limited|restricted|denied|refusal|safeguards?\s+(?:triggered|blocked|rejected))\b"
+            r"|\b(?:(?:error_)?code|reason)\s*[:=]\s*['\"]?(?:cybersecurity_policy_violation|cybersecurity_violation|cybersecurity_block)['\"]?(?![\w./-])",
             re.IGNORECASE,
         ),
     ),
     (
         "safety_policy",
         re.compile(
-            r"\bsafety_policy(?:_violation)?\b"
-            r"|\bresponsible_ai_policy_violation\b"
-            r"|\b(?:rejected|blocked|refused|limited|flagged)\b[^.\n]{0,64}\b(?:safety\s+(?:system|reasons?|policy|policies|filter|guidelines|safeguards?))\b"
-            r"|\b(?:safety\s+(?:system|filter|policy|policies))\b[^.\n]{0,64}\b(?:rejected|blocked|refused|flagged|triggered)\b",
+            r"\b(?:rejected|blocked|refused|limited|flagged|denied)\b[^.\n]{0,64}\b(?:safety\s+(?:system|reasons?|policy|policies|filter|guidelines|safeguards?))\b"
+            r"|\b(?:safety\s+(?:system|filter|policy|policies|safeguards?))\b[^.\n]{0,64}\b(?:rejected|blocked|refused|flagged|triggered|denied)\b"
+            r"|\b(?:(?:error_)?code|reason)\s*[:=]\s*['\"]?(?:safety_policy|safety_policy_violation|responsible_ai_policy_violation)['\"]?(?![\w./-])",
             re.IGNORECASE,
         ),
     ),
@@ -654,7 +653,10 @@ def classify_provider_quota_failure(
     if terminal:
         matched = _match_protocol_records(terminal)
         return _build_diagnostic(backend, matched[0], "protocol", matched[1]) if matched is not None else None
-    matched = _match_protocol_records(backend.provider_error_records(output, request))
+    protocol_records = backend.provider_error_records(output, request)
+    if any(has_auth_error_record(record) for record in protocol_records):
+        return None
+    matched = _match_protocol_records(protocol_records)
     if matched is not None:
         return _build_diagnostic(backend, matched[0], "protocol", matched[1])
     stderr_match = _classify_stderr(output)
@@ -684,7 +686,10 @@ def classify_provider_content_policy_failure(
         return _build_diagnostic(
             backend, matched[0], "protocol", matched[1], kind=PROVIDER_CONTENT_POLICY_REJECTED,
         )
-    matched = _match_content_policy_protocol_records(backend.provider_error_records(output, request))
+    protocol_records = backend.provider_error_records(output, request)
+    if any(has_auth_error_record(record) for record in protocol_records):
+        return None
+    matched = _match_content_policy_protocol_records(protocol_records)
     if matched is not None:
         return _build_diagnostic(
             backend, matched[0], "protocol", matched[1], kind=PROVIDER_CONTENT_POLICY_REJECTED,

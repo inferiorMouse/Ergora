@@ -390,8 +390,18 @@ def _apply_budget_extension(
 
 
 def _quota_reopen_candidates(
-    run: dict[str, Any], leaves: Sequence[dict[str, Any]], target_path: str,
+    run: dict[str, Any],
+    leaves: Sequence[dict[str, Any]],
+    target_path: str,
+    *,
+    pause_kind: str | None = None,
 ) -> list[str]:
+    pending = run.get("pending_decision")
+    effective_kind = pause_kind or (
+        pending.get("kind")
+        if isinstance(pending, dict) and pending.get("kind") in _provenance.FALLBACK_DECISION_KINDS
+        else _provenance.QUOTA_DECISION_KIND
+    )
     reopen: list[str] = []
     for leaf in leaves:
         path = leaf["path"]
@@ -399,16 +409,20 @@ def _quota_reopen_candidates(
         if (
             path == target_path
             or nstate["status"] == "cancelled"
-            or (nstate["status"] == "failed" and nstate.get("failure_kind") in _provenance.FALLBACK_DECISION_KINDS)
+            or (nstate["status"] == "failed" and nstate.get("failure_kind") == effective_kind)
         ):
             reopen.append(path)
     return reopen
 
 
 def _reopen_quota_paused_leaves(
-    run: dict[str, Any], leaves: Sequence[dict[str, Any]], target_path: str,
+    run: dict[str, Any],
+    leaves: Sequence[dict[str, Any]],
+    target_path: str,
+    *,
+    pause_kind: str | None = None,
 ) -> list[str]:
-    reopen_set = set(_quota_reopen_candidates(run, leaves, target_path))
+    reopen_set = set(_quota_reopen_candidates(run, leaves, target_path, pause_kind=pause_kind))
     reopened: list[str] = []
     min_idx = len(leaves)
     for idx, leaf in enumerate(leaves):
@@ -439,6 +453,7 @@ def _quota_override_paths(
 ) -> list[str]:
     exhausted_backend = _provenance._optional_str(pending.get("exhausted_backend"))
     exhausted_model = _provenance._optional_str(pending.get("exhausted_model"))
+    pause_kind = pending.get("kind")
     if exhausted_backend is None:
         return [target_path]
     pins = _provenance.read_admitted_leaf_bindings(ctx.run_dir, run)
@@ -450,7 +465,7 @@ def _quota_override_paths(
         nstate = run["node_states"][path]
         if not (
             nstate["status"] == "failed"
-            and nstate.get("failure_kind") in _provenance.FALLBACK_DECISION_KINDS
+            and nstate.get("failure_kind") == pause_kind
         ):
             continue
         active_override = overrides.get(path) if isinstance(overrides, dict) else None
@@ -489,7 +504,7 @@ def _apply_quota_retry_decision(
     target_path = str(pending["node"])
     if not any(leaf["path"] == target_path for leaf in leaves):
         raise ValueError(f"Paused leaf {target_path} is missing from the admitted run")
-    reopen_paths = _quota_reopen_candidates(run, leaves, target_path)
+    reopen_paths = _quota_reopen_candidates(run, leaves, target_path, pause_kind=pause_kind)
     details: dict[str, Any] = {
         "node": target_path,
         "short_node": pending["short_node"],
@@ -566,7 +581,7 @@ def _apply_quota_retry_decision(
         event_name = _provenance.FALLBACK_APPROVED_EVENT
     else:
         event_name = _provenance.QUOTA_RETRY_EVENT
-    details["reopened_leaves"] = _reopen_quota_paused_leaves(run, leaves, target_path)
+    details["reopened_leaves"] = _reopen_quota_paused_leaves(run, leaves, target_path, pause_kind=pause_kind)
     return event_name, details
 
 

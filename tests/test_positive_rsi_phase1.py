@@ -2782,6 +2782,86 @@ def test_scaffold_forge_from_opportunity_cli_and_out_dir_fail_closed(tmp_path, c
     assert not (real_parent / "nested-out").exists()
 
 
+def test_scaffold_forge_out_dir_atomic_no_partial_dir_on_write_error(tmp_path, capsys, monkeypatch):
+    from ergora.storage import assets as storage_assets
+
+    state = State(tmp_path / "home")
+    _seed_project(state, tmp_path, "demo")
+    _insert_run(
+        state,
+        "c1" * 8,
+        project="demo",
+        workflow_id="engineering-review",
+        status="completed",
+        routes=[{"tool": "codex", "model": "gpt-5.4"}],
+    )
+    _insert_run(
+        state,
+        "d2" * 8,
+        project="demo",
+        workflow_id="engineering-review",
+        status="completed",
+        routes=[{"tool": "antigravity-cli", "model": "gemini-4-neon-high"}],
+    )
+    opps = _exp(state, capsys, "opportunities", "--project", "demo")
+    opp_key = opps["opportunities"][0]["opportunity_key"]
+
+    out_dir = tmp_path / "atomic-forge-out"
+    orig_write_at = storage_assets.write_exclusive_bytes_at
+    orig_write_win = storage_assets.write_atomic_bytes
+    calls = {"n": 0}
+
+    def failing_write_at(directory_fd, name, data):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("simulated ENOSPC on second file")
+        return orig_write_at(directory_fd, name, data)
+
+    def failing_write_win(path, data, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("simulated ENOSPC on second file")
+        return orig_write_win(path, data, **kwargs)
+
+    monkeypatch.setattr(storage_assets, "write_exclusive_bytes_at", failing_write_at)
+    monkeypatch.setattr(storage_assets, "write_atomic_bytes", failing_write_win)
+
+    err = _exp(
+        state,
+        capsys,
+        "scaffold-forge",
+        "--project",
+        "demo",
+        "--opportunity",
+        opp_key,
+        "--out",
+        out_dir,
+        code=2,
+    )
+    assert "simulated ENOSPC" in err
+    assert not out_dir.exists()
+    # Neither --out nor any leftover temporary staging directory remains in tmp_path.
+    assert not [p for p in tmp_path.iterdir() if "atomic-forge-out" in p.name]
+
+    # Retrying after the transient failure succeeds cleanly at the exact same --out path.
+    monkeypatch.setattr(storage_assets, "write_exclusive_bytes_at", orig_write_at)
+    monkeypatch.setattr(storage_assets, "write_atomic_bytes", orig_write_win)
+    scaffold = _exp(
+        state,
+        capsys,
+        "scaffold-forge",
+        "--project",
+        "demo",
+        "--opportunity",
+        opp_key,
+        "--out",
+        out_dir,
+    )
+    assert out_dir.is_dir()
+    assert (out_dir / "scaffold.json").is_file()
+    assert scaffold["opportunity"]["opportunity_key"] == opp_key
+
+
 
 
 

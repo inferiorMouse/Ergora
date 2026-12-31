@@ -3530,6 +3530,125 @@ class TestContentPolicyFallbackPause:
             stderr_text='Traceback (most recent call last):\n  File "app.py", line 10, in f\nValueError: content_policy_violation\n',
         ) is None
 
+        # P1-1: Repository filenames/paths mentioning policy or filter identifiers must NEVER trigger classification.
+        assert _classify_content_policy_for(
+            tmp_path / "filename-cyber",
+            binding={"tool": "codex", "model": "gpt-5.4"},
+            document={"status": "failed", "returncode": 1},
+            stderr_text="File not found: docs/cybersecurity_policy.md\n",
+        ) is None
+        assert _classify_content_policy_for(
+            tmp_path / "filename-filter",
+            binding={"tool": "codex", "model": "gpt-5.4"},
+            document={"status": "failed", "returncode": 1},
+            stderr_text="ImportError: cannot import name 'x' from 'content_filter.py'\n",
+        ) is None
+        assert _classify_content_policy_for(
+            tmp_path / "filename-safety",
+            binding={"tool": "codex", "model": "gpt-5.4"},
+            document={"status": "failed", "returncode": 1},
+            stderr_text="error: content_filter.py and safety_policy.json missing\n",
+        ) is None
+
+    def test_mixed_channel_auth_error_in_protocol_blocks_stderr_fallback_for_both_classifiers(
+        self, tmp_path: Path,
+    ) -> None:
+        # P1-2: Non-terminal protocol error carries 401/403 auth failure while stderr has policy/quota text -> None.
+        protocol_auth = json.dumps({
+            "type": "error",
+            "status": 401,
+            "message": "401 Unauthorized: invalid_api_key",
+        }) + "\n"
+        assert _classify_content_policy_for(
+            tmp_path / "mixed-cp",
+            binding={"tool": "codex", "model": "gpt-5.4"},
+            document={"status": "failed", "returncode": 1},
+            stdout_text=protocol_auth,
+            stderr_text="Your request was rejected as a result of our safety system.\n",
+        ) is None
+        assert _classify_for(
+            tmp_path / "mixed-quota",
+            binding={"tool": "codex", "model": "gpt-5.4"},
+            document={"status": "failed", "returncode": 1},
+            stdout_text=protocol_auth,
+            stderr_text="You've hit your usage limit. Try again later.\n",
+        ) is None
+
+    def test_mixed_quota_and_content_policy_failures_preserve_per_leaf_cause_isolation(
+        self, tmp_path: Path,
+    ) -> None:
+        # P1-3: Resolving a quota pause MUST NOT reopen or overwrite a sibling failed with content_policy (and vice versa).
+        state, _ = _make_git_project(tmp_path, "mixed-cause")
+        agent_ids = {}
+        for name in ("rev-a", "rev-b", "rev-c"):
+            agent_ids[name] = _import_agent_bundle(
+                state,
+                tmp_path / "agents-mc" / name,
+                agent_id=f"mixed-{name}",
+                role="reviewer",
+                backend={"tool": "codex", "model": "gpt-5.4", "reasoning_effort": "high"},
+            )
+        wf_doc = workflow_support.definition(
+            "mixed-cause-wf",
+            [
+                {**workflow_support.leaf(name, workflow_support.ref(aid, "agent")), "review_requirement": "required"}
+                for name, aid in agent_ids.items()
+            ],
+        )
+        workflow_definitions.import_bundle(state, workflow_support.write_bundle(tmp_path / "wf-mc", wf_doc))
+        cfg = _base_config("mixed-cause", "mixed-cause-wf", auto_accept=True)
+        cfg["budget"]["max_concurrency"] = 3
+
+        def runner_quota(req: dict[str, Any]) -> dict[str, Any]:
+            if req["leaf"]["path"] == "root/rev-a" and req["routing"].get("backend") == "codex":
+                return _quota_failure_doc("codex", "gpt-5.4")
+            return {"status": "succeeded", "result": {"summary": "ok", "verdict": "approve"}}
+
+        paused = engine.start_run(state, raw_config=cfg, options=StartOptions(leaf_runner=runner_quota))
+        assert paused["status"] == "awaiting_decision"
+        assert paused["pending_decision"]["kind"] == PROVIDER_QUOTA_EXHAUSTED
+        run_dir = _store.run_dir(state, paused["run_id"])
+        # Sibling rev-b failed with content_policy, rev-c was cancelled.
+        paused["node_states"]["root/rev-b"].update(
+            status="failed", failure_kind=quota_module.PROVIDER_CONTENT_POLICY_REJECTED,
+        )
+        paused["node_states"]["root/rev-c"].update(status="cancelled", failure_kind=None)
+        leaves = list(paused["leaves"])
+        assert _decisions._quota_reopen_candidates(paused, leaves, "root/rev-a") == ["root/rev-a", "root/rev-c"]
+        ctx = ExecContext(state, run_dir)
+        entry = _decisions.apply_decision(
+            ctx,
+            paused,
+            _checkpoints.DecisionRequest(
+                action="retry",
+                note="Swap quota-exhausted leaf only",
+                carryover_blockers=(),
+                fallback_backend="claude-code",
+                fallback_model="claude-sonnet-4-6",
+            ),
+        )
+        assert set(entry["leaf_bindings"]) == {"root/rev-a"}
+        assert set(paused["leaf_backend_overrides"]) == {"root/rev-a"}
+        assert paused["node_states"]["root/rev-b"]["status"] == "failed"
+        assert paused["node_states"]["root/rev-b"]["failure_kind"] == quota_module.PROVIDER_CONTENT_POLICY_REJECTED
+        assert paused["node_states"]["root/rev-c"]["status"] == "pending"
+        # Vice versa: a content_policy pause MUST NOT reopen a quota-exhausted sibling.
+        paused_cp = engine.start_run(
+            state,
+            raw_config=cfg,
+            options=StartOptions(
+                leaf_runner=lambda req: (
+                    _content_policy_failure_doc("codex", "gpt-5.4")
+                    if req["leaf"]["path"] == "root/rev-a"
+                    else {"status": "succeeded", "result": {"summary": "ok", "verdict": "approve"}}
+                ),
+            ),
+        )
+        assert paused_cp["pending_decision"]["kind"] == quota_module.PROVIDER_CONTENT_POLICY_REJECTED
+        paused_cp["node_states"]["root/rev-b"].update(status="failed", failure_kind=PROVIDER_QUOTA_EXHAUSTED)
+        paused_cp["node_states"]["root/rev-c"].update(status="completed", failure_kind=None)
+        assert _decisions._quota_reopen_candidates(paused_cp, list(paused_cp["leaves"]), "root/rev-a") == ["root/rev-a"]
+
     def test_content_policy_pause_fallback_decision_and_provenance(self, tmp_path: Path) -> None:
         state, _repo = _make_git_project(tmp_path, "cp-demo")
         workflow = _install_plan_review_workflow(state, tmp_path, workflow_id="cp-review-wf")
