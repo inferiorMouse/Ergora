@@ -25,7 +25,6 @@ import ergora.definitions.workflows as workflow_definitions
 import ergora.improvement.evaluation as evaluation
 import ergora.improvement.memory as memory
 import ergora.improvement.research as research
-import ergora.improvement.skill_adoption as skills
 import ergora.interfaces.presentation.command_completion as completion
 import ergora.interfaces.terminal.autopilot_args as autopilot_args
 import ergora.interfaces.terminal.autopilot_cli as autopilot_cli
@@ -99,54 +98,6 @@ def _register_handoff_parser(commands) -> None:
         operation.add_argument("--sha256", help="Independently obtained whole-packet SHA256")
         if name == "read":
             operation.add_argument("--selection", type=Path, help="JSON array of exact job_id/name pairs; omitted reads the complete index")
-
-
-def _register_retrospective_parser(commands) -> None:
-    retrospective = commands.add_parser("retrospective", help="Propose or apply project improvements")
-    retrospective.set_defaults(command="retrospective")
-    operations = retrospective.add_subparsers(dest="operation", required=True)
-    ablate = operations.add_parser("ablate", help="Grade a pinned paired replay archive offline")
-    ablate.add_argument("--suite", type=Path, required=True)
-    ablate.add_argument("--archive", type=Path, required=True)
-    ablate.add_argument("--archive-sha256", required=True)
-    targets = {"": "Skill", "-memory": "memory", "-workflow": "workflow"}
-    for suffix, kind in targets.items():
-        name = "prepare" + suffix
-        preparing = operations.add_parser(name, help=f"Freeze evidence and the baseline for a {kind} proposal")
-        preparing.add_argument("project")
-        preparing.add_argument("packet", type=Path)
-        preparing.add_argument("--selection", type=Path, required=True)
-        preparing.add_argument("--packet-sha256", required=True)
-        if name == "prepare":
-            preparing.add_argument("--skill", required=True)
-            preparing.add_argument("--digest", required=True)
-            preparing.add_argument("--head-revision", type=int, required=True)
-        elif name == "prepare-memory":
-            target = preparing.add_mutually_exclusive_group(required=True)
-            target.add_argument("--new-memory", action="store_true")
-            target.add_argument("--memory-id")
-            preparing.add_argument("--revision", type=int, default=0, help="Exact current memory revision; zero for explicit creation")
-        else:
-            preparing.add_argument("--target-manifest", type=Path, required=True)
-            preparing.add_argument("--target-digest", required=True, help="Exact complete target manifest digest")
-            preparing.add_argument("--next-version", required=True, help="Explicit new immutable root version")
-        preparing.add_argument("--objective", type=Path, required=True)
-        preparing.add_argument("--manifest", type=Path, required=True)
-        preparing.add_argument("--instance", required=True)
-        preparing.add_argument("--directory", type=Path, required=True)
-        preparing.add_argument("--max-prompt-bytes", type=int, required=True)
-    for suffix, kind in targets.items():
-        checking = operations.add_parser("check" + suffix, help=f"Check a {kind} proposal against its frozen input offline (up to 8 MiB)")
-        checking.add_argument("input", type=Path)
-        checking.add_argument("result", type=Path)
-        checking.add_argument("--result-sha256")
-    for suffix, kind in targets.items():
-        exporting = operations.add_parser("export" + suffix, help=f"Save a checked {kind} candidate to a new directory without adopting it")
-        exporting.add_argument("input", type=Path)
-        exporting.add_argument("result", type=Path)
-        exporting.add_argument("destination", type=Path)
-        exporting.add_argument("--result-sha256", required=True)
-        exporting.add_argument("--candidate-digest", required=True)
 
 
 def _register_state_parser(commands) -> None:
@@ -323,7 +274,7 @@ def _register_composition_parser(commands) -> None:
     sync.add_argument("--check", action="store_true", help="Check availability before installation")
     for register in (
         _register_graph_history_parser, _register_candidate_check_parser, _register_agent_parser,
-        _register_handoff_parser, _register_evaluation_parser, _register_retrospective_parser,
+        _register_handoff_parser, _register_evaluation_parser,
     ):
         register(operations)
 
@@ -595,6 +546,10 @@ def _register_evaluation_parser(commands) -> None:
     evaluations = commands.add_parser("evaluation", help="Frozen inputs, trusted evaluators and evidence")
     evaluations.set_defaults(command="evaluation")
     operations = evaluations.add_subparsers(dest="operation", required=True)
+    ablate = operations.add_parser("ablate", help="Grade a pinned paired replay archive offline")
+    ablate.add_argument("--suite", type=Path, required=True)
+    ablate.add_argument("--archive", type=Path, required=True)
+    ablate.add_argument("--archive-sha256", required=True)
     for name, description in (
         ("register", "Register an evaluation manifest"),
         ("run", "Run a suite against a registered evaluation"),
@@ -746,70 +701,6 @@ def _handle_handoff(args) -> int:
               handoff.evidence(args.path, definition_bundles.read_json(args.selection) if args.selection else None,
                                sha256=args.sha256))
     return _emit({**output, "handoff_format": "job-zip"} if args.operation == "verify" else output)
-
-
-def _handle_retrospective_prepare(args, retrospectives) -> int:
-    with args.objective.open("rb") as stream:
-        raw = stream.read(262145)
-    if len(raw) > 262144:
-        raise ValueError("Retrospective objective exceeds 256 KiB")
-    options = {
-        "packet_sha256": args.packet_sha256,
-        "objective": raw.decode("utf-8-sig"),
-        "manifest": args.manifest,
-        "instance": args.instance,
-        "destination": args.directory,
-        "max_prompt_bytes": args.max_prompt_bytes,
-    }
-    state = State(args.home)
-    selection = definition_bundles.read_json(args.selection)
-    operations = {
-        "prepare": lambda: retrospectives.prepare(
-            state, args.project, args.packet, selection,
-            name=args.skill, digest=args.digest, head_revision=args.head_revision, **options),
-        "prepare-memory": lambda: retrospectives.prepare_memory(
-            state, args.project, args.packet, selection,
-            memory_id=args.memory_id, revision=args.revision, **options),
-        "prepare-workflow": lambda: retrospectives.prepare_workflow(
-            state, args.project, args.packet, selection,
-            target_manifest=args.target_manifest, target_digest=args.target_digest,
-            next_version=args.next_version, **options),
-    }
-    return _emit(operations[args.operation]())
-
-
-def _handle_retrospective_ablate(args) -> int:
-    from ergora.improvement import evaluation
-
-    try:
-        report = evaluation.ablation_report(args.suite, args.archive, args.archive_sha256)
-    except (KeyError, TypeError, ValueError, OSError) as error:
-        return _emit({"complete": False, "eligible": False, "verdict": "inconclusive", "reason": str(error)}, 1)
-    return _emit(report, 0 if report["complete"] else 1)
-
-
-def _handle_retrospective(args) -> int:
-    import ergora.improvement.retrospectives as retrospectives
-
-    if args.operation == "ablate":
-        return _handle_retrospective_ablate(args)
-    check_ops = {
-        "check": retrospectives.check,
-        "check-memory": retrospectives.check_memory,
-        "check-workflow": retrospectives.check_workflow,
-    }
-    if args.operation in check_ops:
-        return _emit(check_ops[args.operation](args.input, args.result, result_sha256=args.result_sha256))
-    export_ops = {
-        "export": retrospectives.export,
-        "export-memory": retrospectives.export_memory,
-        "export-workflow": retrospectives.export_workflow,
-    }
-    if args.operation in export_ops:
-        return _emit(export_ops[args.operation](
-            args.input, args.result, args.destination,
-            result_sha256=args.result_sha256, candidate_digest=args.candidate_digest))
-    return _handle_retrospective_prepare(args, retrospectives)
 
 
 def _handle_state(args) -> int:
@@ -1160,7 +1051,7 @@ def _handle_skill(args) -> int:
         "deactivate": lambda: skill_assets.deactivate(state, args.project, args.name, args.reason, expected_revision=args.expected_revision),
         "list": lambda: {**skill_assets.versions(state, args.project), "available_shared_skills": workflow_definitions.bundled_skill_ids()},
         "export": lambda: skill_assets.export(state, args.project, args.digest, args.destination),
-        "adopt": lambda: skills.adopt(state, args.project, args.baseline_run, args.candidate_run,
+        "adopt": lambda: evaluation.adopt_skill(state, args.project, args.baseline_run, args.candidate_run,
             skill_assets.HeadDecision(args.revision, args.reason)),
         "rollback": lambda: skill_assets.rollback(state, args.project, args.name, args.digest,
             skill_assets.HeadDecision(args.revision, args.reason)),
@@ -1169,6 +1060,12 @@ def _handle_skill(args) -> int:
 
 
 def _handle_evaluation(args) -> int:
+    if args.operation == "ablate":
+        try:
+            report = evaluation.ablation_report(args.suite, args.archive, args.archive_sha256)
+        except (KeyError, TypeError, ValueError, OSError) as error:
+            return _emit({"complete": False, "eligible": False, "verdict": "inconclusive", "reason": str(error)}, 1)
+        return _emit(report, 0 if report["complete"] else 1)
     state = State(args.home)
     operations = {
         "register": lambda: evaluation.register(state, args.project, _read_utf8_json(args.manifest)),
@@ -1212,7 +1109,6 @@ _COMMAND_HANDLERS = {
     "gpu-pool": cluster_cli.handle_gpu_pool,
     "review": _handle_review,
     "handoff": _handle_handoff,
-    "retrospective": _handle_retrospective,
     "state": _handle_state,
     "web": _handle_serve,
     "project": _handle_project,

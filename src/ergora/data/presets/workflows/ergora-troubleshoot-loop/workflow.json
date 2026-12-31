@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-troubleshoot-loop",
-  "version": "1.0.28",
+  "version": "1.0.29",
   "description": "Diagnose and repair a failure in one workspace, then independently review the original repro and delivered outcome.",
   "resources": [
     {
@@ -9,12 +9,6 @@
       "kind": "instructions",
       "path": "instructions.md",
       "sha256": "adc63b55b6a4fa452b8e78f8f0a25700f5d5234b6c945f50c833db78c075a8b4"
-    },
-    {
-      "id": "ergora-root-cause-diagnosis-skill",
-      "kind": "skill",
-      "path": "skills/ergora-root-cause-diagnosis",
-      "digest": "7d066a4b00a31a5a50d5432ee866b3118cf7027606a0dfb108c71291590fd960"
     }
   ],
   "permissions": {
@@ -55,8 +49,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-dev-implementer",
-        "version": "1.0.17",
-        "digest": "b98276b84bdec6521e29ea1b256e0e2608b7bba94af15ebe11bcfc6445b880f0"
+        "version": "1.0.18",
+        "digest": "c7c39e55a1dd935d4f137261c1e6d00b835c912add7b2176bf0b58f5638b3367"
       },
       "role": "implementer",
       "depends_on": [],
@@ -77,7 +71,15 @@
         "network": [
           "web_search"
         ]
-      }
+      },
+      "resources": [
+        {
+          "id": "ergora-root-cause-diagnosis-skill",
+          "kind": "skill",
+          "path": "skills/ergora-root-cause-diagnosis",
+          "digest": "7d066a4b00a31a5a50d5432ee866b3118cf7027606a0dfb108c71291590fd960"
+        }
+      ]
     },
     {
       "id": "review",

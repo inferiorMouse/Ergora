@@ -172,6 +172,7 @@ def test_unsupported_rank_claim_is_structurally_valid_and_unverified():
     for report in (document, payload):
         assert evidence_report.assess_report_sources(report, frozen_sources=[]) == {
             "resolved_sources": [], "unresolved_sources": [], "evidentiary_status": "unverified",
+            "phantom_citations": [], "uncited_sources": [], "unreconciled_visual_values": [],
         }
 
 
@@ -183,10 +184,13 @@ def test_supplied_uri_path_and_record_id_resolve_against_frozen_run_inputs():
         {"id": "B", "reference": "src/train.py", "identity": "b" * 64, "coverage": "lines 5-7"},
         {"id": "job-17", "reference": "Job receipt", "identity": "not supplied", "coverage": "status"},
     ]
-    document = report_document(sources=supplied)
+    document = report_document(markdown="Rank 0 passed [A] in train.py [B] with job receipt [job-17].", sources=supplied)
     original = deepcopy((document, frozen))
     result = evidence_report.assess_report_sources(document, frozen_sources=iter(frozen))
-    assert result == {"resolved_sources": supplied, "unresolved_sources": [], "evidentiary_status": "verified_refs"}
+    assert result == {
+        "resolved_sources": supplied, "unresolved_sources": [], "evidentiary_status": "verified_refs",
+        "phantom_citations": [], "uncited_sources": [], "unreconciled_visual_values": [],
+    }
     assert (document, frozen) == original
     assert evidence_report.validate_evidence_report_document(document)["sources"] == supplied
 
@@ -213,7 +217,10 @@ def test_mismatched_digest_missing_reference_and_cross_source_substitution_are_v
     for good in ([], [permitted]):
         report = evidence_report.validate_evidence_report_document(report_document(sources=[*good, *unresolved]))
         result = evidence_report.assess_report_sources(report, frozen_sources=frozen)
-        assert result == {"resolved_sources": good, "unresolved_sources": unresolved, "evidentiary_status": "unverified"}
+        assert result == {
+            "resolved_sources": good, "unresolved_sources": unresolved, "evidentiary_status": "unverified",
+            "phantom_citations": [], "uncited_sources": ["A"], "unreconciled_visual_values": [],
+        }
     result = evidence_report.assess_report_sources({"sources": [missing]}, frozen_sources=[permitted])
     assert result["evidentiary_status"] == "unverified"
 
@@ -224,7 +231,10 @@ def test_every_supplied_locator_and_digest_must_belong_to_one_record(field):
     other = {"id": "config", "uri": "evidence/config", "path": "config.json", "sha256": "b" * 64}
     mixed = {**source, field: other[field]}
     result = evidence_report.assess_report_sources({"sources": [source, mixed]}, frozen_sources=[source, other])
-    assert result == {"resolved_sources": [source], "unresolved_sources": [mixed], "evidentiary_status": "unverified"}
+    assert result == {
+        "resolved_sources": [source], "unresolved_sources": [mixed], "evidentiary_status": "unverified",
+        "phantom_citations": [], "uncited_sources": [], "unreconciled_visual_values": [],
+    }
 
 
 def test_ambiguous_source_alias_needs_a_matching_revision():
@@ -233,14 +243,20 @@ def test_ambiguous_source_alias_needs_a_matching_revision():
     pinned = {**ambiguous, "identity": versions[0]["sha256"]}
     document = report_document(sources=[ambiguous, pinned])
     result = evidence_report.assess_report_sources(document, frozen_sources=versions)
-    assert result == {"resolved_sources": [pinned], "unresolved_sources": [ambiguous], "evidentiary_status": "unverified"}
+    assert result == {
+        "resolved_sources": [pinned], "unresolved_sources": [ambiguous], "evidentiary_status": "unverified",
+        "phantom_citations": [], "uncited_sources": ["A"], "unreconciled_visual_values": [],
+    }
 
 
 def test_shared_digest_does_not_disambiguate_distinct_frozen_inputs():
     frozen = [{"id": name, "path": "run/log", "sha256": "a" * 64} for name in ("first", "second")]
     source = {"id": "A", "reference": "run/log", "identity": "a" * 64, "coverage": "tail"}
     result = evidence_report.assess_report_sources(report_document(sources=[source]), frozen_sources=frozen)
-    assert result == {"resolved_sources": [], "unresolved_sources": [source], "evidentiary_status": "unverified"}
+    assert result == {
+        "resolved_sources": [], "unresolved_sources": [source], "evidentiary_status": "unverified",
+        "phantom_citations": [], "uncited_sources": ["A"], "unreconciled_visual_values": [],
+    }
 
 
 def test_generic_reference_can_name_an_id_or_uri_but_explicit_paths_cannot_name_ids():
@@ -489,3 +505,152 @@ def test_invalid_html_fragment_reason_triggers_evidence_report_retry():
     failure = {"failure_kind": evidence_report.INVALID_EVIDENCE_REPORT, "failure_diagnostic": caught.value.diagnostic()}
     assert caught.value.reason == "expected_fragment_or_empty_string"
     assert _agent_receipts.retryable_response({}, leaf, failure) is True
+
+
+def test_reconcile_report_flags_phantom_citations_and_downgrades_status():
+    frozen = {"run/log": "a" * 64, "run/trace": "b" * 64}
+    s1 = {"id": "S1", "reference": "run/log", "identity": "a" * 64, "coverage": "step time"}
+    s2 = {"id": "S2", "reference": "run/trace", "identity": "b" * 64, "coverage": "padding"}
+    doc = report_document(
+        markdown="Step time dropped to 142.5 ms [S1] and parity held [S9] (see also [S1, S12]).",
+        sources=[s1, s2],
+    )
+    assessed = evidence_report.assess_report_sources(doc, frozen_sources=frozen)
+    assert assessed["resolved_sources"] == [s1, s2]
+    assert assessed["unresolved_sources"] == []
+    assert assessed["phantom_citations"] == ["S9", "S12"]
+    assert assessed["uncited_sources"] == ["S2"]
+    assert assessed["evidentiary_status"] == "unverified"
+
+    redacted = evidence_report.assess_report_sources(doc, frozen_sources=frozen, redact=True)
+    assert redacted["phantom_citations"] == ["phantom#1", "phantom#2"]
+    assert redacted["uncited_sources"] == [{"index": 1}]
+    assert redacted["evidentiary_status"] == "unverified"
+
+
+def test_reconcile_report_redacts_private_phantom_ids_and_catches_inline_colon_citations():
+    frozen = {"run/log": "a" * 64}
+    s1 = {"id": "InternalProject1", "reference": "run/log", "identity": "a" * 64, "coverage": "metrics"}
+    doc = report_document(
+        markdown=(
+            "Compare [InternalProject2]: latency improved over [InternalProject1].\n\n"
+            "[InternalProject3]: https://example.invalid/ref-def-ignored\n"
+        ),
+        sources=[s1],
+    )
+    unredacted = evidence_report.assess_report_sources(doc, frozen_sources=frozen)
+    assert unredacted["phantom_citations"] == ["InternalProject2"]
+    assert unredacted["uncited_sources"] == []
+    assert unredacted["evidentiary_status"] == "unverified"
+
+    redacted = evidence_report.assess_report_sources(doc, frozen_sources=frozen, redact=True)
+    assert redacted["phantom_citations"] == ["phantom#1"]
+    assert "InternalProject2" not in json.dumps(redacted)
+    assert redacted["evidentiary_status"] == "unverified"
+
+
+def test_reconcile_report_handles_sentence_periods_and_scientific_notation():
+    frozen = {"run/log": "a" * 64}
+    s1 = {"id": "S1", "reference": "run/log", "identity": "a" * 64, "coverage": "timings"}
+    clean_doc = report_document(
+        markdown="Latency was 12.5. Total tokens processed reached 1,000,000 and drift was 1.5e-3 [S1].",
+        sources=[s1],
+        kpis=[
+            {"label": "Tokens", "value": "1e6"},
+            {"label": "Drift", "value": "0.0015"},
+        ],
+        charts=[
+            {
+                "kind": "bar",
+                "title": "Latency",
+                "unit": "ms",
+                "items": [{"label": "Steady", "value": 12.5}],
+            },
+        ],
+    )
+    clean = evidence_report.assess_report_sources(clean_doc, frozen_sources=frozen)
+    assert clean["evidentiary_status"] == "verified_refs"
+    assert clean["unreconciled_visual_values"] == []
+
+    mismatch_doc = report_document(
+        markdown="Only 1 sample ran under version 3.11.2 [S1].",
+        sources=[s1],
+        kpis=[{"label": "Tokens", "value": "1e6"}],
+    )
+    mismatch = evidence_report.assess_report_sources(mismatch_doc, frozen_sources=frozen)
+    assert mismatch["unreconciled_visual_values"] == [{"field": "kpis[0].value", "value": "1e6"}]
+
+
+def test_reconcile_report_ignores_code_blocks_markdown_links_and_non_citation_brackets():
+    frozen = {"run/log": "a" * 64}
+    s1 = {"id": "S1", "reference": "run/log", "identity": "a" * 64, "coverage": "metrics"}
+    markdown = (
+        "# Metrics\n\n"
+        "- [x] Verified step time `120 ms` and throughput 48,200 tok/s [S1].\n"
+        "- Ignored link [S9](https://example.invalid/doc), image ![S8](chart.png), "
+        "inline code `table[S7]`, and status [TBD].\n\n"
+        "```python\n"
+        "val = rows[S6]\n"
+        "```\n\n"
+        "[S5]: https://example.invalid/ref\n"
+    )
+    doc = report_document(
+        markdown=markdown,
+        sources=[s1],
+        kpis=[
+            {"label": "Step Time", "value": "120.0 ms"},
+            {"label": "Throughput", "value": "48200 tok/s"},
+            {"label": "Gate", "value": "PASS"},
+        ],
+        charts=[
+            {
+                "kind": "comparison",
+                "title": "Latency",
+                "unit": "ms",
+                "items": [{"label": "Candidate", "value": 120.0, "secondary_value": 48200}],
+            },
+        ],
+    )
+    assessed = evidence_report.assess_report_sources(doc, frozen_sources=frozen)
+    assert assessed["evidentiary_status"] == "verified_refs"
+    assert assessed["phantom_citations"] == []
+    assert assessed["uncited_sources"] == []
+    assert assessed["unreconciled_visual_values"] == []
+
+
+def test_reconcile_report_surfaces_uncited_sources_and_unreconciled_kpi_chart_values():
+    frozen = {"run/log": "a" * 64, "run/extra": "b" * 64}
+    s1 = {"id": "S1", "reference": "run/log", "identity": "a" * 64, "coverage": "primary"}
+    s2 = {"id": "S2", "reference": "run/extra", "identity": "b" * 64, "coverage": "unused"}
+    doc = report_document(
+        markdown="Baseline step time was 188.3 ms; candidate reached 142.5 ms [S1].",
+        sources=[s1, s2],
+        kpis=[
+            {"label": "Candidate", "value": "142.50 ms"},
+            {"label": "Hallucinated KPI", "value": "99.9 ms"},
+        ],
+        charts=[
+            {
+                "kind": "comparison",
+                "title": "Matched Comparison",
+                "unit": "ms",
+                "items": [{"label": "Step", "value": 188.3, "secondary_value": 130.0}],
+            },
+        ],
+    )
+    assessed = evidence_report.assess_report_sources(doc, frozen_sources=frozen)
+    # Uncited sources and visual mismatches are advisory telemetry (status stays verified_refs when refs & cites are valid).
+    assert assessed["evidentiary_status"] == "verified_refs"
+    assert assessed["phantom_citations"] == []
+    assert assessed["uncited_sources"] == ["S2"]
+    assert assessed["unreconciled_visual_values"] == [
+        {"field": "kpis[1].value", "value": "99.9 ms"},
+        {"field": "charts[0].items[0].secondary_value", "value": 130.0},
+    ]
+
+    redacted = evidence_report.assess_report_sources(doc, frozen_sources=frozen, redact=True)
+    assert redacted["uncited_sources"] == [{"index": 1}]
+    assert redacted["unreconciled_visual_values"] == [
+        {"field": "kpis[1].value"},
+        {"field": "charts[0].items[0].secondary_value"},
+    ]

@@ -191,7 +191,7 @@ def test_inference_preset_installs_loads_previews_and_admits_cleanly(tmp_path, c
     assert review["permissions"] == {"read": ["workspace", "definitions"], "write": [], "shell": False, "network": []}
 
     exec_skills = {r["skill"]["name"] for r in execute["resources"] if r["kind"] == "skill"}
-    assert exec_skills == {"ergora-inference-executor", "ergora-workspace-navigation", "ergora-optimization-evidence"}
+    assert exec_skills == {"ergora-inference-executor", "ergora-optimization-evidence"}
     assert "ergora-training-flow-map" not in exec_skills
 
     # On-demand inference reference cards are excluded from inline prompt and available in MCP scope.

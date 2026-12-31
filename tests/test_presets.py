@@ -25,7 +25,7 @@ from ergora.autopilot.inputs import _views
 from ergora.autopilot.policy._types import MAX_SUMMARY_CHARS
 from ergora.autopilot.state import _store
 from ergora.definitions import agents, evidence_report, skills, workflows
-from ergora.improvement import retrospectives
+from ergora.improvement import evaluation
 from ergora.interfaces.cli import main
 from ergora.review import findings, tiering
 from ergora.review.dags import ReviewDAG
@@ -94,7 +94,7 @@ def test_bundled_manifests_isolate_read_only_leaves(tmp_path):
                     assert permissions['write'] == [] and permissions['shell'] is False and permissions['network'] == []
                 if not permissions['shell']:
                     skill_names = {r['skill']['name'] for r in leaf['resources'] if r['kind'] == 'skill'}
-                    assert 'ergora-workspace-navigation' not in skill_names
+                    assert 'ergora-root-cause-diagnosis' not in skill_names
 
 
 def _run_sync_presets(mode, *args, stderr=subprocess.PIPE):
@@ -537,7 +537,6 @@ def test_template_forge_freezes_one_root_method_and_stage2_workspace_loop(templa
     ):
         assert leaf['ref'] == workflows.preset_reference(_PRESETS_ROOT, 'agent', agent_id)
         method, = (r for r in leaf['resources'] if r['id'] == 'ergora-template-forge-skill')
-        assert any(r['id'] == 'ergora-workspace-navigation-skill' for r in leaf['resources']) is (leaf is author)
         origin, = method['sources']
         assert origin['instance'] == 'root' and origin['definition'] == root
         assert leaf['material_bytes'] == len(leaf['prompt'].encode())
@@ -633,7 +632,7 @@ def test_template_forge_observer_changes_only_selected_root_text(template_forge,
     before = original_raw.decode().splitlines()[-1]
     after = before + ' Cite the supplied definition digest.'
     scratch = tmp_path / 'scratch'
-    candidate = retrospectives.observer_candidate(
+    candidate = evaluation.observer_candidate(
         state, manifest, scratch, {'path': target, 'before': before, 'after': after},
         {'workflow': _FORGE_ROOT, 'editable_text': [target], 'optional_nodes': {}},
     )
@@ -832,7 +831,7 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
 
         embedded = _PRESETS_ROOT / 'agents' / agent_id / 'skills' / agent_id
         attached = {r['skill']['name']: r for r in leaf['resources'] if r['kind'] == 'skill'}
-        assert set(attached) == ({agent_id, 'ergora-workspace-navigation'} if leaf is develop else {agent_id})
+        assert set(attached) == {agent_id}
         assert attached[agent_id]['digest'] == digest_tree(embedded)[0]
         assert attached[agent_id]['instruction_sha256'] == sha256((embedded / 'SKILL.md').read_bytes()).hexdigest()
 
@@ -946,7 +945,7 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     for actor in (propose, calibrate, review):
         assert actor['material_bytes'] == len(actor['prompt'].encode())
         names = {r['skill']['name'] for r in actor['resources'] if r['kind'] == 'skill'}
-        assert ('ergora-training-flow-map' in names) == (actor is calibrate)
+        assert 'ergora-training-flow-map' not in names
     assert propose['ref']['id'] == 'ergora-blind-optimization-proposer'
     assert calibrate['ref']['id'] == 'ergora-optimization-executor'
     for actor in (calibrate, review):
@@ -962,8 +961,6 @@ def test_training_optimization_fork_freezes_three_leaf_blind_fork_and_contract(t
     assert propose['backend_request'] == propose['invocation_minimum'] == expected_gemini_xhigh
     assert calibrate['backend_request'] == expected_astra_exec
     assert calibrate['invocation_minimum'] == expected_astra_exec_min
-    for actor in (propose, calibrate, review):
-        assert any(r['id'] == 'ergora-workspace-navigation-skill' for r in actor['resources']) is (actor is calibrate)
     assert review['backend_request'] == review['invocation_minimum'] == expected_gemini_high
     assert propose['permissions'] == {'read': ['definitions'], 'write': [], 'shell': False, 'network': []}
     assert calibrate['permissions'] == {
@@ -1112,8 +1109,12 @@ def test_troubleshoot_loop_shares_diagnosis_without_a_separate_planner_or_pre_ed
         assert leaf['invocation_minimum'] == expected_min
         assert leaf['material_bytes'] == len(leaf['prompt'].encode())
         diagnosis = [r for r in leaf['resources'] if r['id'] == 'ergora-root-cause-diagnosis-skill']
-        assert len(diagnosis) == 1
-        assert diagnosis[0]['text'] in leaf['prompt']
+        if leaf is develop:
+            assert len(diagnosis) == 1
+            assert diagnosis[0]['text'] in leaf['prompt']
+        else:
+            assert diagnosis == []
+            assert 'ergora-root-cause-diagnosis' not in leaf['prompt']
 
     repo = tmp_path / 'repo'
     head = init_git_repo(repo, {"buggy.py": "def f(x):\n    return x\n"}, message="init")
@@ -1213,11 +1214,11 @@ def test_optimization_executor_optional_references_are_on_demand_and_validated(t
     checked = workflows.inspect_manifest(manifest, material=True)
     executor = next(inst for inst in checked['composition']['instances'] if inst['path'] == 'root/execute')
     assert executor['permissions']['network'] == ['web_search']
-    assert 'ergora-training-flow-map' in {r['skill']['name'] for r in executor['resources'] if r['kind'] == 'skill'}
+    assert 'ergora-training-flow-map' not in {r['skill']['name'] for r in executor['resources'] if r['kind'] == 'skill'}
     assert executor['material_bytes'] == len(executor['prompt'].encode())
     skill_dir = _PRESETS_ROOT / 'agents' / 'ergora-optimization-executor' / 'skills' / 'ergora-optimization-executor'
     opt_refs = skills.metadata(skill_dir)['optional_references']
-    assert opt_refs
+    assert 'references/training-flow-map.md' in opt_refs
     for rel in opt_refs:
         card = (skill_dir / rel).read_text(encoding='utf-8')
         assert card not in executor['prompt']

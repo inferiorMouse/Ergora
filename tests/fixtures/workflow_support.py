@@ -299,8 +299,8 @@ def assemble_ablation_archive(
     import shutil
     from itertools import combinations
 
-    from ergora.definitions import bundles
-    from ergora.improvement import evaluation, retrospectives, template_forge_eval
+    from ergora.definitions import bundles, graph_contracts
+    from ergora.improvement import evaluation, template_forge_eval
     from ergora.storage.assets import check_input_path, read_raw, write_immutable_record
 
     suite_sha, spec = evaluation.workflow_suite(suite, suite_sha256)
@@ -319,8 +319,8 @@ def assemble_ablation_archive(
         manifests[label] = workflows.inspect_manifest(frozen, material=True, include_inventory=True)
     limits["leaf_projections"] = evaluation.trial_inputs(manifests, spec, source)
     frozen_candidate = Path(manifests["candidate"]["path"])
-    candidate_policy = retrospectives.arm_projections(manifests["candidate"]["composition"], limits["leaf_projections"])
-    units = retrospectives.scheduled_probes(
+    candidate_policy = graph_contracts.arm_projections(manifests["candidate"]["composition"], limits["leaf_projections"])
+    units = evaluation.scheduled_probes(
         Path(manifests["baseline"]["path"]), frozen_candidate, spec, simplified=simplified is not None
     )
     arms = {label: evaluation.workflow_arm_pin(checked) for label, checked in manifests.items()}
@@ -329,7 +329,7 @@ def assemble_ablation_archive(
         try:
             budget.remaining()
             with TemporaryDirectory(dir=directory) as temp:
-                deletion = retrospectives.observer_candidate(
+                deletion = evaluation.observer_candidate(
                     state,
                     frozen_candidate,
                     Path(temp) / "assets",

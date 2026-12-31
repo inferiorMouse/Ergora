@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-training-optimization-loop",
-  "version": "1.0.31",
+  "version": "1.0.32",
   "description": "Investigate a training bottleneck in one workspace and independently review measured milestones and delivery.",
   "resources": [
     {
@@ -49,8 +49,8 @@
       "ref": {
         "kind": "agent",
         "id": "ergora-optimization-executor",
-        "version": "1.0.23",
-        "digest": "6303a23c96d471f0d4e98db631f9ccdb55b9b376a0a8dedde4ded2ff7d7c143d"
+        "version": "1.0.24",
+        "digest": "5a340257cc9487b675ec5c8df18cf847e2d834bbdfed97bc554691b24df5d3f0"
       },
       "role": "implementer",
       "depends_on": [],

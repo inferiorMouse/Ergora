@@ -23,7 +23,7 @@ from ergora.autopilot.workspace.git import identity
 from ergora.autopilot.workspace.receipts import acceptance, seal
 from ergora.configuration.catalog import DEFAULT_BINDINGS
 from ergora.definitions import skills, workflows
-from ergora.improvement import retrospectives
+from ergora.improvement import evaluation
 from ergora.operations import evidence
 from ergora.storage import assets
 from ergora.storage.state import State, now
@@ -84,7 +84,7 @@ def test_cbug1_observer_candidate_preserves_project_leaf_skills(base):
     workflows.prepare_manifest(state.root, doc["id"], doc["version"], workflow.grant(), manifest, leaf_skill_root=frozen)
     patch = {"path": "instructions.md", "before": "the result", "after": "all totals"}
     spec = {"workflow": doc["id"], "editable_text": ["instructions.md"]}
-    candidate = retrospectives.observer_candidate(state, manifest, root / "trial/assets", patch, spec)
+    candidate = evaluation.observer_candidate(state, manifest, root / "trial/assets", patch, spec)
     checked = workflows.inspect_manifest(root / "trial/candidate-manifest", material=True)
     assert candidate["digest"] == checked["digest"]
     assert checked["manifest"]["root"]["version"] == "1.0.1"
@@ -100,7 +100,7 @@ def test_cbug1_observer_candidate_preserves_project_leaf_skills(base):
     original.chmod(0o600)
     original.write_text("Changed")
     with pytest.raises(ValueError, match="Skill|differs"):
-        retrospectives.observer_candidate(state, manifest, root / "bad/assets", patch, spec)
+        evaluation.observer_candidate(state, manifest, root / "bad/assets", patch, spec)
 
 
 def _journal(directory, workspace, attempt, path, head):

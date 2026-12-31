@@ -20,7 +20,7 @@ from ergora.autopilot.state import _projections, _store
 from ergora.configuration import projects, validation
 from ergora.definitions import agents, graph_contracts, workflows
 from ergora.identity import canonical_sha256, sha256_bytes
-from ergora.improvement import evaluation, observer_budget, retrospectives
+from ergora.improvement import evaluation, observer_budget
 from ergora.improvement import template_forge_eval as forge
 from ergora.review import findings, tiering
 from ergora.storage import blobs
@@ -68,7 +68,7 @@ def test_three_leaves_to_two_and_two_nonadjacent_hunks(revision, tmp_path):
     state, source, spec, patch = revision
     before = workflows.inspect_manifest(source, material=True)
     assert len(evaluation.replay_graph(before, spec)[0]) == 3
-    candidate = retrospectives.observer_candidate(state, source, tmp_path / "arm/assets", patch, spec)
+    candidate = evaluation.observer_candidate(state, source, tmp_path / "arm/assets", patch, spec)
     after = workflows.inspect_manifest(Path(candidate["path"]), material=True)
     leaves, reviews, _, _ = evaluation.replay_graph(after, spec)
     assert set(leaves) == {"root/produce", "root/inspect"} and reviews == {"root/inspect"}
@@ -111,12 +111,12 @@ def test_only_effective_authority_and_obligations_are_preserved(revision, tmp_pa
         after = deepcopy(before)
         next(n for n in after["instances"] if n["path"] == "root")["limits"]["material_bytes"] += 1
         with pytest.raises(ValueError, match="ceiling"):
-            retrospectives.validate_revision(before, after)
+            graph_contracts.validate_revision(before, after)
         return
     else:
         patch["edits"][-1]["before"] = "Never existed."
     with pytest.raises(ValueError):
-        retrospectives.observer_candidate(state, source, tmp_path / "arm/assets", patch, spec)
+        evaluation.observer_candidate(state, source, tmp_path / "arm/assets", patch, spec)
     assert workflows.library(state.root).lookup("consumer", "1.0.1") is None
 
 
@@ -134,7 +134,7 @@ def test_analyst_cannot_drop_or_transfer_a_required_flow_map(base, tmp_path):
     for index, nodes in enumerate(([other, unguarded], [{**other, "required_flow_map": "flow"}, unguarded],
                                    [other, {**profile, "required_flow_map": "alternative"}])):
         with pytest.raises(ValueError, match="FlowMap"):
-            retrospectives.observer_candidate(state, source, tmp_path / str(index) / "assets", {"nodes": nodes}, _suite(doc["id"]))
+            evaluation.observer_candidate(state, source, tmp_path / str(index) / "assets", {"nodes": nodes}, _suite(doc["id"]))
 
 
 def test_nested_analyst_cannot_substitute_task_text_for_the_upstream_flow_map(base, tmp_path):
@@ -146,7 +146,7 @@ def test_nested_analyst_cannot_substitute_task_text_for_the_upstream_flow_map(ba
     analysis = next(node for node in nodes if node["id"] == "analysis")
     analysis["inputs"]["flow"] = {"input": "task"}
     with pytest.raises(ValueError, match="FlowMap"):
-        retrospectives.observer_candidate(state, source, tmp_path / "changed/assets", {"nodes": nodes}, _suite(name))
+        evaluation.observer_candidate(state, source, tmp_path / "changed/assets", {"nodes": nodes}, _suite(name))
 
 
 def test_quality_gain_can_use_authorized_spending_but_never_override_safety_or_budget():
@@ -237,9 +237,9 @@ def test_failed_confirmation_cannot_win_if_the_other_challenger_overspends(failu
 
 def test_no_exhaustive_deletions_or_unanimous_retention_veto(revision, tmp_path):
     state, source, spec, patch = revision
-    candidate = retrospectives.observer_candidate(state, source, tmp_path / "arm/assets", patch, spec)
+    candidate = evaluation.observer_candidate(state, source, tmp_path / "arm/assets", patch, spec)
     spec.update(pairs=[["fault", "clean"]], subtraction_probes=[])
-    assert retrospectives.scheduled_probes(source, Path(candidate["path"]), spec, simplified=False) == []
+    assert evaluation.scheduled_probes(source, Path(candidate["path"]), spec, simplified=False) == []
     arms = {"baseline": _arm(.5), "candidate": _arm(1), "deletion-0": _arm(1)}
     report = evaluation.assess_ablation(_POLICY, arms, [{"section": "Optional"}])
     assert report["units"][0]["verdict"] == "inconclusive"
@@ -372,7 +372,7 @@ def _paired_archive(revision, tmp_path, *, detect):
     root = checked["manifest"]["root"]
     leaves = graph_contracts.flatten_composition_leaves(checked["composition"])
     policy = _projections.validate_run_projections({"leaves": leaves})
-    candidate = retrospectives.observer_candidate(
+    candidate = evaluation.observer_candidate(
         state, source, tmp_path / "candidate-stage/assets", {**_PROPOSED, "after": "Check."}, spec,
         source={"leaf_projections": policy},
     )
@@ -460,10 +460,10 @@ def test_paired_archive_grades_candidate_and_simplified_offline(revision, tmp_pa
     root = before["manifest"]["root"]
     leaves = graph_contracts.flatten_composition_leaves(before["composition"])
     policy = _projections.validate_run_projections({"leaves": leaves})
-    candidate = retrospectives.observer_candidate(
+    candidate = evaluation.observer_candidate(
         state, source, tmp_path / "candidate-stage/assets", _PROPOSED, spec, source={"leaf_projections": policy},
     )
-    simplified = retrospectives.observer_candidate(
+    simplified = evaluation.observer_candidate(
         state, source, tmp_path / "simplified-stage/assets", patch, spec, source={"leaf_projections": policy},
     )
     calls = []
@@ -532,7 +532,7 @@ def test_data_only_replay_refuses_restricted_views_before_exposing_inputs(revisi
 def test_direct_replay_cannot_remove_a_restricted_source_leaf_before_projecting(revision, tmp_path):
     state, source, spec, patch = revision
     original = workflows.inspect_manifest(source, material=True)["composition"]
-    revised = retrospectives.observer_candidate(state, source, tmp_path / "arm/assets", patch, spec)
+    revised = evaluation.observer_candidate(state, source, tmp_path / "arm/assets", patch, spec)
     policy = {"root/plan": "lead_calibration", "root/produce": "default", "root/inspect": "default"}
     with pytest.raises(ValueError, match="Restricted source projection|Required output dependency"):
         evaluation.workflow_replay(Path(revised["path"]), spec, tmp_path / "attempt", lambda *_: pytest.fail("dispatched"),
@@ -579,7 +579,7 @@ def test_a_revision_cannot_add_a_writer_after_the_independent_review(base, tmp_p
     review = next(n for n in nodes if n["id"] == "review")
     nodes.append({**writer, "id": "late-write", "depends_on": [review["id"]]})
     with pytest.raises(ValueError, match="writer|verification"):
-        retrospectives.observer_candidate(state, source, tmp_path / "extra/assets", {"nodes": nodes}, _suite(name))
+        evaluation.observer_candidate(state, source, tmp_path / "extra/assets", {"nodes": nodes}, _suite(name))
 
 
 @pytest.mark.parametrize("workflow,reviewer,axis", [
@@ -844,8 +844,8 @@ def test_original_run_policy_and_live_runner_preflight_survive_cold_replay(base,
     source_pin = {"project": "demo", "run": run["run_id"], "snapshot": root["digest"],
                   "manifest_sha256": checked["digest"], "leaf_projections": policy}
     with pytest.raises(ValueError, match="source-run leaf projections"):
-        retrospectives.revision_projections(checked["composition"], spec.get("leaf_projections"), source={})
-    candidate = retrospectives.observer_candidate(
+        graph_contracts.revision_projections(checked["composition"], spec.get("leaf_projections"), source={})
+    candidate = evaluation.observer_candidate(
         state, source, tmp_path / "candidate-stage/assets", patch, spec, source=source_pin,
     )
     changed = deepcopy(installed["definition"]["nodes"])
@@ -853,7 +853,7 @@ def test_original_run_policy_and_live_runner_preflight_survive_cold_replay(base,
     outputs = deepcopy(installed["definition"]["outputs"])
     outputs["result"]["node"] = "different-reviewer"
     with pytest.raises(ValueError, match="Restricted source projection|Required output dependency"):
-        retrospectives.observer_candidate(state, source, tmp_path / "revision/assets", {"nodes": changed, "outputs": outputs},
+        evaluation.observer_candidate(state, source, tmp_path / "revision/assets", {"nodes": changed, "outputs": outputs},
                                           spec, source=source_pin)
     for path in policy:
         with pytest.raises(ValueError, match="Projection differs"):
@@ -1350,10 +1350,10 @@ def test_challenger_only_host_check_is_preflighted_before_reservation(base, tmp_
     audit = {**advisory, "review_requirement": "required", "required_host_check": forge.COUNTERFACTUAL_CHECK}
     source_pin = {"project": "demo", "run": "milestone", "snapshot": root["digest"],
                   "manifest_sha256": checked["digest"], "leaf_projections": policy}
-    candidate = retrospectives.observer_candidate(
+    candidate = evaluation.observer_candidate(
         state, source, tmp_path / "candidate-stage/assets", _PROPOSED, spec, source=source_pin,
     )
-    simplified = retrospectives.observer_candidate(
+    simplified = evaluation.observer_candidate(
         state, source, tmp_path / "simplified-stage/assets", {"nodes": [writer, audit, required]}, spec, source=source_pin,
     )
     arms = {"baseline": checked, "candidate": candidate, "simplified": simplified}
@@ -1382,18 +1382,18 @@ def test_challenger_only_host_check_is_preflighted_before_reservation(base, tmp_
 
 def test_optional_probes_require_only_scheduled_selectors(revision, tmp_path):
     state, source, spec, patch = revision
-    manifest = Path(retrospectives.observer_candidate(state, source, tmp_path / "arm/assets", patch, spec)["path"])
+    manifest = Path(evaluation.observer_candidate(state, source, tmp_path / "arm/assets", patch, spec)["path"])
     minimal = {"pairs": [["fault", "clean"]], "workflow": spec["workflow"]}
-    assert not retrospectives.scheduled_probes(source, manifest, minimal, simplified=False)
-    unit, = retrospectives.ablation_units(manifest, spec)
+    assert not evaluation.scheduled_probes(source, manifest, minimal, simplified=False)
+    unit, = evaluation.ablation_units(manifest, spec)
     spec["subtraction_probes"] = [unit["selector"]]
-    assert retrospectives.scheduled_probes(source, manifest, spec, simplified=True) == [unit]
+    assert evaluation.scheduled_probes(source, manifest, spec, simplified=True) == [unit]
     for invalid in ([unit["selector"]] * 2, [{**unit["selector"], "before_sha256": "f" * 64}]):
         with pytest.raises(ValueError, match="probe"):
-            retrospectives.scheduled_probes(source, manifest, {**spec, "subtraction_probes": invalid}, simplified=False)
+            evaluation.scheduled_probes(source, manifest, {**spec, "subtraction_probes": invalid}, simplified=False)
     ambiguous = {"path": "instructions.md", "before": "Evaluate inputs.", "after": "## Scope\nFirst.\n## Scope\nNext."}
-    other = retrospectives.observer_candidate(state, source, tmp_path / "other/assets", ambiguous, spec)
-    assert retrospectives.scheduled_probes(source, Path(other["path"]), {**minimal, "editable_text": ["instructions.md"]},
+    other = evaluation.observer_candidate(state, source, tmp_path / "other/assets", ambiguous, spec)
+    assert evaluation.scheduled_probes(source, Path(other["path"]), {**minimal, "editable_text": ["instructions.md"]},
                                           simplified=False) == []
 
 
@@ -1452,7 +1452,7 @@ def test_blind_policy_is_resolved_at_the_source_for_a_new_fork_digest(base, tmp_
     bundle = workflows.library(source / "assets").get(name, root["version"])
     original = (Path(bundle["path"]) / "instructions.md").read_text()
     patch = {"path": "instructions.md", "before": original, "after": original + "\nCompare matched measurements.\n"}
-    revision = retrospectives.observer_candidate(state, source, tmp_path / "candidate/assets", patch, spec)
+    revision = evaluation.observer_candidate(state, source, tmp_path / "candidate/assets", patch, spec)
     after = workflows.inspect_manifest(Path(revision["path"]), material=True)
     arms = {"baseline": before, "candidate": after}
     projections = evaluation.trial_inputs(arms, spec, None)
@@ -1637,3 +1637,64 @@ def test_workflow_replay_cannot_compare_different_physical_workloads():
     report = evaluation.assess_ablation(_POLICY, {"baseline": old, "candidate": new}, [])
     assert report["comparative_verdict"] == "inconclusive"
     assert not report["eligible"] and report["winner_arm"] is None
+
+
+def test_revision_validation_rejects_moving_or_attaching_node_scoped_resources(base, tmp_path):
+    state, _, _ = base
+    source, name = _preset(base, "troubleshoot-loop")
+    before = workflows.inspect_manifest(source, material=True)["composition"]
+    dev_node = next(n for n in before["instances"] if n["path"] == "root/develop")
+    rca = next(r for r in dev_node["resources"] if r["id"] == "ergora-root-cause-diagnosis-skill")
+
+    # 1. Direct validate_revision blocks attaching/moving a node-scoped resource onto a review leaf.
+    leaked = deepcopy(before)
+    review_leaf = next(n for n in leaked["instances"] if n["path"] == "root/review/structure-and-quality")
+    copied_rca = deepcopy(rca)
+    copied_rca["sources"][0]["instance"] = review_leaf["path"]
+    review_leaf["resources"].append(copied_rca)
+    with pytest.raises(ValueError, match="unauthorized node-scoped resources"):
+        graph_contracts.validate_revision(before, leaked)
+
+    # 2. Direct validate_revision blocks dropping a protected node-scoped skill from its owning leaf.
+    stripped = deepcopy(before)
+    stripped_dev = next(n for n in stripped["instances"] if n["path"] == "root/develop")
+    stripped_dev["resources"] = [r for r in stripped_dev["resources"] if r["id"] != "ergora-root-cause-diagnosis-skill"]
+    with pytest.raises(ValueError, match="protected node-scoped resources"):
+        graph_contracts.validate_revision(before, stripped)
+
+    # 3. observer_candidate blocks raw node rewrites that mutate node-scoped resources.
+    root = workflows.inspect_manifest(source)["manifest"]["root"]
+    original_def = workflows.library(source / "assets").get(root["id"], root["version"])["definition"]
+    mutated_nodes = deepcopy(original_def["nodes"])
+    mutated_nodes[0].pop("resources")
+    with pytest.raises(ValueError, match="node-scoped resources"):
+        evaluation.observer_candidate(
+            state, source, tmp_path / "mutated/assets", {"nodes": mutated_nodes}, _suite(name),
+        )
+
+
+def test_ablation_enumerates_and_refreshes_node_scoped_skill_resources(base, tmp_path):
+    state, _, _ = base
+    source, name = _preset(base, "troubleshoot-loop")
+    rca_path = "skills/ergora-root-cause-diagnosis/SKILL.md"
+    spec = {**_suite(name), "editable_text": [rca_path]}
+
+    units = evaluation.ablation_units(source, spec)
+    assert units and all(unit["selector"]["path"] == rca_path for unit in units)
+
+    root = workflows.inspect_manifest(source)["manifest"]["root"]
+    orig_bundle = workflows.library(source / "assets").get(root["id"], root["version"])
+    orig_text = (Path(orig_bundle["path"]) / rca_path).read_text(encoding="utf-8")
+    target_line = orig_text.splitlines()[-1]
+    patch = {"path": rca_path, "before": target_line, "after": target_line + " Record raw timestamps."}
+
+    revised = evaluation.observer_candidate(state, source, tmp_path / "revised/assets", patch, spec)
+    revised_root = revised["manifest"]["root"]
+    revised_bundle = workflows.library(Path(revised["path"]) / "assets").get(revised_root["id"], revised_root["version"])
+    dev_res, = revised_bundle["definition"]["nodes"][0]["resources"]
+    assert dev_res["id"] == "ergora-root-cause-diagnosis-skill"
+    assert dev_res["digest"] != orig_bundle["definition"]["nodes"][0]["resources"][0]["digest"]
+    by_path = {node["path"]: node for node in revised["composition"]["instances"]}
+    assert "Record raw timestamps." in by_path["root/develop"]["prompt"]
+    for review_path in ("root/review/structure-and-quality", "root/review/correctness-and-tests"):
+        assert "ergora-root-cause-diagnosis" not in by_path[review_path]["prompt"]

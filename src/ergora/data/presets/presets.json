@@ -46,7 +46,7 @@
       "workflows": [
         "ergora-template-forge"
       ],
-      "bundle_sha256": "9de8f7d6ae3047d761dd72a2ce62407bfa74fce48dcbcb3bd8463e4189cf379f"
+      "bundle_sha256": "0c00c662c5d0f073a021aac09d947a6ad4650dd62f2563dc0e376216319f08f2"
     },
     "training-optimization-loop": {
       "revise_from": "root/execute",
@@ -64,7 +64,7 @@
       "workflows": [
         "ergora-training-optimization-loop"
       ],
-      "bundle_sha256": "2465299be9ac04f4c5173dee88fc09ce630657731cf4794aa7d194df115a00f4",
+      "bundle_sha256": "fccca636d9d2957c582ee75b62787e9850e653524e1c2fd29c471b888da7abf0",
       "leaf_projections": {
         "root/review": "reviewer_factual_manifest"
       }
@@ -87,7 +87,7 @@
       "workflows": [
         "ergora-training-optimization-fork"
       ],
-      "bundle_sha256": "492d234cd2dd79f7b4c1be359e477ac466b35782249c5cbdaff95b4ff3f80f9a",
+      "bundle_sha256": "0058b8f50379997762efe3da0856cfde92c5d1828ef35bf7a870f99e92e8ce84",
       "trial_roles": {
         "writer": "root/calibrate",
         "reviewer": "root/review"
@@ -109,14 +109,14 @@
       "workflows": [
         "ergora-inference-optimization-loop"
       ],
-      "bundle_sha256": "e11c40c9039cfd5dcabe15068ab7d988673a6528bd5ad24bffc1b1b6809b1491",
+      "bundle_sha256": "d5ddbd21a0cdaf1127aff9380b0787a543384c1534fd4234afa7879d9cd68207",
       "leaf_projections": {
         "root/review": "reviewer_factual_manifest"
       }
     },
     "dev-loop": {
       "revise_from": "root/develop",
-      "description": "Closed-loop planning, development, and skill-composable troubleshooting pairing an autonomous workspace implementer with an independent host-evidence-bound read-only reviewer.",
+      "description": "Closed-loop planning, development, and skill-composable troubleshooting pairing an autonomous workspace implementer with embedded 2-axis parallel cross-vendor read-only review.",
       "runtime": "workspace-loop",
       "root": "ergora-dev-loop",
       "agents": [
@@ -128,7 +128,7 @@
         "ergora-orthogonal-review-compact",
         "ergora-dev-loop"
       ],
-      "bundle_sha256": "8dd0aebe0c47342c478b0443a6a093d8e135f48d6403f91d9744c9d455b4c0c9"
+      "bundle_sha256": "09de4baa80466c3238f8f6e97f0035a698bb104805ec22de0a783d2ee7617e5a"
     },
     "troubleshoot-loop": {
       "revise_from": "root/develop",
@@ -144,7 +144,7 @@
         "ergora-orthogonal-review-compact",
         "ergora-troubleshoot-loop"
       ],
-      "bundle_sha256": "3a4abf761af2a226ce1ab4bbc20d621a80be4c38d10f9ab97f1c5dc08770b998"
+      "bundle_sha256": "a81ff9b520fc6d3c42020925765c08d232e243236d9cba14c045d979bff75eca"
     },
     "ergora-design-council": {
       "common_premise": true,
@@ -158,7 +158,7 @@
       "workflows": [
         "ergora-design-council"
       ],
-      "bundle_sha256": "123576790cecc399b1a72f9bb5dc22eecdf0965442c07899700aaa373c0553df",
+      "bundle_sha256": "e49a5834ca1cf70047e971a7c2d6272e5e3b346b25fa2f033464e600f9252ea0",
       "leaf_projections": {
         "root/composition": "reviewer_factual_manifest",
         "root/reliability": "reviewer_factual_manifest"
