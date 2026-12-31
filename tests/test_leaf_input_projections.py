@@ -5709,3 +5709,47 @@ def test_static_first_three_zone_prompt_ordering_and_assumption_challenge_gate(t
     assert "Optional assumption_challenge fields" not in _task_context.shared_task_prefix(opt_run, dev_leaf["path"]).decode("utf-8")
     opt_run["admission"]["measurement_contract"]["amendable_rules"] = {"parity": {"kind": "parity_tolerance"}}
     assert "Optional assumption_challenge fields" in _task_context.shared_task_prefix(opt_run, dev_leaf["path"]).decode("utf-8")
+
+    # 4. read_bound_leaf_task verifies BOTH new static-first dispatches (requiring compact_sources=True)
+    #    AND pre-upgrade historical dispatches (legacy header + ledger_window-gated compact_sources).
+    manifest = workflow_definitions.inspect_manifest(run_dir / "manifest", material=True, include_inventory=True)
+    scoped_ev = _agent_receipts.scoped_evidence(run, dev_leaf["path"])
+    envelope = {
+        "parent_run_id": run["run_id"], "instance": dev_leaf["path"], "dispatch_round": 1,
+        "inputs_extra": {}, "upstream": [],
+    }
+    new_dir = run_dir / "inputs" / "s9001-new-layout"
+    workflow_definitions.stage_manifest_input(
+        manifest, dev_leaf["path"], task_r1.content, new_dir, 262_144,
+        manifest_digest=run["manifest_digest"], inventory_root=run_dir, leaf_envelope=envelope,
+        shared_task_bytes=task_r1.shared_size, compact_sources=True, operator_evidence=scoped_ev,
+    )
+    new_prepared = workflow_definitions.inspect_input(new_dir, material=True, expected_owner=str(run_dir))
+    assert _agent_receipts.read_bound_leaf_task(new_prepared, run, dev_leaf, 1, run_dir)[0] == 1
+    bad_new = json.loads(json.dumps(new_prepared))
+    bad_new["request"].pop("compact_sources", None)
+    with pytest.raises(_agent_receipts.ReceiptVerificationError, match="resource rendering differs from admission"):
+        _agent_receipts.read_bound_leaf_task(bad_new, run, dev_leaf, 1, run_dir)
+
+    legacy_shared = _task_context.shared_task_prefix(run, dev_leaf["path"])
+    legacy_hdr = ("\n".join(_agent_receipts.task_header(run, dev_leaf, 1, legacy=True)) + "\n").encode("utf-8")
+    legacy_task = legacy_shared + legacy_hdr + b"\nLegacy body\n"
+    legacy_dir = run_dir / "inputs" / "s9002-legacy-layout"
+    workflow_definitions.stage_manifest_input(
+        manifest, dev_leaf["path"], legacy_task, legacy_dir, 262_144,
+        manifest_digest=run["manifest_digest"], inventory_root=run_dir, leaf_envelope=envelope,
+        shared_task_bytes=len(legacy_shared), compact_sources=False, operator_evidence=scoped_ev,
+    )
+    legacy_prepared = workflow_definitions.inspect_input(legacy_dir, material=True, expected_owner=str(run_dir))
+    assert _agent_receipts.read_bound_leaf_task(legacy_prepared, run, dev_leaf, 1, run_dir)[0] == 1
+    run_with_window = {**run, "admission": {**run["admission"], "ledger_window": 4}}
+    with pytest.raises(_agent_receipts.ReceiptVerificationError, match="resource rendering differs from admission"):
+        _agent_receipts.read_bound_leaf_task(legacy_prepared, run_with_window, dev_leaf, 1, run_dir)
+    legacy_compact_dir = run_dir / "inputs" / "s9003-legacy-compact"
+    workflow_definitions.stage_manifest_input(
+        manifest, dev_leaf["path"], legacy_task, legacy_compact_dir, 262_144,
+        manifest_digest=run["manifest_digest"], inventory_root=run_dir, leaf_envelope=envelope,
+        shared_task_bytes=len(legacy_shared), compact_sources=True, operator_evidence=scoped_ev,
+    )
+    legacy_compact = workflow_definitions.inspect_input(legacy_compact_dir, material=True, expected_owner=str(run_dir))
+    assert _agent_receipts.read_bound_leaf_task(legacy_compact, run_with_window, dev_leaf, 1, run_dir)[0] == 1

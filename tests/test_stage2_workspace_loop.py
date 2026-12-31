@@ -5127,34 +5127,42 @@ def test_rolling_feedback_notes_supersede_prior_reviewer_blockers_while_keeping_
     assert _projections.binding_note(r1_blocker) is True
     assert r1_blocker.get("status") != "superseded"
 
-    # Operator adds explicit guidance; operator-extend must NOT supersede open reviewer blockers.
+    # Operator adds explicit guidance; operator-extend and context-only transitions without fresh review
+    # must NOT supersede open reviewer blockers.
     run["feedback_notes"].append({"round": 2, "source": "operator-guidance", "note": "OP_KEEP_ZERO_COPY"})
     _progression.begin_next_round(run, source="operator-extend", note="Extend budget for profiling")
     assert run["round"] == 3
     r1_after_extend = next(n for n in run["feedback_notes"] if "R1_P1_STALE_LOCK" in n["note"])
     assert _projections.binding_note(r1_after_extend) is True and r1_after_extend.get("status") != "superseded"
 
-    # Next reviewer rejection supersedes prior reviewer binding blockers while keeping operator notes binding.
+    _progression.begin_next_round(
+        run, source="operator-acceptance", note="Retry without fresh review", review_context="CARRIED_CONTEXT_ONLY",
+    )
+    assert run["round"] == 4
+    r1_after_ctx = next(n for n in run["feedback_notes"] if "R1_P1_STALE_LOCK" in n["note"])
+    assert _projections.binding_note(r1_after_ctx) is True and r1_after_ctx.get("status") != "superseded"
+
+    # Next fresh reviewer rejection supersedes prior reviewer binding blockers while keeping operator notes binding.
     _progression.begin_next_round(
         run,
         source="independent-reviewer",
         note="",
-        review_blockers="R3_P1_NEW_REGRESSION: handle empty batch",
-        review_context="R3_CTX: update docstring",
+        review_blockers="R4_P1_NEW_REGRESSION: handle empty batch",
+        review_context="R4_CTX: update docstring",
     )
-    assert run["round"] == 4
+    assert run["round"] == 5
     r1_superseded = next(n for n in run["feedback_notes"] if "R1_P1_STALE_LOCK" in n["note"])
-    r3_active = next(n for n in run["feedback_notes"] if "R3_P1_NEW_REGRESSION" in n["note"])
+    r4_active = next(n for n in run["feedback_notes"] if "R4_P1_NEW_REGRESSION" in n["note"])
     op_note = next(n for n in run["feedback_notes"] if "OP_KEEP_ZERO_COPY" in n["note"])
     assert r1_superseded["status"] == "superseded" and _projections.binding_note(r1_superseded) is False
-    assert r3_active.get("status") is None and _projections.binding_note(r3_active) is True
+    assert r4_active.get("status") is None and _projections.binding_note(r4_active) is True
     assert op_note.get("status") is None and _projections.binding_note(op_note) is True
 
     dispatched = _projections.dispatch_notes(run, develop_leaf)
     dispatched_text = "\n".join(item["note"] for item in dispatched)
     assert "R1_P1_STALE_LOCK" not in dispatched_text
-    assert "R3_P1_NEW_REGRESSION" in dispatched_text and "OP_KEEP_ZERO_COPY" in dispatched_text
+    assert "R4_P1_NEW_REGRESSION" in dispatched_text and "OP_KEEP_ZERO_COPY" in dispatched_text
 
     prompt = _tasks.build_leaf_task(run, develop_leaf).content.decode("utf-8")
     assert "R1_P1_STALE_LOCK" not in prompt
-    assert "R3_P1_NEW_REGRESSION" in prompt and "OP_KEEP_ZERO_COPY" in prompt
+    assert "R4_P1_NEW_REGRESSION" in prompt and "OP_KEEP_ZERO_COPY" in prompt
