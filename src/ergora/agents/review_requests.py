@@ -419,7 +419,7 @@ def report(state: State, project_id: str, source: Path, *, source_kind: str, sou
         selected[path] = agent["definition"]
     task_sha256 = hashlib.sha256(_task(material, source_kind, source_sha256, manifest_digest)).hexdigest()
     root = composition["root"]
-    bundled = next((item for item in workflow_definitions.presets_by_id().values() if root in item["workflows"]), None)
+    bundled = workflow_definitions.preset_for_workflow(workflow_definitions.presets_by_id(), root)
     workflow = {**root, **({"preset": bundled["id"]} if bundled else {}), **findings.response_binding(composition)}
     review_run = {"workflow": workflow, "leaves": list(members.values())}
     branches = []

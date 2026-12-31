@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-troubleshoot-loop",
-  "version": "1.0.25",
+  "version": "1.0.28",
   "description": "Diagnose and repair a failure in one workspace, then independently review the original repro and delivered outcome.",
   "resources": [
     {
@@ -82,13 +82,11 @@
     {
       "id": "review",
       "ref": {
-        "kind": "agent",
-        "id": "ergora-dev-reviewer",
-        "version": "1.0.13",
-        "digest": "a33488fb99694843b575b9c2ae0d417eca78a607463f2bf69d8c54a10ea17ae5"
+        "kind": "workflow",
+        "id": "ergora-orthogonal-review-compact",
+        "version": "1.0.11",
+        "digest": "3a50c08878055e8538ba3b32dc395bcf887f66c631b27dc5028eaad4f4d93e06"
       },
-      "role": "reviewer",
-      "review_requirement": "required",
       "depends_on": [
         "develop"
       ],
@@ -104,15 +102,6 @@
             }
           }
         }
-      },
-      "permissions": {
-        "read": [
-          "workspace",
-          "definitions"
-        ],
-        "write": [],
-        "shell": false,
-        "network": []
       }
     }
   ]

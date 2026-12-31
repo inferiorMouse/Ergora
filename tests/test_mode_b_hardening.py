@@ -2007,9 +2007,11 @@ def test_workspace_writer_budget_reaches_prompt_ticket_and_invocation(campaign, 
     now = 10.0
     ctx = ExecContext(state, directory, clock=lambda: now)
     writer = next(item for item in run["leaves"] if ws_identity.workspace_authorized(run["config"], item))
-    reviewer = next(item for item in run["leaves"] if item.get("review_requirement") == "required")
+    reviewers = [item for item in run["leaves"] if item.get("review_requirement") == "required"]
+    reviewer = reviewers[0]
     if done:
-        run["node_states"][reviewer["path"]].update(status="completed", completed_round=run["round"])
+        for rev in reviewers:
+            run["node_states"][rev["path"]].update(status="completed", completed_round=run["round"])
     policies = run["admission"]["resolved_timeouts"]
     policy = policies[writer["path"]]
     _staging._sample_campaign_time(run, ctx, writer, policy, now)
@@ -2130,7 +2132,7 @@ def test_writer_drops_frozen_lesson_before_binding_evidence_at_exact_prompt_limi
     opened = engine.start_run(state, raw_config=config, options=opts)
     directory, run = _store.load_run_state(State(state.root), opened["run_id"])
     composition = workflows.inspect_manifest(directory / "manifest", material=True)["composition"]
-    writer, reviewer = run["leaves"]
+    writer, reviewer, *_ = run["leaves"]
     upstream = ["", _tasks.UPSTREAM_HEADING, "Original evidence 证据" * 64]
     context = (upstream, {}, None)
     full = _tasks._fit_leaf_task(run, composition, writer, context)
@@ -2170,7 +2172,14 @@ def test_dev_dispatch_selects_optional_cases_once_after_admission_and_replays_fr
         if path == "root/develop":
             commit(repo, 1)
             return {"status": "succeeded", "result": {"summary": "Updated candidate"}}
-        return {"status": "succeeded", "result": {"summary": "Reviewed", "decision": "approve"}}
+        return {
+            "status": "succeeded",
+            "result": {
+                "summary": "Reviewed",
+                "decision": "approve",
+                "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})},
+            },
+        }
 
     monkeypatch.setattr(_task_context.shared_cases, "sibling_pointers", select)
     opened = engine.start_run(state, raw_config=config, options=engine.StartOptions(auto_advance=False, leaf_runner=runner))
@@ -2178,7 +2187,8 @@ def test_dev_dispatch_selects_optional_cases_once_after_admission_and_replays_fr
     run = engine.advance_run(state, opened["run_id"], leaf_runner=runner)
     assert run["status"] == "completed", run.get("stop_reason")
     marker = "[ADVISORY ONLY] shared-case://peer/1"
-    assert marker in tasks["root/develop"] and marker not in tasks["root/review"]
+    assert marker in tasks["root/develop"]
+    assert all(marker not in tasks[p] for p in ("root/review/structure-and-quality", "root/review/correctness-and-tests"))
     _, cold = _store.load_run_state(State(state.root), opened["run_id"])
     writer = next(leaf for leaf in cold["leaves"] if leaf["path"] == "root/develop")
     attempt = cold["node_states"][writer["path"]]["last_run_id"]
@@ -2231,6 +2241,20 @@ def test_revision_preserves_multiline_obligation_and_frozen_candidate_without_st
         if attempt["workspace_dir"] is not None:
             commit(repo, number)
             return {"status": "succeeded", "result": {"summary": "Updated candidate"}}
+        if workflow == "dev-loop":
+            if number == 1 and path.endswith("correctness-and-tests"):
+                resp = json.dumps({
+                    "findings": [{
+                        "axis": "correctness", "severity": "P1", "file": "model.py", "line": 1,
+                        "summary": finding, "trigger": "restart", "fix": "restore the original ID.",
+                    }],
+                    "evidence": ["checked model.py"], "limitations": [],
+                })
+                return {"status": "succeeded", "result": {"summary": "Reviewed", "decision": "request-changes", "artifacts": {"response": resp}}}
+            return {"status": "succeeded", "result": {
+                "summary": "Reviewed", "decision": "approve",
+                "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})},
+            }}
         return {"status": "succeeded", "result": {
             "summary": "Reviewed", "decision": "request-changes" if number == 1 else "approve",
             "artifacts": {"response": ("Context\n" * 1800 + finding + "\n\nP2 Optional refactor") if number == 1 else "Fixed"},
@@ -2244,11 +2268,12 @@ def test_revision_preserves_multiline_obligation_and_frozen_candidate_without_st
     directory, run = _store.load_run_state(State(state.root), finished["run_id"])
     assert run["status"] == "completed" and run["round"] == 2, run.get("stop_reason")
     bound, = [item["note"] for item in run["feedback_notes"] if _projections.binding_note(item)]
-    assert finding in bound and "Optional refactor" not in bound
-    writer, reviewer = run["leaves"]
+    expected_finding = json.dumps(finding)[1:-1] if workflow == "dev-loop" else finding
+    assert expected_finding in bound and "Optional refactor" not in bound
+    writer, reviewer, *_ = run["leaves"]
     for leaf in (writer, reviewer):
         prompt = prompts[2, leaf["path"]]
-        assert finding in prompt
+        assert expected_finding in prompt
         assert "Revision-round scope freeze" not in prompt and "Treat independent-reviewer notes" not in prompt
     _tasks.verify_leaf_task_prefix(prompts[2, writer["path"]].encode(), run, writer, 2, [])
     artifact = run["node_states"][writer["path"]]["workspace_artifact"]
@@ -2264,7 +2289,7 @@ def test_repeated_waits_reuse_original_grants_and_reject_wrong_operation_or_sele
     config.update(workflow="dev-loop", budget={"max_rounds": 1})
     if custom_writer:
         inspector = workflow_support.analysis_agent(state, tmp_path, "inspector")
-        _, reviewer = workflows.install_preset(state, "dev-loop")["agents"]
+        _, reviewer, _ = workflows.install_preset(state, "dev-loop")["agents"]
         permissions = {**workflow_support.READ, "write": ["workspace"], "shell": True}
         definition = workflow_support.definition("custom-inspection", [
             {**workflow_support.leaf("develop", inspector), "role": "inspector", "permissions": permissions},
@@ -2279,7 +2304,16 @@ def test_repeated_waits_reuse_original_grants_and_reject_wrong_operation_or_sele
     def runner(req):
         leaf = req["leaf"]
         if leaf["path"] != "root/develop":
-            return {"status": "succeeded", "summary": "Done", "verdict": "approve"}
+            return {
+                "status": "succeeded",
+                "summary": "Done",
+                "verdict": "approve",
+                "result": {
+                    "summary": "Done",
+                    "decision": "approve",
+                    "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})},
+                },
+            }
         drop = Path(req["round_evidence_dir"])
         assert not any(drop.iterdir())
         calls.append(req["task_text"])
@@ -2308,7 +2342,7 @@ def test_repeated_waits_reuse_original_grants_and_reject_wrong_operation_or_sele
     assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
     assert len(calls) == 3 and "Resolution 2" in calls[-1] and "Check operation 2" in calls[-1]
     directory, run = _store.load_run_state(State(state.root), run["run_id"])
-    writer, reviewer = run["leaves"]
+    writer, reviewer, *_ = run["leaves"]
     ctx = ExecContext(state, directory)
 
     def grants(leaf):
@@ -2376,8 +2410,17 @@ def test_wait_catalog_checks_attachment_exclusions_before_opaque_ids_and_again_o
     attempts = []
 
     def runner(req):
-        if req["leaf"]["path"] == "root/review":
-            return {"status": "succeeded", "summary": "Done", "verdict": "approve"}
+        if req["leaf"]["role"] == "reviewer":
+            return {
+                "status": "succeeded",
+                "summary": "Done",
+                "verdict": "approve",
+                "result": {
+                    "summary": "Done",
+                    "decision": "approve",
+                    "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})},
+                },
+            }
         attempts.append(req["task_text"])
         if len(attempts) == 1:
             commit(repo, 1)
@@ -2397,7 +2440,7 @@ def test_wait_catalog_checks_attachment_exclusions_before_opaque_ids_and_again_o
     run = engine.advance_run(state, run["run_id"], leaf_runner=runner)
     assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
     directory, run = _store.load_run_state(state, run["run_id"])
-    writer, reviewer = run["leaves"]
+    writer, reviewer, *_ = run["leaves"]
     ctx = ExecContext(state, directory)
 
     def catalog_for(leaf):

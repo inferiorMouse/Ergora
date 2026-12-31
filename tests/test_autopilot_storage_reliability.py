@@ -290,7 +290,14 @@ class _Development:
             self.value += 1
             commit_files(self.repo, f"impl change {self.value}", {"app.py": f"VALUE = {self.value}\n"})
             return {"status": "succeeded", "result": {"summary": "implemented"}}
-        return {"status": "succeeded", "result": {"summary": "approved", "verdict": "approve"}}
+        return {
+            "status": "succeeded",
+            "result": {
+                "summary": "approved",
+                "verdict": "approve",
+                "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})},
+            },
+        }
 
     def start(self, script: str, *, runner=None, **settings: Any) -> dict[str, Any]:
         return engine.start_run(
@@ -763,7 +770,14 @@ def test_no_git_subprocess_while_holding_state_lock(
         if req["leaf"]["role"] == "implementer":
             commit_files(repo, "impl", {"app.py": "VALUE = 3\n"})
             return {"status": "succeeded", "result": {"summary": "done"}}
-        return {"status": "succeeded", "result": {"summary": "ok", "verdict": "approve"}}
+        return {
+            "status": "succeeded",
+            "result": {
+                "summary": "ok",
+                "verdict": "approve",
+                "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})},
+            },
+        }
 
     completed = engine.start_run(
         state,

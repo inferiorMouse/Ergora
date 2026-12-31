@@ -515,7 +515,6 @@ def test_mode_a_blind_review_presets_stay_pristine_and_four_family_contracts_hol
         "ergora-structure-quality-reviewer",
         "ergora-correctness-test-reviewer",
         "ergora-review-triage-reviewer",
-        "ergora-dev-reviewer",
         "ergora-measurement-reviewer",
     )
     for agent_id in blind_review_agents:

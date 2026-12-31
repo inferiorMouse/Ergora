@@ -534,7 +534,7 @@ def test_direct_replay_cannot_remove_a_restricted_source_leaf_before_projecting(
     original = workflows.inspect_manifest(source, material=True)["composition"]
     revised = retrospectives.observer_candidate(state, source, tmp_path / "arm/assets", patch, spec)
     policy = {"root/plan": "lead_calibration", "root/produce": "default", "root/inspect": "default"}
-    with pytest.raises(ValueError, match="Restricted source projection"):
+    with pytest.raises(ValueError, match="Restricted source projection|Required output dependency"):
         evaluation.workflow_replay(Path(revised["path"]), spec, tmp_path / "attempt", lambda *_: pytest.fail("dispatched"),
                                    observer_budget.ObserverBudget.from_task(30, 1000, 1, 1), _LIMITS,
                                    source_composition=original, source={"leaf_projections": policy})
@@ -575,8 +575,8 @@ def test_a_revision_cannot_add_a_writer_after_the_independent_review(base, tmp_p
     root = workflows.inspect_manifest(source)["manifest"]["root"]
     original = workflows.library(source / "assets").get(name, root["version"])["definition"]
     nodes = original["nodes"]
-    writer = next(n for n in nodes if n["permissions"]["write"])
-    review = next(n for n in nodes if n["role"] == "reviewer")
+    writer = next(n for n in nodes if n.get("permissions", {}).get("write"))
+    review = next(n for n in nodes if n["id"] == "review")
     nodes.append({**writer, "id": "late-write", "depends_on": [review["id"]]})
     with pytest.raises(ValueError, match="writer|verification"):
         retrospectives.observer_candidate(state, source, tmp_path / "extra/assets", {"nodes": nodes}, _suite(name))
@@ -787,10 +787,16 @@ def _workspace_result(checked, budget, projections):
         result = {"summary": "measured", "artifacts": {"response": "ready"}}
         if leaf["role"] == "reviewer":
             result["decision"] = "approve"
+            if leaf.get("response_contract") == "engineering-review-v1":
+                result["artifacts"]["response"] = json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})
         leaves[leaf["path"]] = {**_PINS, "tokens": 10, "prompt_bytes": 1, "prompt": "p",
                                 "prompt_sha256": sha256_bytes(b"p"), "result": result, "result_sha256": wf.sha(result)}
-    root = next(n for n in checked["composition"]["instances"] if n["path"] == "root")
-    outputs = {key: leaves["root/" + binding["node"]]["result"] for key, binding in root["outputs"].items()}
+    from ergora.graph import kernel
+
+    completed = {path: {"result": row["result"]} for path, row in leaves.items()}
+    frame = kernel.RoundFrame({"task": ""}, 1, completed)
+    frame.progress(kernel.RoundPlan(checked["composition"]["instances"]))
+    outputs = frame.completed["root"]
     return {"status": "completed", "leaves": leaves, "outputs": outputs, "host_observation": {"new_behavior": False},
             "leaf_projections": projections}
 
@@ -809,7 +815,11 @@ def test_original_run_policy_and_live_runner_preflight_survive_cold_replay(base,
     checked = workflows.inspect_manifest(source, material=True)
     root = checked["manifest"]["root"]
     policy = _projections.validate_run_projections(run)
-    assert policy == {"root/develop": "lead_calibration", "root/review": "reviewer_factual_manifest"}
+    assert policy == {
+        "root/develop": "lead_calibration",
+        "root/review/structure-and-quality": "reviewer_factual_manifest",
+        "root/review/correctness-and-tests": "reviewer_factual_manifest",
+    }
     fixture = tmp_path / "fixture"
     fixture.mkdir()
     (fixture / "value").write_text("original")
@@ -818,6 +828,12 @@ def test_original_run_policy_and_live_runner_preflight_survive_cold_replay(base,
     spec.pop("replay_endpoint")
     for case in spec["cases"]:
         case["input"]["workspace_sha256"] = digest
+        case["required"] = {
+            "result": {
+                "root/review/structure-and-quality": {"result": {"decision": "approve"}},
+                "root/review/correctness-and-tests": {"result": {"decision": "approve"}},
+            }
+        }
         case["quality"] = {"develop": {"oracle": "development"}}
     suite = tmp_path / "suite.json"
     suite.write_text(json.dumps(spec))
@@ -836,7 +852,7 @@ def test_original_run_policy_and_live_runner_preflight_survive_cold_replay(base,
     changed[-1]["id"] = "different-reviewer"
     outputs = deepcopy(installed["definition"]["outputs"])
     outputs["result"]["node"] = "different-reviewer"
-    with pytest.raises(ValueError, match="Restricted source projection"):
+    with pytest.raises(ValueError, match="Restricted source projection|Required output dependency"):
         retrospectives.observer_candidate(state, source, tmp_path / "revision/assets", {"nodes": changed, "outputs": outputs},
                                           spec, source=source_pin)
     for path in policy:
@@ -863,7 +879,7 @@ def test_original_run_policy_and_live_runner_preflight_survive_cold_replay(base,
                                             lambda *_: pytest.fail("data-only dispatch"), unavailable)
         assert not calls
     runner = evaluation.WorkspaceRunner({digest: fixture}, execute, grade, shell_egress="enforced")
-    downgraded = {**policy, "root/review": "default"}
+    downgraded = {**policy, "root/review/structure-and-quality": "default"}
     drift = replace(runner, execute=lambda checked, inputs, work, budget, limits: _workspace_result(checked, budget, downgraded))
     rejected = evaluation.workflow_replay(source, spec, tmp_path / "drift", drift,
                                           observer_budget.ObserverBudget.from_task(30, 1000, 1, 1), _LIMITS, source=source_pin)
@@ -1310,7 +1326,9 @@ def test_challenger_only_host_check_is_preflighted_before_reservation(base, tmp_
     runner, paths, *_ = certified_workspace
     projects.create(state, "demo", next(iter(runner.sources.values())))
     preset = workflows.install_preset(state, "dev-loop")["root"]
-    writer, reviewer = workflows.get(state, preset["id"], preset["version"])["definition"]["nodes"]
+    writer, review_node = workflows.get(state, preset["id"], preset["version"])["definition"]["nodes"]
+    compact_doc = workflows.get(state, review_node["ref"]["id"], review_node["ref"]["version"])["definition"]
+    reviewer = {**compact_doc["nodes"][0], "id": "review"}
     writer["id"] = "author-and-pack"
     required = {**reviewer, "depends_on": [writer["id"]], "inputs": {"task": {"node": writer["id"], "output": "result"}}}
     advisory = {**required, "id": "adversarial-stress-auditor", "review_requirement": "advisory"}

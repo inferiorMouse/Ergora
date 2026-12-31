@@ -9,7 +9,7 @@ import re
 import shutil
 import stat
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack, suppress
 from copy import deepcopy
 from dataclasses import dataclass
@@ -455,6 +455,93 @@ def presets_by_id() -> dict[str, dict]:
     if len(catalog) != len(entries):
         raise ValueError("Bundled workflow catalog contains duplicate preset IDs")
     return catalog
+
+
+def _preset_entrypoints(item: Mapping[str, Any]) -> tuple[dict[str, Any], ...]:
+    """Return valid top-level workflow refs for a preset.
+
+    Only review-leaves presets expose standalone variant entrypoints (full/compact/triaged);
+    all other presets admit only their declared root workflow.
+    """
+    if item.get("runtime") == "review-leaves":
+        return tuple(item.get("workflows", ()))
+    root = item.get("root")
+    return (root,) if isinstance(root, dict) else ()
+
+
+def preset_for_workflow(
+    catalog: Mapping[str, dict[str, Any]],
+    ref: dict[str, Any],
+    *,
+    preset_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Resolve the owning preset for a workflow reference independent of catalog order."""
+    if preset_id is not None:
+        item = catalog.get(preset_id)
+        return item if item is not None and ref in _preset_entrypoints(item) else None
+    exact = [item for item in catalog.values() if item.get("root") == ref]
+    if exact:
+        return sorted(exact, key=lambda item: str(item.get("id", "")))[0]
+    members = [item for item in catalog.values() if ref in _preset_entrypoints(item)]
+    if not members:
+        return None
+    members.sort(key=lambda item: (item.get("runtime") != "review-leaves", str(item.get("id", ""))))
+    return members[0]
+
+
+def preset_for_workflow_id(
+    catalog: Mapping[str, dict[str, Any]],
+    workflow: str,
+    version: str | None = None,
+) -> dict[str, Any] | None:
+    """Resolve a preset by preset ID or workflow ID/version independent of catalog order."""
+    if workflow in catalog:
+        return catalog[workflow]
+    exact = [
+        item for item in catalog.values()
+        if item["root"]["id"] == workflow and version in (None, item["root"]["version"])
+    ]
+    if exact:
+        return sorted(exact, key=lambda item: str(item.get("id", "")))[0]
+    members = [
+        item for item in catalog.values()
+        if any(ref["id"] == workflow and version in (None, ref["version"]) for ref in _preset_entrypoints(item))
+    ]
+    if not members:
+        return None
+    members.sort(key=lambda item: (item.get("runtime") != "review-leaves", str(item.get("id", ""))))
+    return members[0]
+
+
+@cache
+def _cached_bundled_compact_bindings(
+    presets_root: Path,
+    catalog_sha256: str,
+) -> tuple[dict[tuple[str, str, str], str], dict[str, tuple[str, str, str]]]:
+    del catalog_sha256
+    raw_catalog = definition_bundles.read_json(presets_root / "presets.json")["presets"]
+    catalog = inspect_preset_catalog(presets_root, raw_catalog, skills=False)
+    compact_roots: dict[tuple[str, str, str], str] = {}
+    for item in catalog:
+        if item["runtime"] != "review-leaves" and any(
+            ref["id"] == "ergora-orthogonal-review-compact" for ref in item["workflows"]
+        ):
+            root = item["root"]
+            compact_roots[(root["id"], root["version"], root["digest"])] = item["id"]
+    agents_by_leaf: dict[str, tuple[str, str, str]] = {}
+    for leaf_id, agent_id in (
+        ("structure-and-quality", "ergora-structure-quality-reviewer"),
+        ("correctness-and-tests", "ergora-correctness-test-reviewer"),
+    ):
+        ref = preset_reference(presets_root, "agent", agent_id)
+        agents_by_leaf[leaf_id] = (ref["id"], ref["version"], ref["digest"])
+    return compact_roots, agents_by_leaf
+
+
+def bundled_compact_workspace_bindings() -> tuple[dict[tuple[str, str, str], str], dict[str, tuple[str, str, str]]]:
+    """Return shipped (root (id, version, digest) -> preset_id, leaf_id -> agent (id, version, digest))."""
+    catalog_bytes = read_regular_bytes(_PRESETS / "presets.json", max_bytes=1_048_576, reject_symlink_ancestors=True)
+    return _cached_bundled_compact_bindings(_PRESETS, hashlib.sha256(catalog_bytes).hexdigest())
 
 
 def preset_roles(preset: str | None) -> set[str] | None:

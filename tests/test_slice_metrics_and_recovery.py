@@ -238,7 +238,15 @@ def test_approved_candidate_requires_audited_budget_waiver(tmp_path, repo):
     def runner(attempt):
         if attempt["workspace_dir"]:
             commit(repo, **{"new.py": b"pass\n"})
-        return {"status": "succeeded", "result": {"summary": "Done", "decision": "approve"}}
+            return {"status": "succeeded", "result": {"summary": "Done"}}
+        return {
+            "status": "succeeded",
+            "result": {
+                "summary": "Done",
+                "decision": "approve",
+                "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})},
+            },
+        }
 
     raw = config(repo, hard_constraints={"slice": {"round": {"files": 0}}})
     run = engine.start_run(state, raw_config=raw, options=engine.StartOptions(leaf_runner=runner))
@@ -344,15 +352,27 @@ def test_readonly_retry_preserves_writer_and_is_bounded(tmp_path, repo, error, p
     projects.create(state, "demo", repo)
     calls = []
 
+    target_review = "root/review/structure-and-quality"
+
     def runner(attempt):
         path = attempt["leaf"]["path"]
         calls.append(path)
-        if path == "root/review" and (persist or calls.count(path) == 1):
+        if path == target_review and (persist or calls.count(path) == 1):
             return {"status": "failed", "error": error}
-        return {"status": "succeeded", "result": {"summary": "Done", "decision": "approve"}}
+        if attempt["leaf"]["role"] == "reviewer":
+            return {
+                "status": "succeeded",
+                "result": {
+                    "summary": "Done",
+                    "decision": "approve",
+                    "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})},
+                },
+            }
+        return {"status": "succeeded", "result": {"summary": "Done"}}
 
     run = engine.start_run(state, raw_config=config(repo), options=engine.StartOptions(leaf_runner=runner))
-    assert run["status"] == status and calls == ["root/develop"] + ["root/review"] * count
+    assert run["status"] == status
+    assert calls.count("root/develop") == 1 and calls.count(target_review) == count
     assert not run["in_flight_leaves"] and run["reconciliation"] is None
 
 
@@ -400,7 +420,7 @@ def test_restart_captures_orphaned_writer_after_verified_exit(tmp_path, repo, cl
         node = result["node_states"]["root/develop"]
         assert node["attempts"] == 1 and node["last_run_id"] == aid and not node.get("workspace_receipt")
         assert ws_identity.git_head(repo) == head and not list((directory / "artifacts/workspace").glob("ws-*.md"))
-        assert not result["node_states"]["root/review"]["attempts"]
+        assert not any(result["node_states"][p]["attempts"] for p in ("root/review/structure-and-quality", "root/review/correctness-and-tests"))
         return
     assert result["status"] == "failed" and result["reconciliation"] is None
     node = result["node_states"]["root/develop"]
@@ -518,6 +538,7 @@ def test_native_approval_gap_and_waiver_replay(tmp_path, repo, monkeypatch, sour
         reply = {"summary": "Complete", "artifacts": {"response": "Checked"}}
         if request.role == "reviewer":
             reply["decision"] = "approve"
+            reply["artifacts"]["response"] = json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})
         else:
             commit(repo, **{"new.py": b"pass\n"})
         return workspace_reply(request, reply, omit_last_byte=len(calls) == 2)
@@ -525,8 +546,11 @@ def test_native_approval_gap_and_waiver_replay(tmp_path, repo, monkeypatch, sour
     monkeypatch.setattr(AntigravityBackend, "command", command)
     settle = _scheduler.commit_single_leaf_in_batch_locked
 
+    interrupted_leaf = []
+
     def interrupt(ctx, latest, ticket, outcome, elapsed, **kwargs):
-        if ticket.leaf["role"] == "reviewer":
+        if ticket.leaf["role"] == "reviewer" and not interrupted_leaf:
+            interrupted_leaf.append(ticket.leaf["path"])
             assert outcome.status == "succeeded" and not outcome.failure_kind, outcome
             audit = state.root / "runs" / (ticket.agent_run_id + ".mcp-native.jsonl")
             if fault == "tampered":
@@ -544,19 +568,20 @@ def test_native_approval_gap_and_waiver_replay(tmp_path, repo, monkeypatch, sour
         with pytest.raises(RuntimeError, match="Interrupt after native approval"):
             engine.advance_run(state, rid)
     failed = engine.advance_run(state, rid)
+    target_rev = interrupted_leaf[0]
     if fault != "gap":
         assert failed["status"] == "needs_reconciliation"
-        assert not engine.is_retry_target_eligible(state, failed, "root/review")
+        assert not engine.is_retry_target_eligible(state, failed, target_rev)
         return
     assert failed["status"] == "awaiting_acceptance" and not failed["reconciliation"], failed["stop_reason"]
-    assert not engine.is_retry_target_eligible(state, failed, "root/review")
-    assert calls == ["implementer", "reviewer"]
+    assert not engine.is_retry_target_eligible(state, failed, target_rev)
+    assert calls == ["implementer", "reviewer", "reviewer"]
     accepted = engine.decide_run(state, rid, "approve", engine.DecisionOptions(slice_budget_waiver="Atomic change"))
     assert accepted["status"] == "completed"
     exported = handoff.export_execution_handoff(state, rid, kind="development-work")
     assert handoff.inspect_handoff(state, rid, exported["handoff_id"]) == exported
     mutate_run(state, rid, lambda doc: doc["decision_history"][-1].pop("slice_budget_waiver"))
-    with pytest.raises(ValueError, match="audited final waiver"):
+    with pytest.raises(ValueError, match="audited final waiver|Committed decision history contradicts the event log"):
         handoff.inspect_handoff(state, rid, exported["handoff_id"])
 
 
@@ -583,6 +608,17 @@ def test_native_review_never_requires_writer_log_delivery(tmp_path, repo, monkey
         reply = {"summary": "Complete", "artifacts": {"response": "Checked"}}
         if request.role == "reviewer":
             reply["decision"] = decision
+            if decision == "request-changes":
+                axis = "architecture" if "structure-and-quality" in request.prompt else "correctness"
+                reply["artifacts"]["response"] = json.dumps({
+                    "findings": [{
+                        "axis": axis, "severity": "P1", "file": "new.py", "line": 1,
+                        "summary": "Missing check", "trigger": "Import new.py", "fix": "Add check",
+                    }],
+                    "evidence": ["checked new.py"], "limitations": [],
+                })
+            else:
+                reply["artifacts"]["response"] = json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})
             return workspace_reply(request, reply, omit_evidence=len(calls) == 2)
         commit(repo, **{"new.py": b"pass\n"})
         argv, stdin = workspace_reply(request, reply)
@@ -593,9 +629,11 @@ def test_native_review_never_requires_writer_log_delivery(tmp_path, repo, monkey
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
     run = engine.start_run(state, raw_config=native_development_config(repo))
-    reviewer = run["node_states"]["root/review"]
-    assert reviewer["status"] == "completed" and reviewer["verdict"] == decision, run["stop_reason"]
-    assert calls == ["implementer", "reviewer"]
+    review_paths = ("root/review/structure-and-quality", "root/review/correctness-and-tests")
+    for rpath in review_paths:
+        reviewer = run["node_states"][rpath]
+        assert reviewer["status"] == "completed" and reviewer["verdict"] == decision, run["stop_reason"]
+    assert calls == ["implementer", "reviewer", "reviewer"]
     writer = run["node_states"]["root/develop"]
     directory = _store.run_dir(state, run["run_id"]) / "artifacts"
     manifest = json.loads((directory / f"workspace/evidence-{writer['last_run_id']}.json").read_bytes())
@@ -605,7 +643,7 @@ def test_native_review_never_requires_writer_log_delivery(tmp_path, repo, monkey
     review = next(leaf for leaf in run["leaves"] if leaf["role"] == "reviewer")
     receipt = _agent_receipts.verify_agent_leaf(state, run, review)
     assert all(item not in markdown + receipt.task for item in (b"parity.tsv", b"check.log", b"a\tb\n", b"check passed"))
-    assert not engine.is_retry_target_eligible(state, run, "root/review")
+    assert all(not engine.is_retry_target_eligible(state, run, rpath) for rpath in review_paths)
 
 
 def test_round_hygiene_backfills_missing_oversized_objects_without_weakening_materialization(repo):

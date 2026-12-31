@@ -749,7 +749,7 @@ def test_binding_requires_an_explicit_provider_and_model(model):
     ("training-optimization-loop", "review", "gemini-4-neon-high", "high", "medium"),
     ("training-optimization-fork", "propose", "gemini-4-neon-xhigh", "xhigh", "high"),
     ("template-forge", "adversarial-stress-auditor", "gemini-4-neon-xhigh", "xhigh", "high"),
-    ("troubleshoot-loop", "review", "gemini-4-neon-high", "high", "medium"),
+    ("troubleshoot-loop", "review/structure-and-quality", "gemini-4-neon-high", "high", "medium"),
     ("evidence-report", "author", "gemini-4-neon-high", "high", "medium"),
 ])
 def test_pi_admission_on_bundled_gemini_leaves_preserves_switch_and_effort_floor(
@@ -764,7 +764,8 @@ def test_pi_admission_on_bundled_gemini_leaves_preserves_switch_and_effort_floor
                             b"Check the supplied evidence.", source, 1_000_000)
     config = profiles.normalize_config({"project": "demo-proj", "workflow": preset, "goal": "Review",
         "routing": {"node_overrides": {"root/" + leaf: {"backend": "pi", "model": MODEL, "effort": "xhigh"}}}})
-    role = next(node["role"] for node in workflow["nodes"] if node["id"] == leaf)
+    preview = workflows.preview(state.root, root["id"], root["version"], grant)
+    role = next(node["role"] for node in preview["instances"] if node["path"] == "root/" + leaf)
     route = _routing.routing_for_leaf(config["routing"], role, leaf_path="root/" + leaf)
     route["reason"] = route.pop("backend_reason")
     doc = run_admission.check_input(state, "demo-proj", source, mode="text-only", **route)

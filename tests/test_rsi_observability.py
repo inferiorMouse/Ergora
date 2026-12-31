@@ -543,9 +543,18 @@ def archived_writer_run(tmp_path):
         if leaf["role"] == "implementer":
             commit_files(repo, f"round {number}", {"src/core.py": "pass\n" * number})
             return {"status": "succeeded", "result": {"summary": "Candidate"}}
-        return {"status": "succeeded", "result": {"summary": "Checked",
-                "decision": "request-changes" if number < 4 else "approve",
-                "artifacts": {"response": "BLOCKER src/core.py:1" if number < 4 else "OK"}}}
+        if number < 4 and leaf["path"].endswith("correctness-and-tests"):
+            response = json.dumps({
+                "findings": [{
+                    "axis": "correctness", "severity": "P1", "file": "src/core.py", "line": 1,
+                    "summary": "BLOCKER src/core.py:1", "trigger": "Call core", "fix": "Fix core",
+                }],
+                "evidence": ["checked src/core.py"], "limitations": [],
+            })
+            return {"status": "succeeded", "result": {"summary": "Checked", "decision": "request-changes",
+                    "artifacts": {"response": response}}}
+        return {"status": "succeeded", "result": {"summary": "Checked", "decision": "approve",
+                "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})}}}
 
     config = {"project": "demo-proj", "workflow": "dev-loop", "workspace_dir": str(repo),
               "goal": "Exercise archived review feedback", "auto_accept": True}

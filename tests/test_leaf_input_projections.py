@@ -457,7 +457,13 @@ def test_dev_loop_review_leaf_strips_author_narrative_and_verifies_handoff(
             reply = {
                 "summary": "Verified candidate diff factually.",
                 "decision": "approve",
-                "artifacts": {"response": "Verified candidate diff against spec#2.1."},
+                "artifacts": {
+                    "response": json.dumps({
+                        "findings": [],
+                        "evidence": ["Verified candidate diff against spec#2.1."],
+                        "limitations": [],
+                    })
+                },
             }
 
         return workspace_reply(request, reply)
@@ -1186,22 +1192,34 @@ def test_dev_loop_multi_round_compacted_history_and_oversized_upstream_no_spill(
         else:
             rev_round[0] += 1
             scope_path = Path(request.task_mcp["args"][-3]) if request.task_mcp else None
+            current_round = impl_round[0]
             review_captures.append({
-                "round": rev_round[0],
+                "round": current_round,
                 "prompt": request.prompt,
                 "scope_text": scope_path.read_text(encoding="utf-8") if scope_path and scope_path.is_file() else "",
             })
-            if rev_round[0] == 1:
+            if current_round == 1:
+                axis = "architecture" if "structure-and-quality" in request.prompt else "correctness"
                 reply = {
                     "summary": "Need explicit round-2 fix.",
                     "decision": "request-changes",
-                    "artifacts": {"response": "Fix VALUE to round 2."},
+                    "artifacts": {
+                        "response": json.dumps({
+                            "findings": [{
+                                "axis": axis, "severity": "P1", "file": "model.py", "line": 1,
+                                "summary": "Fix VALUE to round 2.", "trigger": "Import model", "fix": "Set VALUE",
+                            }],
+                            "evidence": ["checked model.py"], "limitations": [],
+                        })
+                    },
                 }
             else:
                 reply = {
                     "summary": "Round 2 verified factually.",
                     "decision": "approve",
-                    "artifacts": {"response": "Approved factually."},
+                    "artifacts": {
+                        "response": json.dumps({"findings": [], "evidence": ["Approved factually."], "limitations": []}),
+                    },
                 }
 
         return workspace_reply(request, reply)
@@ -1230,16 +1248,16 @@ def test_dev_loop_multi_round_compacted_history_and_oversized_upstream_no_spill(
     assert completed["status"] == "completed", completed.get("stop_reason")
     assert completed["round"] == 2
     assert len(round_heads) == 2 and round_heads[0] != round_heads[1]
-    assert len(review_captures) == 2
+    assert len(review_captures) == 4
 
     # Both rounds stripped >64 KiB author prose cleanly and NEVER spilled upstream/run-*.md to task-mcp!
-    for idx, cap in enumerate(review_captures):
+    for cap in review_captures:
         assert SENTINEL_AUTHOR_RATIONALE not in cap["prompt"]
         assert "LONG_AUTHOR_PERSUASION_" not in cap["prompt"]
         assert "upstream/run-" not in cap["scope_text"]
         assert SENTINEL_AUTHOR_RATIONALE not in cap["scope_text"]
         manifest = _extract_json_after_heading(cap["prompt"], _projections.REVIEWER_MANIFEST_HEADING)
-        assert manifest["subject"]["candidate_digest"] == round_heads[idx]
+        assert manifest["subject"]["candidate_digest"] == round_heads[cap["round"] - 1]
 
     # Round-history compaction + reload still reconstructs Round-1 opening with HEAD1 even after Round 2 mutated node_states!
     run_dir, reloaded = _store.load_run_state(State(state.root), completed["run_id"])
@@ -2166,9 +2184,9 @@ def test_excluded_inline_workspace_capture_stops_text_only_review_before_dispatc
         state, repo, "dev-loop", runner, extra={"author_narrative_attachments": ["author_notes.md"]},
     )
     assert run["status"] == "failed"
-    reviewer = run["node_states"]["root/review"]
-    assert reviewer["attempts"] == 0
-    assert "author_notes.md" in f"{reviewer.get('last_error')} {run.get('stop_reason')}"
+    reviewers = [run["node_states"][p] for p in ("root/review/structure-and-quality", "root/review/correctness-and-tests")]
+    assert all(r["attempts"] == 0 for r in reviewers)
+    assert "author_notes.md" in f"{' '.join(str(r.get('last_error')) for r in reviewers)} {run.get('stop_reason')}"
 
 
 def test_projection_source_identity_and_commit_stripping(projection_repo, tmp_path):
@@ -4069,6 +4087,8 @@ def test_final_acceptance_revision_scope_and_note_origin(
             reviews.append(request.prompt)
             if workflow == "training-optimization-fork":
                 reply.update(trial_review("diagnostic_only"))
+            elif workflow == "troubleshoot-loop":
+                reply["artifacts"]["response"] = json.dumps({"findings": [], "evidence": ["Checked ranks"], "limitations": []})
             if len(reviews) == 1 and note is None:
                 reply.update(summary="Missing rank evidence", decision="request-changes")
             else:
@@ -4098,8 +4118,9 @@ def test_final_acceptance_revision_scope_and_note_origin(
     )
     assert revised["status"] == "awaiting_acceptance", revised.get("stop_reason")
     assert revised["feedback_notes"][-1]["source"] == source
-    assert len(reviews) == 2 and f"[round 2 / {source}]" in reviews[1]
-    assert (note or "Missing rank evidence") in reviews[1]
+    expected_reviews = 4 if workflow == "troubleshoot-loop" else 2
+    assert len(reviews) == expected_reviews and f"[round 2 / {source}]" in reviews[-1]
+    assert (note or "Missing rank evidence") in reviews[-1]
     retained = {path for path, node in revised["node_states"].items()
                 if node["last_run_id"] == run["node_states"][path]["last_run_id"]}
     assert retained == ({first} if workflow == "training-optimization-fork" else set())
