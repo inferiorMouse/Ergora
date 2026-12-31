@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import shlex
+import uuid
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import asdict
 from pathlib import Path
 
 from ergora.autopilot.policy import confirmation, profiles, trial_custody
-from ergora.autopilot.policy._types import DispatchTicket, ExecContext, measure_tick
+from ergora.autopilot.policy._types import ClockFn, DispatchTicket, ExecContext, WaitObserver, measure_tick
 from ergora.autopilot.state import _measurement_history, _store, external_ops
 from ergora.autopilot.workspace.execution import rollback
 from ergora.autopilot.workspace.git import identity
@@ -23,6 +24,42 @@ from ergora.storage.state import owner_epoch
 
 class MeasurementRequestRejected(ValueError):
     """Raised before reservation/debit when a writer measure_request violates host role sequencing."""
+
+
+def _record_wait(wait_intervals: list[tuple[float, float]] | None, start: float, end: float) -> None:
+    if wait_intervals is not None and end > start:
+        wait_intervals.append((start, end))
+
+
+@contextmanager
+def _track_remote_wait(
+    clock: ClockFn | None,
+    wait_intervals: list[tuple[float, float]] | None,
+    wait_observer: WaitObserver | None,
+):
+    token = uuid.uuid4().hex
+    wait_started = wait_observer.enter_wait(token) if wait_observer is not None else measure_tick(clock)
+    try:
+        yield
+    finally:
+        wait_ended = wait_observer.exit_wait(token) if wait_observer is not None else measure_tick(clock)
+        _record_wait(wait_intervals, wait_started, wait_ended)
+
+
+def merged_wait_seconds(intervals: list[tuple[float, float]] | tuple[tuple[float, float], ...]) -> float:
+    """Return total union length of monotonic wait intervals without double-counting overlaps."""
+    ordered = sorted((s, e) for s, e in intervals if e > s)
+    if not ordered:
+        return 0.0
+    total = 0.0
+    cur_start, cur_end = ordered[0]
+    for start, end in ordered[1:]:
+        if start <= cur_end:
+            cur_end = max(cur_end, end)
+        else:
+            total += cur_end - cur_start
+            cur_start, cur_end = start, end
+    return total + (cur_end - cur_start)
 
 
 def _provider(ctx: ExecContext, provider: str, *, run_id: str | None = None):
@@ -71,7 +108,7 @@ def _reservation(run: dict, ticket: DispatchTicket, request: dict, grant: dict) 
     configuration = grant["configurations"].get(request["configuration_ref"])
     if not sha256(configuration):
         raise ValueError("Unfrozen measurement configuration_ref")
-    ordinal = len(run.get("trial_measurements", ())) + 1
+    ordinal = len(run.get("trial_measurements", ())) + len(run.get("terminated_measurements", ())) + 1
     intent = trial_custody.validate_measure_request(
         request, run_id=run["run_id"], round=run["round"], ordinal=ordinal, configuration_sha256=configuration,
     )
@@ -197,7 +234,15 @@ def _verify_send(ctx: ExecContext, run: dict, op: dict, contract: dict) -> None:
         raise ValueError("Measurement send blocked by STOP or a stale owner")
 
 
-def _readback(ctx: ExecContext, op: dict, contract: dict, stop_requested: Callable[[], bool]) -> dict:
+def _readback(
+    ctx: ExecContext,
+    op: dict,
+    contract: dict,
+    stop_requested: Callable[[], bool],
+    *,
+    wait_intervals: list[tuple[float, float]] | None = None,
+    wait_observer: WaitObserver | None = None,
+) -> dict:
     if op["state"] != external_ops.RUNNING:
         raise ValueError("Measurement handle is unresolved")
     handle = external_ops.job_handle(op)
@@ -208,7 +253,9 @@ def _readback(ctx: ExecContext, op: dict, contract: dict, stop_requested: Callab
             raise ValueError("Missing original measurement readback")
         receipt, bound = _measurement_history.authenticate(ctx.state, contract, witness["measurement_ref"])
         return acceptance.seal_verifier_inputs(ctx.run_dir, admitted_contract=bound, host_receipt=receipt)
-    result = _provider(ctx, op["provider"], run_id=op.get("run_id")).collect(handle, stop_requested=stop_requested)
+    client = _provider(ctx, op["provider"], run_id=op.get("run_id"))
+    with _track_remote_wait(ctx.clock, wait_intervals, wait_observer):
+        result = client.collect(handle, stop_requested=stop_requested)
     if result is None:
         raise MeasurementPending("Waiting for host measurement readback")
     if (not isinstance(result, dict) or not isinstance(result.get("receipt"), dict)
@@ -226,7 +273,15 @@ class MeasurementPending(ValueError):
     """A known original operation is awaiting independent terminal readback."""
 
 
-def submit(ctx: ExecContext, ticket: DispatchTicket, request: dict, stop_requested: Callable[[], bool]) -> dict:
+def submit(
+    ctx: ExecContext,
+    ticket: DispatchTicket,
+    request: dict,
+    stop_requested: Callable[[], bool],
+    *,
+    wait_intervals: list[tuple[float, float]] | None = None,
+    wait_observer: WaitObserver | None = None,
+) -> dict:
     """Only this inserting call may submit. An exception after commit leaves the reservation intact."""
     run, op, contract = reserve(ctx, ticket, request)
     config = blobs.get_blob(ctx.state, contract["configuration_sha256"])
@@ -237,21 +292,31 @@ def submit(ctx: ExecContext, ticket: DispatchTicket, request: dict, stop_request
         # The independently supervised sandboxed attempt is the local operation.
         handle = JobHandle(op["provider"], ticket.run_id, "measurement", ticket.agent_run_id)
     else:
-        handle = _provider(ctx, op["provider"], run_id=ticket.run_id).submit(op["operation_key"], decode_record(canonical_json_bytes(contract)), config)
+        client = _provider(ctx, op["provider"], run_id=ticket.run_id)
+        with _track_remote_wait(ctx.clock, wait_intervals, wait_observer):
+            handle = client.submit(op["operation_key"], decode_record(canonical_json_bytes(contract)), config)
     op = external_ops.bind_external_handle(ctx.state, op["op_id"], external_handle=handle, fencing_epoch=op["fencing_epoch"])
     if op["provider"] == "pinned_local_verifier":
         return acceptance.seal_verifier_inputs(ctx.run_dir, admitted_contract=contract)
-    return _readback(ctx, op, contract, stop_requested)
+    return _readback(ctx, op, contract, stop_requested, wait_intervals=wait_intervals, wait_observer=wait_observer)
 
 
-def _original_operation(ctx: ExecContext, run: dict) -> dict:
+def _original_operation(
+    ctx: ExecContext,
+    run: dict,
+    *,
+    wait_intervals: list[tuple[float, float]] | None = None,
+    wait_observer: WaitObserver | None = None,
+) -> dict:
     pending = run["pending_measurement"]
     op = external_ops.operation_for_attempt(ctx.state, run["run_id"], pending["attempt_id"])
     if (not op or op["op_id"] != pending["op_id"] or op["operation_key"] != pending["op_id"]
             or op["provider"] != pending["provider"] or op["request_digest"] != pending["request_sha256"]):
         raise ValueError("Measurement differs from original operation")
     if op["state"] == external_ops.WAITING and op["provider"] != "pinned_local_verifier":
-        handle = _provider(ctx, op["provider"], run_id=run.get("run_id")).lookup(op["operation_key"])
+        client = _provider(ctx, op["provider"], run_id=run.get("run_id"))
+        with _track_remote_wait(ctx.clock, wait_intervals, wait_observer):
+            handle = client.lookup(op["operation_key"])
         if handle is None:
             run_id_q = shlex.quote(str(run.get("run_id") or "RUN_ID"))
             raise ValueError(
@@ -302,25 +367,49 @@ def stop(ctx: ExecContext, run: dict, *, local_cleanup: bool) -> None:
     external_ops.record_measurement_stop(ctx.state, op, terminal)
 
 
-def charge_recovery(ctx: ExecContext, entry: dict, started: float, *, resumed: bool) -> None:
-    """Checkpoint collection and verification time separately from idle provider wait time."""
+def charge_recovery(
+    ctx: ExecContext,
+    entry: dict,
+    started: float,
+    *,
+    resumed: bool,
+    excluded_wait: float = 0.0,
+) -> None:
+    """Checkpoint active recovery verification separately from external provider wait time."""
     now = measure_tick(ctx.clock)
-    if now <= started:
+    excluded = max(0.0, excluded_wait)
+    active_delta = max(0.0, now - started - excluded)
+    if active_delta <= 0 and excluded <= 0:
         return
     with _store.state_lock(ctx.run_dir):
         _, run = _store.load_run_state(ctx.state, ctx.run_dir.name)
         if (run.get("pending_measurement") or {}).get("attempt_id") != entry["agent_run_id"]:
             return
-        prior = run.get("pending_window_seconds", 0.0)
-        # A first reservation made during recovery already debited the live window through reserve().
-        seconds = prior + (now - started) if resumed else max(prior, now - run["sprint_window"]["started"])
-        run["pending_window_seconds"] = seconds
-        profiles.charge_writer_window(run, seconds, close=False)
+        if excluded > 0:
+            run["external_wait_seconds"] = round(float(run.get("external_wait_seconds") or 0.0) + excluded, 4)
+        if active_delta > 0:
+            prior = run.get("pending_window_seconds", 0.0)
+            # A first reservation made during recovery already debited the live window through reserve().
+            seconds = (
+                prior + active_delta
+                if resumed
+                else max(prior, max(0.0, now - run["sprint_window"]["started"] - excluded))
+            )
+            run["pending_window_seconds"] = seconds
+            profiles.charge_writer_window(run, seconds, close=False)
         _store.save_run_state(ctx.run_dir, run)
 
 
-def recover_inputs(ctx: ExecContext, run: dict, ticket: DispatchTicket, request: dict,
-                   stop_requested: Callable[[], bool]) -> dict:
+def recover_inputs(
+    ctx: ExecContext,
+    run: dict,
+    ticket: DispatchTicket,
+    request: dict,
+    stop_requested: Callable[[], bool],
+    *,
+    wait_intervals: list[tuple[float, float]] | None = None,
+    wait_observer: WaitObserver | None = None,
+) -> dict:
     """Recover a remote handle by the original operation key. Never issue a second submit."""
     pending = run["pending_measurement"]
     if pending["attempt_id"] != ticket.agent_run_id or pending["provider"] == "pinned_local_verifier":
@@ -359,7 +448,105 @@ def recover_inputs(ctx: ExecContext, run: dict, ticket: DispatchTicket, request:
             }):
         raise ValueError("Recovered measurement differs from the original writer request")
     _check_pin(run, contract)
-    return _readback(ctx, _original_operation(ctx, run), contract, stop_requested)
+    return _readback(
+        ctx,
+        _original_operation(ctx, run, wait_intervals=wait_intervals, wait_observer=wait_observer),
+        contract,
+        stop_requested,
+        wait_intervals=wait_intervals,
+        wait_observer=wait_observer,
+    )
+
+
+def _authenticated_confirmed_cleanup(
+    ctx: ExecContext,
+    run: dict,
+    pending: dict,
+) -> tuple[dict, dict, dict, str | None] | None:
+    """Return (op, contract, observed, summary_ref) iff remote readback explicitly confirmed cleanup."""
+    op = external_ops.operation_for_attempt(ctx.state, run["run_id"], pending["attempt_id"])
+    if op is None:
+        return None
+    verified = ctx.state.read_query(
+        lambda db: external_ops.verified_cleanup_readback(ctx.state, db, op, pending=pending)
+    )
+    if verified is None:
+        return None
+    contract, observed, summary_ref = verified
+    return op, contract, observed, summary_ref
+
+
+def has_pending_measurement(ctx: ExecContext, run_id: str, attempt_id: str) -> bool:
+    """Return True when run_id holds a pending_measurement for attempt_id, failing closed on read errors."""
+    try:
+        _, run = _store.load_run_projection(ctx.state, run_id)
+    except (OSError, ValueError):
+        return True
+    pending = run.get("pending_measurement")
+    return isinstance(pending, dict) and pending.get("attempt_id") == attempt_id
+
+
+def has_confirmed_cleanup(ctx: ExecContext, run_id: str, attempt_id: str) -> bool:
+    """Check whether a pending remote measurement for this attempt already has cleanup_confirmed=True."""
+    try:
+        _, run = _store.load_run_projection(ctx.state, run_id)
+    except (OSError, ValueError):
+        return False
+    pending = run.get("pending_measurement")
+    if not isinstance(pending, dict) or pending.get("attempt_id") != attempt_id:
+        return False
+    return _authenticated_confirmed_cleanup(ctx, run, pending) is not None
+
+
+def close_terminated(ctx: ExecContext, run: dict, capture_status: str, changes: list[tuple[str, dict]]) -> bool:
+    """Settle a pending remote measurement whose host capture terminated after cleanup_confirmed=True."""
+    if capture_status not in ("timed_out", "failed", "cancelled"):
+        return False
+    pending = run.get("pending_measurement")
+    if not isinstance(pending, dict):
+        return False
+    verified = _authenticated_confirmed_cleanup(ctx, run, pending)
+    if verified is None:
+        return False
+    op, contract, observed, summary_ref = verified
+    digest = op["result_document"]["measurement_ref"]
+    terminated = {
+        **pending,
+        "measurement_ref": digest,
+        "status": observed["status"],
+        "cleanup_confirmed": True,
+        "capture_status": capture_status,
+        "round": contract["round"],
+        "ordinal": contract["ordinal"],
+        "candidate_commit": contract["candidate_commit"],
+        "comparator_commit": contract["comparator_commit"],
+        "configuration_ref": contract["configuration_ref"],
+        "contract_sha256": contract["contract_sha256"],
+        "purpose": contract["purpose"],
+        **({"host_summary_ref": summary_ref} if summary_ref is not None else {}),
+    }
+    node = run["node_states"].get(op["leaf_path"])
+    if (
+        isinstance(node, dict)
+        and isinstance(node.get("workspace_round"), dict)
+        and node["workspace_round"].get("round") == run["round"]
+    ):
+        node["workspace_round"]["interrupted_head"] = contract["candidate_commit"]
+    _measurement_history.retain_terminated_attempt(ctx.state, run, op["leaf_path"])
+    run.setdefault("terminated_measurements", []).append(terminated)
+    run.pop("pending_measurement")
+    run.pop("active_external_submission_warning", None)
+    changes.append(("measurement_terminated", terminated))
+    _store.save_run_state_with_tx(
+        ctx.run_dir,
+        run,
+        lambda db: external_ops.terminate_measurement_tx(
+            db, pending, terminal_state=capture_status, digest=digest, result=terminated,
+        ),
+        changes=changes,
+        on_event=ctx.on_event,
+    )
+    return True
 
 
 def close(ctx: ExecContext, run: dict, receipt: dict, changes: list[tuple[str, dict]]) -> None:

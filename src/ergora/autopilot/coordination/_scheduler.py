@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import threading
 import time
 import uuid
 from collections.abc import Sequence
@@ -448,13 +449,30 @@ def _recover_measurement(ctx: ExecContext, run: dict, entry: dict, leaf: dict, o
             # A pin alone is not a grant. The original writer still has to have time to make the first reservation.
             left = min(left, entry["window_deadline"] - started)
         if left <= 0:
+            if (
+                pending is not None
+                and _measurements.has_confirmed_cleanup(ctx, run["run_id"], original)
+                and not ws_recovery.has_pending_acceptance_artifacts(ctx.run_dir)
+            ):
+                return LeafOutcome(
+                    status="timed_out",
+                    summary="No remaining active time to verify original measurement",
+                    timeout_reason="wall_timeout",
+                    needs_reconciliation=False,
+                )
             raise ValueError("No remaining active time to verify original measurement")
         with ws_identity.workspace_lock(ticket.workspace_dir):
             ticket = replace(ticket, hard_timeout_seconds=left, window_deadline=started + left)
+            wait_intervals: list[tuple[float, float]] = []
             try:
-                return _invocation._capture_workspace_outcome(ctx, ticket, outcome, started, stop, recovery=run)
+                return _invocation._capture_workspace_outcome(
+                    ctx, ticket, outcome, started, stop, recovery=run, wait_intervals=wait_intervals,
+                )
             finally:
-                _measurements.charge_recovery(ctx, entry, started, resumed=pending is not None)
+                _measurements.charge_recovery(
+                    ctx, entry, started, resumed=pending is not None,
+                    excluded_wait=_measurements.merged_wait_seconds(wait_intervals),
+                )
     except (KeyError, OSError, ValueError) as error:
         return _needs_capture_reconcile_outcome(f"Original measurement requires reconciliation: {error}")
 
@@ -538,9 +556,18 @@ def _save_leaf_result(ctx: ExecContext, run: dict, node: dict, changes: list[tup
         run.update(status="running", reconciliation=None, stop_reason=None)
     pending = run.get("pending_measurement")
     if pending and pending["attempt_id"] == node.get("last_run_id"):
-        if node["status"] != "completed" or not node.get("workspace_receipt"):
+        if node["status"] == "completed" and node.get("workspace_receipt"):
+            _measurements.close(ctx, run, node["workspace_receipt"], changes)
+        elif node["status"] in ("failed", "cancelled"):
+            capture_status = (
+                "cancelled"
+                if node["status"] == "cancelled"
+                else ("timed_out" if node.get("timeout_reason") else "failed")
+            )
+            if not _measurements.close_terminated(ctx, run, capture_status, changes):
+                raise ValueError("Original measurement has no completed workspace receipt")
+        else:
             raise ValueError("Original measurement has no completed workspace receipt")
-        _measurements.close(ctx, run, node["workspace_receipt"], changes)
     else:
         _store.save_run_state(ctx.run_dir, run, changes=changes, on_event=ctx.on_event)
 
@@ -814,7 +841,11 @@ def _apply_reconciled_outcome(ctx, run, leaf, entry, outcome) -> None:
         _external_wait.apply_external_resume(run, leaf["path"], entry, outcome.external_wait_resolved)
     elif outcome.status == "succeeded":
         _commit_promoted_leaf(ctx, run, leaf, entry, outcome)
-    elif tool_nodes.detached(run, leaf["path"]) or _is_retryable_recovered_failure(run, leaf, outcome):
+    elif (
+        tool_nodes.detached(run, leaf["path"])
+        or _is_retryable_recovered_failure(run, leaf, outcome)
+        or (run.get("pending_measurement") and outcome.status in ("failed", "timed_out"))
+    ):
         _commit_recovered_failed_leaf(ctx, run, leaf, outcome)
     else:
         _apply_observed_leaf_result(run, leaf["path"], outcome)
@@ -885,6 +916,10 @@ def commit_single_leaf_in_batch_locked(
         nstate["tool_attempt"] = {"round": ticket.round_num, "input_dir": str(ticket.input_dir), "input_digest": ticket.input_digest,
                                  "agent_run_id": ticket.agent_run_id}
     nstate["elapsed_seconds"] = round(max(0.0, leaf_elapsed), 4)
+    if outcome.external_wait_seconds > 0:
+        run["external_wait_seconds"] = round(
+            float(run.get("external_wait_seconds") or 0.0) + outcome.external_wait_seconds, 4,
+        )
     in_flight = _store.active_in_flight_list(run)
     entry = next((item for item in in_flight if item.get("node") == leaf["path"]), None)
     recorded, outcome = _external_wait.commit_external_wait_locked(ctx, run, leaf, entry, outcome)
@@ -1537,6 +1572,82 @@ class _ComparisonWindow:
         self.active = False
 
 
+def _merge_intervals(intervals: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+    ordered = sorted((s, e) for s, e in intervals if e > s)
+    if not ordered:
+        return []
+    merged: list[tuple[float, float]] = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _subtract_intervals(
+    base: Sequence[tuple[float, float]],
+    subtract: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    cuts = _merge_intervals(subtract)
+    result: list[tuple[float, float]] = []
+    for start, end in _merge_intervals(base):
+        cursor = start
+        for cut_start, cut_end in cuts:
+            if cut_end <= cursor:
+                continue
+            if cut_start >= end:
+                break
+            if cut_start > cursor:
+                result.append((cursor, cut_start))
+            cursor = max(cursor, cut_end)
+            if cursor >= end:
+                break
+        if cursor < end:
+            result.append((cursor, end))
+    return result
+
+
+def _excluded_wait_seconds(
+    window_start: float,
+    now_tick: float,
+    wait_intervals: Sequence[tuple[float, float]],
+    active_intervals: Sequence[tuple[float, float]],
+) -> float:
+    """Return total wait duration within [window_start, now_tick] during which no active work executed."""
+    if now_tick <= window_start or not wait_intervals:
+        return 0.0
+    clipped_waits = [
+        (max(window_start, s), min(now_tick, e))
+        for s, e in wait_intervals
+        if min(now_tick, e) > max(window_start, s)
+    ]
+    if not clipped_waits:
+        return 0.0
+    clipped_active = [
+        (max(window_start, s), min(now_tick, e))
+        for s, e in active_intervals
+        if min(now_tick, e) > max(window_start, s)
+    ]
+    return sum(e - s for s, e in _subtract_intervals(clipped_waits, clipped_active))
+
+
+class _LeafWaitObserver:
+    """Routes live remote-wait enter/exit ticks for one in-flight leaf into its owning _RoundWindow."""
+
+    def __init__(self, window: _RoundWindow, path: str, gen: int):
+        self._window = window
+        self._path = path
+        self._gen = gen
+
+    def enter_wait(self, token: str) -> float:
+        return self._window._enter_wait(self._gen, self._path, token)
+
+    def exit_wait(self, token: str) -> float:
+        return self._window._exit_wait(self._gen, self._path, token)
+
+
 class _RoundWindow:
     def __init__(
         self,
@@ -1556,6 +1667,13 @@ class _RoundWindow:
         self.plan = kernel.RoundPlan(opening["leaves"])
         self.frame = kernel.RoundFrame.resume(self.plan, opening["node_states"], opening["config"]["budget"]["max_concurrency"])
         self.started: float | None = None
+        self._timeline_lock = threading.Lock()
+        self._window_gen: int = 0
+        self._wait_intervals: list[tuple[float, float]] = []
+        self._active_waits: dict[str, tuple[int, str, float]] = {}
+        self._active_intervals: list[tuple[float, float]] = []
+        self._in_flight_starts: dict[str, float] = {}
+        self._in_flight_waits: dict[str, list[tuple[float, float]]] = {}
         self.tickets: list[DispatchTicket] = []
         self.outcomes: dict[str, LeafOutcome] = {}
         self.rejection: _BackfillRejection | None = None
@@ -1622,7 +1740,7 @@ class _RoundWindow:
     @_records.retry_stale_epoch
     def _commit(self, ctx, ticket, outcome, elapsed):
         _, latest = _store.load_run_state(ctx.state, self.run_id)
-        latest["pending_window_seconds"] = self.elapsed()
+        latest["pending_window_seconds"] = max(latest.get("pending_window_seconds", 0.0), self.elapsed())
         pending = latest.get("pending_measurement")
         try:
             committed = commit_single_leaf_in_batch_locked(ctx, latest, ticket.payload, outcome, elapsed)
@@ -1700,9 +1818,17 @@ class _RoundWindow:
             if batch and self.started is not None and not self.frame.active:
                 _charge_window(run, self.elapsed())
                 _store.save_run_state(self.ctx.run_dir, run)
-                self.started = None
-            if self.started is None:
-                self.started = measure_tick(self.ctx.clock)
+                with self._timeline_lock:
+                    self.started = None
+                    self._window_gen += 1
+                    self._wait_intervals.clear()
+                    self._active_waits.clear()
+                    self._active_intervals.clear()
+                    self._in_flight_starts.clear()
+                    self._in_flight_waits.clear()
+            with self._timeline_lock:
+                if self.started is None:
+                    self.started = measure_tick(self.ctx.clock)
             tickets, self.rejection = _prepare_batch_locked(
                 self.ctx, run, batch, self.started, workspace_snapshot=workspace_snapshot,
             )
@@ -1876,11 +2002,79 @@ class _RoundWindow:
             if ws_stack is not None and not consumed_stack and not from_preheld:
                 ws_stack.close()
 
+    def _enter_wait(self, gen: int, path: str, token: str) -> float:
+        with self._timeline_lock:
+            started = measure_tick(self.ctx.clock)
+            if gen == self._window_gen:
+                self._active_waits[token] = (gen, path, started)
+            return started
+
+    def _exit_wait(self, gen: int, path: str, token: str) -> float:
+        with self._timeline_lock:
+            ended = measure_tick(self.ctx.clock)
+            if gen != self._window_gen:
+                return ended
+            entry = self._active_waits.get(token)
+            if entry is None or entry[0] != gen or entry[1] != path:
+                return ended
+            self._active_waits.pop(token, None)
+            if ended > entry[2]:
+                span = (entry[2], ended)
+                self._wait_intervals.append(span)
+                self._in_flight_waits.setdefault(path, []).append(span)
+            return ended
+
     def elapsed(self):
-        return max(0.0, measure_tick(self.ctx.clock) - self.started) if self.started is not None else 0.0
+        with self._timeline_lock:
+            window_started = self.started
+            if window_started is None:
+                return 0.0
+            now_tick = measure_tick(self.ctx.clock)
+            waits = list(self._wait_intervals)
+            live_by_path: dict[str, list[tuple[float, float]]] = {}
+            for gen, path, wait_start in self._active_waits.values():
+                if gen == self._window_gen and now_tick > wait_start:
+                    span = (wait_start, now_tick)
+                    waits.append(span)
+                    live_by_path.setdefault(path, []).append(span)
+            active = list(self._active_intervals)
+            for path, leaf_start in self._in_flight_starts.items():
+                if now_tick > leaf_start:
+                    leaf_waits = [*self._in_flight_waits.get(path, ()), *live_by_path.get(path, ())]
+                    if leaf_waits:
+                        active.extend(_subtract_intervals([(leaf_start, now_tick)], leaf_waits))
+                    else:
+                        active.append((leaf_start, now_tick))
+        excluded = _excluded_wait_seconds(window_started, now_tick, waits, active)
+        return max(0.0, now_tick - window_started - excluded)
 
     def dispatch(self, ticket, stop_requested):
-        return _invocation.execute_dispatch_unlocked(self.ctx, ticket.payload, stop_requested=stop_requested)
+        path = ticket.path
+        with self._timeline_lock:
+            leaf_start = measure_tick(self.ctx.clock)
+            gen = self._window_gen
+            self._in_flight_starts[path] = leaf_start
+            self._in_flight_waits.pop(path, None)
+        observer = _LeafWaitObserver(self, path, gen)
+        outcome: LeafOutcome | None = None
+        try:
+            outcome, elapsed = _invocation.execute_dispatch_unlocked(
+                self.ctx, ticket.payload, stop_requested=stop_requested, wait_observer=observer,
+            )
+            return outcome, elapsed
+        finally:
+            with self._timeline_lock:
+                leaf_end = measure_tick(self.ctx.clock)
+                if gen == self._window_gen:
+                    self._in_flight_starts.pop(path, None)
+                    observed_waits = self._in_flight_waits.pop(path, [])
+                    waits = [*observed_waits, *(outcome.external_wait_intervals if outcome is not None else ())]
+                    if outcome is not None and outcome.external_wait_intervals:
+                        self._wait_intervals.extend(outcome.external_wait_intervals)
+                    if waits:
+                        self._active_intervals.extend(_subtract_intervals([(leaf_start, leaf_end)], waits))
+                    elif leaf_end > leaf_start:
+                        self._active_intervals.append((leaf_start, leaf_end))
 
     def control(self):
         if _store.stop_flag_present(self.ctx.run_dir):

@@ -654,3 +654,239 @@ def test_gpu_job_owner_throttles_monitoring_survives_io_error_and_fences_submit(
         patch.setattr(job_tool, "run", lambda *a, **kw: run_calls.append(a))
         assert gpu_job_owner._own(directory, attempt3, time.monotonic() + 60) == {"status": "not_dispatched"}
     assert run_calls == []
+
+
+def test_has_unresolved_submission_respects_confirmed_readback_and_fails_closed(storage, tmp_path, monkeypatch):
+    from ergora.autopilot.policy import trial_custody
+    from ergora.identity import canonical_sha256
+    from ergora.storage import blobs
+
+    # 0. Brand-new empty home without DB or state dirs -> False; existing run dir without DB -> fail-closed True.
+    fresh_state = State.__new__(State)
+    fresh_state.root = tmp_path / "fresh-empty-home"
+    fresh_state.root.mkdir()
+    assert external_ops.has_unresolved_submission(fresh_state, RUN, "d" * 32) is False
+    (fresh_state.root / "autopilot" / "runs" / RUN).mkdir(parents=True)
+    assert external_ops.has_unresolved_submission(fresh_state, RUN, "d" * 32) is True
+
+    run_id = RUN
+    attempt_id = "d" * 32
+    op_key = f"measurement:{run_id}:1:1"
+    cand = "1" * 40
+    comp = "2" * 40
+    grant = trial_custody.frozen_contract(
+        {
+            "provider": "remote-gpu",
+            "shot_limit": 2,
+            "configurations": {"matched": {"batch": 1}},
+            "workload_digest": "3" * 64,
+            "hardware_class": "h200",
+            "scoring_window_digest": "4" * 64,
+            "comparison_policy_digest": "5" * 64,
+            "metric": "step_ms",
+            "unit": "ms",
+            "direction": "at_most",
+        },
+        "6" * 64,
+    )
+    intent = trial_custody.validate_measure_request(
+        {"candidate_commit": cand, "configuration_ref": "matched", "purpose": "trial"},
+        run_id=run_id,
+        round=1,
+        ordinal=1,
+        configuration_sha256=grant["configurations"]["matched"],
+    )
+    contract = trial_custody.reserved_contract(grant, intent, comp)
+    contract_ref = blobs.put_blob(storage, canonical_json_bytes(contract), "application/json")
+    request_sha = intent["request_sha256"]
+    pending = {
+        "op_id": op_key,
+        "attempt_id": attempt_id,
+        "provider": "remote-gpu",
+        "request_sha256": request_sha,
+        "contract_ref": contract_ref,
+    }
+    with storage.transaction() as db:
+        row = db.execute("SELECT document FROM autopilot_runs WHERE run_id=?", (run_id,)).fetchone()
+        doc = json.loads(row[0])
+        doc["admission"] = {"measurement_contract": grant}
+        doc["pending_measurement"] = pending
+        db.execute("UPDATE autopilot_runs SET document=? WHERE run_id=?", (json.dumps(doc), run_id))
+
+    op = external_ops.begin_external_operation(
+        storage,
+        run_id=run_id,
+        leaf_path="root/execute",
+        attempt_id=attempt_id,
+        operation_key=op_key,
+        request_digest=request_sha,
+        provider="remote-gpu",
+        owner_epoch=owner_epoch(),
+        fencing_epoch=1,
+    )
+    # 1. WAITING without handle -> unresolved.
+    assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
+
+    # 2. RUNNING without readback -> unresolved.
+    handle = JobHandle("remote-gpu", run_id, "remote-gpu", "job-001")
+    op = external_ops.bind_external_handle(storage, op["op_id"], external_handle=handle, fencing_epoch=op["fencing_epoch"])
+    assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
+
+    with storage.transaction() as db:
+        db.execute("UPDATE external_operations SET op_id=? WHERE op_id=?", (op_key, op["op_id"]))
+
+    base_receipt = {
+        k: contract[k]
+        for k in (
+            "run_id", "round", "ordinal", "op_id", "request_sha256", "producer_kind",
+            "candidate_commit", "comparator_commit", "package_sha256", "candidate_ref",
+            "workload_digest", "contract_sha256", "evaluator_digest", "hardware_class",
+            "scoring_window_digest", "comparison_policy_digest", "metric", "unit", "direction",
+        )
+    }
+    base_receipt["status"] = "timed_out"
+
+    def set_readback(receipt_doc):
+        with storage.transaction() as db:
+            db.execute("UPDATE external_operations SET result_document=NULL WHERE op_id=?", (op_key,))
+        cur = external_ops.operation_for_attempt(storage, run_id, attempt_id)
+        assert cur is not None
+        return external_ops.record_measurement_readback(storage, cur, receipt_doc)
+
+    # 3. cleanup_confirmed=False -> unresolved (fail-closed!).
+    op_false = set_readback({**base_receipt, "cleanup_confirmed": False})
+    assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
+    assert op_false["state"] == external_ops.RUNNING
+
+    # 4. cleanup_confirmed omitted -> unresolved (fail-closed!).
+    set_readback(base_receipt)
+    assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
+
+    # 5. Forged producer_kind or mismatched candidate_commit even with cleanup_confirmed=True -> unresolved (fail-closed!).
+    set_readback({**base_receipt, "producer_kind": "unverified_observation", "cleanup_confirmed": True})
+    assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
+    set_readback({**base_receipt, "candidate_commit": "9" * 40, "cleanup_confirmed": True})
+    assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
+
+    # 5b. Substituted matching (contract, receipt) pair whose contract differs from row's operation/grant -> fail-closed!
+    alt_intent = trial_custody.validate_measure_request(
+        {"candidate_commit": "7" * 40, "configuration_ref": "matched", "purpose": "trial"},
+        run_id=run_id, round=1, ordinal=2, configuration_sha256=grant["configurations"]["matched"],
+    )
+    alt_contract = trial_custody.reserved_contract(grant, alt_intent, comp)
+    alt_contract_ref = blobs.put_blob(storage, canonical_json_bytes(alt_contract), "application/json")
+    alt_receipt = {
+        **{k: alt_contract[k] for k in base_receipt if k in alt_contract},
+        "status": "timed_out",
+        "cleanup_confirmed": True,
+    }
+    alt_receipt_ref = blobs.put_blob(storage, canonical_json_bytes(alt_receipt), "application/json")
+    with storage.transaction() as db:
+        doc["pending_measurement"] = {**pending, "contract_ref": alt_contract_ref}
+        db.execute("UPDATE autopilot_runs SET document=? WHERE run_id=?", (json.dumps(doc), run_id))
+        db.execute(
+            "UPDATE external_operations SET result_document=? WHERE op_id=?",
+            (json.dumps({"kind": "measurement_observed", "measurement_ref": alt_receipt_ref}), op_key),
+        )
+    assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
+    # Restore original pending_measurement.
+    with storage.transaction() as db:
+        doc["pending_measurement"] = pending
+        db.execute("UPDATE autopilot_runs SET document=? WHERE run_id=?", (json.dumps(doc), run_id))
+
+    # 6. Fully authenticated host_collector_verified receipt with cleanup_confirmed=True -> resolved (False).
+    confirmed = {**base_receipt, "cleanup_confirmed": True}
+    op_confirmed = set_readback(confirmed)
+    digest = canonical_sha256(confirmed)
+    assert op_confirmed["result_document"] == {"kind": "measurement_observed", "measurement_ref": digest}
+    assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is False
+
+    # 7. DB read error fails closed (returns True, never silently False).
+    with monkeypatch.context() as patch:
+        patch.setattr(State, "read_query", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("db unavailable")))
+        assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
+
+    # 8. terminate_measurement_tx enforces cleanup_confirmed=True and transitions cleanly to terminal state.
+    with pytest.raises(ValueError, match="unconfirmed"), storage.transaction() as db:
+        external_ops.terminate_measurement_tx(
+            db, pending, terminal_state="timed_out", digest=digest,
+            result={**pending, "measurement_ref": digest, "cleanup_confirmed": False},
+        )
+    with storage.transaction() as db:
+        external_ops.terminate_measurement_tx(
+            db, pending, terminal_state="timed_out", digest=digest,
+            result={**pending, "measurement_ref": digest, "cleanup_confirmed": True, "capture_status": "timed_out"},
+        )
+    settled = external_ops.operation_for_attempt(storage, run_id, attempt_id)
+    assert settled is not None and settled["state"] == "timed_out"
+    assert settled["result_document"]["kind"] == "measurement_terminated"
+    assert settled["result_document"]["cleanup_confirmed"] is True
+    assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is False
+
+
+def test_round_window_shared_timeline_excluded_wait_accounting(tmp_path):
+    import threading
+
+    from ergora.autopilot.coordination import _scheduler
+    from ergora.autopilot.policy._types import ExecContext
+    from ergora.autopilot.state import _measurements
+
+    # Overlapping waits are merged (never double-subtracted) and order-independent.
+    assert _measurements.merged_wait_seconds([(10.0, 30.0), (20.0, 40.0)]) == pytest.approx(30.0)
+    assert _measurements.merged_wait_seconds([(20.0, 40.0), (10.0, 30.0)]) == pytest.approx(30.0)
+
+    # Wait intervals overlapping active sibling work exclude ONLY idle wait portions.
+    waits = [(10.0, 30.0), (20.0, 40.0)]
+    active = [(15.0, 25.0)]
+    assert _scheduler._excluded_wait_seconds(0.0, 50.0, waits, active) == pytest.approx(20.0)
+    assert _scheduler._excluded_wait_seconds(0.0, 50.0, list(reversed(waits)), active) == pytest.approx(20.0)
+
+    # Clipping to [window_start, now_tick] bounds exclusion cleanly.
+    assert _scheduler._excluded_wait_seconds(12.0, 35.0, waits, active) == pytest.approx(13.0)
+    # Fully covered by active sibling -> 0 excluded wait.
+    assert _scheduler._excluded_wait_seconds(0.0, 50.0, [(10.0, 30.0)], [(5.0, 35.0)]) == 0.0
+
+    # Live _RoundWindow.elapsed() stays smooth and monotonically non-decreasing during an in-flight remote wait.
+    now_t = [0.0]
+    win = _scheduler._RoundWindow.__new__(_scheduler._RoundWindow)
+    win.ctx = ExecContext(State(tmp_path / "home"), tmp_path / "run", clock=lambda: now_t[0])
+    win.started = 0.0
+    win._timeline_lock = threading.Lock()
+    win._window_gen = 1
+    win._wait_intervals = []
+    win._active_waits = {}
+    win._active_intervals = []
+    win._in_flight_starts = {"root/execute": 0.0}
+    win._in_flight_waits = {}
+    obs = _scheduler._LeafWaitObserver(win, "root/execute", 1)
+
+    now_t[0] = 3.0
+    assert win.elapsed() == pytest.approx(3.0)
+    now_t[0] = 5.0
+    assert obs.enter_wait("tok-1") == pytest.approx(5.0)
+    assert win.elapsed() == pytest.approx(5.0)
+    # Mid-wait ticks MUST remain paused at 5.0 (never spike to 9.0 or drop backwards!).
+    now_t[0] = 9.0
+    assert win.elapsed() == pytest.approx(5.0)
+    # Concurrent active sibling during [10, 12] advances elapsed monotonically to 7.0, then pauses again at 7.0.
+    win._in_flight_starts["root/sibling"] = 10.0
+    now_t[0] = 12.0
+    assert win.elapsed() == pytest.approx(7.0)
+    win._in_flight_starts.pop("root/sibling")
+    win._active_intervals.append((10.0, 12.0))
+    now_t[0] = 14.0
+    assert win.elapsed() == pytest.approx(7.0)
+    now_t[0] = 15.0
+    assert obs.exit_wait("tok-1") == pytest.approx(15.0)
+    assert win.elapsed() == pytest.approx(7.0)
+    now_t[0] = 16.0
+    assert win.elapsed() == pytest.approx(8.0)
+
+    # Stale wait observer from an older window_gen cannot mutate or pop a newer generation's entries.
+    win._window_gen = 2
+    obs_new = _scheduler._LeafWaitObserver(win, "root/execute", 2)
+    assert obs_new.enter_wait("shared-tok") == pytest.approx(16.0)
+    assert obs.enter_wait("stale-tok") == pytest.approx(16.0)
+    assert "stale-tok" not in win._active_waits
+    assert obs.exit_wait("shared-tok") == pytest.approx(16.0)
+    assert "shared-tok" in win._active_waits

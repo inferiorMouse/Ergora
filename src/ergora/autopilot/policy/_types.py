@@ -59,6 +59,14 @@ ClockFn = Callable[[], float]
 EventCallback = Callable[[dict[str, Any]], None]
 
 
+class WaitObserver(Protocol):
+    """Live monotonic enter/exit notifications for remote provider waits."""
+
+    def enter_wait(self, token: str) -> float: ...
+
+    def exit_wait(self, token: str) -> float: ...
+
+
 class MeasurementProvider(Protocol):
     """Host-supplied collector. The writer never supplies a client, handle or receipt."""
 
@@ -288,6 +296,8 @@ class LeafOutcome:
     external_wait_resolved: dict[str, Any] | None = None
     external_wait_head: str | None = None
     external_wait_cancelled: bool = False
+    external_wait_seconds: float = 0.0
+    external_wait_intervals: tuple[tuple[float, float], ...] = ()
 
 
 def _read_clock(clock: ClockFn) -> float:

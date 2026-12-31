@@ -14,12 +14,13 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any, Literal, TypedDict, Unpack
 
+from ergora.autopilot.policy import trial_custody
 from ergora.autopilot.state import _events
 from ergora.definitions.agents import MAX_RESULT_BYTES
 from ergora.identity import nonblank_text, sha256
 from ergora.runtime.jobs import JobHandle, JobObservation
 from ergora.storage import blobs
-from ergora.storage.assets import canonical_json_bytes, canonical_sha256, parse_json
+from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, parse_json
 from ergora.storage.state import State, now
 from ergora.storage.state import owner_epoch as current_owner
 
@@ -67,16 +68,141 @@ def operation_for_attempt(state: State, run_id: str, attempt_id: str) -> dict | 
     return _operation(rows[0]) if rows else None
 
 
-def has_unresolved_submission(state: State, run_id: str, attempt_id: str) -> bool:
-    """Best-effort status only. Failure reporting must never invoke a provider or wait for a lock."""
+def verified_cleanup_readback(
+    state: State,
+    db: sqlite3.Connection,
+    row: sqlite3.Row | dict[str, Any],
+    *,
+    pending: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], str | None] | None:
+    """Return (contract, observed, summary_ref) iff a RUNNING remote measurement row has authenticated cleanup_confirmed=True."""
+    if (
+        row["op_id"] != row["operation_key"]
+        or row["state"] != RUNNING
+        or not row["external_handle"]
+        or row["provider"] == "pinned_local_verifier"
+    ):
+        return None
+    raw_doc = row["result_document"]
+    if isinstance(raw_doc, str):
+        try:
+            doc = json.loads(raw_doc)
+        except ValueError:
+            return None
+    elif isinstance(raw_doc, dict):
+        doc = raw_doc
+    else:
+        return None
+    if not isinstance(doc, dict) or doc.get("kind") != "measurement_observed":
+        return None
+    ref = doc.get("measurement_ref")
+    if not isinstance(ref, str) or not sha256(ref):
+        return None
+    run_row = db.execute("SELECT document FROM autopilot_runs WHERE run_id=?", (row["run_id"],)).fetchone()
+    if run_row is None or not isinstance(run_row[0], str):
+        return None
     try:
-        return State(state.root, read_only=True).read_query(lambda db: db.execute(
-            "SELECT 1 FROM external_operations WHERE run_id=? AND attempt_id=? AND state IN (?,?,?) "
-            "AND provider != 'pinned_local_verifier' LIMIT 1",
-            (run_id, attempt_id, WAITING, RUNNING, UNKNOWN),
-        ).fetchone() is not None, timeout=0)
+        run_doc = json.loads(run_row[0])
+    except ValueError:
+        return None
+    if not isinstance(run_doc, dict):
+        return None
+    stored_pending = run_doc.get("pending_measurement")
+    if not isinstance(stored_pending, dict):
+        return None
+    if pending is not None and pending != stored_pending:
+        return None
+    pending = stored_pending
+    if (
+        pending.get("op_id") != row["op_id"]
+        or pending.get("attempt_id") != row["attempt_id"]
+        or pending.get("provider") != row["provider"]
+        or pending.get("request_sha256") != row["request_digest"]
+    ):
+        return None
+    grant = run_doc.get("revised_contract") or (run_doc.get("admission") or {}).get("measurement_contract")
+    if not isinstance(grant, dict) or not grant:
+        return None
+    contract_ref = pending.get("contract_ref")
+    if not isinstance(contract_ref, str) or not sha256(contract_ref):
+        return None
+    try:
+        contract = decode_record(blobs.get_blob(state, contract_ref, db=db))
+        if canonical_sha256(contract) != contract_ref:
+            return None
+        if (
+            contract.get("run_id") != row["run_id"]
+            or contract.get("op_id") != row["op_id"]
+            or contract.get("operation_key") != row["operation_key"]
+            or contract.get("request_sha256") != row["request_digest"]
+            or contract.get("producer_kind") != "host_collector_verified"
+            or contract.get("contract_sha256") != canonical_sha256(grant)
+        ):
+            return None
+        round_num = contract.get("round")
+        ordinal = contract.get("ordinal")
+        config_sha = contract.get("configuration_sha256")
+        if type(round_num) is not int or type(ordinal) is not int or not isinstance(config_sha, str):
+            return None
+        intent = trial_custody.validate_measure_request(
+            {k: contract.get(k) for k in ("candidate_commit", "configuration_ref", "purpose")},
+            run_id=row["run_id"],
+            round=round_num,
+            ordinal=ordinal,
+            configuration_sha256=config_sha,
+        )
+        if intent["operation_key"] != row["operation_key"] or intent["request_sha256"] != row["request_digest"]:
+            return None
+        observed = decode_record(blobs.get_blob(state, ref, db=db))
+        if trial_custody.canonical_receipt_digest(observed) != ref:
+            return None
+    except (OSError, ValueError, TypeError, KeyError, UnicodeDecodeError, RecursionError, sqlite3.Error):
+        return None
+    bound = {**contract, "authenticated_receipts": {contract["op_id"]: ref}}
+    if (
+        observed.get("producer_kind") != "host_collector_verified"
+        or observed.get("cleanup_confirmed") is not True
+        or not trial_custody.authenticated_measurement(observed, admitted_contract=bound)
+    ):
+        return None
+    summary_ref = doc.get("host_summary_ref")
+    if summary_ref is not None:
+        if not isinstance(summary_ref, str):
+            return None
+        try:
+            read_host_summary(state, summary_ref, db=db)
+        except (OSError, ValueError, sqlite3.Error):
+            return None
+    return contract, observed, summary_ref
+
+
+def has_unresolved_submission(state: State, run_id: str, attempt_id: str) -> bool:
+    """Fail-closed status check. Never invokes a provider or waits for a lock."""
+    db_file = state.root / "ergora.sqlite3"
+    if not db_file.exists() and not db_file.is_symlink():
+        # Only treat an absent database as empty when no persisted run/state store exists.
+        run_dir = state.root / "autopilot" / "runs" / run_id
+        return (
+            run_dir.exists()
+            or run_dir.is_symlink()
+            or (state.root / "autopilot").exists()
+            or (state.root / "runs").exists()
+        )
+    try:
+        ro = State(state.root, read_only=True)
+
+        def query(db: sqlite3.Connection) -> bool:
+            rows = db.execute(
+                "SELECT op_id, run_id, attempt_id, operation_key, request_digest, provider, state, external_handle, result_document "
+                "FROM external_operations WHERE run_id=? AND attempt_id=? AND state IN (?,?,?) "
+                "AND provider != 'pinned_local_verifier'",
+                (run_id, attempt_id, WAITING, RUNNING, UNKNOWN),
+            ).fetchall()
+            return any(verified_cleanup_readback(ro, db, row) is None for row in rows)
+
+        return ro.read_query(query, timeout=0)
     except (OSError, ValueError, sqlite3.Error):
-        return False
+        return True
 
 
 def measurement_journal(db: sqlite3.Connection, run_id: str) -> dict[str, dict]:
@@ -294,6 +420,41 @@ def settle_measurement_tx(db: sqlite3.Connection, pending: dict, digest: str, re
     if op["provider"] != "pinned_local_verifier" and op.get("result_document") != witness:
         raise ValueError("Conflicting terminal measurement")
     _change(db, op, "succeeded", result=terminal)
+
+
+def terminate_measurement_tx(
+    db: sqlite3.Connection,
+    pending: dict,
+    *,
+    terminal_state: str,
+    digest: str,
+    result: dict,
+) -> None:
+    """Close a measurement whose host capture terminated after explicitly confirmed remote cleanup."""
+    if terminal_state not in ("timed_out", "failed", "cancelled"):
+        raise ValueError(f"Invalid terminated measurement state: {terminal_state!r}")
+    op = _read(db, pending["op_id"])
+    if (op["attempt_id"] != pending["attempt_id"] or op["provider"] != pending["provider"]
+            or op["operation_key"] != pending["op_id"] or op["request_digest"] != pending["request_sha256"]):
+        raise ValueError("Measurement journal differs from its original request")
+    if (result.get("measurement_ref") != digest or result.get("cleanup_confirmed") is not True
+            or any(result.get(key) != value for key, value in pending.items())):
+        raise ValueError("Conflicting or unconfirmed terminated measurement")
+    terminal = {"kind": "measurement_terminated", **result}
+    if op["state"] in SETTLED:
+        if op["state"] != terminal_state or op["result_document"] != terminal:
+            raise ValueError("Conflicting terminal measurement")
+        return
+    if op["state"] != RUNNING or not op["external_handle"] or op["provider"] == "pinned_local_verifier":
+        raise ValueError("Terminated measurement lacks a confirmed remote handle")
+    witness = {"kind": "measurement_observed", "measurement_ref": digest}
+    if "host_summary_ref" in result:
+        if not sha256(result["host_summary_ref"]):
+            raise ValueError("Invalid host summary reference")
+        witness["host_summary_ref"] = result["host_summary_ref"]
+    if op.get("result_document") != witness:
+        raise ValueError("Conflicting terminal measurement")
+    _change(db, op, terminal_state, result=terminal)
 
 
 def job_submit(state: State, *, fencing_epoch, submit: Callable[[str], JobHandle | dict],
