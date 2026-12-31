@@ -83,10 +83,13 @@ def test_three_shot_sprint_seals_oom_holds_rejected_candidate_then_finds_winner(
         saved.append(json.loads(blobs.get_blob(state, digest)))
     assert saved == shots
     admission = _admission(*saved)
-    assert custody.evaluate_measurement_stagnation(saved[:1], admitted_contract=admission)["oom_streak"] == 1
+    first_only = custody.evaluate_measurement_stagnation(saved[:1], admitted_contract=admission)
+    assert first_only["oom_streak"] == 1 and first_only["stagnation_advisory"] is None
     rejected = custody.evaluate_measurement_stagnation(saved[:2], admitted_contract=admission)
     assert rejected["numerical_rejection_streak"] == 1
-    assert rejected["stagnation_advisory"] is None
+    assert rejected["stagnation_advisory"] is not None
+    assert rejected["stagnation_advisory"]["recommended_action"] == "ergora-training-optimization-fork"
+    assert rejected["stagnation_advisory"]["triggering_receipt_sha256"] == canonical_sha256(saved[1])
     ref = custody.canonical_receipt_digest(saved[1])
     response, params = _challenger(saved[1])
     card = custody.build_challenge_decision_card(response, **params)
@@ -95,7 +98,8 @@ def test_three_shot_sprint_seals_oom_holds_rejected_candidate_then_finds_winner(
     assert "candidate_disposition" not in card
     assert [custody.is_promotion_eligible_measurement(s, admitted_contract={**admission, "candidate_commit": s["candidate_commit"]})
             for s in saved] == [False, False, True]
-    assert custody.evaluate_measurement_stagnation(saved, admitted_contract=admission)["numerical_rejection_streak"] == 0
+    after_win = custody.evaluate_measurement_stagnation(saved, admitted_contract=admission)
+    assert after_win["numerical_rejection_streak"] == 0 and after_win["stagnation_advisory"] is None
 
 
 def test_request_replay_uses_original_operation_and_conflicts_before_a_second_send(tmp_path):
@@ -245,14 +249,16 @@ def test_cohort_replay_separates_scientific_streaks_and_deduplicates_operations(
     assert stats["comparable_non_improvements"] == 2 and stats["oom_streak"] == 2
     assert stats["numerical_rejection_streak"] == 0 and stats["excluded_infra_count"] == 3
     advisory = stats["stagnation_advisory"]
-    assert advisory["advisory_only"] and advisory["recommended_action"] == "ergora-design-council"
+    assert advisory["advisory_only"] and advisory["recommended_action"] == "ergora-training-optimization-fork"
     assert advisory["triggering_receipt_sha256"] == canonical_sha256(second)
     assert advisory["key"] == canonical_sha256([stats["cohort_id"], canonical_sha256(second)])
     assert custody.evaluate_measurement_stagnation([first, second], admitted_contract=admission)["stagnation_advisory"] == advisory
     third = _shot(10, paired_samples=[[20, 24]])
     stats = custody.evaluate_measurement_stagnation([first, second, third], admitted_contract=_admission(first, second, third))
     assert stats["comparable_non_improvements"] == 3 and stats["stagnation_advisory"] == advisory
-    assert custody.evaluate_measurement_stagnation(replay, admitted_contract=admission, threshold=3)["stagnation_advisory"] is None
+    # replay has 4 non-advancing comparable shots (2 misses + 2 OOMs): threshold=3 triggers on wall[0], threshold=5 stays None.
+    assert custody.evaluate_measurement_stagnation(replay, admitted_contract=admission, threshold=3)["stagnation_advisory"]["triggering_receipt_sha256"] == canonical_sha256(wall[0])
+    assert custody.evaluate_measurement_stagnation(replay, admitted_contract=admission, threshold=5)["stagnation_advisory"] is None
     stats = custody.evaluate_measurement_stagnation([*replay, *rejected], admitted_contract=admission)
     assert stats["oom_streak"] == 0 and stats["numerical_rejection_streak"] == 2
     stats = custody.evaluate_measurement_stagnation([*replay, winner], admitted_contract=admission)
@@ -356,6 +362,173 @@ def test_review_bypass_truth_table(purpose):
         purpose=purpose, admitted_optimization_sprint=True, round_end_head=None, incumbent_commit=None, has_held_challenge=False,
         is_final_delivery=False, needs_reconciliation=False, workspace_clean=True,
     )
+
+
+def test_stagnation_triggers_across_oom_numerical_rejected_and_mixed_streaks():
+    oom1 = _shot(1, status="oom", warning_signatures=["OutOfMemoryError"])
+    oom2 = _shot(2, status="oom", warning_signatures=["OutOfMemoryError"])
+    rej1 = _shot(3, status="numerical_rejected", warning_signatures=["max_err=0.05"])
+    rej2 = _shot(4, status="numerical_rejected", warning_signatures=["max_err=0.06"])
+    miss = _shot(5, paired_samples=[[20, 22]])
+
+    oom_stats = custody.evaluate_measurement_stagnation([oom1, oom2], admitted_contract=_admission(oom1, oom2))
+    assert oom_stats["oom_streak"] == 2 and oom_stats["comparable_non_improvements"] == 0
+    assert oom_stats["recent_misses"] == ["r1/m1", "r1/m2"]
+    assert oom_stats["same_nonempty_warnings"] is True
+    assert oom_stats["stagnation_advisory"]["recommended_action"] == "ergora-training-optimization-fork"
+    assert oom_stats["stagnation_advisory"]["triggering_receipt_sha256"] == canonical_sha256(oom2)
+
+    rej_stats = custody.evaluate_measurement_stagnation([rej1, rej2], admitted_contract=_admission(rej1, rej2))
+    assert rej_stats["numerical_rejection_streak"] == 2
+    assert rej_stats["stagnation_advisory"]["triggering_receipt_sha256"] == canonical_sha256(rej2)
+
+    mixed_a = custody.evaluate_measurement_stagnation([oom1, miss], admitted_contract=_admission(oom1, miss))
+    assert mixed_a["stagnation_advisory"]["triggering_receipt_sha256"] == canonical_sha256(miss)
+
+    mixed_b = custody.evaluate_measurement_stagnation([miss, oom1], admitted_contract=_admission(miss, oom1))
+    assert mixed_b["stagnation_advisory"]["triggering_receipt_sha256"] == canonical_sha256(oom1)
+
+
+def test_profile_summary_validation_and_detachment():
+    summary = {
+        "bottleneck_class": "memory_bound",
+        "top_kernels": ["flash_attn_bwd (41.2%)", {"name": "rmsnorm_fwd", "pct": 12.5}],
+        "gpu_busy_pct": 88.5,
+        "host_gap_pct": 11.5,
+        "sol_compute_pct": 34.0,
+        "sol_mem_pct": 79.2,
+    }
+    shot = _shot(profile_summary=summary)
+    sealed = custody.validate_measurement_receipt(shot)
+    assert sealed["profile_summary"] == summary
+    summary["top_kernels"].append("mutated")
+    summary["top_kernels"][1]["pct"] = 99.0
+    assert len(sealed["profile_summary"]["top_kernels"]) == 2
+    assert sealed["profile_summary"]["top_kernels"][1]["pct"] == 12.5
+
+    for bad in (
+        {},
+        {"unknown_key": 1},
+        {"gpu_busy_pct": 101.0},
+        {"gpu_busy_pct": -1.0},
+        {"gpu_busy_pct": True},
+        {"sol_mem_pct": float("nan")},
+        {"bottleneck_class": "   "},
+        {"top_kernels": [f"k{i}" for i in range(9)]},
+        {"top_kernels": [{"a": 1, "b": 2, "c": 3, "d": 4, "e": 5}]},
+        {"top_kernels": [{"name": "k", "pct": float("inf")}]},
+    ):
+        with pytest.raises(ValueError, match="profile_summary"):
+            custody.validate_measurement_receipt(_shot(profile_summary=bad))
+
+
+@pytest.mark.parametrize("direction", ["at_most", "at_least"])
+def test_comparable_gain_paired_ci_gate_blocks_noisy_phantom_incumbents(direction):
+    if direction == "at_most":
+        clean_win = [[100.0, 90.0]] * 6       # ratio = 1.111
+        small_win = [[100.0, 98.0]] * 6       # ratio = 1.0204
+        noisy_win = [[100.0, 90.0]] * 5 + [[100.0, 102.0]]  # mean=92 < 100, lower_ratio=0.9804 <= 1.0
+        five_pairs = [[100.0, 85.0]] * 5
+    else:
+        clean_win = [[100.0, 112.0]] * 6      # ratio = 1.12
+        small_win = [[100.0, 102.0]] * 6      # ratio = 1.02
+        noisy_win = [[100.0, 112.0]] * 5 + [[100.0, 98.0]]  # mean=109.7 > 100, lower_ratio=0.98 <= 1.0
+        five_pairs = [[100.0, 120.0]] * 5
+
+    # Default ungated (require_paired_ci=False, min_relative_improvement=0.0): backwards compatible.
+    s_noisy = _shot(direction=direction, paired_samples=noisy_win)
+    c_default = _admission(s_noisy, direction=direction)
+    assert custody.comparable_gain(s_noisy, c_default) is True
+    ci_report = custody.paired_ci_summary(s_noisy, c_default)
+    assert ci_report is not None and ci_report["enforced"] is False and ci_report["cleared"] is False
+
+    # require_paired_ci=True blocks noisy phantom incumbent and underpowered n=5 shots, while passing clean n=6 win.
+    c_ci = _admission(s_noisy, direction=direction, require_paired_ci=True)
+    assert custody.comparable_gain(s_noisy, c_ci) is False
+    assert custody.is_promotion_eligible_measurement(s_noisy, admitted_contract=c_ci) is False
+    ci_blocked = custody.paired_ci_summary(s_noisy, c_ci)
+    assert ci_blocked is not None and ci_blocked["enforced"] is True and ci_blocked["cleared"] is False
+
+    s_five = _shot(2, direction=direction, paired_samples=five_pairs)
+    c_five = _admission(s_five, direction=direction, require_paired_ci=True)
+    assert custody.comparable_gain(s_five, c_five) is False
+    ci_five = custody.paired_ci_summary(s_five, c_five)
+    assert ci_five is not None and ci_five["status"] == "insufficient_pairs" and ci_five["cleared"] is False
+
+    s_clean = _shot(3, direction=direction, paired_samples=clean_win)
+    c_clean = _admission(s_clean, direction=direction, require_paired_ci=True, min_relative_improvement=0.05)
+    assert custody.comparable_gain(s_clean, c_clean) is True
+    assert custody.is_promotion_eligible_measurement(s_clean, admitted_contract=c_clean) is True
+    ci_ok = custody.paired_ci_summary(s_clean, c_clean)
+    assert ci_ok is not None and ci_ok["status"] == "ok" and ci_ok["cleared"] is True
+
+    # min_relative_improvement > 0 with n >= 6 enforces CI against 1.0 + min_relative_improvement even if require_paired_ci=False.
+    s_small = _shot(4, direction=direction, paired_samples=small_win)
+    c_min_rel = _admission(s_small, direction=direction, min_relative_improvement=0.05)
+    assert custody.comparable_gain(s_small, c_min_rel) is False
+    assert custody.comparable_gain(s_clean, _admission(s_clean, direction=direction, min_relative_improvement=0.05)) is True
+
+    # Contract validation rejects invalid gate fields.
+    base_grant = {
+        "shot_limit": 3, "configurations": {"matched": {"batch": 1}},
+        "workload_digest": "2" * 64, "hardware_class": "H200",
+        "scoring_window_digest": "4" * 64, "comparison_policy_digest": "5" * 64,
+        "metric": "step_time", "unit": "ms", "direction": direction,
+    }
+    valid_grant = custody.validate_measurement_contract({
+        **base_grant, "min_relative_improvement": 0.02, "require_paired_ci": True,
+    })
+    assert valid_grant["min_relative_improvement"] == 0.02 and valid_grant["require_paired_ci"] is True
+    for bad_cfg in (
+        {"min_relative_improvement": -0.01},
+        {"min_relative_improvement": float("nan")},
+        {"min_relative_improvement": True},
+        {"require_paired_ci": 1},
+    ):
+        with pytest.raises(ValueError, match="min_relative_improvement|require_paired_ci"):
+            custody.validate_measurement_contract({**base_grant, **bad_cfg})
+
+
+def test_milestone_deterministic_non_advancing_skip_truth_table():
+    head = _CONTRACT["comparator_commit"]
+    cand = _REQUEST["candidate_commit"]
+    base = dict(
+        purpose="milestone",
+        admitted_optimization_sprint=True,
+        round_end_head=cand,
+        incumbent_commit=head,
+        has_held_challenge=False,
+        is_final_delivery=False,
+        needs_reconciliation=False,
+        workspace_clean=True,
+        custody_verified=True,
+        has_contradictory_controls=False,
+        has_optimization_risk_flags=False,
+        is_cold_final=False,
+    )
+    # Deterministic non-advancing outcomes allow fast-settle skip.
+    assert custody.should_skip_milestone_review(**base, measurement_status="oom", verified_gain=None) is True
+    assert custody.should_skip_milestone_review(**base, measurement_status="numerical_rejected", verified_gain=None) is True
+    assert custody.should_skip_milestone_review(**base, measurement_status="measured", verified_gain=False) is True
+
+    # Promotions, inconclusive, risk flags, controls, final delivery, cold final, unverified custody NEVER skip.
+    for overrides in (
+        {"measurement_status": "measured", "verified_gain": True},
+        {"measurement_status": "measured", "verified_gain": None},
+        {"measurement_status": "infra_failed", "verified_gain": None},
+        {"measurement_status": "timed_out", "verified_gain": None},
+        {"measurement_status": "incomplete", "verified_gain": None},
+        {"measurement_status": "oom", "custody_verified": False},
+        {"measurement_status": "numerical_rejected", "has_contradictory_controls": True},
+        {"measurement_status": "measured", "verified_gain": False, "has_optimization_risk_flags": True},
+        {"measurement_status": "measured", "verified_gain": False, "is_cold_final": True},
+        {"measurement_status": "oom", "is_final_delivery": True},
+        {"measurement_status": "oom", "has_held_challenge": True},
+        {"measurement_status": "oom", "needs_reconciliation": True},
+        {"measurement_status": "oom", "workspace_clean": False},
+        {"measurement_status": "oom", "round_end_head": head},
+    ):
+        assert custody.should_skip_milestone_review(**{**base, **overrides}) is False, overrides
 
 
 @pytest.mark.parametrize("producer", ["pinned_local_verifier", "host_collector_verified"])

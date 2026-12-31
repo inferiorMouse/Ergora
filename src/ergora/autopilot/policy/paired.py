@@ -154,3 +154,61 @@ def paired_median_ratio_ci(
         "upper_ratio": upper_ratio,
         "median_ratio": median_ratio,
     }
+
+
+def paired_ci_gate(
+    pairs: Sequence[Sequence[float | int]],
+    *,
+    direction: str,
+    min_relative_improvement: float = 0.0,
+    require_paired_ci: bool = False,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Evaluate mean improvement and optional 95% sign-test paired-ratio CI gate.
+
+    Returns ``(passed, ci_summary)``. ``ci_summary`` is populated whenever CI gating
+    is active or ``len(pairs) >= 6``, and ``None`` for small-sample ungated checks.
+    """
+    if direction not in ("at_least", "at_most"):
+        raise ValueError("direction must be 'at_least' or 'at_most'")
+    if (
+        type(min_relative_improvement) not in (int, float)
+        or not math.isfinite(min_relative_improvement)
+        or min_relative_improvement < 0.0
+    ):
+        raise ValueError("min_relative_improvement must be a finite number >= 0")
+    if type(require_paired_ci) is not bool:
+        raise ValueError("require_paired_ci must be a boolean")
+
+    ci_direction = "maximize" if direction == "at_least" else "minimize"
+    baseline_mean = statistics.mean(pair[0] for pair in pairs)
+    candidate_mean = statistics.mean(pair[1] for pair in pairs)
+    mean_ratio = (candidate_mean / baseline_mean) if direction == "at_least" else (baseline_mean / candidate_mean)
+    threshold_ratio = 1.0 + float(min_relative_improvement)
+    if min_relative_improvement > 0.0:
+        mean_passed = math.isfinite(mean_ratio) and mean_ratio > threshold_ratio
+    else:
+        mean_passed = candidate_mean > baseline_mean if direction == "at_least" else candidate_mean < baseline_mean
+
+    n = len(pairs)
+    ci_enforced = require_paired_ci or (min_relative_improvement > 0.0 and n >= 6)
+    if not ci_enforced and n < 6:
+        return mean_passed, None
+
+    ci = paired_median_ratio_ci(pairs, direction=ci_direction)
+    lower = ci["lower_ratio"]
+    ci_cleared = ci["status"] == "ok" and lower is not None and lower > threshold_ratio
+    summary: dict[str, Any] = {
+        "method": ci["method"],
+        "status": ci["status"],
+        "direction": ci["direction"],
+        "pair_count": ci["pair_count"],
+        "achieved_confidence": ci["achieved_confidence"],
+        "lower_ratio": lower,
+        "median_ratio": ci["median_ratio"],
+        "upper_ratio": ci["upper_ratio"],
+        "threshold_ratio": threshold_ratio,
+        "enforced": ci_enforced,
+        "cleared": ci_cleared,
+    }
+    passed = (mean_passed and ci_cleared) if ci_enforced else mean_passed
+    return passed, summary

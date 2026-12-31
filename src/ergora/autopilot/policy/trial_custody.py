@@ -7,6 +7,7 @@ authenticated_receipts mapping (operation ID to verified blob SHA-256).
 Neither a writer nor a reviewer supplies that mapping.
 """
 
+import math
 import re
 from collections.abc import Iterable, Mapping
 
@@ -25,6 +26,10 @@ _PARITY_CONTRACT_FIELDS = (
     "max_weight_delta_err",
     "max_loss_trajectory_err",
 )
+_PAIRED_GATE_CONTRACT_FIELDS = (
+    "min_relative_improvement",
+    "require_paired_ci",
+)
 _PARITY_ATTESTATION_KEYS = frozenset({
     "entrypoint_id",
     "timed_path_matches_parity_path",
@@ -32,6 +37,20 @@ _PARITY_ATTESTATION_KEYS = frozenset({
     "weight_delta_max_err",
     "loss_trajectory_max_err",
     "grad_norm_finite",
+})
+_PROFILE_SUMMARY_KEYS = frozenset({
+    "bottleneck_class",
+    "top_kernels",
+    "gpu_busy_pct",
+    "host_gap_pct",
+    "sol_compute_pct",
+    "sol_mem_pct",
+})
+_PROFILE_PCT_KEYS = frozenset({
+    "gpu_busy_pct",
+    "host_gap_pct",
+    "sol_compute_pct",
+    "sol_mem_pct",
 })
 _DEFAULT_MIN_PARITY_STEPS = 5
 _REQUIRED = {
@@ -41,6 +60,7 @@ _REQUIRED = {
 _OPTIONAL = {
     *_SCORE, "paired_samples", "quality_passed", "peak_hbm_gib", "warning_signatures", "cleanup_confirmed",
     "comparison_policy_digest", "profiled", "controls", "failed_comparison", "parity_attestation",
+    "profile_summary",
 }
 _SHOT_PINS = ("candidate_commit", "comparator_commit", "op_id", "producer_kind", "request_sha256", "package_sha256")
 
@@ -61,7 +81,10 @@ def validate_measurement_contract(raw: dict) -> dict:
     """Normalize the operator's scientific grant. Configuration names have no path semantics."""
     required = {"shot_limit", "configurations", "workload_digest", "hardware_class", "scoring_window_digest",
                 "comparison_policy_digest", *_SCORE}
-    optional = {"provider", "amendable_rules", "measurement_roles", "require_cold_final", *_PARITY_CONTRACT_FIELDS}
+    optional = {
+        "provider", "amendable_rules", "measurement_roles", "require_cold_final",
+        *_PARITY_CONTRACT_FIELDS, *_PAIRED_GATE_CONTRACT_FIELDS,
+    }
     if (not isinstance(raw, dict) or not required <= raw.keys() <= required | optional
             or type(raw["shot_limit"]) is not int or raw["shot_limit"] < 1
             or not _line(raw["hardware_class"]) or not _line(raw.get("provider", "pinned_local_verifier"))
@@ -108,6 +131,10 @@ def validate_measurement_contract(raw: dict) -> dict:
     for tol_key in ("max_weight_delta_err", "max_loss_trajectory_err"):
         if tol_key in raw and not _finite_error(raw[tol_key]):
             raise ValueError(f"measurement_contract.{tol_key} must be a finite number >= 0")
+    if "min_relative_improvement" in raw and not _finite_error(raw["min_relative_improvement"]):
+        raise ValueError("measurement_contract.min_relative_improvement must be a finite number >= 0")
+    if "require_paired_ci" in raw and type(raw["require_paired_ci"]) is not bool:
+        raise ValueError("measurement_contract.require_paired_ci must be a boolean")
     result = {"provider": "pinned_local_verifier", "amendable_rules": rules, **raw}
     if result.get("require_unified_step_parity") is True and "min_parity_steps" not in result:
         result["min_parity_steps"] = _DEFAULT_MIN_PARITY_STEPS
@@ -188,6 +215,7 @@ def reserved_contract(
             role_fields["selection_op_id"] = selection_op_id
             role_fields["selection_sequence"] = [selection_sequence[0], selection_sequence[1]]
     parity_fields = {k: grant[k] for k in _PARITY_CONTRACT_FIELDS if k in grant}
+    paired_gate_fields = {k: grant[k] for k in _PAIRED_GATE_CONTRACT_FIELDS if k in grant}
     package = {"candidate_commit": intent["candidate_commit"], "configuration_sha256": configuration,
                "workload_digest": grant["workload_digest"]}
     return {
@@ -196,6 +224,7 @@ def reserved_contract(
         **({"comparison_rules": grant["comparison_rules"]} if "comparison_rules" in grant else {}),
         **role_fields,
         **parity_fields,
+        **paired_gate_fields,
         **intent, "op_id": key, "verifier_sha256": grant["evaluator_digest"], "contract_sha256": canonical_sha256(grant),
         "comparator_commit": comparator, "package_sha256": canonical_sha256(package),
         "producer_kind": "pinned_local_verifier" if provider == "pinned_local_verifier" else "host_collector_verified",
@@ -216,6 +245,49 @@ def _validate_parity_attestation(att: object) -> dict:
     ):
         raise ValueError("Invalid measurement parity_attestation")
     return dict(att)
+
+
+def _validate_profile_summary(raw: object) -> dict:
+    if not isinstance(raw, dict) or not raw or not raw.keys() <= _PROFILE_SUMMARY_KEYS:
+        raise ValueError("Invalid measurement profile_summary")
+    cleaned: dict = {}
+    if "bottleneck_class" in raw:
+        cls = raw["bottleneck_class"]
+        if not _line(cls) or len(cls) > 64:
+            raise ValueError("Invalid measurement profile_summary.bottleneck_class")
+        cleaned["bottleneck_class"] = cls
+    for key in _PROFILE_PCT_KEYS:
+        if key in raw:
+            val = raw[key]
+            if isinstance(val, bool) or not isinstance(val, int | float) or not math.isfinite(val) or not 0.0 <= val <= 100.0:
+                raise ValueError(f"Invalid measurement profile_summary.{key}")
+            cleaned[key] = val
+    if "top_kernels" in raw:
+        kernels = raw["top_kernels"]
+        if not isinstance(kernels, list) or len(kernels) > 8:
+            raise ValueError("Invalid measurement profile_summary.top_kernels")
+        detached_kernels: list = []
+        for item in kernels:
+            if isinstance(item, str):
+                if not _line(item) or len(item) > 160:
+                    raise ValueError("Invalid measurement profile_summary.top_kernels entry")
+                detached_kernels.append(item)
+            elif isinstance(item, dict) and 1 <= len(item) <= 4:
+                detached_item: dict = {}
+                for k, v in item.items():
+                    if not _line(k) or len(k) > 48:
+                        raise ValueError("Invalid measurement profile_summary.top_kernels key")
+                    if isinstance(v, str):
+                        if not _line(v) or len(v) > 160:
+                            raise ValueError("Invalid measurement profile_summary.top_kernels value")
+                    elif isinstance(v, bool) or not isinstance(v, int | float) or not math.isfinite(v):
+                        raise ValueError("Invalid measurement profile_summary.top_kernels value")
+                    detached_item[k] = v
+                detached_kernels.append(detached_item)
+            else:
+                raise ValueError("Invalid measurement profile_summary.top_kernels entry")
+        cleaned["top_kernels"] = detached_kernels
+    return cleaned
 
 
 def _validate_result(receipt: dict) -> None:
@@ -249,6 +321,8 @@ def _validate_result(receipt: dict) -> None:
             raise ValueError("Invalid comparison failure")
     if "parity_attestation" in receipt:
         _validate_parity_attestation(receipt["parity_attestation"])
+    if "profile_summary" in receipt:
+        _validate_profile_summary(receipt["profile_summary"])
     if "paired_samples" in receipt:
         # The policy's paired scorer owns the numeric domain and sample bounds.
         try:
@@ -283,6 +357,8 @@ def validate_measurement_receipt(receipt: dict) -> dict:
         result["failed_comparison"] = dict(receipt["failed_comparison"])
     if "parity_attestation" in receipt:
         result["parity_attestation"] = dict(receipt["parity_attestation"])
+    if "profile_summary" in receipt:
+        result["profile_summary"] = _validate_profile_summary(receipt["profile_summary"])
     if "warning_signatures" in receipt:
         result["warning_signatures"] = list(receipt["warning_signatures"])
     if "paired_samples" in receipt:
@@ -338,10 +414,35 @@ def _parity_attestation_satisfied(receipt: dict, contract: dict) -> bool:
     return True
 
 
-def comparable_gain(receipt: dict, contract: dict) -> bool | None:
-    """Return a verified gain, verified non-improvement, or None for incomparable evidence."""
-    if not confirmation.role_is_comparable(contract_measurement_role(contract)):
+def _resolve_paired_gate(
+    contract: dict,
+    *,
+    min_relative_improvement: float | None = None,
+    require_paired_ci: bool | None = None,
+) -> tuple[float, bool] | None:
+    raw_min = contract.get("min_relative_improvement", 0.0) if min_relative_improvement is None else min_relative_improvement
+    raw_ci = contract.get("require_paired_ci", False) if require_paired_ci is None else require_paired_ci
+    if not _finite_error(raw_min) or type(raw_ci) is not bool:
         return None
+    return float(raw_min), raw_ci
+
+
+def _evaluate_comparable_gain(
+    receipt: dict,
+    contract: dict,
+    *,
+    min_relative_improvement: float | None = None,
+    require_paired_ci: bool | None = None,
+) -> tuple[bool | None, dict | None]:
+    if not confirmation.role_is_comparable(contract_measurement_role(contract)):
+        return None, None
+    gate = _resolve_paired_gate(
+        contract,
+        min_relative_improvement=min_relative_improvement,
+        require_paired_ci=require_paired_ci,
+    )
+    if gate is None:
+        return None, None
     if (receipt["status"] != "measured" or receipt.get("quality_passed") is not True
             or receipt.get("cleanup_confirmed") is not True or receipt.get("profiled") is not False
             or receipt["candidate_commit"] == receipt["comparator_commit"] or not receipt.get("paired_samples")
@@ -349,10 +450,57 @@ def comparable_gain(receipt: dict, contract: dict) -> bool | None:
                    for key in ("comparator_commit", *_SCIENCE, *_SCORE))
             or _policy_digest(receipt) != _policy_digest(contract)
             or not _parity_attestation_satisfied(receipt, contract)):
-        return None
+        return None, None
     trial = {**receipt, "measured_candidate": receipt["candidate_commit"], "comparison": receipt["direction"],
              "window_sha256": receipt["scoring_window_digest"]}
-    return paired.measured_workspace_gain(trial, receipt["candidate_commit"], receipt["comparator_commit"])
+    base_gain = paired.measured_workspace_gain(trial, receipt["candidate_commit"], receipt["comparator_commit"])
+    min_rel, require_ci = gate
+    if not require_ci and min_rel == 0.0 and len(receipt["paired_samples"]) < 6:
+        return base_gain, None
+    try:
+        gated, ci_summary = paired.paired_ci_gate(
+            receipt["paired_samples"],
+            direction=receipt["direction"],
+            min_relative_improvement=min_rel,
+            require_paired_ci=require_ci,
+        )
+    except ValueError:
+        return None, None
+    return bool(base_gain and gated), ci_summary
+
+
+def comparable_gain(
+    receipt: dict,
+    contract: dict,
+    *,
+    min_relative_improvement: float | None = None,
+    require_paired_ci: bool | None = None,
+) -> bool | None:
+    """Return a verified gain, verified non-improvement, or None for incomparable evidence."""
+    gain, _ = _evaluate_comparable_gain(
+        receipt,
+        contract,
+        min_relative_improvement=min_relative_improvement,
+        require_paired_ci=require_paired_ci,
+    )
+    return gain
+
+
+def paired_ci_summary(
+    receipt: dict,
+    contract: dict,
+    *,
+    min_relative_improvement: float | None = None,
+    require_paired_ci: bool | None = None,
+) -> dict | None:
+    """Return the paired ratio CI summary when computed for a comparable receipt."""
+    gain, ci_summary = _evaluate_comparable_gain(
+        receipt,
+        contract,
+        min_relative_improvement=min_relative_improvement,
+        require_paired_ci=require_paired_ci,
+    )
+    return ci_summary if gain is not None else None
 
 
 def authenticated_measurement(receipt: dict, *, admitted_contract: dict) -> bool:
@@ -453,7 +601,7 @@ def evaluate_measurement_stagnation(
     has_role_policy = bool(admitted_contract.get("measurement_roles")) or "measurement_role" in admitted_contract
     active = _cohort(admitted_contract)
     seen: dict[str, str] = {}
-    count = oom = rejected = excluded = search_only = 0
+    count = oom = rejected = non_advancing = excluded = search_only = 0
     triggering = None
     recent_misses: list[str] = []
     recent_warning_sets: list[tuple[str, ...]] = []
@@ -492,7 +640,7 @@ def evaluate_measurement_stagnation(
                 search_only += 1
             continue
         if _cohort(observed) != active:
-            count = oom = rejected = excluded = search_only = 0
+            count = oom = rejected = non_advancing = excluded = search_only = 0
             triggering = None
             recent_misses.clear()
             recent_warning_sets.clear()
@@ -503,30 +651,48 @@ def evaluate_measurement_stagnation(
         elif observed.get("cleanup_confirmed") is True:
             if status == "oom":
                 oom, rejected = oom + 1, 0
+                non_advancing += 1
+                recent_misses.append(experiments.experiment_location(observed))
+                recent_misses = recent_misses[-2:]
+                warnings = tuple(sorted(set(observed.get("warning_signatures") or ())))
+                recent_warning_sets.append(warnings)
+                recent_warning_sets = recent_warning_sets[-2:]
+                if triggering is None and non_advancing >= threshold:
+                    triggering = digest
             elif status == "numerical_rejected":
                 oom, rejected = 0, rejected + 1
+                non_advancing += 1
+                recent_misses.append(experiments.experiment_location(observed))
+                recent_misses = recent_misses[-2:]
+                warnings = tuple(sorted(set(observed.get("warning_signatures") or ())))
+                recent_warning_sets.append(warnings)
+                recent_warning_sets = recent_warning_sets[-2:]
+                if triggering is None and non_advancing >= threshold:
+                    triggering = digest
             elif (improved := comparable_gain(observed, {**admitted_contract, "measurement_role": op_role})) is not None:
                 oom = rejected = 0
                 if improved:
                     count = 0
+                    non_advancing = 0
                     search_only = 0
                     triggering = None
                     recent_misses.clear()
                     recent_warning_sets.clear()
                 else:
                     count += 1
+                    non_advancing += 1
                     recent_misses.append(experiments.experiment_location(observed))
                     recent_misses = recent_misses[-2:]
                     warnings = tuple(sorted(set(observed.get("warning_signatures") or ())))
                     recent_warning_sets.append(warnings)
                     recent_warning_sets = recent_warning_sets[-2:]
-                    if count == threshold:
+                    if triggering is None and non_advancing >= threshold:
                         triggering = digest
     advisory = None
     if triggering is not None:
         advisory = {"cohort_id": active, "triggering_receipt_sha256": triggering,
                     "key": canonical_sha256([active, triggering]), "advisory_only": True,
-                    "recommended_action": "ergora-design-council"}
+                    "recommended_action": "ergora-training-optimization-fork"}
     same_nonempty_warnings = bool(
         len(recent_warning_sets) == 2
         and recent_warning_sets[0]
@@ -649,14 +815,51 @@ def regrade(observed: dict, bound: dict, replacement: dict, subject: str) -> dic
     return result
 
 
-def should_skip_milestone_review(*, purpose: str, admitted_optimization_sprint: bool, round_end_head: str | None,
-                                 incumbent_commit: str | None, has_held_challenge: bool, is_final_delivery: bool,
-                                 needs_reconciliation: bool, workspace_clean: bool) -> bool:
-    """Only a verified zero-diff exploration sprint can bypass milestone review."""
-    return (purpose == "trial" and admitted_optimization_sprint is True
-            and git_oid(incumbent_commit) and round_end_head == incumbent_commit
-            and has_held_challenge is False and is_final_delivery is False and needs_reconciliation is False
-            and workspace_clean is True)
+def should_skip_milestone_review(
+    *,
+    purpose: str,
+    admitted_optimization_sprint: bool,
+    round_end_head: str | None,
+    incumbent_commit: str | None,
+    has_held_challenge: bool,
+    is_final_delivery: bool,
+    needs_reconciliation: bool,
+    workspace_clean: bool,
+    measurement_status: str | None = None,
+    verified_gain: bool | None = None,
+    has_contradictory_controls: bool = False,
+    has_optimization_risk_flags: bool = False,
+    custody_verified: bool = False,
+    is_cold_final: bool = False,
+) -> bool:
+    """Bypass LLM review only for clean zero-diff trials or deterministic non-advancing milestones."""
+    common = (
+        admitted_optimization_sprint is True
+        and git_oid(incumbent_commit)
+        and git_oid(round_end_head)
+        and has_held_challenge is False
+        and is_final_delivery is False
+        and needs_reconciliation is False
+        and workspace_clean is True
+    )
+    if not common:
+        return False
+    if purpose == "trial":
+        return round_end_head == incumbent_commit
+    if purpose == "milestone":
+        deterministic_non_advance = (
+            measurement_status in ("oom", "numerical_rejected")
+            or (measurement_status == "measured" and verified_gain is False)
+        )
+        return (
+            custody_verified is True
+            and round_end_head != incumbent_commit
+            and deterministic_non_advance
+            and has_contradictory_controls is False
+            and has_optimization_risk_flags is False
+            and is_cold_final is False
+        )
+    return False
 
 
 _MAX_RISK_FLAGS = 20

@@ -363,19 +363,84 @@ def _verify_skip(run: dict, entry: dict, slots: graph_contracts.TrialRoles, head
     reviewer = entry["node_states"][slots.reviewer]
     receipt = writer.get("workspace_receipt") or {}
     shots = entry.get("trial_measurements") or []
-    if (not shots or (receipt.get("acceptance_check") or {}).get("reused_attempt") or not entry.get("partial") or "settlement" in entry or reviewer["status"] != "pending"
+    skip = entry.get("review_skip")
+    if (not isinstance(skip, dict) or not shots or (receipt.get("acceptance_check") or {}).get("reused_attempt")
+            or not entry.get("partial") or "settlement" in entry or reviewer["status"] != "pending"
             or reviewer.get("last_run_id") or writer["status"] != "completed"
-            or receipt.get("round_start_head") != head or writer["last_run_id"] == shots[-1]["attempt_id"]
-            or entry["review_skip"] != {"reason": "clean_unchanged_exploration", "round": entry["round"],
-                                        "working_incumbent_head": head, "artifact_sha256": receipt.get("artifact_sha256")}
-            or not trial_custody.should_skip_milestone_review(
-                purpose=shots[-1]["purpose"], admitted_optimization_sprint=True, round_end_head=receipt.get("round_end_head"),
-                incumbent_commit=head, has_held_challenge=bool(entry.get("sprint_challenge")),
-                is_final_delivery=entry["round"] >= run["config"]["budget"]["max_rounds"],
-                needs_reconciliation=bool(entry.get("pending_measurement") or entry.get("reconciliation")),
-                workspace_clean=ws_identity.verified_clean(receipt) and capture_complete(receipt),
-            )):
+            or receipt.get("round_start_head") != head):
         raise ValueError("Invalid unchanged exploration archive")
+    reason = skip.get("reason")
+    if reason == "clean_unchanged_exploration":
+        if (writer["last_run_id"] == shots[-1]["attempt_id"]
+                or skip != {"reason": "clean_unchanged_exploration", "round": entry["round"],
+                            "working_incumbent_head": head, "artifact_sha256": receipt.get("artifact_sha256")}
+                or not trial_custody.should_skip_milestone_review(
+                    purpose=shots[-1]["purpose"], admitted_optimization_sprint=True,
+                    round_end_head=receipt.get("round_end_head"), incumbent_commit=head,
+                    has_held_challenge=bool(entry.get("sprint_challenge")),
+                    is_final_delivery=entry["round"] >= run["config"]["budget"]["max_rounds"],
+                    needs_reconciliation=bool(entry.get("pending_measurement") or entry.get("reconciliation")),
+                    workspace_clean=ws_identity.verified_clean(receipt) and capture_complete(receipt),
+                )):
+            raise ValueError("Invalid unchanged exploration archive")
+        return
+    if reason == "deterministic_non_advancing_milestone":
+        shot = shots[-1]
+        check = receipt.get("acceptance_check") or {}
+        candidate = receipt.get("round_end_head")
+        command = (run.get("admission") or {}).get("acceptance_command")
+        grant = run.get("revised_contract") or (run.get("admission") or {}).get("measurement_contract") or {}
+        role_map = grant.get("measurement_roles")
+        shot_role = shot.get("measurement_role") or confirmation.resolve_measurement_role(
+            shot["configuration_ref"], role_map,
+        )
+        shots_through = sum(
+            len(item.get("trial_measurements") or ()) + len(item.get("terminated_measurements") or ())
+            for item in run.get("round_history", ())
+            if item["round"] <= entry["round"]
+        )
+        expected_skip = {
+            "reason": "deterministic_non_advancing_milestone",
+            "candidate_disposition": "discard_to_incumbent",
+            "round": entry["round"],
+            "measured_candidate": candidate,
+            "comparator_commit": head,
+            "working_incumbent_head": head,
+            "artifact_sha256": receipt.get("artifact_sha256"),
+            "measurement_ref": shot["measurement_ref"],
+            "measurement_status": shot["status"],
+            "abandoned_ref": skip.get("abandoned_ref"),
+        }
+        if (writer["last_run_id"] != shot["attempt_id"]
+                or not isinstance(skip.get("abandoned_ref"), str) or not skip["abandoned_ref"]
+                or skip != expected_skip
+                or not isinstance(command, dict)
+                or ws_acceptance.producer_acceptance_verdict(receipt, command, "Trial writer") != "passed"
+                or bool(_capture_exclusion(receipt))
+                or check.get("producer_kind") not in trial_custody._INDEPENDENT
+                or check.get("measurement_ref") != shot["measurement_ref"]):
+            raise ValueError("Invalid deterministic non-advancing milestone archive")
+        journaled_shot(run, receipt, check)
+        if not trial_custody.should_skip_milestone_review(
+            purpose=shot["purpose"], admitted_optimization_sprint=True,
+            round_end_head=candidate, incumbent_commit=head,
+            has_held_challenge=bool(entry.get("sprint_challenge")),
+            is_final_delivery=(
+                entry["round"] >= run["config"]["budget"]["max_rounds"]
+                or (type(grant.get("shot_limit")) is int and shots_through >= grant["shot_limit"])
+            ),
+            needs_reconciliation=bool(entry.get("pending_measurement") or entry.get("reconciliation")),
+            workspace_clean=ws_identity.verified_clean(receipt) and capture_complete(receipt),
+            measurement_status=shot["status"],
+            verified_gain=shot.get("verified_gain"),
+            has_contradictory_controls=bool(shot.get("control_refs")),
+            has_optimization_risk_flags=bool(check.get("optimization_risk_flags")),
+            custody_verified=True,
+            is_cold_final=confirmation.role_is_final(shot_role),
+        ):
+            raise ValueError("Invalid deterministic non-advancing milestone archive")
+        return
+    raise ValueError("Invalid unchanged exploration archive")
 
 
 def incumbent_at(run: dict, number: int, slots: graph_contracts.TrialRoles) -> tuple[str | None, int | None]:
@@ -447,6 +512,8 @@ def trial_opening(run: dict) -> dict:
             "advisory_only": advisory["advisory_only"],
             "recommended_action": advisory["recommended_action"],
             "comparable_non_improvements": cohort["comparable_non_improvements"],
+            "oom_streak": cohort.get("oom_streak", 0),
+            "numerical_rejection_streak": cohort.get("numerical_rejection_streak", 0),
             "direction": grant["direction"],
             **({"recent_misses": recent_misses} if recent_misses else {}),
             **({"same_nonempty_warnings": True} if cohort.get("same_nonempty_warnings") else {}),
@@ -487,6 +554,17 @@ def experiment_ledger(run: dict, number: int, contract: dict, *, attempt_id: str
             break
         trial = entry.get("settlement")
         if not trial:
+            skip = entry.get("review_skip")
+            if isinstance(skip, dict) and skip.get("reason") == "deterministic_non_advancing_milestone":
+                ledger["trajectory"].append({
+                    "round": entry["round"],
+                    "candidate_disposition": "discard_to_incumbent",
+                    "measured_candidate": skip["measured_candidate"],
+                    "comparator_commit": skip["comparator_commit"],
+                    "measured_delta_summary": f"Host-direct discard ({skip['measurement_status']}; no verified gain).",
+                    "outcome_reason": skip["reason"],
+                    "measurement_sha256": skip["measurement_ref"],
+                })
             continue
         ledger["trajectory"].append({k: trial[k] for k in (
             "round", "candidate_disposition", "measured_candidate", "comparator_commit", "measured_delta_summary",
