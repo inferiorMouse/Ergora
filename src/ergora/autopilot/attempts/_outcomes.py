@@ -12,7 +12,11 @@ from typing import Any
 
 from ergora.agents import run_inspection
 from ergora.agents.attempts import run_delivery
-from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED, iter_json_lines, read_bounded_tail
+from ergora.agents.backend_adapters.quota import (
+    PROVIDER_FALLBACK_FAILURE_KINDS,
+    iter_json_lines,
+    read_bounded_tail,
+)
 from ergora.autopilot.attempts import _agent_receipts, _routing
 from ergora.autopilot.inputs import _continuations
 from ergora.autopilot.policy._types import MAX_SUMMARY_CHARS, DispatchTicket, LeafOutcome, RunVerificationPolicy
@@ -57,7 +61,7 @@ def _timeout_outcome_details(
 
 def _typed_failure_fields(doc: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
     kind = doc.get("failure_kind")
-    if kind != PROVIDER_QUOTA_EXHAUSTED and kind not in _agent_receipts.VALIDATION_FAILURE_KINDS:
+    if kind not in PROVIDER_FALLBACK_FAILURE_KINDS and kind not in _agent_receipts.VALIDATION_FAILURE_KINDS:
         return None, None
     raw_diag = doc.get("failure_diagnostic")
     return str(kind), dict(raw_diag) if isinstance(raw_diag, dict) else None

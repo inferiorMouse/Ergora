@@ -173,7 +173,11 @@ def retryable_response(run: dict, leaf: dict, failure: dict) -> bool:
             "expected_nonnegative_number", "expected_positive_total",
         )
     if kind == INVALID_TRIAL_FEEDBACK and (slots := trial_slots(run)) and leaf["path"] == slots.reviewer:
-        return reason in ("invalid_json", "missing_or_empty", "not_a_json_object", "invalid_fields", "invalid_type", "invalid_item_type")
+        return reason in (
+            "invalid_json", "missing_or_empty", "not_a_json_object", "invalid_fields", "invalid_type",
+            "invalid_item_type", "invalid_value", "exceeds_max_chars",
+            "diagnostic_only_requires_unchanged_commit", "invalid_measurement_ref",
+        )
     return False
 
 

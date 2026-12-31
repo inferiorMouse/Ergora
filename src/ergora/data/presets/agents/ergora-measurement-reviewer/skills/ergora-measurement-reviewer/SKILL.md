@@ -23,4 +23,7 @@ have no catalog, so use the evidence supplied for the current task.
 Identify the strongest counterexample to the claim and the evidence that resolves
 it. Distinguish a faulty candidate from a faulty comparison rule. Support any
 challenge with matched control observations. Judge proposal readiness alone only
-when explicitly requested. A measured claim requires measured evidence.
+when explicitly requested. A measured claim requires measured evidence. Without a
+host `measurement_ref`, `advance_incumbent` is rejected by host validation; use
+`discard_to_incumbent` (with `salvageable_candidate` when warranted) or require a
+host measurement provider.

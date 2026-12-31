@@ -727,26 +727,66 @@ def prepare_acceptance_command_plan(
     return resolved, command, profile
 
 
+def missing_measurement_provider_diagnostic(
+    *,
+    has_trial_roles: bool,
+    acceptance_command: dict[str, Any] | None,
+    measurement_contract: dict[str, Any] | None,
+    has_measurement_provider: bool,
+) -> list[dict[str, str]]:
+    """Warn upfront when a trial workflow lacks a host measurement provider or pinned local verifier."""
+    if not has_trial_roles or has_measurement_provider:
+        return []
+    contract_provider = (measurement_contract or {}).get("provider")
+    has_local_verifier = bool((acceptance_command or {}).get("verifier_sha256"))
+    if has_local_verifier and contract_provider in (None, "pinned_local_verifier"):
+        return []
+    return [{
+        "code": "missing_measurement_provider",
+        "severity": "warning",
+        "message": (
+            "Trial workflow admitted without a host measurement provider; "
+            "candidate_disposition='advance_incumbent' requires a host --measurement-provider "
+            "measurement_ref (or a pinned local host verifier)."
+        ),
+    }]
+
+
 def preview_acceptance_diagnostics(
     state_root: Path,
     config: dict[str, Any],
     *,
     has_trial_roles: bool,
     workspace_authorized: bool = True,
+    has_measurement_provider: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return actionable acceptance sandbox compatibility diagnostics during run start --preview."""
+    """Return actionable acceptance sandbox and measurement diagnostics during run start --preview."""
     if config.get("acceptance_command") is None:
         if "measurement_contract" in config:
             raise ValueError("measurement_contract requires a trial writer and pinned acceptance_command")
-        return []
-    resolved, _, profile = prepare_acceptance_command_plan(
+        return missing_measurement_provider_diagnostic(
+            has_trial_roles=has_trial_roles,
+            acceptance_command=None,
+            measurement_contract=None,
+            has_measurement_provider=has_measurement_provider,
+        )
+    resolved, command, profile = prepare_acceptance_command_plan(
         state_root,
         config,
         has_trial_roles=has_trial_roles,
         workspace_authorized=workspace_authorized,
     )
     sandbox_ok, _, _, diagnostic = check_acceptance_sandbox(resolved, profile=profile)
-    return [] if sandbox_ok or diagnostic is None else [diagnostic]
+    diagnostics = [] if sandbox_ok or diagnostic is None else [diagnostic]
+    diagnostics.extend(
+        missing_measurement_provider_diagnostic(
+            has_trial_roles=has_trial_roles,
+            acceptance_command=command,
+            measurement_contract=config.get("measurement_contract"),
+            has_measurement_provider=has_measurement_provider,
+        )
+    )
+    return diagnostics
 
 
 def attach_workspace_admission(

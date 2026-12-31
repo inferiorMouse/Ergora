@@ -712,8 +712,8 @@ def _settle_failure(
     phase: str,
 ) -> list[tuple[str, dict]]:
     timeout_reason, failure_kind = failure
-    if failure_kind == _provenance.QUOTA_DECISION_KIND:
-        kind = _provenance.QUOTA_DECISION_KIND
+    if failure_kind in _provenance.FALLBACK_DECISION_KINDS:
+        kind = failure_kind
     elif timeout_reason == "wall_timeout":
         kind = "budget_exhausted"
     else:
@@ -1455,7 +1455,7 @@ def _open_round(
 
 def _isolated_failure(run: dict, path: str, outcome: LeafOutcome) -> bool:
     if (outcome.status not in ("failed", "timed_out") or outcome.needs_reconciliation
-            or outcome.timeout_reason == "wall_timeout" or outcome.failure_kind == _provenance.QUOTA_DECISION_KIND):
+            or outcome.timeout_reason == "wall_timeout" or outcome.failure_kind in _provenance.FALLBACK_DECISION_KINDS):
         return False
     if all(leaf["readonly_safe"] and leaf["role"] == "reviewer" and not leaf["depends_on"] for leaf in run["leaves"]):
         return True

@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import json
 import math
+import shlex
 import sqlite3
 from collections import Counter, defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from statistics import median
 from typing import Any
 
@@ -1156,6 +1158,205 @@ def positive_opportunities(
         check_dismissals=True,
     )
     return incident_clusters.bounded_lists(report, max_bytes=MAX_OUTPUT_BYTES)
+
+
+def _forge_target_binding(opp: Mapping[str, Any]) -> tuple[str, str, str, str]:
+    raw_target = opp.get("target")
+    target: Mapping[str, Any] = raw_target if isinstance(raw_target, Mapping) else {}
+    surface = str(target.get("surface") or "workflow")
+    target_id = str(target.get("id") or opp.get("workflow_id") or "unknown")
+    wf_id = str(opp.get("workflow_id") or target_id)
+    target_kind = surface if surface in ("workflow", "agent", "skill") else "workflow"
+    verify_target_id = wf_id if target_kind == "workflow" and ":" in target_id else target_id
+    return surface, target_id, target_kind, verify_target_id
+
+
+@assets.without_publication_recovery()
+@verification_cache.scope(share=True)
+def scaffold_forge_from_opportunity(
+    state: State,
+    *,
+    project: str,
+    opportunity_key: str,
+    workflow: str | None = None,
+    window_runs: int = 50,
+    extra_homes: Sequence[Path] = (),
+) -> dict[str, Any]:
+    """Build an advisory template-forge brief and 3-arm comparison manifest skeleton from an opportunity_key."""
+    if not isinstance(project, str) or not project.strip():
+        raise ValueError("scaffold-forge requires a non-empty --project")
+    if not isinstance(opportunity_key, str) or not opportunity_key.strip():
+        raise ValueError("scaffold-forge requires a non-empty --opportunity key")
+    report = _compute_positive_opportunities(
+        state,
+        project=project,
+        window_runs=window_runs,
+        workflow=workflow,
+        extra_homes=extra_homes,
+        max_witnesses=6,
+        check_dismissals=True,
+    )
+    matched = next(
+        (item for item in report.get("opportunities", ()) if item.get("opportunity_key") == opportunity_key),
+        None,
+    )
+    if matched is None:
+        raise ValueError(
+            f"Unknown opportunity_key {opportunity_key!r} for project {project!r} "
+            f"(workflow={workflow!r}, window_runs={window_runs})"
+        )
+    target_surface, target_id, target_kind, verify_target_id = _forge_target_binding(matched)
+    wf_id = str(matched.get("workflow_id") or verify_target_id)
+    objective = str(matched["objective"])
+    family = str(matched["family"])
+    suggested = matched.get("suggested_comparison") or {}
+    predeclared_criteria = str(suggested.get("predeclared_criteria") or "")
+    suggested_arms = list(suggested.get("arms") or ("incumbent", "simplified", "proposed"))
+    stat_unit = matched.get("statistical_unit") or {}
+    witness_run_ids = list(stat_unit.get("witness_run_ids") or ())
+    eligible_runs = int(stat_unit.get("eligible_runs") or 0)
+    distinct_tasks = int(stat_unit.get("distinct_tasks") or 0)
+    witness_lines = (
+        "\n".join(f"- `{rid}`" for rid in witness_run_ids)
+        if witness_run_ids
+        else "- (none recorded in window)"
+    )
+    model_line = f"- **Model regime**: `{matched['model_id']}`\n" if matched.get("model_id") else ""
+    forge_task_brief = (
+        f"# Template-Forge Task Brief (`{matched['opportunity_key'][:12]}`)\n\n"
+        f"> Advisory scaffold only (`execution_authorized=false`, `advisory_only=true`). "
+        f"Run `ergora-template-forge` with paired comparison evaluation before proposing adoption.\n\n"
+        f"## Opportunity Summary\n\n"
+        f"- **Project**: `{project}`\n"
+        f"- **Opportunity Key**: `{matched['opportunity_key']}`\n"
+        f"- **Family**: `{family}`\n"
+        f"- **Predeclared Objective**: `{objective}`\n"
+        f"- **Target**: `{target_surface}` / `{target_id}`\n"
+        f"- **Workflow**: `{wf_id}`\n"
+        f"{model_line}"
+        f"- **Statistical Unit**: `eligible_runs={eligible_runs}`, `distinct_tasks={distinct_tasks}`\n\n"
+        f"## Observed Signal & Rationale\n\n"
+        f"- **Observed**: {matched.get('observed', '')}\n"
+        f"- **Why it matters**: {matched.get('why_it_matters', '')}\n"
+        f"- **Uncertainty / Risks**: {matched.get('uncertainty', '')}\n\n"
+        f"## Predeclared Comparison Contract\n\n"
+        f"- **Suggested arms**: {', '.join(f'`{arm}`' for arm in suggested_arms)}\n"
+        f"- **Predeclared criteria**: {predeclared_criteria}\n\n"
+        f"## Witness Run IDs\n\n"
+        f"{witness_lines}\n\n"
+        f"## Required Deliverables for `ergora-template-forge`\n\n"
+        f"1. Construct a strictly simpler ablation (`simplified`) and a targeted candidate (`proposed`) "
+        f"against the frozen `incumbent` for `{target_surface}:{target_id}`.\n"
+        f"2. Fill `comparison_manifest_template.json` with pinned digests, held-out tasks, and protected "
+        f"control cases, then produce a host-signed comparison archive.\n"
+        f"3. Verify with `ergora exp verify-comparison` and require explicit operator approval via "
+        f"`ergora exp adopt --approve` before any promotion.\n"
+    )
+    comparison_manifest_template: dict[str, Any] = {
+        "template_schema_version": 1,
+        "advisory_only": True,
+        "execution_authorized": False,
+        "opportunity_key": matched["opportunity_key"],
+        "project": project,
+        "workflow_id": wf_id,
+        "target": {"surface": target_surface, "id": target_id},
+        "improvement_objective": objective,
+        "predeclared_criteria": predeclared_criteria,
+        "objective": f"Compare incumbent, simplified, and proposed arms for {target_id} ({objective})",
+        "suggested_arms": suggested_arms,
+        "arms": {
+            "incumbent": {
+                "role": "incumbent",
+                "workflow_digest": "<INCUMBENT_WORKFLOW_SHA256>",
+                "bundle_path": "<PATH_TO_INCUMBENT_BUNDLE>",
+            },
+            "simplified": {
+                "role": "simplified",
+                "workflow_digest": "<SIMPLIFIED_WORKFLOW_SHA256>",
+                "bundle_path": "<PATH_TO_SIMPLIFIED_BUNDLE>",
+            },
+            "proposed": {
+                "role": "proposed",
+                "workflow_digest": "<PROPOSED_WORKFLOW_SHA256>",
+                "bundle_path": "<PATH_TO_PROPOSED_BUNDLE>",
+            },
+        },
+        "cases": [
+            {
+                "case_id": "primary-task-1",
+                "input_digest": "<CASE_INPUT_SHA256>",
+                "kind": "task_benchmark",
+                "protected": False,
+            },
+            {
+                "case_id": "protected-control-1",
+                "input_digest": "<PROTECTED_CONTROL_SHA256>",
+                "kind": "review_clean",
+                "protected": True,
+            },
+        ],
+        "witness_run_ids": witness_run_ids,
+        "grader_sha256": "<GRADER_SHA256>",
+        "environment": "<ENVIRONMENT_LABEL>",
+        "model_id": matched.get("model_id") or "<MODEL_ID>",
+        "routing_id": "<ROUTING_ID>",
+        "reasoning_mode": "<REASONING_MODE>",
+        "effort": "<EFFORT>",
+        "sampling": {"temperature": 0},
+        "repeats": 1,
+        "min_repeats": 1,
+        "budget_micros": 10_000_000,
+        "wall_seconds": 600.0,
+    }
+    verify_cmd = shlex.join([
+        "ergora", "exp", "verify-comparison",
+        "--project", project,
+        "--target-kind", target_kind,
+        "--target-id", verify_target_id,
+        "--objective", objective,
+        "--incumbent-digest", "<INCUMBENT_SHA256>",
+        "--candidate-digest", "<CANDIDATE_SHA256>",
+        "--archive", "<COMPARISON_ARCHIVE_JSON>",
+        "--trusted-archive-sha256", "<TRUSTED_ARCHIVE_SHA256>",
+        "--workflow", wf_id,
+        "--opportunity", matched["opportunity_key"],
+        "--out", "verification-receipt.json",
+    ])
+    adopt_cmd = shlex.join([
+        "ergora", "exp", "adopt",
+        "--id", "<OPTIMIZATION_ID>",
+        "--expected-revision", "<REVISION>",
+        "--selected-digest", "<CANDIDATE_SHA256>",
+        "--verification", "verification-receipt.json",
+        "--approve",
+    ])
+    return {
+        "execution_authorized": False,
+        "advisory_only": True,
+        "opportunity": {
+            "opportunity_key": matched["opportunity_key"],
+            "family": family,
+            "objective": objective,
+            "project": project,
+            "workflow_id": wf_id,
+            "model_id": matched.get("model_id"),
+            "target": {"surface": target_surface, "id": target_id},
+            "observed": matched.get("observed"),
+            "why_it_matters": matched.get("why_it_matters"),
+            "uncertainty": matched.get("uncertainty"),
+            "suggested_comparison": suggested,
+            "statistical_unit": stat_unit,
+            "metrics": matched.get("metrics") or {},
+            "priority_score": matched.get("priority_score"),
+            "dismissed": bool(matched.get("dismissed", False)),
+        },
+        "forge_task_brief": forge_task_brief,
+        "comparison_manifest_template": comparison_manifest_template,
+        "next_commands": {
+            "verify_comparison": verify_cmd,
+            "adopt": adopt_cmd,
+        },
+    }
 
 
 @verification_cache.scope(share=True)

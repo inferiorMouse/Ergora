@@ -67,7 +67,11 @@ def _is_number(value: Any) -> TypeGuard[int | float]:
     return type(value) in (int, float) and math.isfinite(value)
 
 
-_SETTLED_DECISION_KINDS = frozenset({"budget_exhausted", "provider_quota_exhausted"})
+_SETTLED_DECISION_KINDS = frozenset({
+    "budget_exhausted",
+    "provider_quota_exhausted",
+    "provider_content_policy_rejected",
+})
 
 
 def _is_budget_timeout(stop_reason: Any, status: Any = None, pending_decision_kind: Any = None) -> bool:

@@ -4666,7 +4666,7 @@ def test_invalid_trial_feedback_prevents_silent_rollback_recovers_after_crash_an
             "acceptance_command": measurement_check(monkeypatch),
             "measurement_contract": measurement_contract(),
             "auto_accept": True,
-            "budget": {"max_rounds": 1},
+            "budget": {"max_rounds": 1, "max_retries": 0},
             "routing": {
                 "backend": "antigravity-cli",
                 "model": "gemini-4-neon-xhigh",

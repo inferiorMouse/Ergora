@@ -24,7 +24,11 @@ from ergora.agents.backend_adapters.base import (
     TerminationReason,
 )
 from ergora.agents.backend_adapters.pi import TASK_PREFIX as _PI_TASK_PREFIX
-from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED, classify_provider_quota_failure
+from ergora.agents.backend_adapters.quota import (
+    PROVIDER_CONTENT_POLICY_REJECTED,
+    classify_provider_content_policy_failure,
+    classify_provider_quota_failure,
+)
 from ergora.configuration import bindings as layer_bindings
 from ergora.configuration import catalog as components
 from ergora.configuration.catalog import (
@@ -945,12 +949,18 @@ def _apply_quota_classification(
 ) -> None:
     diagnostic = classify_provider_quota_failure(backend, document, output, request, eligible=eligible)
     if diagnostic is None:
+        diagnostic = classify_provider_content_policy_failure(backend, document, output, request, eligible=eligible)
+    if diagnostic is None:
         return
-    document["failure_kind"] = PROVIDER_QUOTA_EXHAUSTED
+    kind = diagnostic["kind"]
+    document["failure_kind"] = kind
     document["failure_diagnostic"] = diagnostic
-    document["error"] = (
-        f"Provider quota exhausted ({diagnostic['backend']}, {diagnostic['signal']}): {diagnostic['excerpt']}"
+    label = (
+        "Provider content policy rejected"
+        if kind == PROVIDER_CONTENT_POLICY_REJECTED
+        else "Provider quota exhausted"
     )
+    document["error"] = f"{label} ({diagnostic['backend']}, {diagnostic['signal']}): {diagnostic['excerpt']}"
 
 
 def invoke(binding: dict, role: str, prompt: str, cwd: Path, output: Path, timeout: float | None,

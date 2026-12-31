@@ -11,7 +11,7 @@
       "workflows": [
         "ergora-evidence-report"
       ],
-      "bundle_sha256": "4d8b1685045157366b6e7efe3236142070d197a136cdfd64b976b25e64dfacdd"
+      "bundle_sha256": "389a6703ee22e7dc41e7d953087e3fa7ac3afe90dea9a88bccd953638128650b"
     },
     "engineering-review": {
       "description": "Read-only engineering review with paired or independent axes and an optional blocker triage pass.",
@@ -64,7 +64,7 @@
       "workflows": [
         "ergora-training-optimization-loop"
       ],
-      "bundle_sha256": "bb565df174956f364a810cc390b12a19b9e815d62650816d7bb612af71a74b35",
+      "bundle_sha256": "2465299be9ac04f4c5173dee88fc09ce630657731cf4794aa7d194df115a00f4",
       "leaf_projections": {
         "root/review": "reviewer_factual_manifest"
       }
@@ -87,7 +87,7 @@
       "workflows": [
         "ergora-training-optimization-fork"
       ],
-      "bundle_sha256": "62e6baea563f591109aeaadc79e748eb9593a89a96523cec2cd72f9071425954",
+      "bundle_sha256": "492d234cd2dd79f7b4c1be359e477ac466b35782249c5cbdaff95b4ff3f80f9a",
       "trial_roles": {
         "writer": "root/calibrate",
         "reviewer": "root/review"
@@ -109,7 +109,7 @@
       "workflows": [
         "ergora-inference-optimization-loop"
       ],
-      "bundle_sha256": "f5b3e7c03e0ee62f61ba75af0b60d1667c43b8d15ca95e291e94d00382e0643c",
+      "bundle_sha256": "e11c40c9039cfd5dcabe15068ab7d988673a6528bd5ad24bffc1b1b6809b1491",
       "leaf_projections": {
         "root/review": "reviewer_factual_manifest"
       }

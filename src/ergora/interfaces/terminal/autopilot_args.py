@@ -203,11 +203,11 @@ def _register_run_parsers(ops: Any) -> None:
     decide_cmd.add_argument("--to-round", type=int, help="Historical round number to roll back to for action=rollback")
     decide_cmd.add_argument(
         "--fallback-backend",
-        help="Explicit operator-approved fallback backend for action=retry on provider_quota_exhausted pauses",
+        help="Explicit operator-approved fallback backend for action=retry on provider_quota_exhausted or provider_content_policy_rejected pauses",
     )
     decide_cmd.add_argument(
         "--fallback-model",
-        help="Optional explicit model for --fallback-backend on provider_quota_exhausted pauses",
+        help="Optional explicit model for --fallback-backend on provider_quota_exhausted or provider_content_policy_rejected pauses",
     )
     decide_cmd.add_argument(
         "--carryover-blocker",

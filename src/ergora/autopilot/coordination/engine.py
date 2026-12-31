@@ -1063,13 +1063,22 @@ def _prepare_start_admission(
     skill_diagnostics.extend(_project_skills.skill_hints(
         bundled.get("id"), initial_context, effective_leaves, config.get("leaf_skills", {}),
     ))
+    measurement_diags = _admission.missing_measurement_provider_diagnostic(
+        has_trial_roles=bool(admission_meta.get("trial_roles")),
+        acceptance_command=admission_meta.get("acceptance_command"),
+        measurement_contract=admission_meta.get("measurement_contract"),
+        has_measurement_provider=(opts.measurement_provider is not None or opts.measurement_provider_loader is not None),
+    )
     admission = _admission.admission_report(
         config,
         initial_context,
         routes,
         _snapshots.AdmissionSections(
             workspace_requested=workspace_requested,
-            diagnostics=[*review.diagnostics, *mode_diags, *flow_map_diags, *trust_diags, *skill_diagnostics, *rotation_diags],
+            diagnostics=[
+                *review.diagnostics, *mode_diags, *flow_map_diags, *trust_diags,
+                *skill_diagnostics, *rotation_diags, *measurement_diags,
+            ],
             metadata=admission_meta,
             flow_map_requirements=flow_map_reqs,
             evidence_trust=evidence_trust,
@@ -1294,6 +1303,7 @@ def preview_start(state: State, *, profile_name: str | None = None, config_path:
             config,
             has_trial_roles=has_trial_roles,
             workspace_authorized=bool(config.get("workspace_dir")),
+            has_measurement_provider=(opts.measurement_provider is not None or opts.measurement_provider_loader is not None),
         ),
     ]
     return {"workflow": config["workflow"], "with_design_council": opts.with_design_council,

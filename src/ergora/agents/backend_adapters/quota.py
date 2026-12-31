@@ -1,4 +1,4 @@
-"""Narrow explicit provider quota / usage-limit / rate-limit failure classifier."""
+"""Narrow explicit provider quota / rate-limit and content-policy refusal classifiers."""
 
 from __future__ import annotations
 
@@ -15,6 +15,11 @@ if TYPE_CHECKING:
     from ergora.agents.backend_adapters.base import AgentBackend, Invocation
 
 PROVIDER_QUOTA_EXHAUSTED = "provider_quota_exhausted"
+PROVIDER_CONTENT_POLICY_REJECTED = "provider_content_policy_rejected"
+PROVIDER_FALLBACK_FAILURE_KINDS = frozenset({
+    PROVIDER_QUOTA_EXHAUSTED,
+    PROVIDER_CONTENT_POLICY_REJECTED,
+})
 
 _MAX_SCAN_BYTES = 262_144
 _MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
@@ -59,6 +64,72 @@ _PROVIDER_TRACEBACK_EXCEPTIONS = frozenset({
     "ResourceExhaustedError",
     "TooManyRequestsError",
 })
+
+_CONTENT_POLICY_TRACEBACK_EXCEPTIONS = _PROVIDER_TRACEBACK_EXCEPTIONS | frozenset({
+    "BadRequestError",
+})
+
+_EXACT_CONTENT_POLICY_CODES: dict[str, str] = {
+    "content_policy_violation": "content_policy_violation",
+    "content_filter": "content_filter",
+    "content_filtered": "content_filter",
+    "content_blocked": "content_filter",
+    "prohibited_content": "content_filter",
+    "safety_policy": "safety_policy",
+    "safety_policy_violation": "safety_policy",
+    "safety_violation": "safety_policy",
+    "safety_filter": "safety_policy",
+    "safety_block": "safety_policy",
+    "usage_policy_violation": "content_policy_violation",
+    "policy_violation": "content_policy_violation",
+    "responsible_ai_policy_violation": "safety_policy",
+    "cybersecurity_policy_violation": "cybersecurity",
+    "cybersecurity_violation": "cybersecurity",
+    "cybersecurity_block": "cybersecurity",
+}
+
+_CONTENT_POLICY_TEXT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "content_policy_violation",
+        re.compile(
+            r"\bcontent_policy_violation\b"
+            r"|\bcontent\s+policy\s+violation\b"
+            r"|\bviolat(?:es?|ed|ing)\s+(?:our\s+|the\s+)?(?:content|usage|safety|acceptable\s+use)\s+polic(?:y|ies)\b"
+            r"|\b(?:rejected|blocked|refused|flagged)\s+(?:by|due\s+to|under|for|as\s+a\s+result\s+of)\s+"
+            r"(?:our\s+|the\s+)?(?:content|usage|safety)\s+polic(?:y|ies)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "content_filter",
+        re.compile(
+            r"\bcontent_filter(?:ed)?\b"
+            r"|\bcontent\s+(?:was\s+)?(?:flagged|filtered|blocked)\b"
+            r"|\bblocked\s+by\s+(?:the\s+)?(?:content|safety)\s+filter\b"
+            r"|\bprohibited_content\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "cybersecurity",
+        re.compile(
+            r"\bcybersecurity[_ ](?:policy|violation|block|refusal|filter|safeguards?)\b"
+            r"|\bcybersecurity\b[^.\n]{0,80}\b(?:policy|policies|safety|filter|blocked|flagged|refused|rejected|restricted|limited|violation|risk|concerns?|reasons?|safeguards?)\b"
+            r"|\b(?:policy|policies|safety|filter|blocked|flagged|refused|rejected|restricted|limited|violation|risk|concerns?|reasons?|safeguards?)\b[^.\n]{0,80}\bcybersecurity\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "safety_policy",
+        re.compile(
+            r"\bsafety_policy(?:_violation)?\b"
+            r"|\bresponsible_ai_policy_violation\b"
+            r"|\b(?:rejected|blocked|refused|limited|flagged)\b[^.\n]{0,64}\b(?:safety\s+(?:system|reasons?|policy|policies|filter|guidelines|safeguards?))\b"
+            r"|\b(?:safety\s+(?:system|filter|policy|policies))\b[^.\n]{0,64}\b(?:rejected|blocked|refused|flagged|triggered)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
 
 _TRACEBACK_LINE_RE = re.compile(r'^\s*File "[^"]+", line \d+', re.MULTILINE)
 _COL0_EXCEPTION_LINE_RE = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_.]*\.)?([A-Za-z_][A-Za-z0-9_]*)(?::|\s|$)")
@@ -303,6 +374,17 @@ def match_quota_text(text: str) -> tuple[str, str] | None:
     return None
 
 
+def match_content_policy_text(text: str) -> tuple[str, str] | None:
+    """Match an explicit provider content-policy or safety-filter refusal signal in error text."""
+    if not text.strip() or _AUTH_ERROR_RE.search(text):
+        return None
+    for signal, pattern in _CONTENT_POLICY_TEXT_PATTERNS:
+        found = pattern.search(text)
+        if found is not None:
+            return signal, _matched_line(text, found.start())
+    return None
+
+
 def _extract_record_message(record: dict[str, Any]) -> str:
     for key in _MESSAGE_KEYS:
         value = record.get(key)
@@ -328,7 +410,11 @@ def has_diagnostic_payload(record: dict[str, Any]) -> bool:
     status = record.get("status")
     if type(status) is int:
         return True
-    return match_quota_record(record) is not None or has_auth_error_record(record)
+    return (
+        match_quota_record(record) is not None
+        or match_content_policy_record(record) is not None
+        or has_auth_error_record(record)
+    )
 
 
 def _is_auth_error_record(record: dict[str, Any]) -> bool:
@@ -425,11 +511,66 @@ def match_quota_record(record: object, *, _depth: int = 0) -> tuple[str, str] | 
     return None
 
 
-def _build_diagnostic(backend: AgentBackend, signal: str, source: str, excerpt: str) -> dict[str, Any]:
+def _match_content_policy_structured_fields(record: dict[str, Any]) -> tuple[str, str] | None:
+    for key in _CODE_KEYS:
+        raw = record.get(key)
+        if isinstance(raw, str):
+            signal = _EXACT_CONTENT_POLICY_CODES.get(raw.strip().lower())
+            if signal is not None:
+                return signal, _extract_record_message(record)
+    return None
+
+
+def _match_content_policy_dict(record: dict[str, Any], depth: int) -> tuple[str, str] | None:
+    if has_auth_error_record(record, depth):
+        return None
+    direct = _match_content_policy_structured_fields(record)
+    if direct is not None:
+        return direct
+    for key in _MESSAGE_KEYS:
+        value = record.get(key)
+        if isinstance(value, str):
+            found = match_content_policy_text(value)
+            if found is not None:
+                return found
+    for key in _NESTED_KEYS:
+        nested = record.get(key)
+        if isinstance(nested, dict | list):
+            found = match_content_policy_record(nested, _depth=depth + 1)
+            if found is not None:
+                return found
+    return None
+
+
+def match_content_policy_record(record: object, *, _depth: int = 0) -> tuple[str, str] | None:
+    """Match an explicit provider content-policy refusal signal inside a structured error record."""
+    if _depth > _MAX_JSON_DEPTH or record is None:
+        return None
+    if isinstance(record, str):
+        return match_content_policy_text(record)
+    if isinstance(record, list):
+        for item in record:
+            found = match_content_policy_record(item, _depth=_depth + 1)
+            if found is not None:
+                return found
+        return None
+    if isinstance(record, dict):
+        return _match_content_policy_dict(record, _depth)
+    return None
+
+
+def _build_diagnostic(
+    backend: AgentBackend,
+    signal: str,
+    source: str,
+    excerpt: str,
+    *,
+    kind: str = PROVIDER_QUOTA_EXHAUSTED,
+) -> dict[str, Any]:
     raw_model = backend.binding.get("model")
     model = raw_model if isinstance(raw_model, str) and raw_model.strip() else None
     return {
-        "kind": PROVIDER_QUOTA_EXHAUSTED,
+        "kind": kind,
         "backend": str(backend.binding["tool"]),
         "model": model,
         "signal": signal,
@@ -457,11 +598,40 @@ def _classify_stderr(output: Path) -> tuple[str, str] | None:
     return match_quota_text(text)
 
 
+def _classify_content_policy_stderr(output: Path) -> tuple[str, str] | None:
+    raw = read_bounded_tail(output / "stderr.txt")
+    if not raw:
+        return None
+    text = raw.decode("utf-8", errors="replace")
+    if not text.strip() or _PYTEST_FAILURE_RE.search(text):
+        return None
+    if "Traceback (most recent call last):" in text or _TRACEBACK_LINE_RE.search(text):
+        extracted = _extract_traceback_exception_block(text)
+        if extracted is None:
+            return None
+        header_line, block_text = extracted
+        match = _COL0_EXCEPTION_LINE_RE.match(header_line)
+        if match is None or match.group(1) not in _CONTENT_POLICY_TRACEBACK_EXCEPTIONS:
+            return None
+        return match_content_policy_text(block_text)
+    return match_content_policy_text(text)
+
+
 def _match_protocol_records(records: list[dict[str, Any]]) -> tuple[str, str] | None:
     if any(has_auth_error_record(record) for record in records):
         return None
     for record in records:
         matched = match_quota_record(record)
+        if matched is not None:
+            return matched
+    return None
+
+
+def _match_content_policy_protocol_records(records: list[dict[str, Any]]) -> tuple[str, str] | None:
+    if any(has_auth_error_record(record) for record in records):
+        return None
+    for record in records:
+        matched = match_content_policy_record(record)
         if matched is not None:
             return matched
     return None
@@ -490,4 +660,38 @@ def classify_provider_quota_failure(
     stderr_match = _classify_stderr(output)
     if stderr_match is not None:
         return _build_diagnostic(backend, stderr_match[0], "stderr", stderr_match[1])
+    return None
+
+
+def classify_provider_content_policy_failure(
+    backend: AgentBackend,
+    document: dict[str, Any],
+    output: Path,
+    request: Invocation,
+    *,
+    eligible: bool = True,
+) -> dict[str, Any] | None:
+    """Return structured diagnostics only for explicit provider-channel content-policy refusals."""
+    if not eligible or document.get("status") != "failed" or document.get("returncode") is None:
+        return None
+    if backend.provider_completed_turn(output, request):
+        return None
+    terminal = backend.provider_terminal_error_records(output, request)
+    if terminal:
+        matched = _match_content_policy_protocol_records(terminal)
+        if matched is None:
+            return None
+        return _build_diagnostic(
+            backend, matched[0], "protocol", matched[1], kind=PROVIDER_CONTENT_POLICY_REJECTED,
+        )
+    matched = _match_content_policy_protocol_records(backend.provider_error_records(output, request))
+    if matched is not None:
+        return _build_diagnostic(
+            backend, matched[0], "protocol", matched[1], kind=PROVIDER_CONTENT_POLICY_REJECTED,
+        )
+    stderr_match = _classify_content_policy_stderr(output)
+    if stderr_match is not None:
+        return _build_diagnostic(
+            backend, stderr_match[0], "stderr", stderr_match[1], kind=PROVIDER_CONTENT_POLICY_REJECTED,
+        )
     return None

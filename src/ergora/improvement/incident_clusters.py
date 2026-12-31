@@ -26,7 +26,7 @@ _RULES = (
     ("infra_host_defect", r"infra host defect|sqlite|traceback|(?:runtime|type|key|value|attribute|assertion|index|os)error|(?:host|runtime|storage|receipt).*(?:error|exception|defect|mismatch|corrupt|failed)|identical input|native process cleanup"),
     ("budget_exhausted", r"budget exhausted|wall timeout|wall seconds.*(?:budget|timeout)|insufficient ?(?:leaf )?headroom|prompt ?capacity ?error|budget\.wall seconds"),
     ("guard_worked", r"guard worked|policy (?:deni|reject)|blind.*(?:isolat|reject|deni|forbidden)|guard.*(?:deni|reject)|expected denial"),
-    ("infra_external", r"infra external|gateway|(?:http|remote)\D*5\d\d|\bdns\b|network (?:outage|unreachable)|connection reset|quota exhausted|provider quota|service unavailable"),
+    ("infra_external", r"infra external|gateway|(?:http|remote)\D*5\d\d|\bdns\b|network (?:outage|unreachable)|connection reset|quota exhausted|provider quota|content policy|provider content policy|service unavailable"),
     ("infra_agent_caused", r"infra agent caused|agent caused|invalid (?:trial feedback|external wait|tool)|malformed (?:call|tool)|without a verified.*read receipt|incomplete.*(?:read|resource).*coverage|missing.*read receipt"),
     ("behavioral", r"behavioral|invalid (?:response|output|json|review|structured agent result)|review.*reject|request changes|stagnat|format violation|schema violation|malformed (?:response|json)"),
 )
@@ -59,7 +59,16 @@ def _structured(event, details):
         return "budget_exhausted"
     if any(value in ("guard_rejected", "policy_denied", "isolation_denied") for value in fields):
         return "guard_worked"
-    if any(value in ("provider_quota_exhausted", "quota_exhausted", "network_outage", "provider_5xx") for value in fields):
+    if any(
+        value in (
+            "provider_quota_exhausted",
+            "provider_content_policy_rejected",
+            "quota_exhausted",
+            "network_outage",
+            "provider_5xx",
+        )
+        for value in fields
+    ):
         return "infra_external"
     if details.get("timeout_reason") == "inactivity":
         return "unknown"
@@ -106,7 +115,10 @@ def _failure(event, seen, inputs):
         inputs[run, aid] = d.get("input_digest")
     if name == "checkpoint_waiting" and d.get("kind") == "final_acceptance":
         return _non_convergence(event)
-    if name not in _FAILURES or (name == "checkpoint_waiting" and d.get("kind") not in ("budget_exhausted", "provider_quota_exhausted")):
+    if name not in _FAILURES or (
+        name == "checkpoint_waiting"
+        and d.get("kind") not in ("budget_exhausted", "provider_quota_exhausted", "provider_content_policy_rejected")
+    ):
         return None
     if name == "transport_retry" and not any(d.get(k) for k in (
         "error", "reason", "message", "summary", "failure_kind", "kind", "signature", "timeout_reason",
@@ -490,7 +502,7 @@ def _eligibility(status, run, outcome, incidents):
         return None
     if status == "awaiting_decision":
         kind = (run.get("pending_decision") or {}).get("kind")
-        if kind not in {"budget_exhausted", "provider_quota_exhausted"}:
+        if kind not in {"budget_exhausted", "provider_quota_exhausted", "provider_content_policy_rejected"}:
             return None
     return status == "completed"
 

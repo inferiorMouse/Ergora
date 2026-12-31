@@ -10,7 +10,7 @@ import ergora.agents.backend_adapters.registry as agent_backends
 import ergora.configuration.catalog as catalog
 import ergora.definitions.workflows as workflow_definitions
 from ergora.agents.attempts import run_admission
-from ergora.agents.backend_adapters.quota import PROVIDER_QUOTA_EXHAUSTED
+from ergora.agents.backend_adapters.quota import PROVIDER_CONTENT_POLICY_REJECTED, PROVIDER_QUOTA_EXHAUSTED
 from ergora.autopilot.inputs._review_rotation import (
     achieved_rotation as achieved_rotation,
 )
@@ -41,7 +41,10 @@ from ergora.review import findings, ledger, tiering
 from ergora.storage.assets import canonical_json_bytes, canonical_sha256
 
 QUOTA_DECISION_KIND = PROVIDER_QUOTA_EXHAUSTED
+CONTENT_POLICY_DECISION_KIND = PROVIDER_CONTENT_POLICY_REJECTED
+FALLBACK_DECISION_KINDS = frozenset({QUOTA_DECISION_KIND, CONTENT_POLICY_DECISION_KIND})
 QUOTA_PAUSE_EVENT = "run_quota_paused"
+CONTENT_POLICY_PAUSE_EVENT = "run_content_policy_paused"
 QUOTA_RETRY_EVENT = "quota_retry_approved"
 FALLBACK_APPROVED_EVENT = "provider_fallback_approved"
 QUOTA_REOPEN_EVENTS = frozenset({QUOTA_RETRY_EVENT, FALLBACK_APPROVED_EVENT})
@@ -313,7 +316,7 @@ def _is_matching_fallback_decision(
     entry_round = entry.get("round")
     if (
         entry.get("action") != "retry"
-        or entry.get("kind") != QUOTA_DECISION_KIND
+        or entry.get("kind") not in FALLBACK_DECISION_KINDS
         or target_pair is None
         or type(entry_round) is not int
         or entry_round < 1
@@ -536,6 +539,7 @@ def _normalize_fallback_from_decision(entry: dict[str, Any], path: str | None = 
     raw_binding, mode = target_pair
     binding = dict(raw_binding)
     reason = entry.get("fallback_reason")
+    default_reason = entry["kind"] if entry.get("kind") in FALLBACK_DECISION_KINDS else QUOTA_DECISION_KIND
     return {
         "decision_id": str(entry["decision_id"]),
         "round": entry.get("round"),
@@ -543,7 +547,7 @@ def _normalize_fallback_from_decision(entry: dict[str, Any], path: str | None = 
         "backend": str(binding["tool"]),
         "model": _optional_str(binding.get("model")),
         "mode": mode,
-        "reason": str(reason) if isinstance(reason, str) and reason.strip() else QUOTA_DECISION_KIND,
+        "reason": str(reason) if isinstance(reason, str) and reason.strip() else default_reason,
     }
 
 

@@ -3408,3 +3408,269 @@ def test_multi_leaf_quota_failed_siblings_override_and_provenance_tamper(tmp_pat
         _provenance.verified_leaf_fallback_decision(
             tampered, "root/rev-b", target_round=tampered["round"], run_dir=run_dir,
         )
+
+
+def _classify_content_policy_for(
+    tmp_path: Path,
+    *,
+    binding: dict[str, Any],
+    document: dict[str, Any],
+    stdout_text: str = "",
+    stderr_text: str = "",
+    mode: str = "task-mcp",
+    eligible: bool = True,
+) -> dict[str, Any] | None:
+    cwd, output, protocol = _make_invocation_dirs(tmp_path)
+    if stdout_text:
+        (output / "stdout.txt").write_text(stdout_text, encoding="utf-8")
+    if stderr_text:
+        (output / "stderr.txt").write_text(stderr_text, encoding="utf-8")
+    backend = agent_backends.for_binding(binding)
+    request = Invocation("reviewer", "Check the diff", cwd, protocol, 60.0, {"type": "object"}, mode=mode)
+    return quota_module.classify_provider_content_policy_failure(
+        backend,
+        document,
+        output,
+        request,
+        eligible=eligible,
+    )
+
+
+def _content_policy_failure_doc(backend: str = "codex", model: str | None = "gpt-5.4") -> dict[str, Any]:
+    return {
+        "status": "failed",
+        "error": f"Provider content policy rejected ({backend}, cybersecurity): Request flagged for cybersecurity safeguards",
+        "failure_kind": quota_module.PROVIDER_CONTENT_POLICY_REJECTED,
+        "failure_diagnostic": {
+            "kind": quota_module.PROVIDER_CONTENT_POLICY_REJECTED,
+            "backend": backend,
+            "model": model,
+            "signal": "cybersecurity",
+            "source": "protocol",
+            "excerpt": "Request flagged for cybersecurity safeguards",
+        },
+    }
+
+
+class TestContentPolicyFallbackPause:
+    @pytest.mark.parametrize(
+        ("error_payload", "expected_signal"),
+        [
+            ({"code": "content_policy_violation", "message": "Request blocked by content policy"}, "content_policy_violation"),
+            ({"code": "content_filter", "message": "Content filtered"}, "content_filter"),
+            ({"message": "Invalid prompt: we've limited access to this content for safety reasons (cybersecurity)"}, "cybersecurity"),
+            ({"message": "This content was flagged as unsafe"}, "content_filter"),
+            ({"code": "safety_policy", "message": "Blocked by safety policy"}, "safety_policy"),
+        ],
+    )
+    def test_codex_terminal_content_policy_signals_classified(
+        self, tmp_path: Path, error_payload: dict[str, Any], expected_signal: str,
+    ) -> None:
+        stdout = "\n".join([
+            json.dumps({"type": "thread.started", "thread_id": "t-cp"}),
+            json.dumps({"type": "turn.failed", "error": error_payload}),
+        ]) + "\n"
+        diag = _classify_content_policy_for(
+            tmp_path,
+            binding={"tool": "codex", "model": "gpt-5.4"},
+            document={"status": "failed", "returncode": 1},
+            stdout_text=stdout,
+        )
+        assert diag is not None
+        assert diag["kind"] == quota_module.PROVIDER_CONTENT_POLICY_REJECTED
+        assert diag["signal"] == expected_signal
+        assert diag["source"] == "protocol"
+
+    def test_content_policy_classifier_rejects_prose_pytest_auth_and_generic_tracebacks(self, tmp_path: Path) -> None:
+        # Completed turn with model prose discussing content_policy_violation / cybersecurity -> None.
+        completed_stdout = "\n".join([
+            json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "content_policy_violation cybersecurity"}}),
+            json.dumps({"type": "turn.completed"}),
+        ]) + "\n"
+        assert _classify_content_policy_for(
+            tmp_path / "completed",
+            binding={"tool": "codex", "model": "gpt-5.4"},
+            document={"status": "failed", "returncode": 1},
+            stdout_text=completed_stdout,
+        ) is None
+
+        # Pytest failure in stderr mentioning content_policy_violation -> None.
+        assert _classify_content_policy_for(
+            tmp_path / "pytest",
+            binding={"tool": "codex", "model": "gpt-5.4"},
+            document={"status": "failed", "returncode": 1},
+            stderr_text="FAILED tests/test_safety.py::test_x - AssertionError: content_policy_violation\n",
+        ) is None
+
+        # Auth 401/403 must never be misclassified as content policy.
+        auth_stdout = json.dumps({
+            "type": "turn.failed",
+            "error": {"status": 403, "message": "403 Forbidden: content_policy_violation"},
+        }) + "\n"
+        assert _classify_content_policy_for(
+            tmp_path / "auth",
+            binding={"tool": "codex", "model": "gpt-5.4"},
+            document={"status": "failed", "returncode": 1},
+            stdout_text=auth_stdout,
+        ) is None
+
+        # Bare cybersecurity mention without refusal context -> None.
+        assert _classify_content_policy_for(
+            tmp_path / "bare",
+            binding={"tool": "codex", "model": "gpt-5.4"},
+            document={"status": "failed", "returncode": 1},
+            stderr_text="warning: scanning src/cybersecurity/unsafe_mem.rs\n",
+        ) is None
+
+        # Ordinary Python ValueError traceback -> None.
+        assert _classify_content_policy_for(
+            tmp_path / "tb",
+            binding={"tool": "codex", "model": "gpt-5.4"},
+            document={"status": "failed", "returncode": 1},
+            stderr_text='Traceback (most recent call last):\n  File "app.py", line 10, in f\nValueError: content_policy_violation\n',
+        ) is None
+
+    def test_content_policy_pause_fallback_decision_and_provenance(self, tmp_path: Path) -> None:
+        state, _repo = _make_git_project(tmp_path, "cp-demo")
+        workflow = _install_plan_review_workflow(state, tmp_path, workflow_id="cp-review-wf")
+        calls: list[dict[str, Any]] = []
+
+        def runner(req: dict[str, Any]) -> dict[str, Any]:
+            if req["leaf"]["path"] == "root/plan":
+                return {"status": "succeeded", "result": {"summary": "Plan ready"}}
+            calls.append({"backend": req["routing"].get("backend"), "model": req["routing"].get("model")})
+            if req["routing"].get("backend") == "codex":
+                return _content_policy_failure_doc("codex", "gpt-5.4")
+            return {"status": "succeeded", "result": {"summary": "Approved on fallback", "verdict": "approve"}}
+
+        paused = engine.start_run(
+            state,
+            raw_config=_base_config("cp-demo", workflow, auto_accept=True),
+            options=StartOptions(leaf_runner=runner),
+        )
+        assert paused["status"] == "awaiting_decision"
+        pending = paused["pending_decision"]
+        assert pending["kind"] == quota_module.PROVIDER_CONTENT_POLICY_REJECTED
+        assert pending["options"] == ["retry", "abort"]
+        assert pending["exhausted_backend"] == "codex"
+        events = engine.read_run_events(state, paused["run_id"])["events"]
+        assert any(ev["event"] == _provenance.CONTENT_POLICY_PAUSE_EVENT for ev in events)
+
+        resumed = engine.decide_run(
+            state,
+            paused["run_id"],
+            "retry",
+            DecisionOptions(
+                expected_decision_id=pending["decision_id"],
+                note="Codex flagged Rust unsafe block; switch to Claude",
+                fallback_backend="claude-code",
+                fallback_model="claude-sonnet-4-6",
+                leaf_runner=runner,
+            ),
+        )
+        assert resumed["status"] == "completed", resumed.get("stop_reason")
+        assert calls == [
+            {"backend": "codex", "model": "gpt-5.4"},
+            {"backend": "claude-code", "model": "claude-sonnet-4-6"},
+        ]
+        events_after = engine.read_run_events(state, paused["run_id"])["events"]
+        assert any(ev["event"] == _provenance.FALLBACK_APPROVED_EVENT for ev in events_after)
+        run_dir = _store.run_dir(state, paused["run_id"])
+        fb = _provenance.verified_leaf_fallback_decision(
+            resumed, "root/review", target_round=1, run_dir=run_dir,
+        )
+        assert fb is not None
+        assert fb["backend"] == "claude-code"
+        assert fb["model"] == "claude-sonnet-4-6"
+        assert fb["reason"].startswith(quota_module.PROVIDER_CONTENT_POLICY_REJECTED)
+        prov = resumed["acceptance_report"]["review_provenance"][0]
+        assert prov["substituted"] is True
+        assert prov["declared_backend"] == "codex"
+        assert prov["effective_backend"] == "claude-code"
+        assert prov["fallback_decision_id"] == pending["decision_id"]
+
+    @pytest.mark.usefixtures("supported_headless_preflight")
+    def test_content_policy_fallback_enforces_independent_families(self, tmp_path: Path) -> None:
+        state = State(tmp_path / "council-home")
+        repo = tmp_path / "council-repo"
+        init_git_repo(repo)
+        projects.create(state, "council-demo", repo)
+
+        def runner(req: dict[str, Any]) -> dict[str, Any]:
+            if req["routing"].get("backend") == "codex":
+                return _content_policy_failure_doc("codex", "gpt-5.4")
+            return {
+                "status": "succeeded",
+                "result": {
+                    "summary": f"Reviewed {req['leaf']['path']}",
+                    "artifacts": {"response": f"Design proposal from {req['leaf']['path']}"},
+                },
+            }
+
+        paused = engine.start_run(
+            state,
+            raw_config={
+                "project": "council-demo",
+                "workflow": "ergora-design-council",
+                "goal": "Evaluate unsafe Rust FFI design",
+                "auto_accept": True,
+                "budget": {"max_concurrency": 1},
+            },
+            options=StartOptions(leaf_runner=runner),
+        )
+        assert paused["status"] == "awaiting_decision"
+        pending = paused["pending_decision"]
+        assert pending["kind"] == quota_module.PROVIDER_CONTENT_POLICY_REJECTED
+        # Peer leaf uses antigravity-cli (gemini); switching the codex leaf to gemini MUST fail closed.
+        with pytest.raises(ValueError, match="Missing independent model family"):
+            engine.decide_run(
+                state,
+                paused["run_id"],
+                "retry",
+                DecisionOptions(
+                    expected_decision_id=pending["decision_id"],
+                    fallback_backend="antigravity-cli",
+                    fallback_model="gemini-4-neon-xhigh",
+                    auto_advance=False,
+                ),
+            )
+        # Switching to an independent family (claude) succeeds and completes.
+        resumed = engine.decide_run(
+            state,
+            paused["run_id"],
+            "retry",
+            DecisionOptions(
+                expected_decision_id=pending["decision_id"],
+                fallback_backend="claude-code",
+                fallback_model="claude-sonnet-4-6",
+                leaf_runner=runner,
+            ),
+        )
+        assert resumed["status"] == "completed", resumed.get("stop_reason")
+
+    def test_content_policy_consistent_in_opportunity_index_and_incident_clusters(self) -> None:
+        from ergora.improvement import incident_clusters
+        from ergora.operations import _opportunity_index
+
+        cp_kind = quota_module.PROVIDER_CONTENT_POLICY_REJECTED
+        assert _opportunity_index._is_settled_run({
+            "status": "awaiting_decision",
+            "pending_decision_kind": cp_kind,
+        }) is True
+        event = {
+            "run_id": "r1",
+            "seq": 3,
+            "event": "checkpoint_waiting",
+            "details": {
+                "kind": cp_kind,
+                "node": "root/review",
+                "round": 1,
+                "summary": "paused due to provider content-policy rejection",
+            },
+        }
+        items = list(incident_clusters.failures([event]))
+        assert len(items) == 1
+        assert items[0]["taxonomy"] == "infra_external"
+        assert incident_clusters._eligibility(
+            "awaiting_decision", {"pending_decision": {"kind": cp_kind}}, {}, [],
+        ) is False

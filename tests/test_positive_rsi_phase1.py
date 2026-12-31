@@ -2651,6 +2651,137 @@ def test_wave3_diagnostics_bounded_trace_admission_and_exhausted_budget(tmp_path
         assert (Diagnostics.observe, "codex", telemetry["source_sha256"]) not in cache
 
 
+def test_scaffold_forge_from_opportunity_cli_and_out_dir_fail_closed(tmp_path, capsys):
+    import os
+    import stat
+
+    state = State(tmp_path / "home")
+    _seed_project(state, tmp_path, "demo")
+    # Seed two distinct model regimes on the same workflow to guarantee an assumption_revalidation opportunity.
+    rid1 = "a1" * 8
+    rid2 = "b2" * 8
+    _insert_run(
+        state,
+        rid1,
+        project="demo",
+        workflow_id="engineering-review",
+        status="completed",
+        routes=[{"tool": "codex", "model": "gpt-5.4"}],
+    )
+    _insert_run(
+        state,
+        rid2,
+        project="demo",
+        workflow_id="engineering-review",
+        status="completed",
+        routes=[{"tool": "antigravity-cli", "model": "gemini-4-neon-high"}],
+    )
+
+    opps = _exp(state, capsys, "opportunities", "--project", "demo")
+    assert opps["opportunities"], opps
+    target_opp = opps["opportunities"][0]
+    opp_key = target_opp["opportunity_key"]
+
+    scaffold = _exp(
+        state,
+        capsys,
+        "scaffold-forge",
+        "--project",
+        "demo",
+        "--opportunity",
+        opp_key,
+    )
+    assert scaffold["execution_authorized"] is False
+    assert scaffold["advisory_only"] is True
+    assert scaffold["opportunity"]["opportunity_key"] == opp_key
+    assert target_opp["workflow_id"] in scaffold["forge_task_brief"]
+    assert target_opp["objective"] in scaffold["forge_task_brief"]
+    assert rid1 in scaffold["forge_task_brief"] or rid2 in scaffold["forge_task_brief"]
+    manifest_tpl = scaffold["comparison_manifest_template"]
+    assert manifest_tpl["advisory_only"] is True
+    assert manifest_tpl["execution_authorized"] is False
+    assert set(manifest_tpl["arms"]) == {"incumbent", "simplified", "proposed"}
+    assert manifest_tpl["improvement_objective"] == target_opp["objective"]
+    assert manifest_tpl["opportunity_key"] == opp_key
+    assert "ergora exp verify-comparison" in scaffold["next_commands"]["verify_comparison"]
+    assert opp_key in scaffold["next_commands"]["verify_comparison"]
+    assert "ergora exp adopt" in scaffold["next_commands"]["adopt"]
+
+    # Unknown opportunity_key fails cleanly.
+    err = _exp(
+        state,
+        capsys,
+        "scaffold-forge",
+        "--project",
+        "demo",
+        "--opportunity",
+        "0" * 64,
+        code=2,
+    )
+    assert "Unknown opportunity_key" in err
+
+    # --out writes 0700 directory with 0600 files cleanly.
+    out_dir = tmp_path / "forge-out"
+    scaffold_out = _exp(
+        state,
+        capsys,
+        "scaffold-forge",
+        "--project",
+        "demo",
+        "--opportunity",
+        opp_key,
+        "--out",
+        out_dir,
+    )
+    assert scaffold_out == scaffold
+    assert out_dir.is_dir()
+    if os.name == "posix":
+        assert stat.S_IMODE(out_dir.stat().st_mode) == 0o700
+    for filename in ("forge_task.md", "comparison_manifest_template.json", "scaffold.json"):
+        fpath = out_dir / filename
+        assert fpath.is_file()
+        if os.name == "posix":
+            assert stat.S_IMODE(fpath.stat().st_mode) == 0o600
+    assert (out_dir / "forge_task.md").read_text(encoding="utf-8") == scaffold["forge_task_brief"]
+    assert json.loads((out_dir / "comparison_manifest_template.json").read_text(encoding="utf-8")) == manifest_tpl
+    assert json.loads((out_dir / "scaffold.json").read_text(encoding="utf-8")) == scaffold
+
+    # Fail closed if --out directory already exists.
+    err_exists = _exp(
+        state,
+        capsys,
+        "scaffold-forge",
+        "--project",
+        "demo",
+        "--opportunity",
+        opp_key,
+        "--out",
+        out_dir,
+        code=2,
+    )
+    assert "already exists" in err_exists
+
+    # Fail closed if --out has a symlink ancestor (never creates target inside symlink).
+    real_parent = tmp_path / "real-parent"
+    real_parent.mkdir()
+    link_parent = tmp_path / "link-parent"
+    link_parent.symlink_to(real_parent)
+    err_symlink = _exp(
+        state,
+        capsys,
+        "scaffold-forge",
+        "--project",
+        "demo",
+        "--opportunity",
+        opp_key,
+        "--out",
+        link_parent / "nested-out",
+        code=2,
+    )
+    assert "symbolic link" in err_symlink
+    assert not (real_parent / "nested-out").exists()
+
+
 
 
 

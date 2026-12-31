@@ -270,6 +270,8 @@ def _quota_pause_fields(
     run: dict[str, Any],
     leaf: dict[str, Any],
     nstate: dict[str, Any],
+    *,
+    kind: str = _provenance.QUOTA_DECISION_KIND,
 ) -> tuple[str, list[str], dict[str, Any]]:
     path = leaf["path"]
     raw_diag = nstate.get("failure_diagnostic")
@@ -288,20 +290,30 @@ def _quota_pause_fields(
     excerpt = raw_excerpt if isinstance(raw_excerpt, str) and raw_excerpt.strip() else nstate.get("summary")
     raw_signal = diag.get("signal")
     backend_label = f"{backend}:{model}" if backend and model else (backend or "provider")
+    cause_label = (
+        "provider content-policy rejection"
+        if kind == _provenance.CONTENT_POLICY_DECISION_KIND
+        else "provider quota exhaustion"
+    )
+    default_excerpt = (
+        "provider content policy rejected"
+        if kind == _provenance.CONTENT_POLICY_DECISION_KIND
+        else "provider quota exhausted"
+    )
     if "owner_clock" in run:
         summary = (
-            f"Leaf {leaf['short_path']} paused due to provider quota exhaustion on {backend_label} "
-            f"({excerpt or 'provider quota exhausted'}). Abort this owner-backed run and start a fresh run."
+            f"Leaf {leaf['short_path']} paused due to {cause_label} on {backend_label} "
+            f"({excerpt or default_excerpt}). Abort this owner-backed run and start a fresh run."
         )
         options = ["abort"]
     else:
         summary = (
-            f"Leaf {leaf['short_path']} paused due to provider quota exhaustion on {backend_label} "
-            f"({excerpt or 'provider quota exhausted'}). Use 'decide <run_id> retry' (or pass --fallback-backend) or 'abort'."
+            f"Leaf {leaf['short_path']} paused due to {cause_label} on {backend_label} "
+            f"({excerpt or default_excerpt}). Use 'decide <run_id> retry' (or pass --fallback-backend) or 'abort'."
         )
         options = ["retry", "abort"]
     extra: dict[str, Any] = {
-        "failure_kind": _provenance.QUOTA_DECISION_KIND,
+        "failure_kind": kind,
         "exhausted_backend": backend,
         "exhausted_model": model,
         "diagnostic_excerpt": excerpt,
@@ -318,8 +330,8 @@ def _pause_summary_and_options(
     phase: str,
 ) -> tuple[str, list[str], dict[str, Any]]:
     nstate = run["node_states"][leaf["path"]]
-    if kind == _provenance.QUOTA_DECISION_KIND:
-        return _quota_pause_fields(ctx, run, leaf, nstate)
+    if kind in _provenance.FALLBACK_DECISION_KINDS:
+        return _quota_pause_fields(ctx, run, leaf, nstate, kind=kind)
     if kind == "workspace_handoff_required":
         summary = (
             f"Leaf {leaf['short_path']} (role={leaf['role']}) requests workspace write/shell/network permissions "
@@ -404,9 +416,14 @@ def pause_at_leaf(
         "options": options,
     }
     changes = []
-    if kind == _provenance.QUOTA_DECISION_KIND:
+    if kind in _provenance.FALLBACK_DECISION_KINDS:
+        pause_event = (
+            _provenance.CONTENT_POLICY_PAUSE_EVENT
+            if kind == _provenance.CONTENT_POLICY_DECISION_KIND
+            else _provenance.QUOTA_PAUSE_EVENT
+        )
         changes.append((
-            _provenance.QUOTA_PAUSE_EVENT,
+            pause_event,
             {
                 "node": leaf["path"],
                 "short_node": leaf["short_path"],

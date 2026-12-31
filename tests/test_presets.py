@@ -1600,3 +1600,22 @@ def test_contextual_skills_are_suggestions_only(preset, goal, path, skill):
     assert not _project_skills.skill_hints(preset, context, leaves, {path: [skill]})
     assert not _project_skills.skill_hints(preset, context, [], {})
     assert not _project_skills.skill_hints("engineering-review", {"goal": "review docs"}, leaves, {})
+
+
+def test_evidence_report_and_measurement_reviewer_skill_contracts():
+    from pathlib import Path
+
+    presets_root = Path(__file__).resolve().parents[1] / "src" / "ergora" / "data" / "presets"
+    report_skill = (presets_root / "skills" / "ergora-evidence-report" / "SKILL.md").read_text(encoding="utf-8")
+    response_section = report_skill.split("## Response", 1)[1]
+    assert r"Escape backslashes inside JSON strings (`\\`, never bare `\*` or `\_`)." in response_section
+
+    reviewer_skill = (
+        presets_root
+        / "agents"
+        / "ergora-measurement-reviewer"
+        / "skills"
+        / "ergora-measurement-reviewer"
+        / "SKILL.md"
+    ).read_text(encoding="utf-8")
+    assert "measurement_ref" in reviewer_skill and "advance_incumbent" in reviewer_skill and "discard_to_incumbent" in reviewer_skill

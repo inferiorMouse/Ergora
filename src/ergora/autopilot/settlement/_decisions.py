@@ -399,7 +399,7 @@ def _quota_reopen_candidates(
         if (
             path == target_path
             or nstate["status"] == "cancelled"
-            or (nstate["status"] == "failed" and nstate.get("failure_kind") == _provenance.QUOTA_DECISION_KIND)
+            or (nstate["status"] == "failed" and nstate.get("failure_kind") in _provenance.FALLBACK_DECISION_KINDS)
         ):
             reopen.append(path)
     return reopen
@@ -450,7 +450,7 @@ def _quota_override_paths(
         nstate = run["node_states"][path]
         if not (
             nstate["status"] == "failed"
-            and nstate.get("failure_kind") == _provenance.QUOTA_DECISION_KIND
+            and nstate.get("failure_kind") in _provenance.FALLBACK_DECISION_KINDS
         ):
             continue
         active_override = overrides.get(path) if isinstance(overrides, dict) else None
@@ -479,8 +479,11 @@ def _apply_quota_retry_decision(
     entry: dict[str, Any],
 ) -> tuple[str, dict[str, Any]]:
     pending = run["pending_decision"]
-    if pending["kind"] != _provenance.QUOTA_DECISION_KIND:
-        raise ValueError("Action 'retry' is only supported on provider_quota_exhausted checkpoints")
+    pause_kind = pending["kind"]
+    if pause_kind not in _provenance.FALLBACK_DECISION_KINDS:
+        raise ValueError(
+            "Action 'retry' is only supported on provider_quota_exhausted or provider_content_policy_rejected checkpoints"
+        )
     if "retry" not in (pending.get("options") or ()) or "owner_clock" in run:
         raise ValueError("Action 'retry' is not offered for this checkpoint")
     target_path = str(pending["node"])
@@ -500,7 +503,7 @@ def _apply_quota_retry_decision(
     )
     if request.fallback_backend is not None:
         override_paths = _quota_override_paths(ctx, run, reopen_paths, target_path, pending)
-        reason = f"{_provenance.QUOTA_DECISION_KIND}: {request.note}" if request.note else _provenance.QUOTA_DECISION_KIND
+        reason = f"{pause_kind}: {request.note}" if request.note else pause_kind
         overrides = run.setdefault("leaf_backend_overrides", {})
         if not isinstance(overrides, dict):
             raise ValueError("Corrupted leaf_backend_overrides in Autopilot run state")
@@ -519,6 +522,18 @@ def _apply_quota_retry_decision(
                 leaf_mode=leaf_mode,
             )
             resolved_overrides[path] = (dict(binding), leaf_mode)
+        pins = _provenance.read_admitted_leaf_bindings(ctx.run_dir, run)
+        effective_pins: dict[str, dict[str, Any]] = {}
+        for pin_path, pin in pins.items():
+            if pin_path in resolved_overrides:
+                effective_binding = resolved_overrides[pin_path][0]
+            else:
+                prior_fb = _provenance.verified_leaf_fallback_decision(
+                    run, pin_path, target_round=run["round"], run_dir=ctx.run_dir,
+                )
+                effective_binding = prior_fb["binding"] if prior_fb is not None else pin["binding"]
+            effective_pins[pin_path] = {**pin, "binding": effective_binding}
+        _provenance.check_independent_families(run, effective_pins)
         for path, (binding, leaf_mode) in resolved_overrides.items():
             overrides[path] = {
                 "decision_id": pending["decision_id"],
@@ -590,7 +605,10 @@ def _apply_review_retry(ctx: ExecContext, run: dict, request: _checkpoints.Decis
                         leaves: Sequence[dict], preverified: dict | None) -> tuple[str, dict]:
     pending = run["pending_decision"]
     if "retry" not in pending["options"] or "owner_clock" in run:
-        raise ValueError("Action 'retry' is only supported on provider_quota_exhausted or retryable review contract gaps")
+        raise ValueError(
+            "Action 'retry' is only supported on provider_quota_exhausted, "
+            "provider_content_policy_rejected, or retryable review contract gaps"
+        )
     if request.fallback_backend is not None:
         raise ValueError("A review contract retry cannot change the admitted backend")
     report = _verified_review_pause(ctx, run, leaves, preverified)
@@ -664,9 +682,9 @@ def _apply_transition(
         return "round_started", details
     if request.action == "retry" and not final:
         return _apply_quota_retry_decision(ctx, run, request, leaves, entry)
-    if kind == _provenance.QUOTA_DECISION_KIND:
+    if kind in _provenance.FALLBACK_DECISION_KINDS:
         raise ValueError(
-            "Checkpoint provider_quota_exhausted only supports 'retry' (optionally with --fallback-backend) or 'abort'"
+            f"Checkpoint {kind} only supports 'retry' (optionally with --fallback-backend) or 'abort'"
         )
     if request.action == "extend":
         return _apply_budget_extension(ctx, run, request, leaves, preverified_captures=preverified_captures)
@@ -687,8 +705,8 @@ def _build_decision_entry(pending: dict[str, Any], run: dict[str, Any], request:
         "node": pending["node"], "short_node": pending["short_node"], "phase": pending["phase"],
         "round": run["round"], "note": request.note, "carryover_blockers": list(request.carryover_blockers),
     }
-    if pending["kind"] == _provenance.QUOTA_DECISION_KIND:
-        entry["kind"] = _provenance.QUOTA_DECISION_KIND
+    if pending["kind"] in _provenance.FALLBACK_DECISION_KINDS:
+        entry["kind"] = pending["kind"]
         entry["exhausted_backend"] = pending.get("exhausted_backend")
         entry["exhausted_model"] = pending.get("exhausted_model")
     for field in ("wall_seconds", "max_rounds", "fallback_backend", "fallback_model", "slice_budget_waiver"):

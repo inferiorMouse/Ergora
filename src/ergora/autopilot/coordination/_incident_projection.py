@@ -755,8 +755,8 @@ def _matches_pause(run, details):
         gate = _checkpoints.gate_for_leaf(run, details["node"])
         return (gate["mode"] == "human" and gate["when"] in (details["phase"], "both")
                 and (details["phase"], target["status"]) in {("before", "pending"), ("after", "completed")})
-    if details["kind"] == _provenance.QUOTA_DECISION_KIND:
-        return target.get("failure_kind") == _provenance.QUOTA_DECISION_KIND
+    if details["kind"] in _provenance.FALLBACK_DECISION_KINDS:
+        return target.get("failure_kind") == details["kind"]
     if details["kind"] != "budget_exhausted":
         return False
     if target["status"] == "failed":

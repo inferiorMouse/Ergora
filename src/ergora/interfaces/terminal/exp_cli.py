@@ -1,5 +1,7 @@
 """Inspect experiment evidence and manage staged RSI decisions."""
 
+import json
+import os
 import shlex
 import sqlite3
 import sys
@@ -26,6 +28,7 @@ _ACTIONS = {
     "telemetry": rsi_observability.bucketed_telemetry, "audit": rsi_observability.passive_affordance_audit,
     "trajectories": rsi_observability.trajectory_view,
     "opportunities": rsi_observability.positive_opportunities,
+    "scaffold-forge": rsi_observability.scaffold_forge_from_opportunity,
     "diff": experience.diff_runs, "read": experience.read_ref, "inspect": experience.inspect_incidents,
     "dismiss": rsi_observability.dismiss_advisory, "triage": experience.triage_packet,
     "decisions": rsi_custody.list_optimizations, "history": rsi_custody.optimization_history,
@@ -61,7 +64,7 @@ def register_exp_parser(commands):
         else:
             parser.add_argument(
                 "--project",
-                required=name in {"inspect", "dismiss", "feedback", "verify-comparison"},
+                required=name in {"inspect", "dismiss", "feedback", "verify-comparison", "scaffold-forge"},
                 help="Scope the operation to this project ID",
             )
         parser.add_argument("--json", action="store_true", help="Print the result as JSON")
@@ -104,6 +107,30 @@ def register_exp_parser(commands):
                 choices=("efficiency", "capability", "simplification", "reliability"),
                 help="Filter opportunities by predeclared improvement objective",
             )
+
+    scaffold = action(
+        "scaffold-forge",
+        "Build an advisory template-forge brief and 3-arm comparison manifest skeleton from an opportunity_key",
+    )
+    scaffold.add_argument(
+        "--opportunity",
+        dest="opportunity_key",
+        required=True,
+        help="Opportunity key from exp opportunities",
+    )
+    scaffold.add_argument("--workflow", help="Filter by workflow ID before selecting the run window")
+    scaffold.add_argument(
+        "--window", "--limit", dest="window_runs", metavar="N", type=int, default=50,
+        help="Inspect the N most recently updated matching runs (1 to 1000, default %(default)s)",
+    )
+    scaffold.add_argument(
+        "--extra-home", metavar="PATH", type=Path, action="append", dest="extra_homes", default=[],
+        help="Include another existing Ergora home in the same read-only run window (repeatable)",
+    )
+    scaffold.add_argument(
+        "--out", type=Path, metavar="DIR",
+        help="Write forge_task.md, comparison_manifest_template.json, and scaffold.json into a new directory (fails closed if it exists)",
+    )
 
     diff = action("diff", "Compare two run snapshots")
     diff.add_argument("run_a", help="First run ID")
@@ -295,6 +322,8 @@ def _options(args):
         if node is not None:
             scope["node"] = node
         options["applicability_scope"] = scope
+    if args.operation == "scaffold-forge" and args.out is not None:
+        _validate_scaffold_out_dir(args.out)
     if args.operation == "adopt":
         options["promotion"] = rsi_custody.Promotion(options.pop("verification_receipt"), options.pop("selected_digest"),
                                                      options.pop("operator_approved"))
@@ -387,6 +416,58 @@ def _write_receipt(path, encoded):
                     raise ValueError("Receipt output already exists with different content") from None
 
 
+def _validate_scaffold_out_dir(path: Path) -> Path:
+    if ".." in path.parts or (path.anchor and not path.is_absolute()) or not path.name:
+        raise ValueError("Scaffold output directory requires a complete path without traversal segments")
+    absolute = path.absolute()
+    for ancestor in (*reversed(absolute.parents), absolute):
+        if os.path.lexists(ancestor) and assets.is_link(ancestor):
+            raise ValueError("Scaffold output directory cannot traverse or target a symbolic link")
+    if os.path.lexists(absolute):
+        raise ValueError("Scaffold output directory already exists. Choose a new directory")
+    return absolute
+
+
+def _write_scaffold_dir(path: Path, scaffold: dict) -> None:
+    absolute = _validate_scaffold_out_dir(path)
+    files = (
+        ("forge_task.md", str(scaffold["forge_task_brief"]).encode("utf-8")),
+        (
+            "comparison_manifest_template.json",
+            (json.dumps(scaffold["comparison_manifest_template"], indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"),
+        ),
+        (
+            "scaffold.json",
+            (json.dumps(scaffold, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8"),
+        ),
+    )
+    try:
+        with assets.fixed_directory(absolute.parent, "Scaffold output", create=True) as parent_fd:
+            if parent_fd is None:
+                try:
+                    absolute.mkdir(mode=0o700, exist_ok=False)
+                except FileExistsError:
+                    raise ValueError("Scaffold output directory already exists. Choose a new directory") from None
+                for name, data in files:
+                    assets.write_atomic_bytes(absolute / name, data, mode=0o600, exclusive=True)
+                return
+            try:
+                os.mkdir(absolute.name, mode=0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                raise ValueError("Scaffold output directory already exists. Choose a new directory") from None
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+            dir_fd = os.open(absolute.name, flags, dir_fd=parent_fd)
+            try:
+                for name, data in files:
+                    assets.write_exclusive_bytes_at(dir_fd, name, data)
+                with suppress(OSError):
+                    os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+    except OSError as error:
+        raise ValueError(f"Cannot write scaffold output directory: {error}") from error
+
+
 def handle_exp(args):
     state = State(args.home, read_only=args.operation not in _WRITES, existing_only=True)
     try:
@@ -395,6 +476,8 @@ def handle_exp(args):
         raise ValueError(f"Invalid experiment document: {error}") from error
     except sqlite3.Error as error:
         raise ValueError(f"Cannot access experiment evidence: {error}") from error
+    if args.operation == "scaffold-forge" and args.out is not None:
+        _write_scaffold_dir(args.out, result)
     output = b"" if args.json or args.operation in _RECEIPTS else yaml.safe_dump(result, allow_unicode=True, sort_keys=False).encode("utf-8")
     if not output or len(output) > MAX_OUTPUT_BYTES:
         encoded = canonical_json_bytes(result)

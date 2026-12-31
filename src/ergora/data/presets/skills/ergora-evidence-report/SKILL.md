@@ -25,6 +25,6 @@ Keep prose scannable with short paragraphs, right-aligned numeric Markdown table
 
 ## Response
 
-Give answer and coverage in `summary`. Encode one unfenced JSON object as a JSON-serialized string in `artifacts.response` with required `markdown`, `sources` (objects with `id`, `reference`, `identity`, `coverage`), and `limitations`, plus optional `html` (`""`), `"kpis"`, and `"charts"`.
+Give answer and coverage in `summary`. Encode one unfenced JSON object as a JSON-serialized string in `artifacts.response` with required `markdown`, `sources` (objects with `id`, `reference`, `identity`, `coverage`), and `limitations`, plus optional `html` (`""`), `"kpis"`, and `"charts"`. Escape backslashes inside JSON strings (`\\`, never bare `\*` or `\_`).
 
 Copy each granted URI verbatim into `reference`, put the bare lowercase hex SHA-256 or OID (or `"not supplied"`) in `identity`, and put slices/notes in `coverage`. On decode failure retain originals for retry. This report grants no execution, publication, adoption, or approval authority.

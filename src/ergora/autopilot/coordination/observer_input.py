@@ -609,9 +609,9 @@ def _require_reopen_eligibility(run: dict[str, Any], leaf: dict[str, Any], end: 
     ):
         raise ValueError("Budget extension reopened a leaf that was not wall-timed-out or cancelled")
     if reopen_name in _provenance.QUOTA_REOPEN_EVENTS and not (
-        end.get("status") == "cancelled" or end.get("failure_kind") == _provenance.QUOTA_DECISION_KIND
+        end.get("status") == "cancelled" or end.get("failure_kind") in _provenance.FALLBACK_DECISION_KINDS
     ):
-        raise ValueError("Quota retry reopened a leaf that was not quota-exhausted or cancelled")
+        raise ValueError("Quota/fallback retry reopened a leaf that was not quota-exhausted, content-policy-rejected, or cancelled")
 
 
 def _verify_dispatched_failure(ctx, dispatch, end, reopen_name: str | None = None) -> tuple[int | None, dict | None]:
