@@ -27,6 +27,24 @@ from ergora.runtime.budget_clock import LeafClock
 from ergora.storage.artifact_query import MAX_OUTPUT_BYTES, QueryAdapter, QueryTarget
 
 
+def verify_runtime_ready(scope_path: Path, digest: str) -> None:
+    """Import the MCP stdio runtime and construct the scoped server in-process without spawning a probe."""
+    try:
+        import anyio  # noqa: F401
+        import mcp.server
+        import mcp.server.stdio
+        import mcp.types  # noqa: F401
+    except ImportError as error:
+        raise ValueError("Task MCP requires a working mcp 2.3.0 installation; reinstall 'ergora[task-mcp]'") from error
+    with mcp_view.ResourceView.load(scope_path, digest) as view:
+        try:
+            _build_server(view)
+        except ValueError:
+            raise
+        except Exception as error:
+            raise ValueError(f"Task MCP server initialization failed: {error}") from error
+
+
 def launch(scope: dict, audit: Path, *, clock: LeafClock | None = None) -> dict:
     args = ["-I", "-B", "-m", "ergora.agents.mcp.server"]
     if clock is not None:

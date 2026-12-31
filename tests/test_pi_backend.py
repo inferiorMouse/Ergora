@@ -796,3 +796,57 @@ def test_pi_review_rotation_uses_model_family_and_declared_floor():
     assert not _review_rotation.achieved_rotation(
         {"effective_backend": "antigravity-cli", "effective_model": "gemini-4-neon-xhigh"},
         {"effective_backend": "pi", "effective_model": MODEL})
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode/symlink anchor test")
+def test_pi_readonly_cwd_anchor_stability_and_unsafe_fallback(tmp_path, source, monkeypatch):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setenv("TMPDIR", str(scratch))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    adapter = PiBackend(BINDING, {})
+
+    # 1. Two sequential invocations share the exact same stable 0o500 anchor.
+    call1 = _request(tmp_path, "text-only")
+    call2 = replace(call1, protocol=tmp_path / "runs" / "protocol2")
+    call2.protocol.mkdir(mode=0o700, parents=True)
+    adapter.command(call1)
+    cwd1 = adapter.invocation_cwd(call1)
+    adapter.cleanup_invocation(call1)
+    adapter.command(call2)
+    cwd2 = adapter.invocation_cwd(call2)
+    adapter.cleanup_invocation(call2)
+    assert cwd1 == cwd2 == scratch / f"ergora-pi-ro-cwd-{os.getuid()}"
+    assert stat.S_IMODE(cwd1.stat().st_mode) == 0o500
+
+    # 2. If the shared anchor is non-empty, fall back cleanly to a private 0o500 dir inside TemporaryDirectory.
+    cwd1.chmod(0o700)
+    (cwd1 / "dirty.txt").write_text("x", encoding="utf-8")
+    call3 = replace(call1, protocol=tmp_path / "runs" / "protocol3")
+    call3.protocol.mkdir(mode=0o700, parents=True)
+    adapter.command(call3)
+    try:
+        fallback_cwd = adapter.invocation_cwd(call3)
+        assert fallback_cwd != cwd1 and fallback_cwd.parent.parent == scratch
+        assert stat.S_IMODE(fallback_cwd.stat().st_mode) == 0o500
+        assert list(fallback_cwd.iterdir()) == []
+    finally:
+        adapter.cleanup_invocation(call3)
+    assert not fallback_cwd.exists()
+
+    # 3. If the shared anchor is replaced by a symlink, never follow or reuse it.
+    (cwd1 / "dirty.txt").unlink()
+    cwd1.rmdir()
+    decoy = tmp_path / "decoy-dir"
+    decoy.mkdir()
+    cwd1.symlink_to(decoy, target_is_directory=True)
+    call4 = replace(call1, protocol=tmp_path / "runs" / "protocol4")
+    call4.protocol.mkdir(mode=0o700, parents=True)
+    adapter.command(call4)
+    try:
+        symlink_fallback = adapter.invocation_cwd(call4)
+        assert symlink_fallback not in (cwd1, decoy)
+        assert stat.S_IMODE(symlink_fallback.stat().st_mode) == 0o500
+    finally:
+        adapter.cleanup_invocation(call4)
+    assert not symlink_fallback.exists()

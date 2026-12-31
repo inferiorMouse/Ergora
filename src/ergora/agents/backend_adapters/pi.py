@@ -246,21 +246,34 @@ def outcome(events: Iterable[tuple[int, dict]]) -> tuple[dict | None, tuple[int,
     return final if settled and not error else None, error, warnings
 
 
-def _ensure_pi_readonly_cwd() -> Path:
+def _ensure_pi_readonly_cwd(fallback_root: Path) -> Path:
     base = Path(tempfile.gettempdir()).resolve()
     uid = os.getuid() if hasattr(os, "getuid") else 0
     ro_cwd = base / f"ergora-pi-ro-cwd-{uid}"
-    ro_cwd.mkdir(mode=0o500, exist_ok=True)
-    st = ro_cwd.lstat()
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        raise ValueError("pi read-only cwd anchor must be a real directory")
-    if hasattr(os, "getuid") and st.st_uid != uid:
-        raise ValueError("pi read-only cwd anchor belongs to another user")
-    if os.name == "posix" and stat.S_IMODE(st.st_mode) != 0o500:
-        os.chmod(ro_cwd, 0o500)
-    if any(ro_cwd.iterdir()):
-        raise ValueError("pi read-only cwd anchor must be empty")
-    return ro_cwd
+    try:
+        created = False
+        try:
+            os.mkdir(ro_cwd, 0o500)
+            created = True
+        except FileExistsError:
+            pass
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(ro_cwd, flags)
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode) and (not hasattr(os, "getuid") or st.st_uid == uid):
+                if created and os.name == "posix" and stat.S_IMODE(st.st_mode) != 0o500:
+                    os.fchmod(fd, 0o500)
+                    st = os.fstat(fd)
+                if (os.name != "posix" or stat.S_IMODE(st.st_mode) == 0o500) and not os.listdir(fd):
+                    return ro_cwd
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    private_cwd = fallback_root / "cwd"
+    private_cwd.mkdir(mode=0o500)
+    return private_cwd
 
 
 class PiBackend(AgentBackend):
@@ -322,7 +335,7 @@ class PiBackend(AgentBackend):
             profile.mkdir(mode=0o700)
             _copy_profile(profile, self.options.get("env"))
             if request.mode != "native":
-                self._ro_cwds[request.protocol] = _ensure_pi_readonly_cwd()
+                self._ro_cwds[request.protocol] = _ensure_pi_readonly_cwd(root)
             if request.mode == "task-mcp":
                 _write_mcp_config(profile, request)
         except BaseException as error:

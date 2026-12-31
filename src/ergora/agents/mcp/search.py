@@ -257,22 +257,20 @@ def _filter_grep_uris(uris: list[str], pattern: str) -> list[str]:
 def _iter_chunk_matches(
     searchable: bytes,
     needles: tuple[bytes, ...],
-    pos: int,
-    prev_end: int | None,
+    finalized_limit: int,
 ) -> Iterator[tuple[int, int]]:
-    """Yield (chunk_index, match_len) in strictly increasing byte offset order without overlap duplicates."""
+    """Yield (chunk_index, match_len) strictly for finalized offsets < finalized_limit in ascending order."""
     if len(needles) == 1:
         needle = needles[0]
         nlen = len(needle)
-        start = max(0, prev_end - nlen + 1 - pos) if prev_end is not None else 0
-        while (index := searchable.find(needle, start)) >= 0:
+        find_end = min(len(searchable), finalized_limit + nlen - 1)
+        start = 0
+        while (index := searchable.find(needle, start, find_end)) >= 0:
             yield index, nlen
             start = index + 1
         return
-    positions = [
-        searchable.find(needle, max(0, prev_end - len(needle) + 1 - pos) if prev_end is not None else 0)
-        for needle in needles
-    ]
+    find_ends = [min(len(searchable), finalized_limit + len(needle) - 1) for needle in needles]
+    positions = [searchable.find(needle, 0, end) for needle, end in zip(needles, find_ends, strict=True)]
     while True:
         best_idx = -1
         best_len = 0
@@ -289,7 +287,7 @@ def _iter_chunk_matches(
         next_start = best_idx + 1
         for i, idx in enumerate(positions):
             if idx == best_idx:
-                positions[i] = searchable.find(needles[i], next_start)
+                positions[i] = searchable.find(needles[i], next_start, find_ends[i])
 
 
 @dataclass
@@ -326,12 +324,12 @@ class RepositorySearch:
         query: _GrepQuery,
         state: tuple[Any, Any],
         cursor_bound: int,
-        prev_end: int | None = None,
+        finalized_limit: int,
     ) -> int | None:
         hits, skipped_files = state
         searchable = ctx.raw.lower() if query.ignore_case else ctx.raw
         prev_line = None
-        for index, match_len in _iter_chunk_matches(searchable, query.needles, ctx.pos, prev_end):
+        for index, match_len in _iter_chunk_matches(searchable, query.needles, finalized_limit):
             line_number = _next_line_number(ctx, index, prev_line)
             prev_line = (index, line_number)
             parts = _grep_preview_parts(ctx, ctx.pos + index, match_len)
@@ -403,7 +401,6 @@ class RepositorySearch:
             reason = "exceeds_max_scan_bytes" if prefix is None else "binary"
             recorded = self._record_skip(uri, reason, (hits, skipped_files, counters[0]), (query.max_scan_bytes, cursor_bound))
             return None if recorded else base + pos
-        prev_end: int | None = None
         while pos + min_len <= size:
             rem = query.max_scan_bytes - counters[0]
             if rem < min(max_len, size - pos):
@@ -415,15 +412,17 @@ class RepositorySearch:
                 _prune_block_cache(block_cache, pos)
                 raw = resource.read_cached(pos, pos + width, block_cache)
             counters[0] += width
+            eof_chunk = pos + width >= size
+            finalized_limit = width if eof_chunk else width - max_len + 1
             stop_at = self._scan_chunk_hits(
-                uri, _ChunkContext(resource, raw, pos, block_cache, full_blob), query, (hits, skipped_files), cursor_bound, prev_end,
+                uri, _ChunkContext(resource, raw, pos, block_cache, full_blob), query, (hits, skipped_files),
+                cursor_bound, finalized_limit,
             )
             if stop_at is not None:
                 return base + stop_at
-            if pos + width >= size:
+            if eof_chunk:
                 return None
-            prev_end = pos + width
-            pos += width - max_len + 1
+            pos += finalized_limit
         return None
 
     def page(self, query: _GrepQuery):

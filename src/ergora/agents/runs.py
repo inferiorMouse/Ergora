@@ -2,7 +2,6 @@
 
 import copy
 import hashlib
-import importlib.util
 import math
 import os
 import shutil
@@ -414,11 +413,6 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
         native_audit = None
         if mode in ("task-mcp", "workspace-task-mcp"):
             mcp_scope.check_available()
-            try:
-                if importlib.util.find_spec("mcp.server.stdio") is None:
-                    raise ValueError("Task MCP requires a working mcp 2.3.0 installation; reinstall 'ergora[task-mcp]'")
-            except (ImportError, ValueError) as error:
-                raise ValueError("Task MCP requires a working mcp 2.3.0 installation; reinstall 'ergora[task-mcp]'") from error
             adapter = agent_backends.for_binding(document["binding"])
             scope = mcp_scope.freeze(
                 saved, run_id, output.with_name(run_id + ".scope.json"), reference_input=True,
@@ -427,6 +421,8 @@ def _run_prepared(state, prepared, document, timeout, *, mode, codex_config, res
             )
             scope.update({k: document[k] for k in ("scope_grant_sha256", "wall_grant_sha256", "native_input_sha256")
                           if k in document})
+            active()
+            task_mcp.verify_runtime_ready(Path(scope["path"]), scope["sha256"])
             active()
             document["task_mcp"] = {"scope": scope}
             run_records._store(state, document)

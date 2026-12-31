@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import builtins
 import hashlib
 import hmac
 import importlib.util
@@ -732,20 +733,28 @@ def test_native_transport_failure_cannot_be_hidden_by_a_valid_result_but_resourc
     assert run == run_inspection.runs(State(state.root), "demo")[0]
 
 
-def test_broken_optional_sdk_import_is_a_finished_failure_before_model_call(scoped, monkeypatch, capsys):
+@mark.parametrize("failure_mode", ["import-error", "init-error"])
+def test_broken_optional_sdk_import_is_a_finished_failure_before_model_call(scoped, monkeypatch, capsys, failure_mode):
     state, prepared, _ = scoped
-    original = importlib.util.find_spec
+    if failure_mode == "import-error":
+        # Even when find_spec succeeds, a failing import of mcp.server.stdio must fail before model launch.
+        original = builtins.__import__
 
-    def find_spec(name, *args, **kwargs):
-        if name == "mcp.server.stdio":
-            return None
-        return original(name, *args, **kwargs)
+        def broken_import(name, *args, **kwargs):
+            if name == "mcp.server.stdio":
+                raise ModuleNotFoundError("Injected broken SDK submodule")
+            return original(name, *args, **kwargs)
 
-    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+        monkeypatch.setattr(builtins, "__import__", broken_import)
+        expected = "working mcp 2.3.0"
+    else:
+        monkeypatch.setattr(task_mcp, "_build_server", lambda _view: (_ for _ in ()).throw(RuntimeError("boom init")))
+        expected = "server initialization failed: boom init"
+
     monkeypatch.setattr(processes, "run", lambda *a, **k: pytest.fail("Broken SDK must not call the model"))
     assert _input_cli(state, prepared, "run-input", "--mode", "task-mcp") == 1
     run = loads(capsys.readouterr().out)
-    assert run["status"] == "failed" and run["finished"] and "working mcp 2.3.0" in run["error"]
+    assert run["status"] == "failed" and run["finished"] and expected in run["error"]
     assert run == run_inspection.runs(State(state.root), "demo")[0]
 
 
@@ -6522,6 +6531,70 @@ def test_mcp_multi_literal_grep_single_pass_overlap_and_resume(scoped, tmp_path)
                 break
             cursor = page["next_cursor"]
         assert collected == res["hits"]
+
+
+@mark.parametrize(
+    ("literals", "payload"),
+    [
+        # Bug 1: ["abc", "b"] where chunk ends in "ab" and next chunk starts with "c" (at 64 KiB boundary & small chunks).
+        (["abc", "b"], ("." * (65536 - 2) + "abc" + "." * 10 + "ab" + "c" + "b" + "abc").encode("utf-8")),
+        # Bug 2: ["a", "abc"] straddling "a | bc" across chunk boundary and scan-budget boundaries.
+        (["a", "abc"], ("." * (65536 - 1) + "abc" + "a" + "abc" + "." * 5 + "ab" + "a").encode("utf-8")),
+        # Multiple overlapping lengths across chunk boundary + EOF tail.
+        (["ab", "abc", "bc", "c"], ("." * (65536 - 2) + "abccba" + "abc" * 5 + "ab").encode("utf-8")),
+    ],
+)
+def test_mcp_multi_literal_grep_chunk_boundary_equivalence(tmp_path, literals, payload):
+    # Compute exact single-buffer reference: for every offset, emit longest matching literal once in ascending offset order.
+    needles = [lit.encode("utf-8") for lit in literals]
+    expected_offsets = []
+    for off in range(len(payload)):
+        matched = [len(n) for n in needles if payload.startswith(n, off)]
+        if matched:
+            expected_offsets.append(off)
+
+    # Check both default response budget and tight 4096-byte response budget across scan/hit pagination matrices.
+    reference_hits = None
+    for resp_limit in (65_536, 4_096):
+        scope_doc = seal_repo_view(
+            tmp_path,
+            f"boundary-{resp_limit}-{len(payload)}",
+            {"data.txt": payload},
+            max_response_bytes=resp_limit,
+        )
+        with ResourceView(scope_doc) as view:
+            if resp_limit == 65_536:
+                reference = view.grep(literals=literals)
+                assert reference["next_cursor"] is None
+                reference_hits = reference["hits"]
+                assert [h["offset"] for h in reference_hits] == expected_offsets
+
+            for max_hits, max_scan_bytes in (
+                (1, 65_536),
+                (1, 4_096),
+                (2, 5_000),
+                (100, 65_536),
+                (100, 17_000),
+                (1, 65_535),
+                (1, 11),
+            ):
+                collected, cursor = [], 0
+                for _ in range(10_000):
+                    page = view.grep(
+                        literals=literals,
+                        cursor=cursor,
+                        max_hits=max_hits,
+                        max_scan_bytes=max_scan_bytes,
+                    )
+                    collected.extend(page["hits"])
+                    if page["next_cursor"] is None:
+                        break
+                    assert page["next_cursor"] > cursor
+                    cursor = page["next_cursor"]
+                else:
+                    pytest.fail("Pagination did not terminate")
+                assert [h["offset"] for h in collected] == expected_offsets
+                assert collected == reference_hits
 
 
 def test_readonly_leaves_share_stable_0500_ro_cwd(scoped, monkeypatch):
