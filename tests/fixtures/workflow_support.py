@@ -165,10 +165,20 @@ def sha(value) -> str:
 
 def execution_receipts(subject_sha256, input_digest, pairs):
     """Independent host job inventory. Grader labels are deliberately absent from the pin."""
-    return {pair["execution_id"]: sha({"subject_sha256": subject_sha256, "input_digest": input_digest,
-                                       "execution_id": pair["execution_id"], "hardware": pair["hardware"],
-                                       "workload": pair["workload"], "baseline": pair["baseline"],
-                                       "candidate": pair["candidate"]}) for pair in pairs}
+    out = {}
+    for pair in pairs:
+        record = {
+            "subject_sha256": subject_sha256, "input_digest": input_digest,
+            "execution_id": pair["execution_id"], "hardware": pair["hardware"],
+            "workload": pair["workload"], "baseline": pair["baseline"],
+            "candidate": pair["candidate"],
+        }
+        if "parity_entrypoint_sha256" in pair:
+            record["parity_entrypoint_sha256"] = pair["parity_entrypoint_sha256"]
+        if "timed_entrypoint_sha256" in pair:
+            record["timed_entrypoint_sha256"] = pair["timed_entrypoint_sha256"]
+        out[pair["execution_id"]] = sha(record)
+    return out
 
 
 def make_evidence() -> tuple[dict, bytes]:
