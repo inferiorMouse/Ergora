@@ -196,8 +196,12 @@ def measurement_manifest(run_dir: Path, receipt: dict, contract: dict, ref: str,
         if summary["sha256"] != digest:
             raise ValueError("Host summary changed before sealing")
         members[_host_name(members, "host_summary.md")] = {"producer": "host", "authority_effect": "none", "handle": summary}
-    return {"run_id": run_dir.name, "round": contract["round"], "ordinal": contract["ordinal"],
-            "grant_root": str(root), "block_table_dir": str(tables), "members": members}
+    manifest: dict = {"run_id": run_dir.name, "round": contract["round"], "ordinal": contract["ordinal"],
+                      "grant_root": str(root), "block_table_dir": str(tables), "members": members}
+    risk_flags = (receipt.get("acceptance_check") or {}).get("optimization_risk_flags")
+    if isinstance(risk_flags, list) and risk_flags:
+        manifest["optimization_risk_flags"] = [dict(item) for item in risk_flags if isinstance(item, dict)]
+    return manifest
 
 
 def verify_host_summary(run_dir: Path, contract: dict, manifest: dict, digest: str | None) -> None:

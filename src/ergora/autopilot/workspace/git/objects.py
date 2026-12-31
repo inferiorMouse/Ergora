@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
 
 from ergora.autopilot.workspace.git import identity as ws_identity
@@ -167,6 +167,7 @@ def _tree_children(repo: Path, frontier: list[tuple[str, str]], controls: Contro
 def _tree_entries(repo: Path, root_tree_oid: str, controls: Controls) -> list[tuple[str, str, str]]:
     entries: list[tuple[str, str, str]] = []
     seen_paths: set[str] = set()
+    seen_dirs: set[str] = set()
     frontier: list[tuple[str, str]] = [("", root_tree_oid)]
     expanded_dirs = 1
     max_trees = _MAX_MATERIALIZED_FILES
@@ -174,6 +175,9 @@ def _tree_entries(repo: Path, root_tree_oid: str, controls: Controls) -> list[tu
         next_frontier = []
         for mode, child_oid, rel_str in _tree_children(repo, frontier, controls):
             if mode in ("40000", "040000"):
+                if rel_str in seen_dirs or rel_str in seen_paths:
+                    raise ValueError(f"Duplicate or colliding commit tree path: {rel_str}")
+                seen_dirs.add(rel_str)
                 expanded_dirs += 1
                 if expanded_dirs > max_trees:
                     raise ValueError("Commit tree exceeds materialized directory limit")
@@ -181,8 +185,8 @@ def _tree_entries(repo: Path, root_tree_oid: str, controls: Controls) -> list[tu
                 continue
             if mode not in ("100644", "100755", "120000"):
                 raise ValueError(f"Unsupported git tree entry mode {mode!r} at {rel_str!r}")
-            if rel_str in seen_paths:
-                raise ValueError(f"Duplicate commit tree path: {rel_str}")
+            if rel_str in seen_paths or rel_str in seen_dirs:
+                raise ValueError(f"Duplicate or colliding commit tree path: {rel_str}")
             seen_paths.add(rel_str)
             entries.append((mode, child_oid, rel_str))
             if len(entries) > _MAX_MATERIALIZED_FILES:
@@ -239,12 +243,57 @@ def _read_commit_blobs(
     return ok, blobs, err
 
 
-def _safe_symlink_target(target_dir: Path, link_path: Path, raw_target: bytes) -> str:
+def _validate_symlink_target_text(raw_target: bytes) -> str:
     text = raw_target.decode("utf-8", errors="strict")
     if not text or "\0" in text or Path(text).is_absolute():
         raise ValueError(f"Refusing unsafe symlink target in commit tree: {text!r}")
-    resolved = (link_path.parent / text).resolve()
+    return text
+
+
+def _verify_materialized_symlink(root_resolved: Path, link_path: Path, link_target: str) -> None:
+    # Explicitly walk symlink hops with cycle detection so Python 3.13+ resolve(strict=False) never masks loops.
+    cur = root_resolved
+    pending = list(link_path.relative_to(root_resolved).parts)
+    seen_links: set[Path] = set()
+    hops = 0
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if cur == root_resolved:
+                raise ValueError(f"Symlink target escapes materialized tree: {link_target!r}")
+            cur = cur.parent
+            continue
+        nxt = cur / part
+        if nxt != root_resolved and not nxt.is_relative_to(root_resolved):
+            raise ValueError(f"Symlink target escapes materialized tree: {link_target!r}")
+        if nxt.is_symlink():
+            if nxt in seen_links or hops >= 40:
+                raise ValueError(f"Symlink loop in commit tree: {link_target!r}")
+            seen_links.add(nxt)
+            hops += 1
+            target_str = os.readlink(nxt)
+            if not target_str or "\0" in target_str or Path(target_str).is_absolute():
+                raise ValueError(f"Refusing unsafe symlink target in commit tree: {target_str!r}")
+            pending = list(PurePosixPath(target_str).parts) + pending
+            continue
+        cur = nxt
+    try:
+        resolved = link_path.resolve(strict=False)
+    except RuntimeError as error:
+        raise ValueError(f"Symlink loop in commit tree: {link_target!r}") from error
+    if resolved != root_resolved and not resolved.is_relative_to(root_resolved):
+        raise ValueError(f"Symlink target escapes materialized tree: {link_target!r}")
+
+
+def _safe_symlink_target(target_dir: Path, link_path: Path, raw_target: bytes) -> str:
+    text = _validate_symlink_target_text(raw_target)
     root = target_dir.resolve()
+    try:
+        resolved = (link_path.parent / text).resolve(strict=False)
+    except RuntimeError as error:
+        raise ValueError(f"Symlink loop in commit tree: {text!r}") from error
     if resolved != root and not resolved.is_relative_to(root):
         raise ValueError(f"Symlink target escapes materialized tree: {text!r}")
     return text
@@ -255,6 +304,12 @@ def _materialized_destination(root_resolved: Path, rel_str: str, dirs: set[Path]
     dest = root_resolved.joinpath(*parts)
     if dest.anchor != root_resolved.anchor or not dest.parent.resolve().is_relative_to(root_resolved):
         raise ValueError(f"Materialized path escapes target root: {rel_str!r}")
+    # Ensure no ancestor component beneath root_resolved is a symlink.
+    cur_check = root_resolved
+    for part in parts[:-1]:
+        cur_check = cur_check / part
+        if cur_check.is_symlink():
+            raise ValueError(f"Materialized parent collides with symlink: {rel_str!r}")
     dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     resolved_parent = dest.parent.resolve()
     if resolved_parent != root_resolved and not resolved_parent.is_relative_to(root_resolved):
@@ -266,13 +321,107 @@ def _materialized_destination(root_resolved: Path, rel_str: str, dirs: set[Path]
     return dest
 
 
+def _matches_path_prefix(rel_path: str, prefixes: Sequence[str]) -> bool:
+    return any(rel_path == prefix or rel_path.startswith(prefix + "/") for prefix in prefixes)
+
+
+def _diff_commit_tree_prefixes(
+    repo: Path,
+    baseline_commit: str,
+    candidate_commit: str,
+    prefixes: Sequence[str],
+    *,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+) -> tuple[bool, list[str], str]:
+    """Return sorted paths under ``prefixes`` whose existence, mode, or blob OID changed."""
+    if not prefixes or baseline_commit == candidate_commit:
+        return True, [], ""
+    ok, base_entries, err = _list_commit_tree_entries(
+        repo, baseline_commit, deadline=deadline, stop_requested=stop_requested,
+    )
+    if not ok:
+        return False, [], err
+    ok, cand_entries, err = _list_commit_tree_entries(
+        repo, candidate_commit, deadline=deadline, stop_requested=stop_requested,
+    )
+    if not ok:
+        return False, [], err
+    base_map = {rel: (mode, oid) for mode, oid, rel in base_entries if _matches_path_prefix(rel, prefixes)}
+    cand_map = {rel: (mode, oid) for mode, oid, rel in cand_entries if _matches_path_prefix(rel, prefixes)}
+    violating = sorted(
+        path for path in base_map.keys() | cand_map.keys() if base_map.get(path) != cand_map.get(path)
+    )
+    return True, violating, ""
+
+
+def _merge_baseline_overlay_entries(
+    repo: Path,
+    candidate_entries: list[tuple[str, str, str]],
+    overlay_commit: str,
+    overlay_paths: Sequence[str],
+    *,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+) -> tuple[bool, list[tuple[str, str, str]], str]:
+    """Apply complete-prefix replacement from ``overlay_commit`` for each prefix in ``overlay_paths``.
+
+    Complete-prefix semantics discard EVERY candidate entry under a configured prefix — including
+    modifications AND newly added files (e.g., an injected ``conftest.py`` or ``__init__.py`` inside
+    a locked test directory) — and replace that entire prefix with the exact verified file set from
+    frozen ``overlay_commit`` (restoring any deleted baseline files). Candidate entries outside
+    ``overlay_paths`` (such as new tests in sibling paths) are preserved.
+    """
+    ok, base_entries, err = _list_commit_tree_entries(
+        repo, overlay_commit, deadline=deadline, stop_requested=stop_requested,
+    )
+    if not ok:
+        return False, [], err
+    matched_base = [(mode, oid, rel) for mode, oid, rel in base_entries if _matches_path_prefix(rel, overlay_paths)]
+    for mode, _, rel in matched_base:
+        if mode == "120000":
+            return False, [], f"Refusing symlink in overlay_from_baseline: {rel!r}"
+    missing_prefixes = [
+        prefix for prefix in overlay_paths if not any(_matches_path_prefix(rel, (prefix,)) for _, _, rel in matched_base)
+    ]
+    if missing_prefixes:
+        return False, [], f"overlay_from_baseline prefix not found in baseline: {missing_prefixes[0]!r}"
+    kept_candidate = [entry for entry in candidate_entries if not _matches_path_prefix(entry[2], overlay_paths)]
+    merged = sorted([*kept_candidate, *matched_base], key=lambda row: row[2])
+    if len(merged) > _MAX_MATERIALIZED_FILES:
+        return False, [], "Merged overlay tree exceeds materialized file limit"
+    all_paths = {rel for _, _, rel in merged}
+    for _, _, rel in merged:
+        parent = rel.rpartition("/")[0]
+        while parent:
+            if parent in all_paths:
+                return False, [], f"Overlay path collides with file/directory boundary: {parent!r}"
+            parent = parent.rpartition("/")[0]
+    return True, merged, ""
+
+
 def _materialize_commit_readonly(
-    repo: Path, commit: str, target_dir: Path, *, deadline: float | None, stop_requested: Callable[[], bool] | None,
+    repo: Path,
+    commit: str,
+    target_dir: Path,
+    *,
+    deadline: float | None,
+    stop_requested: Callable[[], bool] | None,
+    overlay_commit: str | None = None,
+    overlay_paths: Sequence[str] = (),
 ) -> tuple[bool, dict[str, tuple[str, str]], str]:
     """Materialize a Git commit directly from verified blobs into a read-only directory with no .git metadata."""
     ok, entries, err = _list_commit_tree_entries(repo, commit, deadline=deadline, stop_requested=stop_requested)
     if not ok:
         return False, {}, err
+    if overlay_paths:
+        if not overlay_commit:
+            return False, {}, "overlay_from_baseline requires a frozen baseline commit"
+        ok, entries, err = _merge_baseline_overlay_entries(
+            repo, entries, overlay_commit, overlay_paths, deadline=deadline, stop_requested=stop_requested,
+        )
+        if not ok:
+            return False, {}, err
     ok, blobs, err = _read_commit_blobs(repo, entries, deadline=deadline, stop_requested=stop_requested)
     if not ok:
         return False, {}, err
@@ -280,18 +429,35 @@ def _materialize_commit_readonly(
     root_resolved = target_dir.resolve()
     manifest: dict[str, tuple[str, str]] = {}
     dirs: set[Path] = set()
+    regular_entries = [(mode, oid, rel_str) for mode, oid, rel_str in entries if mode != "120000"]
+    symlink_entries = [(mode, oid, rel_str) for mode, oid, rel_str in entries if mode == "120000"]
+    created_symlinks: list[tuple[Path, str]] = []
     try:
-        for mode, oid, rel_str in entries:
+        # Pass 1: materialize all regular files and directories first so no symlink exists during creation.
+        for mode, oid, rel_str in regular_entries:
             ws_identity._check_capture_controls(deadline, stop_requested)
             data = blobs[oid]
             dest = _materialized_destination(root_resolved, rel_str, dirs)
-            if mode == "120000":
-                link_target = _safe_symlink_target(root_resolved, dest, data)
-                os.symlink(link_target, dest)
-            else:
-                dest.write_bytes(data)
-                os.chmod(dest, 0o555 if mode == "100755" else 0o444)
+            if os.path.lexists(dest):
+                raise ValueError(f"Materialized path collision: {rel_str!r}")
+            dest.write_bytes(data)
+            os.chmod(dest, 0o555 if mode == "100755" else 0o444)
             manifest[rel_str] = (mode, hashlib.sha256(data).hexdigest())
+        # Pass 2: materialize all symlinks after verifying no target-path/dir collision.
+        for mode, oid, rel_str in symlink_entries:
+            ws_identity._check_capture_controls(deadline, stop_requested)
+            data = blobs[oid]
+            link_target = _validate_symlink_target_text(data)
+            dest = _materialized_destination(root_resolved, rel_str, dirs)
+            if os.path.lexists(dest):
+                raise ValueError(f"Materialized symlink collides with existing path: {rel_str!r}")
+            os.symlink(link_target, dest)
+            created_symlinks.append((dest, link_target))
+            manifest[rel_str] = (mode, hashlib.sha256(data).hexdigest())
+        # Pass 3: post-materialization verification across the complete symlink graph (blocks multi-hop escapes and loops).
+        for dest, link_target in created_symlinks:
+            ws_identity._check_capture_controls(deadline, stop_requested)
+            _verify_materialized_symlink(root_resolved, dest, link_target)
         if os.name == "posix":
             for directory in sorted(dirs, key=lambda p: len(p.parts), reverse=True):
                 os.chmod(directory, 0o555)
