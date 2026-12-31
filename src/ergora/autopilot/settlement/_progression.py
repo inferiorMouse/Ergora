@@ -59,7 +59,8 @@ def _archive_round(run: dict, *, revised_node: str | None = None, partial: bool 
         entry["loop_feedback"] = run["loop_feedback"]
     for field in (
         "benchmark_sha256", "artifact_handles", "settlement", "sprint_budget",
-        "trial_measurements", "terminated_measurements", "sprint_attempts", "review_skip", "sprint_challenge",
+        "trial_measurements", "terminated_measurements", "terminated_attempts",
+        "sprint_attempts", "review_skip", "sprint_challenge",
     ):
         if field in run:
             entry[field] = run.pop(field)

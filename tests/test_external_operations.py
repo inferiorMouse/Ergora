@@ -656,14 +656,54 @@ def test_gpu_job_owner_throttles_monitoring_survives_io_error_and_fences_submit(
     assert run_calls == []
 
 
-def test_has_unresolved_submission_respects_confirmed_readback_and_fails_closed(storage):
+def test_has_unresolved_submission_respects_confirmed_readback_and_fails_closed(storage, monkeypatch):
+    from ergora.autopilot.policy import trial_custody
     from ergora.identity import canonical_sha256
+    from ergora.storage import blobs
 
     run_id = RUN
     attempt_id = "d" * 32
     op_key = f"measurement:{run_id}:1:1"
-    request_sha = "1" * 64
-    contract_sha = "2" * 64
+    cand = "1" * 40
+    comp = "2" * 40
+    grant = trial_custody.frozen_contract(
+        {
+            "provider": "remote-gpu",
+            "shot_limit": 2,
+            "configurations": {"matched": {"batch": 1}},
+            "workload_digest": "3" * 64,
+            "hardware_class": "h200",
+            "scoring_window_digest": "4" * 64,
+            "comparison_policy_digest": "5" * 64,
+            "metric": "step_ms",
+            "unit": "ms",
+            "direction": "at_most",
+        },
+        "6" * 64,
+    )
+    intent = trial_custody.validate_measure_request(
+        {"candidate_commit": cand, "configuration_ref": "matched", "purpose": "trial"},
+        run_id=run_id,
+        round=1,
+        ordinal=1,
+        configuration_sha256=grant["configurations"]["matched"],
+    )
+    contract = trial_custody.reserved_contract(grant, intent, comp)
+    contract_ref = blobs.put_blob(storage, canonical_json_bytes(contract), "application/json")
+    request_sha = intent["request_sha256"]
+    pending = {
+        "op_id": op_key,
+        "attempt_id": attempt_id,
+        "provider": "remote-gpu",
+        "request_sha256": request_sha,
+        "contract_ref": contract_ref,
+    }
+    with storage.transaction() as db:
+        row = db.execute("SELECT document FROM autopilot_runs WHERE run_id=?", (run_id,)).fetchone()
+        doc = json.loads(row[0])
+        doc["pending_measurement"] = pending
+        db.execute("UPDATE autopilot_runs SET document=? WHERE run_id=?", (json.dumps(doc), run_id))
+
     op = external_ops.begin_external_operation(
         storage,
         run_id=run_id,
@@ -683,48 +723,55 @@ def test_has_unresolved_submission_respects_confirmed_readback_and_fails_closed(
     op = external_ops.bind_external_handle(storage, op["op_id"], external_handle=handle, fencing_epoch=op["fencing_epoch"])
     assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
 
-    # 3. RUNNING with op_id == operation_key and readback cleanup_confirmed=False -> still unresolved (fail-closed!).
-    base_receipt = {
-        "op_id": op_key,
-        "request_sha256": request_sha,
-        "status": "timed_out",
-    }
     with storage.transaction() as db:
         db.execute("UPDATE external_operations SET op_id=? WHERE op_id=?", (op_key, op["op_id"]))
-    op = external_ops.operation_for_attempt(storage, run_id, attempt_id)
-    assert op is not None
 
-    unconfirmed = {**base_receipt, "cleanup_confirmed": False}
-    op_false = external_ops.record_measurement_readback(storage, op, unconfirmed)
+    base_receipt = {
+        k: contract[k]
+        for k in (
+            "run_id", "round", "ordinal", "op_id", "request_sha256", "producer_kind",
+            "candidate_commit", "comparator_commit", "package_sha256", "candidate_ref",
+            "workload_digest", "contract_sha256", "evaluator_digest", "hardware_class",
+            "scoring_window_digest", "comparison_policy_digest", "metric", "unit", "direction",
+        )
+    }
+    base_receipt["status"] = "timed_out"
+
+    def set_readback(receipt_doc):
+        with storage.transaction() as db:
+            db.execute("UPDATE external_operations SET result_document=NULL WHERE op_id=?", (op_key,))
+        cur = external_ops.operation_for_attempt(storage, run_id, attempt_id)
+        assert cur is not None
+        return external_ops.record_measurement_readback(storage, cur, receipt_doc)
+
+    # 3. cleanup_confirmed=False -> unresolved (fail-closed!).
+    op_false = set_readback({**base_receipt, "cleanup_confirmed": False})
+    assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
+    assert op_false["state"] == external_ops.RUNNING
+
+    # 4. cleanup_confirmed omitted -> unresolved (fail-closed!).
+    set_readback(base_receipt)
     assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
 
-    # 4. RUNNING with cleanup_confirmed omitted -> still unresolved (fail-closed!).
-    with storage.transaction() as db:
-        db.execute("UPDATE external_operations SET result_document=NULL WHERE op_id=?", (op_key,))
-    op = external_ops.operation_for_attempt(storage, run_id, attempt_id)
-    assert op is not None
-    external_ops.record_measurement_readback(storage, op, base_receipt)
+    # 5. Forged producer_kind or mismatched candidate_commit even with cleanup_confirmed=True -> unresolved (fail-closed!).
+    set_readback({**base_receipt, "producer_kind": "unverified_observation", "cleanup_confirmed": True})
+    assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
+    set_readback({**base_receipt, "candidate_commit": "9" * 40, "cleanup_confirmed": True})
     assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
 
-    # 5. RUNNING with cleanup_confirmed=True -> resolved (no false "may still be running" warning!).
-    with storage.transaction() as db:
-        db.execute("UPDATE external_operations SET result_document=NULL WHERE op_id=?", (op_key,))
-    op = external_ops.operation_for_attempt(storage, run_id, attempt_id)
-    assert op is not None
+    # 6. Fully authenticated host_collector_verified receipt with cleanup_confirmed=True -> resolved (False).
     confirmed = {**base_receipt, "cleanup_confirmed": True}
-    op_confirmed = external_ops.record_measurement_readback(storage, op, confirmed)
+    op_confirmed = set_readback(confirmed)
     digest = canonical_sha256(confirmed)
     assert op_confirmed["result_document"] == {"kind": "measurement_observed", "measurement_ref": digest}
     assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is False
 
-    # 6. terminate_measurement_tx enforces cleanup_confirmed=True and transitions cleanly to terminal state.
-    pending = {
-        "op_id": op_key,
-        "attempt_id": attempt_id,
-        "provider": "remote-gpu",
-        "request_sha256": request_sha,
-        "contract_ref": contract_sha,
-    }
+    # 7. DB read error fails closed (returns True, never silently False).
+    with monkeypatch.context() as patch:
+        patch.setattr(State, "read_query", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("db unavailable")))
+        assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is True
+
+    # 8. terminate_measurement_tx enforces cleanup_confirmed=True and transitions cleanly to terminal state.
     with pytest.raises(ValueError, match="unconfirmed"), storage.transaction() as db:
         external_ops.terminate_measurement_tx(
             db, pending, terminal_state="timed_out", digest=digest,
@@ -740,4 +787,23 @@ def test_has_unresolved_submission_respects_confirmed_readback_and_fails_closed(
     assert settled["result_document"]["kind"] == "measurement_terminated"
     assert settled["result_document"]["cleanup_confirmed"] is True
     assert external_ops.has_unresolved_submission(storage, run_id, attempt_id) is False
-    assert op_false["state"] == external_ops.RUNNING
+
+
+def test_round_window_shared_timeline_excluded_wait_accounting():
+    from ergora.autopilot.coordination import _scheduler
+    from ergora.autopilot.state import _measurements
+
+    # Overlapping waits are merged (never double-subtracted) and order-independent.
+    assert _measurements.merged_wait_seconds([(10.0, 30.0), (20.0, 40.0)]) == pytest.approx(30.0)
+    assert _measurements.merged_wait_seconds([(20.0, 40.0), (10.0, 30.0)]) == pytest.approx(30.0)
+
+    # Wait intervals overlapping active sibling work exclude ONLY idle wait portions.
+    waits = [(10.0, 30.0), (20.0, 40.0)]
+    active = [(15.0, 25.0)]
+    assert _scheduler._excluded_wait_seconds(0.0, 50.0, waits, active) == pytest.approx(20.0)
+    assert _scheduler._excluded_wait_seconds(0.0, 50.0, list(reversed(waits)), active) == pytest.approx(20.0)
+
+    # Clipping to [window_start, now_tick] bounds exclusion cleanly.
+    assert _scheduler._excluded_wait_seconds(12.0, 35.0, waits, active) == pytest.approx(13.0)
+    # Fully covered by active sibling -> 0 excluded wait.
+    assert _scheduler._excluded_wait_seconds(0.0, 50.0, [(10.0, 30.0)], [(5.0, 35.0)]) == 0.0

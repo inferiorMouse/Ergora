@@ -25,9 +25,25 @@ class MeasurementRequestRejected(ValueError):
     """Raised before reservation/debit when a writer measure_request violates host role sequencing."""
 
 
-def _record_wait(wait_box: list[float] | None, delta: float) -> None:
-    if wait_box is not None and delta > 0:
-        wait_box.append(delta)
+def _record_wait(wait_intervals: list[tuple[float, float]] | None, start: float, end: float) -> None:
+    if wait_intervals is not None and end > start:
+        wait_intervals.append((start, end))
+
+
+def merged_wait_seconds(intervals: list[tuple[float, float]] | tuple[tuple[float, float], ...]) -> float:
+    """Return total union length of monotonic wait intervals without double-counting overlaps."""
+    ordered = sorted((s, e) for s, e in intervals if e > s)
+    if not ordered:
+        return 0.0
+    total = 0.0
+    cur_start, cur_end = ordered[0]
+    for start, end in ordered[1:]:
+        if start <= cur_end:
+            cur_end = max(cur_end, end)
+        else:
+            total += cur_end - cur_start
+            cur_start, cur_end = start, end
+    return total + (cur_end - cur_start)
 
 
 def _provider(ctx: ExecContext, provider: str, *, run_id: str | None = None):
@@ -208,7 +224,7 @@ def _readback(
     contract: dict,
     stop_requested: Callable[[], bool],
     *,
-    wait_box: list[float] | None = None,
+    wait_intervals: list[tuple[float, float]] | None = None,
 ) -> dict:
     if op["state"] != external_ops.RUNNING:
         raise ValueError("Measurement handle is unresolved")
@@ -225,7 +241,7 @@ def _readback(
     try:
         result = client.collect(handle, stop_requested=stop_requested)
     finally:
-        _record_wait(wait_box, measure_tick(ctx.clock) - wait_started)
+        _record_wait(wait_intervals, wait_started, measure_tick(ctx.clock))
     if result is None:
         raise MeasurementPending("Waiting for host measurement readback")
     if (not isinstance(result, dict) or not isinstance(result.get("receipt"), dict)
@@ -249,7 +265,7 @@ def submit(
     request: dict,
     stop_requested: Callable[[], bool],
     *,
-    wait_box: list[float] | None = None,
+    wait_intervals: list[tuple[float, float]] | None = None,
 ) -> dict:
     """Only this inserting call may submit. An exception after commit leaves the reservation intact."""
     run, op, contract = reserve(ctx, ticket, request)
@@ -266,14 +282,16 @@ def submit(
         try:
             handle = client.submit(op["operation_key"], decode_record(canonical_json_bytes(contract)), config)
         finally:
-            _record_wait(wait_box, measure_tick(ctx.clock) - wait_started)
+            _record_wait(wait_intervals, wait_started, measure_tick(ctx.clock))
     op = external_ops.bind_external_handle(ctx.state, op["op_id"], external_handle=handle, fencing_epoch=op["fencing_epoch"])
     if op["provider"] == "pinned_local_verifier":
         return acceptance.seal_verifier_inputs(ctx.run_dir, admitted_contract=contract)
-    return _readback(ctx, op, contract, stop_requested, wait_box=wait_box)
+    return _readback(ctx, op, contract, stop_requested, wait_intervals=wait_intervals)
 
 
-def _original_operation(ctx: ExecContext, run: dict, *, wait_box: list[float] | None = None) -> dict:
+def _original_operation(
+    ctx: ExecContext, run: dict, *, wait_intervals: list[tuple[float, float]] | None = None,
+) -> dict:
     pending = run["pending_measurement"]
     op = external_ops.operation_for_attempt(ctx.state, run["run_id"], pending["attempt_id"])
     if (not op or op["op_id"] != pending["op_id"] or op["operation_key"] != pending["op_id"]
@@ -285,7 +303,7 @@ def _original_operation(ctx: ExecContext, run: dict, *, wait_box: list[float] | 
         try:
             handle = client.lookup(op["operation_key"])
         finally:
-            _record_wait(wait_box, measure_tick(ctx.clock) - wait_started)
+            _record_wait(wait_intervals, wait_started, measure_tick(ctx.clock))
         if handle is None:
             run_id_q = shlex.quote(str(run.get("run_id") or "RUN_ID"))
             raise ValueError(
@@ -376,7 +394,7 @@ def recover_inputs(
     request: dict,
     stop_requested: Callable[[], bool],
     *,
-    wait_box: list[float] | None = None,
+    wait_intervals: list[tuple[float, float]] | None = None,
 ) -> dict:
     """Recover a remote handle by the original operation key. Never issue a second submit."""
     pending = run["pending_measurement"]
@@ -416,7 +434,10 @@ def recover_inputs(
             }):
         raise ValueError("Recovered measurement differs from the original writer request")
     _check_pin(run, contract)
-    return _readback(ctx, _original_operation(ctx, run, wait_box=wait_box), contract, stop_requested, wait_box=wait_box)
+    return _readback(
+        ctx, _original_operation(ctx, run, wait_intervals=wait_intervals), contract, stop_requested,
+        wait_intervals=wait_intervals,
+    )
 
 
 def _authenticated_confirmed_cleanup(
@@ -425,39 +446,26 @@ def _authenticated_confirmed_cleanup(
     pending: dict,
 ) -> tuple[dict, dict, dict, str | None] | None:
     """Return (op, contract, observed, summary_ref) iff remote readback explicitly confirmed cleanup."""
-    if pending.get("provider") == "pinned_local_verifier":
-        return None
     op = external_ops.operation_for_attempt(ctx.state, run["run_id"], pending["attempt_id"])
-    if (
-        not op
-        or op["op_id"] != pending["op_id"]
-        or op["operation_key"] != pending["op_id"]
-        or op["provider"] != pending["provider"]
-        or op["request_digest"] != pending["request_sha256"]
-        or op["state"] != external_ops.RUNNING
-        or not op["external_handle"]
-    ):
+    if op is None:
         return None
-    witness = op.get("result_document")
-    if not isinstance(witness, dict) or witness.get("kind") != "measurement_observed":
+    verified = ctx.state.read_query(
+        lambda db: external_ops.verified_cleanup_readback(ctx.state, db, op, pending=pending)
+    )
+    if verified is None:
         return None
-    ref = witness.get("measurement_ref")
-    if not isinstance(ref, str) or not sha256(ref):
-        return None
-    try:
-        contract = decode_record(blobs.get_blob(ctx.state, pending["contract_ref"]))
-        observed, _ = _measurement_history.authenticate(ctx.state, contract, ref)
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    if observed.get("producer_kind") != "host_collector_verified" or observed.get("cleanup_confirmed") is not True:
-        return None
-    summary_ref = witness.get("host_summary_ref")
-    if summary_ref is not None:
-        try:
-            external_ops.read_host_summary(ctx.state, summary_ref)
-        except (OSError, ValueError):
-            return None
+    contract, observed, summary_ref = verified
     return op, contract, observed, summary_ref
+
+
+def has_pending_measurement(ctx: ExecContext, run_id: str, attempt_id: str) -> bool:
+    """Return True when run_id currently holds a pending_measurement for attempt_id."""
+    try:
+        _, run = _store.load_run_projection(ctx.state, run_id)
+    except (OSError, ValueError):
+        return False
+    pending = run.get("pending_measurement")
+    return isinstance(pending, dict) and pending.get("attempt_id") == attempt_id
 
 
 def has_confirmed_cleanup(ctx: ExecContext, run_id: str, attempt_id: str) -> bool:
@@ -506,6 +514,7 @@ def close_terminated(ctx: ExecContext, run: dict, capture_status: str, changes: 
         and node["workspace_round"].get("round") == run["round"]
     ):
         node["workspace_round"]["interrupted_head"] = contract["candidate_commit"]
+    _measurement_history.retain_terminated_attempt(ctx.state, run, op["leaf_path"])
     run.setdefault("terminated_measurements", []).append(terminated)
     run.pop("pending_measurement")
     run.pop("active_external_submission_warning", None)

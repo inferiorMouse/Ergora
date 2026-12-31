@@ -14,12 +14,13 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any, Literal, TypedDict, Unpack
 
+from ergora.autopilot.policy import trial_custody
 from ergora.autopilot.state import _events
 from ergora.definitions.agents import MAX_RESULT_BYTES
 from ergora.identity import nonblank_text, sha256
 from ergora.runtime.jobs import JobHandle, JobObservation
 from ergora.storage import blobs
-from ergora.storage.assets import canonical_json_bytes, canonical_sha256, parse_json
+from ergora.storage.assets import canonical_json_bytes, canonical_sha256, decode_record, parse_json
 from ergora.storage.state import State, now
 from ergora.storage.state import owner_epoch as current_owner
 
@@ -67,56 +68,103 @@ def operation_for_attempt(state: State, run_id: str, attempt_id: str) -> dict | 
     return _operation(rows[0]) if rows else None
 
 
-def _readback_cleanup_confirmed(state: State, db: sqlite3.Connection, row: sqlite3.Row | dict[str, Any]) -> bool:
-    """Return True only when a RUNNING measurement row has a verified readback blob with cleanup_confirmed=True."""
-    if row["op_id"] != row["operation_key"] or row["state"] != RUNNING or not row["external_handle"]:
-        return False
+def verified_cleanup_readback(
+    state: State,
+    db: sqlite3.Connection,
+    row: sqlite3.Row | dict[str, Any],
+    *,
+    pending: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], str | None] | None:
+    """Return (contract, observed, summary_ref) iff a RUNNING remote measurement row has authenticated cleanup_confirmed=True."""
+    if (
+        row["op_id"] != row["operation_key"]
+        or row["state"] != RUNNING
+        or not row["external_handle"]
+        or row["provider"] == "pinned_local_verifier"
+    ):
+        return None
     raw_doc = row["result_document"]
     if isinstance(raw_doc, str):
         try:
             doc = json.loads(raw_doc)
         except ValueError:
-            return False
+            return None
     elif isinstance(raw_doc, dict):
         doc = raw_doc
     else:
-        return False
+        return None
     if not isinstance(doc, dict) or doc.get("kind") != "measurement_observed":
-        return False
+        return None
     ref = doc.get("measurement_ref")
     if not isinstance(ref, str) or not sha256(ref):
-        return False
+        return None
+    if pending is None:
+        run_row = db.execute("SELECT document FROM autopilot_runs WHERE run_id=?", (row["run_id"],)).fetchone()
+        if run_row is None or not isinstance(run_row[0], str):
+            return None
+        try:
+            run_doc = json.loads(run_row[0])
+        except ValueError:
+            return None
+        raw_pending = run_doc.get("pending_measurement") if isinstance(run_doc, dict) else None
+        if not isinstance(raw_pending, dict):
+            return None
+        pending = raw_pending
+    if (
+        pending.get("op_id") != row["op_id"]
+        or pending.get("attempt_id") != row["attempt_id"]
+        or pending.get("provider") != row["provider"]
+        or pending.get("request_sha256") != row["request_digest"]
+    ):
+        return None
+    contract_ref = pending.get("contract_ref")
+    if not isinstance(contract_ref, str) or not sha256(contract_ref):
+        return None
     try:
-        raw_blob = blobs.get_blob(state, ref, db=db)
-        observed = parse_json(raw_blob.decode("utf-8"), "Measurement receipt", bounded=True, finite=True)
+        contract = decode_record(blobs.get_blob(state, contract_ref, db=db))
+        observed = decode_record(blobs.get_blob(state, ref, db=db))
+        if trial_custody.canonical_receipt_digest(observed) != ref:
+            return None
     except (OSError, ValueError, UnicodeDecodeError, RecursionError, sqlite3.Error):
-        return False
-    return (
-        isinstance(observed, dict)
-        and canonical_sha256(observed) == ref
-        and observed.get("op_id") == row["operation_key"]
-        and observed.get("request_sha256") == row["request_digest"]
-        and observed.get("cleanup_confirmed") is True
-    )
+        return None
+    bound = {**contract, "authenticated_receipts": {contract.get("op_id"): ref}}
+    if (
+        observed.get("producer_kind") != "host_collector_verified"
+        or observed.get("cleanup_confirmed") is not True
+        or not trial_custody.authenticated_measurement(observed, admitted_contract=bound)
+    ):
+        return None
+    summary_ref = doc.get("host_summary_ref")
+    if summary_ref is not None:
+        if not isinstance(summary_ref, str):
+            return None
+        try:
+            read_host_summary(state, summary_ref, db=db)
+        except (OSError, ValueError, sqlite3.Error):
+            return None
+    return contract, observed, summary_ref
 
 
 def has_unresolved_submission(state: State, run_id: str, attempt_id: str) -> bool:
-    """Best-effort status only. Failure reporting must never invoke a provider or wait for a lock."""
+    """Fail-closed status check. Never invokes a provider or waits for a lock."""
+    db_file = state.root / "ergora.sqlite3"
+    if not db_file.exists() and not db_file.is_symlink():
+        return False
     try:
         ro = State(state.root, read_only=True)
 
         def query(db: sqlite3.Connection) -> bool:
             rows = db.execute(
-                "SELECT op_id, operation_key, request_digest, state, external_handle, result_document "
+                "SELECT op_id, run_id, attempt_id, operation_key, request_digest, provider, state, external_handle, result_document "
                 "FROM external_operations WHERE run_id=? AND attempt_id=? AND state IN (?,?,?) "
                 "AND provider != 'pinned_local_verifier'",
                 (run_id, attempt_id, WAITING, RUNNING, UNKNOWN),
             ).fetchall()
-            return any(not _readback_cleanup_confirmed(ro, db, row) for row in rows)
+            return any(verified_cleanup_readback(ro, db, row) is None for row in rows)
 
         return ro.read_query(query, timeout=0)
     except (OSError, ValueError, sqlite3.Error):
-        return False
+        return True
 
 
 def measurement_journal(db: sqlite3.Connection, run_id: str) -> dict[str, dict]:

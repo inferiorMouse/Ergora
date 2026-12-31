@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import threading
 import time
 import uuid
 from collections.abc import Sequence
@@ -462,14 +463,15 @@ def _recover_measurement(ctx: ExecContext, run: dict, entry: dict, leaf: dict, o
             raise ValueError("No remaining active time to verify original measurement")
         with ws_identity.workspace_lock(ticket.workspace_dir):
             ticket = replace(ticket, hard_timeout_seconds=left, window_deadline=started + left)
-            wait_box: list[float] = []
+            wait_intervals: list[tuple[float, float]] = []
             try:
                 return _invocation._capture_workspace_outcome(
-                    ctx, ticket, outcome, started, stop, recovery=run, wait_box=wait_box,
+                    ctx, ticket, outcome, started, stop, recovery=run, wait_intervals=wait_intervals,
                 )
             finally:
                 _measurements.charge_recovery(
-                    ctx, entry, started, resumed=pending is not None, excluded_wait=sum(wait_box),
+                    ctx, entry, started, resumed=pending is not None,
+                    excluded_wait=_measurements.merged_wait_seconds(wait_intervals),
                 )
     except (KeyError, OSError, ValueError) as error:
         return _needs_capture_reconcile_outcome(f"Original measurement requires reconciliation: {error}")
@@ -1570,6 +1572,67 @@ class _ComparisonWindow:
         self.active = False
 
 
+def _merge_intervals(intervals: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+    ordered = sorted((s, e) for s, e in intervals if e > s)
+    if not ordered:
+        return []
+    merged: list[tuple[float, float]] = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _subtract_intervals(
+    base: Sequence[tuple[float, float]],
+    subtract: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    cuts = _merge_intervals(subtract)
+    result: list[tuple[float, float]] = []
+    for start, end in _merge_intervals(base):
+        cursor = start
+        for cut_start, cut_end in cuts:
+            if cut_end <= cursor:
+                continue
+            if cut_start >= end:
+                break
+            if cut_start > cursor:
+                result.append((cursor, cut_start))
+            cursor = max(cursor, cut_end)
+            if cursor >= end:
+                break
+        if cursor < end:
+            result.append((cursor, end))
+    return result
+
+
+def _excluded_wait_seconds(
+    window_start: float,
+    now_tick: float,
+    wait_intervals: Sequence[tuple[float, float]],
+    active_intervals: Sequence[tuple[float, float]],
+) -> float:
+    """Return total wait duration within [window_start, now_tick] during which no active work executed."""
+    if now_tick <= window_start or not wait_intervals:
+        return 0.0
+    clipped_waits = [
+        (max(window_start, s), min(now_tick, e))
+        for s, e in wait_intervals
+        if min(now_tick, e) > max(window_start, s)
+    ]
+    if not clipped_waits:
+        return 0.0
+    clipped_active = [
+        (max(window_start, s), min(now_tick, e))
+        for s, e in active_intervals
+        if min(now_tick, e) > max(window_start, s)
+    ]
+    return sum(e - s for s, e in _subtract_intervals(clipped_waits, clipped_active))
+
+
 class _RoundWindow:
     def __init__(
         self,
@@ -1589,7 +1652,10 @@ class _RoundWindow:
         self.plan = kernel.RoundPlan(opening["leaves"])
         self.frame = kernel.RoundFrame.resume(self.plan, opening["node_states"], opening["config"]["budget"]["max_concurrency"])
         self.started: float | None = None
-        self._excluded_wait_seconds: float = 0.0
+        self._timeline_lock = threading.Lock()
+        self._wait_intervals: list[tuple[float, float]] = []
+        self._active_intervals: list[tuple[float, float]] = []
+        self._in_flight_starts: dict[str, float] = {}
         self.tickets: list[DispatchTicket] = []
         self.outcomes: dict[str, LeafOutcome] = {}
         self.rejection: _BackfillRejection | None = None
@@ -1680,8 +1746,6 @@ class _RoundWindow:
             return kernel.NodeEffects()
         if result.sent:
             outcome, elapsed = result.result()
-            if outcome.external_wait_seconds > 0:
-                self._excluded_wait_seconds += outcome.external_wait_seconds
         else:
             outcome = LeafOutcome(status="cancelled", summary="stopped before leaf dispatch", verdict=None,
                                   output_sha256=None, response_excerpt=None)
@@ -1737,6 +1801,10 @@ class _RoundWindow:
                 _charge_window(run, self.elapsed())
                 _store.save_run_state(self.ctx.run_dir, run)
                 self.started = None
+                with self._timeline_lock:
+                    self._wait_intervals.clear()
+                    self._active_intervals.clear()
+                    self._in_flight_starts.clear()
             if self.started is None:
                 self.started = measure_tick(self.ctx.clock)
             tickets, self.rejection = _prepare_batch_locked(
@@ -1915,10 +1983,37 @@ class _RoundWindow:
     def elapsed(self):
         if self.started is None:
             return 0.0
-        return max(0.0, measure_tick(self.ctx.clock) - self.started - self._excluded_wait_seconds)
+        now_tick = measure_tick(self.ctx.clock)
+        with self._timeline_lock:
+            active = [
+                *self._active_intervals,
+                *((start, now_tick) for start in self._in_flight_starts.values() if now_tick > start),
+            ]
+            waits = list(self._wait_intervals)
+        excluded = _excluded_wait_seconds(self.started, now_tick, waits, active)
+        return max(0.0, now_tick - self.started - excluded)
 
     def dispatch(self, ticket, stop_requested):
-        return _invocation.execute_dispatch_unlocked(self.ctx, ticket.payload, stop_requested=stop_requested)
+        path = ticket.path
+        leaf_start = measure_tick(self.ctx.clock)
+        with self._timeline_lock:
+            self._in_flight_starts[path] = leaf_start
+        outcome: LeafOutcome | None = None
+        try:
+            outcome, elapsed = _invocation.execute_dispatch_unlocked(
+                self.ctx, ticket.payload, stop_requested=stop_requested,
+            )
+            return outcome, elapsed
+        finally:
+            leaf_end = measure_tick(self.ctx.clock)
+            with self._timeline_lock:
+                self._in_flight_starts.pop(path, None)
+                waits = outcome.external_wait_intervals if outcome is not None else ()
+                if waits:
+                    self._wait_intervals.extend(waits)
+                    self._active_intervals.extend(_subtract_intervals([(leaf_start, leaf_end)], waits))
+                elif leaf_end > leaf_start:
+                    self._active_intervals.append((leaf_start, leaf_end))
 
     def control(self):
         if _store.stop_flag_present(self.ctx.run_dir):

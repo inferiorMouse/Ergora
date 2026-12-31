@@ -79,6 +79,18 @@ def retain_attempt(state: State, run: dict, path: str) -> None:
     run.setdefault("sprint_attempts", {})[attempt] = {"node": path, "snapshot": digest}
 
 
+def retain_terminated_attempt(state: State, run: dict, path: str) -> None:
+    """Keep a terminated writer invocation so cold verification preserves its provenance across retries/archival."""
+    node = run["node_states"][path]
+    writer = run["admission"]["trial_roles"]["writer"]
+    attempt = node.get("last_run_id")
+    if path != writer or node.get("status") not in ("failed", "cancelled") or not isinstance(attempt, str) or not attempt:
+        raise ValueError("Only a terminated sprint writer attempt can be retained")
+    snapshot = {"run_id": run["run_id"], "round": run["round"], "node": path, "state": dict(node), "writer": attempt}
+    digest = blobs.put_blob(state, canonical_json_bytes(snapshot), "application/json")
+    run.setdefault("terminated_attempts", {})[attempt] = {"node": path, "snapshot": digest}
+
+
 def retained_views(state: State, run: dict, entry: dict) -> Iterator[tuple[dict, str, dict]]:
     """Reconstruct the exact workspace seen by earlier reviewers, including a later remeasurement."""
     if not entry.get("sprint_attempts"):
@@ -148,7 +160,7 @@ def verify(state: State, run: dict, journal: dict, *, directory: Path) -> None:
     if not grant:
         if any(key in row for row in (*run.get("round_history", ()), run)
                for key in ("shots_spent", "pending_measurement", "trial_measurements", "terminated_measurements",
-                           "contract_revisions", "sprint_attempts")):
+                           "terminated_attempts", "contract_revisions", "sprint_attempts")):
             raise ValueError("Measurement history without a frozen grant")
         return
     state.read_query(lambda db: _verify_journal(db, state, run, grant, dict(journal), directory))
@@ -167,12 +179,38 @@ def _verify_journal(db, state: State, run: dict, grant: dict, journal: dict, dir
     for entry in (*run.get("round_history", ()), run):
         writer = run["admission"]["trial_roles"]["writer"]
         retained = entry.get("sprint_attempts", {})
+        terminated_retained = entry.get("terminated_attempts", {})
+        if not isinstance(terminated_retained, dict):
+            raise ValueError("Invalid terminated_attempts map")
         trial_rows: list[dict] = list(entry.get("trial_measurements", ()))
         terminated_rows: list[dict] = list(entry.get("terminated_measurements", ()))
         writer_id = entry["node_states"][writer]["last_run_id"]
         if any(shot["attempt_id"] != writer_id and retained.get(shot["attempt_id"], {}).get("node") != writer
                for shot in trial_rows):
             raise ValueError("Missing retained measurement writer")
+        terminated_ids = {shot["attempt_id"] for shot in terminated_rows}
+        if not set(terminated_retained).issubset(terminated_ids):
+            raise ValueError("Retained terminated writer does not match any terminated measurement")
+        for shot in terminated_rows:
+            attempt_id = shot["attempt_id"]
+            ref = terminated_retained.get(attempt_id)
+            if attempt_id != writer_id and (not isinstance(ref, dict) or ref.get("node") != writer):
+                raise ValueError("Missing retained terminated measurement writer")
+            if ref is not None:
+                if not isinstance(ref, dict) or ref.get("node") != writer or not isinstance(ref.get("snapshot"), str):
+                    raise ValueError("Invalid retained terminated writer reference")
+                item = decode_record(blobs.get_blob(state, ref["snapshot"], db=db))
+                snap_node = item.get("state")
+                if (
+                    item.get("run_id") != run["run_id"]
+                    or item.get("round") != entry["round"]
+                    or item.get("node") != writer
+                    or item.get("writer") != attempt_id
+                    or not isinstance(snap_node, dict)
+                    or snap_node.get("last_run_id") != attempt_id
+                    or snap_node.get("status") not in ("failed", "cancelled")
+                ):
+                    raise ValueError("Retained terminated writer differs from its original invocation")
         tagged: list[tuple[dict, str]] = [
             *((shot, "trial") for shot in trial_rows),
             *((shot, "terminated") for shot in terminated_rows),

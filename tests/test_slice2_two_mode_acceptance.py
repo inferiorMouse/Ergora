@@ -2278,6 +2278,285 @@ def test_actual_active_wall_exhaustion_still_triggers_budget_limit(sprint, monke
     assert run["sprint_budget"]["active_spent_ms"] >= 70_000
 
 
+@pytest.mark.usefixtures("source_task_mcp")
+@pytest.mark.parametrize("custody_fault", ["capture_identity_value_error", "recovery_request_mismatch"])
+def test_custody_value_error_stays_needs_reconciliation_despite_confirmed_cleanup(sprint, monkeypatch, custody_fault):
+    """P1 #1: Custody/integrity/request ValueError MUST stay needs_reconciliation even when cleanup_confirmed=True."""
+    from ergora.autopilot.workspace.receipts import capture as ws_capture
+
+    state, repo, base, _ = sprint
+    client = _Collector(state)
+    run_id, _ = _remote_run(sprint, monkeypatch, client)
+    orig_collect = client.collect
+
+    def collect_confirmed(handle, *, stop_requested):
+        res = orig_collect(handle, stop_requested=stop_requested)
+        assert res is not None
+        res["receipt"].pop("paired_samples")
+        res["receipt"].update(status="timed_out", cleanup_confirmed=True, quality_passed=False)
+        return res
+
+    monkeypatch.setattr(client, "collect", collect_confirmed)
+    if custody_fault == "capture_identity_value_error":
+        monkeypatch.setattr(
+            ws_capture,
+            "capture_round_evidence",
+            lambda *a, **kw: (_ for _ in ()).throw(ValueError("Workspace identity mismatch")),
+        )
+        run = engine.advance_run(state, run_id, measurement_provider=client)
+    else:
+        # Crash after record_measurement_readback, then tamper writer request on recovery so recover_inputs raises ValueError.
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                acceptance, "seal_verifier_inputs",
+                lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("crash after readback")),
+            )
+            with pytest.raises(RuntimeError, match="crash after readback"):
+                engine.advance_run(state, run_id, measurement_provider=client)
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                _measurements, "recover_inputs",
+                lambda *a, **kw: (_ for _ in ()).throw(ValueError("Recovered measurement differs from the original writer request")),
+            )
+            run = engine.advance_run(State(state.root), run_id, measurement_provider=client)
+
+    assert run["status"] == "needs_reconciliation", run.get("stop_reason")
+    _, cold = _store.load_run_state(State(state.root), run_id)
+    assert cold["pending_measurement"]["op_id"] == f"measurement:{run_id}:1:1"
+    assert not cold.get("terminated_measurements")
+    op = external_ops.operation_for_attempt(state, run_id, cold["pending_measurement"]["attempt_id"])
+    assert op is not None and op["state"] == external_ops.RUNNING
+    assert identity.git_head(repo) != base == cold["working_incumbent_head"]
+
+
+@pytest.mark.usefixtures("source_task_mcp")
+def test_failed_acceptance_with_unconfirmed_cleanup_never_falls_through_to_succeeded(sprint, monkeypatch):
+    """P1 #2: Failed acceptance on a pending measurement without cleanup_confirmed=True must return needs_reconciliation=True."""
+    from ergora.autopilot.dispatch import _invocation
+    from ergora.autopilot.policy._types import DispatchTicket, ExecContext, LeafOutcome
+    from ergora.autopilot.workspace.receipts import capture as ws_capture
+
+    state, repo, _, _ = sprint
+    client = _Collector(state)
+    run_id, _ = _remote_run(sprint, monkeypatch, client)
+    client.wait = True
+    waiting = engine.advance_run(state, run_id, measurement_provider=client)
+    assert waiting["status"] == "waiting_external"
+    attempt_id = waiting["pending_measurement"]["attempt_id"]
+    run_dir = _store.run_dir(state, run_id)
+    ctx = ExecContext(state, run_dir, measurement_provider=client)
+    fake_receipt = {
+        "round": 1, "instance": "root/execute", "agent_run_id": attempt_id,
+        "round_start_head": waiting["working_incumbent_head"],
+        "round_end_head": identity.git_head(repo),
+        "acceptance_check": {"passed": False, "reason": "nonzero_exit:2"},
+    }
+    monkeypatch.setattr(_measurements, "recover_inputs", lambda *a, **kw: {"contract": "a" * 64})
+    monkeypatch.setattr(ws_capture, "capture_round_evidence", lambda *a, **kw: (fake_receipt, {"sha256": "b" * 64}))
+    monkeypatch.setattr(_invocation, "store_measurement_receipt", lambda *a, **kw: None)
+
+    ticket = DispatchTicket(
+        leaf=waiting["leaves"][0],
+        agent_run_id=attempt_id,
+        input_dir=run_dir,
+        input_digest="c" * 64,
+        task_text="",
+        timeout=60,
+        hard_timeout_seconds=60.0,
+        inactivity_timeout=60,
+        mode="workspace-task-mcp",
+        routing={},
+        round_num=1,
+        project=waiting["project"],
+        run_id=run_id,
+        workspace_dir=repo,
+        measurement_enabled=True,
+        acceptance_command=waiting["admission"]["acceptance_command"],
+    )
+    res = _invocation._capture_workspace_outcome(
+        ctx, ticket, LeafOutcome(status="succeeded", summary="ok"), 0.0, lambda: False, recovery=waiting,
+    )
+    assert res.status == "failed"
+    assert res.needs_reconciliation is True
+
+
+@pytest.mark.usefixtures("source_task_mcp")
+@pytest.mark.parametrize("fault_phase", ["submit", "lookup", "collect"])
+def test_blocking_provider_exceptions_preserve_active_time_and_single_wait_accounting(sprint, monkeypatch, fault_phase):
+    """P2 #6: Provider exceptions after blocking submit/lookup/collect exclude remote wait from active sprint budget."""
+    state, repo, _, config = sprint
+    config["budget"] = {"max_rounds": 1, "wall_seconds": 2400, "leaf_timeout_seconds": 500}
+    now = [2000.0]
+    client = _Collector(state)
+    run_id, calls = _remote_run(sprint, monkeypatch, client, trial_clock=now)
+    orig_submit, orig_lookup, orig_collect = client.submit, client.lookup, client.collect
+    armed = [True]
+
+    def adv():
+        return engine.advance_run(State(state.root), run_id, measurement_provider=client, clock=lambda: now[0])
+
+    if fault_phase == "submit":
+        def failing_submit(*args):
+            now[0] += 120.0
+            if armed[0]:
+                armed[0] = False
+                raise ValueError("submit RPC timed out after remote wait")
+            return orig_submit(*args)
+
+        monkeypatch.setattr(client, "submit", failing_submit)
+        paused = adv()
+        assert paused["status"] == "needs_reconciliation", paused.get("stop_reason")
+        assert paused["sprint_budget"] == {"active_limit_ms": 500_000, "active_spent_ms": 29_000}
+        assert paused["external_wait_seconds"] == pytest.approx(120.0, abs=0.1)
+    elif fault_phase == "lookup":
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                external_ops, "bind_external_handle",
+                lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("lost ack")),
+            )
+            with pytest.raises(RuntimeError, match="lost ack"):
+                adv()
+
+        def failing_lookup(key):
+            now[0] += 120.0
+            if armed[0]:
+                armed[0] = False
+                raise ValueError("lookup RPC failed after wait")
+            return orig_lookup(key)
+
+        monkeypatch.setattr(client, "lookup", failing_lookup)
+        paused = adv()
+        assert paused["status"] == "needs_reconciliation", paused.get("stop_reason")
+        assert paused["sprint_budget"] == {"active_limit_ms": 500_000, "active_spent_ms": 29_000}
+        assert paused["external_wait_seconds"] == pytest.approx(120.0, abs=0.1)
+        done = adv()
+        assert done["status"] == "completed", done.get("stop_reason")
+        assert done["sprint_budget"] == {"active_limit_ms": 500_000, "active_spent_ms": 32_000}
+        assert done["external_wait_seconds"] == pytest.approx(240.0, abs=0.1)
+        assert done["working_incumbent_head"] == identity.git_head(repo)
+        assert calls == ["implementer", "implementer", "reviewer"]
+    else:
+        def failing_collect(handle, *, stop_requested):
+            now[0] += 120.0
+            if armed[0]:
+                armed[0] = False
+                raise ValueError("collect stream dropped after wait")
+            return orig_collect(handle, stop_requested=stop_requested)
+
+        monkeypatch.setattr(client, "collect", failing_collect)
+        paused = adv()
+        assert paused["status"] == "needs_reconciliation", paused.get("stop_reason")
+        assert paused["sprint_budget"] == {"active_limit_ms": 500_000, "active_spent_ms": 29_000}
+        assert paused["external_wait_seconds"] == pytest.approx(120.0, abs=0.1)
+        done = adv()
+        assert done["status"] == "completed", done.get("stop_reason")
+        assert done["sprint_budget"] == {"active_limit_ms": 500_000, "active_spent_ms": 32_000}
+        assert done["external_wait_seconds"] == pytest.approx(240.0, abs=0.1)
+        assert done["working_incumbent_head"] == identity.git_head(repo)
+        assert calls == ["implementer", "implementer", "reviewer"]
+
+
+@pytest.mark.usefixtures("source_task_mcp")
+def test_terminated_measurement_retains_writer_provenance_and_rejects_tampering(sprint, monkeypatch):
+    """P2 #5 & #6: Terminated measurements retain writer provenance across retries and fail closed on tampering."""
+    from ergora.autopilot.workspace.receipts import capture as ws_capture
+
+    state, repo, base, config = sprint
+    config["budget"] = {"max_rounds": 2, "wall_seconds": 1200}
+    config["measurement_contract"]["shot_limit"] = 3
+    now = [30_000.0]
+    client = _Collector(state)
+    config["measurement_contract"]["provider"] = client.provider
+    Path(config["acceptance_command"]["argv"][-1]).write_text(
+        'import hashlib, json, os\n'
+        'raw = open(os.environ["ERGORA_MEASUREMENT_RECEIPT"], "rb").read()\n'
+        'print(json.dumps({"measurement_ref": hashlib.sha256(raw).hexdigest()}))\n'
+    )
+    attempt_num = [0]
+
+    def command(self, request):
+        if request.role == "implementer":
+            attempt_num[0] += 1
+            head = commit_files(repo, f"Attempt {attempt_num[0]}", {"program.py": f"RESULT = {attempt_num[0]}\n"})
+            now[0] += 25.0
+            reply = {"summary": "Measure", **measure_request(head, "milestone")}
+        else:
+            manifest = json.loads(request.prompt.split(_projections.REVIEWER_MANIFEST_HEADING + "\n")[1].splitlines()[0])
+            reply = {"summary": "Verified", "decision": "approve",
+                     **trial_review(measurement_ref=manifest["measurement"]["receipt_sha256"])}
+        return workspace_reply(request, reply, read=False)
+
+    orig_collect = client.collect
+
+    def collect_fn(handle, *, stop_requested):
+        now[0] += 300.0
+        res = orig_collect(handle, stop_requested=stop_requested)
+        assert res is not None
+        if attempt_num[0] == 1:
+            res["receipt"].pop("paired_samples")
+            res["receipt"].update(status="timed_out", cleanup_confirmed=True, quality_passed=False)
+        return res
+
+    orig_capture = ws_capture.capture_round_evidence
+    injected = [True]
+
+    def capture_once_timeout(*args, **kwargs):
+        if injected[0]:
+            injected[0] = False
+            raise identity.CaptureTimeoutError("Wall budget expired during workspace evidence capture")
+        return orig_capture(*args, **kwargs)
+
+    monkeypatch.setattr(AntigravityBackend, "command", command)
+    monkeypatch.setattr(client, "collect", collect_fn)
+    monkeypatch.setattr(ws_capture, "capture_round_evidence", capture_once_timeout)
+
+    paused = engine.start_run(
+        state, raw_config=config, options=engine.StartOptions(measurement_provider=client, clock=lambda: now[0]),
+    )
+    assert paused["status"] == "awaiting_decision"
+    first_attempt = paused["terminated_measurements"][0]["attempt_id"]
+    assert first_attempt in paused["terminated_attempts"]
+
+    done = engine.decide_run(
+        State(state.root),
+        paused["run_id"],
+        "extend",
+        engine.DecisionOptions(
+            expected_decision_id=paused["pending_decision"]["decision_id"],
+            wall_seconds=2400,
+            measurement_provider=client,
+            clock=lambda: now[0],
+        ),
+    )
+    assert done["status"] == "completed", done.get("stop_reason")
+    assert done["shots_spent"] == 2
+    assert done["terminated_measurements"][0]["ordinal"] == 1
+    assert done["trial_measurements"][0]["ordinal"] == 2
+    assert first_attempt in done["terminated_attempts"]
+    assert done["node_states"]["root/execute"]["last_run_id"] != first_attempt
+    assert done["working_incumbent_head"] == identity.git_head(repo) != base
+
+    # Cold verification passes on untampered run.
+    _, cold = _store.load_run_state(State(state.root), done["run_id"])
+    assert cold["status"] == "completed"
+
+    # Removing terminated_attempts MUST fail closed on cold readback.
+    with state.transaction() as db:
+        row = db.execute("SELECT document FROM autopilot_runs WHERE run_id=?", (done["run_id"],)).fetchone()
+        tampered = json.loads(row[0])
+        saved_attempts = tampered.pop("terminated_attempts")
+        db.execute("UPDATE autopilot_runs SET document=? WHERE run_id=?", (json.dumps(tampered), done["run_id"]))
+    with pytest.raises(ValueError, match="retained terminated measurement writer"):
+        _store.load_run_state(State(state.root), done["run_id"])
+
+    # Adding an orphan entry in terminated_attempts MUST also fail closed.
+    with state.transaction() as db:
+        tampered["terminated_attempts"] = {**saved_attempts, "f" * 32: saved_attempts[first_attempt]}
+        db.execute("UPDATE autopilot_runs SET document=? WHERE run_id=?", (json.dumps(tampered), done["run_id"]))
+    with pytest.raises(ValueError, match="does not match any terminated measurement"):
+        _store.load_run_state(State(state.root), done["run_id"])
+
+
 def test_measurement_provider_protocol_and_instances(tmp_path):
     workspace = tmp_path / "candidate"
     workspace.mkdir()
