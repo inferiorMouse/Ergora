@@ -38,15 +38,11 @@ def _track_remote_wait(
     wait_observer: WaitObserver | None,
 ):
     token = uuid.uuid4().hex
-    wait_started = measure_tick(clock)
-    if wait_observer is not None:
-        wait_observer.enter_wait(token, wait_started)
+    wait_started = wait_observer.enter_wait(token) if wait_observer is not None else measure_tick(clock)
     try:
         yield
     finally:
-        wait_ended = measure_tick(clock)
-        if wait_observer is not None:
-            wait_observer.exit_wait(token, wait_ended)
+        wait_ended = wait_observer.exit_wait(token) if wait_observer is not None else measure_tick(clock)
         _record_wait(wait_intervals, wait_started, wait_ended)
 
 

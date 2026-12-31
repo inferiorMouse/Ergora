@@ -863,7 +863,7 @@ def test_round_window_shared_timeline_excluded_wait_accounting(tmp_path):
     now_t[0] = 3.0
     assert win.elapsed() == pytest.approx(3.0)
     now_t[0] = 5.0
-    obs.enter_wait("tok-1", 5.0)
+    assert obs.enter_wait("tok-1") == pytest.approx(5.0)
     assert win.elapsed() == pytest.approx(5.0)
     # Mid-wait ticks MUST remain paused at 5.0 (never spike to 9.0 or drop backwards!).
     now_t[0] = 9.0
@@ -877,12 +877,16 @@ def test_round_window_shared_timeline_excluded_wait_accounting(tmp_path):
     now_t[0] = 14.0
     assert win.elapsed() == pytest.approx(7.0)
     now_t[0] = 15.0
-    obs.exit_wait("tok-1", 15.0)
+    assert obs.exit_wait("tok-1") == pytest.approx(15.0)
     assert win.elapsed() == pytest.approx(7.0)
     now_t[0] = 16.0
     assert win.elapsed() == pytest.approx(8.0)
 
-    # Stale wait observer from an older window_gen cannot mutate a reset sub-window.
+    # Stale wait observer from an older window_gen cannot mutate or pop a newer generation's entries.
     win._window_gen = 2
-    obs.enter_wait("stale-tok", 16.0)
+    obs_new = _scheduler._LeafWaitObserver(win, "root/execute", 2)
+    assert obs_new.enter_wait("shared-tok") == pytest.approx(16.0)
+    assert obs.enter_wait("stale-tok") == pytest.approx(16.0)
     assert "stale-tok" not in win._active_waits
+    assert obs.exit_wait("shared-tok") == pytest.approx(16.0)
+    assert "shared-tok" in win._active_waits

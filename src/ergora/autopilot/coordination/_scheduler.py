@@ -1641,11 +1641,11 @@ class _LeafWaitObserver:
         self._path = path
         self._gen = gen
 
-    def enter_wait(self, token: str, started: float) -> None:
-        self._window._enter_wait(self._gen, self._path, token, started)
+    def enter_wait(self, token: str) -> float:
+        return self._window._enter_wait(self._gen, self._path, token)
 
-    def exit_wait(self, token: str, ended: float) -> None:
-        self._window._exit_wait(self._gen, self._path, token, ended)
+    def exit_wait(self, token: str) -> float:
+        return self._window._exit_wait(self._gen, self._path, token)
 
 
 class _RoundWindow:
@@ -1818,16 +1818,17 @@ class _RoundWindow:
             if batch and self.started is not None and not self.frame.active:
                 _charge_window(run, self.elapsed())
                 _store.save_run_state(self.ctx.run_dir, run)
-                self.started = None
                 with self._timeline_lock:
+                    self.started = None
                     self._window_gen += 1
                     self._wait_intervals.clear()
                     self._active_waits.clear()
                     self._active_intervals.clear()
                     self._in_flight_starts.clear()
                     self._in_flight_waits.clear()
-            if self.started is None:
-                self.started = measure_tick(self.ctx.clock)
+            with self._timeline_lock:
+                if self.started is None:
+                    self.started = measure_tick(self.ctx.clock)
             tickets, self.rejection = _prepare_batch_locked(
                 self.ctx, run, batch, self.started, workspace_snapshot=workspace_snapshot,
             )
@@ -2001,24 +2002,34 @@ class _RoundWindow:
             if ws_stack is not None and not consumed_stack and not from_preheld:
                 ws_stack.close()
 
-    def _enter_wait(self, gen: int, path: str, token: str, started: float) -> None:
+    def _enter_wait(self, gen: int, path: str, token: str) -> float:
         with self._timeline_lock:
+            started = measure_tick(self.ctx.clock)
             if gen == self._window_gen:
                 self._active_waits[token] = (gen, path, started)
+            return started
 
-    def _exit_wait(self, gen: int, path: str, token: str, ended: float) -> None:
+    def _exit_wait(self, gen: int, path: str, token: str) -> float:
         with self._timeline_lock:
-            entry = self._active_waits.pop(token, None)
-            if entry is not None and entry[0] == self._window_gen and ended > entry[2]:
+            ended = measure_tick(self.ctx.clock)
+            if gen != self._window_gen:
+                return ended
+            entry = self._active_waits.get(token)
+            if entry is None or entry[0] != gen or entry[1] != path:
+                return ended
+            self._active_waits.pop(token, None)
+            if ended > entry[2]:
                 span = (entry[2], ended)
                 self._wait_intervals.append(span)
                 self._in_flight_waits.setdefault(path, []).append(span)
+            return ended
 
     def elapsed(self):
-        if self.started is None:
-            return 0.0
-        now_tick = measure_tick(self.ctx.clock)
         with self._timeline_lock:
+            window_started = self.started
+            if window_started is None:
+                return 0.0
+            now_tick = measure_tick(self.ctx.clock)
             waits = list(self._wait_intervals)
             live_by_path: dict[str, list[tuple[float, float]]] = {}
             for gen, path, wait_start in self._active_waits.values():
@@ -2034,13 +2045,13 @@ class _RoundWindow:
                         active.extend(_subtract_intervals([(leaf_start, now_tick)], leaf_waits))
                     else:
                         active.append((leaf_start, now_tick))
-        excluded = _excluded_wait_seconds(self.started, now_tick, waits, active)
-        return max(0.0, now_tick - self.started - excluded)
+        excluded = _excluded_wait_seconds(window_started, now_tick, waits, active)
+        return max(0.0, now_tick - window_started - excluded)
 
     def dispatch(self, ticket, stop_requested):
         path = ticket.path
-        leaf_start = measure_tick(self.ctx.clock)
         with self._timeline_lock:
+            leaf_start = measure_tick(self.ctx.clock)
             gen = self._window_gen
             self._in_flight_starts[path] = leaf_start
             self._in_flight_waits.pop(path, None)
@@ -2052,11 +2063,11 @@ class _RoundWindow:
             )
             return outcome, elapsed
         finally:
-            leaf_end = measure_tick(self.ctx.clock)
             with self._timeline_lock:
-                self._in_flight_starts.pop(path, None)
-                observed_waits = self._in_flight_waits.pop(path, [])
+                leaf_end = measure_tick(self.ctx.clock)
                 if gen == self._window_gen:
+                    self._in_flight_starts.pop(path, None)
+                    observed_waits = self._in_flight_waits.pop(path, [])
                     waits = [*observed_waits, *(outcome.external_wait_intervals if outcome is not None else ())]
                     if outcome is not None and outcome.external_wait_intervals:
                         self._wait_intervals.extend(outcome.external_wait_intervals)
