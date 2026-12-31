@@ -2700,7 +2700,10 @@ def test_scaffold_forge_from_opportunity_cli_and_out_dir_fail_closed(tmp_path, c
     manifest_tpl = scaffold["comparison_manifest_template"]
     assert manifest_tpl["advisory_only"] is True
     assert manifest_tpl["execution_authorized"] is False
-    assert set(manifest_tpl["arms"]) == {"incumbent", "simplified", "proposed"}
+    assert list(manifest_tpl["arms"]) == target_opp["suggested_comparison"]["arms"] == ["incumbent", "simplified"]
+    assert "proposed" not in scaffold["forge_task_brief"]
+    assert "+" not in manifest_tpl["model_id"]
+    assert manifest_tpl["observed_model_regimes"] == ["antigravity-cli/gemini-4-neon-high", "codex/gpt-5.4"]
     assert manifest_tpl["improvement_objective"] == target_opp["objective"]
     assert manifest_tpl["opportunity_key"] == opp_key
     assert "ergora exp verify-comparison" in scaffold["next_commands"]["verify_comparison"]
@@ -2866,6 +2869,294 @@ def test_scaffold_forge_out_dir_atomic_no_partial_dir_on_write_error(tmp_path, c
     assert out_dir.is_dir()
     assert (out_dir / "scaffold.json").is_file()
     assert scaffold["opportunity"]["opportunity_key"] == opp_key
+
+
+def test_scaffold_forge_manifest_schema_valid_cases_arms_and_model_id(tmp_path, capsys):
+    # 1. Two-arm opportunity (assumption_revalidation across 2 model regimes)
+    state_2arm = State(tmp_path / "home-2arm")
+    _seed_project(state_2arm, tmp_path / "proj-2arm", "demo")
+    _insert_run(
+        state_2arm,
+        "e1" * 8,
+        project="demo",
+        workflow_id="engineering-review",
+        status="completed",
+        routes=[{"tool": "codex", "model": "gpt-5.4"}],
+    )
+    _insert_run(
+        state_2arm,
+        "e2" * 8,
+        project="demo",
+        workflow_id="engineering-review",
+        status="completed",
+        routes=[{"tool": "antigravity-cli", "model": "gemini-4-neon-high"}],
+    )
+    opps_2arm = _exp(state_2arm, capsys, "opportunities", "--project", "demo")
+    opp_2arm = next(o for o in opps_2arm["opportunities"] if o["suggested_comparison"]["arms"] == ["incumbent", "simplified"])
+    scaffold_2arm = _exp(
+        state_2arm,
+        capsys,
+        "scaffold-forge",
+        "--project", "demo",
+        "--opportunity", opp_2arm["opportunity_key"],
+    )
+    tpl_2arm = scaffold_2arm["comparison_manifest_template"]
+    assert list(tpl_2arm["arms"]) == ["incumbent", "simplified"]
+    assert "proposed" not in tpl_2arm["arms"]
+    assert "proposed" not in tpl_2arm["objective"]
+    assert "proposed" not in scaffold_2arm["forge_task_brief"]
+    assert "+" not in tpl_2arm["model_id"]
+    assert tpl_2arm["model_id"] == "<MODEL_ID>"
+    assert tpl_2arm["observed_model_regimes"] == ["antigravity-cli/gemini-4-neon-high", "codex/gpt-5.4"]
+    assert len(tpl_2arm["cases"]) == 2
+    for idx, raw_case in enumerate(tpl_2arm["cases"]):
+        assert raw_case["kind"] in forge._KINDS
+        forge.CaseSpec(**{**raw_case, "input_digest": f"{idx + 1}" * 64}).validate()
+
+    # 2. Three-arm opportunity (reliability drag -> ["incumbent", "simplified", "proposed"])
+    state_3arm = State(tmp_path / "home-3arm")
+    _seed_project(state_3arm, tmp_path / "proj-3arm", "demo")
+    for idx in range(3):
+        _insert_run(
+            state_3arm,
+            f"f{idx}" * 8,
+            project="demo",
+            workflow_id="engineering-review",
+            status="failed",
+            routes=[{"tool": "codex", "model": "gpt-5.4"}],
+        )
+    opps_3arm = _exp(state_3arm, capsys, "opportunities", "--project", "demo")
+    opp_3arm = next(
+        o for o in opps_3arm["opportunities"]
+        if o["suggested_comparison"]["arms"] == ["incumbent", "simplified", "proposed"]
+    )
+    scaffold_3arm = _exp(
+        state_3arm,
+        capsys,
+        "scaffold-forge",
+        "--project", "demo",
+        "--opportunity", opp_3arm["opportunity_key"],
+    )
+    tpl_3arm = scaffold_3arm["comparison_manifest_template"]
+    assert set(tpl_3arm["arms"]) == {"incumbent", "simplified", "proposed"}
+    assert tpl_3arm["suggested_arms"] == ["incumbent", "simplified", "proposed"]
+    assert "proposed" in scaffold_3arm["forge_task_brief"]
+    assert "+" not in tpl_3arm["model_id"]
+    for idx, raw_case in enumerate(tpl_3arm["cases"]):
+        assert raw_case["kind"] in forge._KINDS
+        forge.CaseSpec(**{**raw_case, "input_digest": f"{idx + 3}" * 64}).validate()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="HostRunner.compare requires Linux Landlock/seccomp")
+def test_exp_compare_cli_end_to_end_verify_adopt_assess_revert_and_fail_closed(forge_builder, capsys, tmp_path):
+    import os
+    import stat
+
+    state, build, _, key = forge_builder
+    arms = {
+        "incumbent": build("incumbent", prompt="Verbose legacy prompt. " * 20),
+        "simplified": build("simplified", prompt="Concise."),
+    }
+    inc_digest = arms["incumbent"].digests()["workflow_digest"]
+    cand_digest = arms["simplified"].digests()["workflow_digest"]
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_doc = {
+        "run_id": "exp-compare-cli-1",
+        "objective": "Compare incumbent and simplified arms for review (simplification)",
+        "improvement_objective": "simplification",
+        "environment": "cpu",
+        "model_id": "codex/gpt-5.4",
+        "routing_id": "route-1",
+        "reasoning_mode": "fixed",
+        "effort": "high",
+        "sampling": {"temperature": 0},
+        "budget_micros": 1000,
+        "wall_seconds": 60.0,
+        "repeats": 1,
+        "min_repeats": 1,
+        "head": "a" * 40,
+        "leaf": "root/author",
+        "attempt": "try-1",
+        "cases": [
+            {
+                "case_id": "fault",
+                "input_digest": "1" * 64,
+                "kind": "review_fault",
+                "oracle": {"required_defects": ["scope"]},
+                "protected": False,
+                "role": "target",
+            },
+            {
+                "case_id": "clean",
+                "input_digest": "2" * 64,
+                "kind": "review_clean",
+                "oracle": {},
+                "protected": True,
+                "role": "control",
+            },
+        ],
+    }
+    manifest_path.write_text(json.dumps(manifest_doc), encoding="utf-8")
+
+    obs_path = tmp_path / "observations.json"
+    obs_doc = {
+        "observations": {
+            "incumbent": {
+                "fault": [{"cost_micros": 2, "violations": [], "decision": "request-changes", "defects": ["scope"], "audited": True}],
+                "clean": [{"cost_micros": 2, "violations": [], "decision": "approve", "defects": [], "audited": True}],
+            },
+            "simplified": {
+                "fault": [{"cost_micros": 1, "violations": [], "decision": "request-changes", "defects": ["scope"], "audited": True}],
+                "clean": [{"cost_micros": 1, "violations": [], "decision": "approve", "defects": [], "audited": True}],
+            },
+        },
+    }
+    obs_path.write_text(json.dumps(obs_doc), encoding="utf-8")
+
+    key_path = tmp_path / "host.key"
+    key_path.write_bytes(key)
+    archive_out = tmp_path / "comparison-archive.json"
+
+    base_compare_args = [
+        "compare",
+        "--manifest", manifest_path,
+        "--arm", f"incumbent={arms['incumbent'].manifest}",
+        "--arm", f"simplified={arms['simplified'].manifest}",
+        "--observations", obs_path,
+        "--key-file", key_path,
+    ]
+
+    # Fail-closed rejections before running HostRunner.compare
+    archive_out.write_bytes(b"existing-archive")
+    err_exists = _exp(state, capsys, *base_compare_args, "--out", archive_out, code=2)
+    assert "already exists" in err_exists
+    assert archive_out.read_bytes() == b"existing-archive"
+    archive_out.unlink()
+
+    short_key = tmp_path / "short.key"
+    short_key.write_bytes(b"short")
+    assert "at least 32 bytes" in _exp(
+        state, capsys,
+        "compare", "--manifest", manifest_path,
+        "--arm", f"incumbent={arms['incumbent'].manifest}",
+        "--arm", f"simplified={arms['simplified'].manifest}",
+        "--observations", obs_path,
+        "--key-file", short_key,
+        "--out", archive_out,
+        code=2,
+    )
+    assert not archive_out.exists()
+
+    assert "Duplicate --arm" in _exp(
+        state, capsys,
+        "compare", "--manifest", manifest_path,
+        "--arm", f"incumbent={arms['incumbent'].manifest}",
+        "--arm", f"incumbent={arms['simplified'].manifest}",
+        "--observations", obs_path,
+        "--key-file", key_path,
+        "--out", archive_out,
+        code=2,
+    )
+
+    if os.name == "posix":
+        link_key = tmp_path / "link.key"
+        link_key.symlink_to(key_path)
+        assert _exp(
+            state, capsys,
+            "compare", "--manifest", manifest_path,
+            "--arm", f"incumbent={arms['incumbent'].manifest}",
+            "--arm", f"simplified={arms['simplified'].manifest}",
+            "--observations", obs_path,
+            "--key-file", link_key,
+            "--out", archive_out,
+            code=2,
+        )
+        assert not archive_out.exists()
+
+        real_out_dir = tmp_path / "real-out-dir"
+        real_out_dir.mkdir()
+        link_out_dir = tmp_path / "link-out-dir"
+        link_out_dir.symlink_to(real_out_dir)
+        assert "symbolic link" in _exp(
+            state, capsys, *base_compare_args, "--out", link_out_dir / "out.json", code=2,
+        )
+        assert not (real_out_dir / "out.json").exists()
+
+    # Turnkey CLI: exp compare -> exp verify-comparison -> exp adopt -> exp assess -> exp revert
+    compared = _exp(state, capsys, *base_compare_args, "--out", archive_out)
+    assert archive_out.is_file()
+    if os.name == "posix":
+        assert stat.S_IMODE(archive_out.stat().st_mode) == 0o600
+    assert compared["status"] == "passed"
+    assert compared["winner_arm"] == "simplified"
+    assert compared["comparative_verdict"] == "parsimony_gain"
+    assert compared["archive_sha256"] == sha256_bytes(archive_out.read_bytes())
+    assert compared["workflow_digests"] == {"incumbent": inc_digest, "simplified": cand_digest}
+
+    receipt_path = tmp_path / "verification-receipt.json"
+    verified = _exp(
+        state, capsys,
+        "verify-comparison",
+        "--project", "demo",
+        "--target-kind", "workflow",
+        "--target-id", "review",
+        "--objective", "simplification",
+        "--incumbent-digest", inc_digest,
+        "--candidate-digest", cand_digest,
+        "--archive", archive_out,
+        "--trust-key-file", key_path,
+        "--out", receipt_path,
+    )
+    assert verified["verdict"] == "eligible"
+    assert verified["winner_arm"] == "simplified"
+    assert verified["selected_digest"] == cand_digest
+
+    adopted = _exp(
+        state, capsys,
+        "adopt",
+        "--id", verified["optimization_id"],
+        "--expected-revision", verified["revision"],
+        "--selected-digest", cand_digest,
+        "--verification", receipt_path,
+        "--approve",
+    )
+    assert adopted["status"] == "adopted" and adopted["selected_digest"] == cand_digest
+
+    assessed = _exp(state, capsys, "assess", "--id", adopted["id"])
+    assert assessed["status"] == "adopted" and assessed["assessment"] == "insufficient_exposure"
+
+    reverted = _exp(
+        state, capsys,
+        "revert",
+        "--id", assessed["id"],
+        "--expected-revision", assessed["revision"],
+        "--reason", "exp compare cli e2e revert",
+    )
+    assert reverted["status"] == "reverted" and reverted["selected_digest"] == inc_digest
+
+    # Raw workflow bundle arms + --deps-dir also stage cleanly via exp compare
+    folder = arms["incumbent"].manifest.parent
+    inc_wf_dir = folder / f"{arms['incumbent'].manifest.name}-bundle"
+    simp_wf_dir = folder / f"{arms['simplified'].manifest.name}-bundle"
+    deps_dir = folder / "deps"
+
+    bundle_archive = tmp_path / "bundle-archive.json"
+    compared_bundle = _exp(
+        state, capsys,
+        "compare",
+        "--manifest", manifest_path,
+        "--arm", f"incumbent={inc_wf_dir}",
+        "--arm", f"simplified={simp_wf_dir}",
+        "--deps-dir", deps_dir,
+        "--observations", obs_path,
+        "--key-file", key_path,
+        "--out", bundle_archive,
+    )
+    assert compared_bundle["status"] == "passed"
+    assert compared_bundle["winner_arm"] == "simplified"
+    assert forge.replay_host_check(bundle_archive.read_bytes(), key=key)["winner_arm"] == "simplified"
+
 
 
 

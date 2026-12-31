@@ -1182,7 +1182,7 @@ def scaffold_forge_from_opportunity(
     window_runs: int = 50,
     extra_homes: Sequence[Path] = (),
 ) -> dict[str, Any]:
-    """Build an advisory template-forge brief and 3-arm comparison manifest skeleton from an opportunity_key."""
+    """Build an advisory template-forge brief and comparison manifest skeleton from an opportunity_key."""
     if not isinstance(project, str) or not project.strip():
         raise ValueError("scaffold-forge requires a non-empty --project")
     if not isinstance(opportunity_key, str) or not opportunity_key.strip():
@@ -1221,7 +1221,43 @@ def scaffold_forge_from_opportunity(
         if witness_run_ids
         else "- (none recorded in window)"
     )
-    model_line = f"- **Model regime**: `{matched['model_id']}`\n" if matched.get("model_id") else ""
+    raw_model_id = matched.get("model_id")
+    observed_regimes = (
+        [part.strip() for part in raw_model_id.split("+") if part.strip()]
+        if isinstance(raw_model_id, str) and raw_model_id.strip()
+        else []
+    )
+    if len(observed_regimes) == 1:
+        template_model_id = observed_regimes[0]
+        model_line = f"- **Model regime**: `{observed_regimes[0]}`\n"
+    elif len(observed_regimes) > 1:
+        template_model_id = "<MODEL_ID>"
+        model_line = f"- **Observed model regimes**: {', '.join(f'`{regime}`' for regime in observed_regimes)}\n"
+    else:
+        template_model_id = "<MODEL_ID>"
+        model_line = ""
+    challenger_arms = [arm for arm in suggested_arms if arm != "incumbent"]
+    if challenger_arms == ["simplified"]:
+        deliverable_arms_line = (
+            f"1. Construct a strictly simpler ablation (`simplified`) "
+            f"against the frozen `incumbent` for `{target_surface}:{target_id}`.\n"
+        )
+    elif challenger_arms == ["proposed"]:
+        deliverable_arms_line = (
+            f"1. Construct a targeted candidate (`proposed`) "
+            f"against the frozen `incumbent` for `{target_surface}:{target_id}`.\n"
+        )
+    else:
+        deliverable_arms_line = (
+            f"1. Construct a strictly simpler ablation (`simplified`) and a targeted candidate (`proposed`) "
+            f"against the frozen `incumbent` for `{target_surface}:{target_id}`.\n"
+        )
+    if len(suggested_arms) == 2:
+        arm_phrase = f"{suggested_arms[0]} and {suggested_arms[1]}"
+    elif len(suggested_arms) > 2:
+        arm_phrase = f"{', '.join(suggested_arms[:-1])}, and {suggested_arms[-1]}"
+    else:
+        arm_phrase = ", ".join(suggested_arms)
     forge_task_brief = (
         f"# Template-Forge Task Brief (`{matched['opportunity_key'][:12]}`)\n\n"
         f"> Advisory scaffold only (`execution_authorized=false`, `advisory_only=true`). "
@@ -1245,13 +1281,20 @@ def scaffold_forge_from_opportunity(
         f"## Witness Run IDs\n\n"
         f"{witness_lines}\n\n"
         f"## Required Deliverables for `ergora-template-forge`\n\n"
-        f"1. Construct a strictly simpler ablation (`simplified`) and a targeted candidate (`proposed`) "
-        f"against the frozen `incumbent` for `{target_surface}:{target_id}`.\n"
+        f"{deliverable_arms_line}"
         f"2. Fill `comparison_manifest_template.json` with pinned digests, held-out tasks, and protected "
         f"control cases, then produce a host-signed comparison archive.\n"
         f"3. Verify with `ergora exp verify-comparison` and require explicit operator approval via "
         f"`ergora exp adopt --approve` before any promotion.\n"
     )
+    arms_template: dict[str, dict[str, str]] = {
+        arm: {
+            "role": arm,
+            "workflow_digest": f"<{arm.upper()}_WORKFLOW_SHA256>",
+            "bundle_path": f"<PATH_TO_{arm.upper()}_BUNDLE>",
+        }
+        for arm in suggested_arms
+    }
     comparison_manifest_template: dict[str, Any] = {
         "template_schema_version": 1,
         "advisory_only": True,
@@ -1262,43 +1305,32 @@ def scaffold_forge_from_opportunity(
         "target": {"surface": target_surface, "id": target_id},
         "improvement_objective": objective,
         "predeclared_criteria": predeclared_criteria,
-        "objective": f"Compare incumbent, simplified, and proposed arms for {target_id} ({objective})",
+        "objective": f"Compare {arm_phrase} arms for {target_id} ({objective})",
         "suggested_arms": suggested_arms,
-        "arms": {
-            "incumbent": {
-                "role": "incumbent",
-                "workflow_digest": "<INCUMBENT_WORKFLOW_SHA256>",
-                "bundle_path": "<PATH_TO_INCUMBENT_BUNDLE>",
-            },
-            "simplified": {
-                "role": "simplified",
-                "workflow_digest": "<SIMPLIFIED_WORKFLOW_SHA256>",
-                "bundle_path": "<PATH_TO_SIMPLIFIED_BUNDLE>",
-            },
-            "proposed": {
-                "role": "proposed",
-                "workflow_digest": "<PROPOSED_WORKFLOW_SHA256>",
-                "bundle_path": "<PATH_TO_PROPOSED_BUNDLE>",
-            },
-        },
+        "arms": arms_template,
         "cases": [
             {
-                "case_id": "primary-task-1",
+                "case_id": "primary-fault-1",
                 "input_digest": "<CASE_INPUT_SHA256>",
-                "kind": "task_benchmark",
+                "kind": "review_fault",
+                "oracle": {"required_defects": ["<REQUIRED_DEFECT_ID>"]},
                 "protected": False,
+                "role": "target",
             },
             {
                 "case_id": "protected-control-1",
                 "input_digest": "<PROTECTED_CONTROL_SHA256>",
                 "kind": "review_clean",
+                "oracle": {},
                 "protected": True,
+                "role": "control",
             },
         ],
         "witness_run_ids": witness_run_ids,
         "grader_sha256": "<GRADER_SHA256>",
         "environment": "<ENVIRONMENT_LABEL>",
-        "model_id": matched.get("model_id") or "<MODEL_ID>",
+        "model_id": template_model_id,
+        **({"observed_model_regimes": observed_regimes} if observed_regimes else {}),
         "routing_id": "<ROUTING_ID>",
         "reasoning_mode": "<REASONING_MODE>",
         "effort": "<EFFORT>",

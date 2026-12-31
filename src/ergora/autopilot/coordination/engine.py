@@ -987,6 +987,23 @@ def _prepare_start_admission(
     _admission.attach_workspace_admission(
         state, config, initial_context, admission_meta, workspace_authorized=bool(slots and config.get("workspace_dir")),
     )
+    requires_counterfactual = any(
+        leaf.get("required_host_check") == _counterfactual.CHECK for leaf in declared_leaves
+    )
+    has_counterfactual_provider = (
+        opts.counterfactual_provider is not None or opts.counterfactual_provider_loader is not None
+    )
+    counterfactual_diags = _admission.counterfactual_admission_diagnostics(
+        requires_counterfactual=requires_counterfactual,
+        acceptance_command=admission_meta.get("acceptance_command"),
+        has_counterfactual_provider=has_counterfactual_provider,
+    )
+    if opts.auto_advance and counterfactual_diags:
+        _admission.require_counterfactual_readiness(
+            requires_counterfactual=requires_counterfactual,
+            acceptance_command=admission_meta.get("acceptance_command"),
+            has_counterfactual_provider=has_counterfactual_provider,
+        )
     council = bool(bundled.get("common_premise"))
     if council:
         config["inputs"]["extra"] = _projections.council_facts(config["inputs"]["extra"])
@@ -1077,7 +1094,7 @@ def _prepare_start_admission(
             workspace_requested=workspace_requested,
             diagnostics=[
                 *review.diagnostics, *mode_diags, *flow_map_diags, *trust_diags,
-                *skill_diagnostics, *rotation_diags, *measurement_diags,
+                *skill_diagnostics, *rotation_diags, *measurement_diags, *counterfactual_diags,
             ],
             metadata=admission_meta,
             flow_map_requirements=flow_map_reqs,
@@ -1263,6 +1280,59 @@ def _write_admitted_acceptance_record(
     return acc_record_sha
 
 
+def _definition_requires_counterfactual(
+    definition: dict[str, Any],
+    lookup: Callable[[str, str], dict[str, Any] | None],
+    seen: set[tuple[str, str]] | None = None,
+) -> bool:
+    visited = set() if seen is None else seen
+    for node in definition.get("nodes") or ():
+        if not isinstance(node, dict):
+            continue
+        if node.get("required_host_check") == _counterfactual.CHECK:
+            return True
+        ref = node.get("ref")
+        if isinstance(ref, dict) and ref.get("kind") == "workflow":
+            key = (str(ref.get("id") or ""), str(ref.get("version") or ""))
+            if key not in visited:
+                visited.add(key)
+                sub = lookup(key[0], key[1])
+                if sub is not None and _definition_requires_counterfactual(sub, lookup, visited):
+                    return True
+    return False
+
+
+def _preview_workflow_requires_counterfactual(
+    state: State, config: dict[str, Any], preset_map: dict[str, dict[str, Any]],
+) -> bool:
+    """Determine read-only whether the selected workflow declares template-forge.counterfactual."""
+    wf_name = config["workflow"]
+
+    for preset in preset_map.values():
+        if wf_name in (preset["id"], preset["root"]["id"]):
+            root = preset["root"]
+            doc = workflow_definitions.preset_workflow_definition(root["id"], root["version"])
+            return bool(
+                doc is not None
+                and _definition_requires_counterfactual(doc, workflow_definitions.preset_workflow_definition)
+            )
+
+    installed = workflow_definitions.definitions(state)
+    wf_ver = config.get("workflow_version")
+    matches = [item for item in installed if item["id"] == wf_name and (wf_ver is None or item["version"] == wf_ver)]
+    if len(matches) != 1:
+        return False
+
+    def installed_lookup(wf_id: str, wf_version: str) -> dict[str, Any] | None:
+        try:
+            return workflow_definitions.get(state, wf_id, wf_version)["definition"]
+        except (OSError, ValueError, KeyError):
+            return None
+
+    definition = installed_lookup(matches[0]["id"], matches[0]["version"])
+    return bool(definition is not None and _definition_requires_counterfactual(definition, installed_lookup))
+
+
 def _preview_workflow_trial_roles(state: State, config: dict[str, Any], preset_map: dict[str, dict[str, Any]]) -> bool:
     """Determine read-only whether the selected workflow declares trial_roles without installing presets."""
     wf_name = config["workflow"]
@@ -1296,6 +1366,7 @@ def preview_start(state: State, *, profile_name: str | None = None, config_path:
     offered = any(p.get("design_council") and config["workflow"] in (p["id"], p["root"]["id"])
                   for p in preset_map.values())
     has_trial_roles = _preview_workflow_trial_roles(state, config, preset_map)
+    requires_counterfactual = _preview_workflow_requires_counterfactual(state, config, preset_map)
     diagnostics = [
         *(_council.recommendation(config, dossier=bool(dossier) or opts.with_design_council, task_file=task) if offered else []),
         *_admission.preview_acceptance_diagnostics(
@@ -1304,6 +1375,13 @@ def preview_start(state: State, *, profile_name: str | None = None, config_path:
             has_trial_roles=has_trial_roles,
             workspace_authorized=bool(config.get("workspace_dir")),
             has_measurement_provider=(opts.measurement_provider is not None or opts.measurement_provider_loader is not None),
+        ),
+        *_admission.counterfactual_admission_diagnostics(
+            requires_counterfactual=requires_counterfactual,
+            acceptance_command=config.get("acceptance_command"),
+            has_counterfactual_provider=(
+                opts.counterfactual_provider is not None or opts.counterfactual_provider_loader is not None
+            ),
         ),
     ]
     return {"workflow": config["workflow"], "with_design_council": opts.with_design_council,
@@ -1316,6 +1394,14 @@ def _host_provider(admission, client, loader) -> MeasurementProvider | None:
         return client
     if client is not None:
         raise ValueError("Select one host measurement provider")
+    return loader(admission)
+
+
+def _host_counterfactual_provider(admission, provider, loader) -> CounterfactualProvider | None:
+    if loader is None:
+        return provider
+    if provider is not None:
+        raise ValueError("Select one host counterfactual provider")
     return loader(admission)
 
 
@@ -1341,6 +1427,9 @@ def start_run(
         owner_clock = admitted["owner_clock"]
         admission = admitted["admission"]
         provider = _host_provider(admission, opts.measurement_provider, opts.measurement_provider_loader)
+        cf_provider = _host_counterfactual_provider(
+            admission, opts.counterfactual_provider, opts.counterfactual_provider_loader,
+        )
 
         run_id = uuid.uuid4().hex[:16]
         run_dir = _store.run_dir(state, run_id, create=True)
@@ -1425,7 +1514,7 @@ def start_run(
         if not opts.auto_advance:
             return _after_transition(state, persisted)
         ctx = ExecContext(state, run_dir, opts.leaf_runner, opts.clock, opts.on_event, opts.heartbeat_interval_seconds,
-                          measurement_provider=provider, counterfactual_provider=opts.counterfactual_provider)
+                          measurement_provider=provider, counterfactual_provider=cf_provider)
         return _after_transition(state, _scheduler.drive_run(ctx, run_id))
     except Exception:
         if run_dir is not None and not state_persisted:
@@ -1462,8 +1551,13 @@ def _prepare_advance_context(
     if "owner_clock" in run and leaf_runner is not None:
         raise ValueError("Owner-backed dispatch requires the native runner")
     _grants.external_context(run_dir, run["initial_context"], verify=True)
-    _admission.bind_frozen_review_requirements(run_dir, run, complete=True)
+    bound_leaves = _admission.bind_frozen_review_requirements(run_dir, run, complete=True)
     _progression.verify_benchmark_history(state, run_dir, run)
+    _admission.require_counterfactual_readiness(
+        requires_counterfactual=any(leaf.get("required_host_check") == _counterfactual.CHECK for leaf in bound_leaves),
+        acceptance_command=(run.get("admission") or {}).get("acceptance_command"),
+        has_counterfactual_provider=counterfactual_provider is not None,
+    )
     return ExecContext(state, run_dir, leaf_runner, clock, on_event, measurement_provider=measurement_provider,
                                    counterfactual_provider=counterfactual_provider)
 

@@ -129,6 +129,7 @@ class StartOptions:
     codex_config: str | None = None
     measurement_provider_loader: Callable[[dict], MeasurementProvider] | None = None
     measurement_provider: MeasurementProvider | None = None
+    counterfactual_provider_loader: Callable[[dict], CounterfactualProvider] | None = None
     counterfactual_provider: CounterfactualProvider | None = None
 
 

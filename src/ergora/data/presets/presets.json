@@ -126,7 +126,7 @@
       "workflows": [
         "ergora-dev-loop"
       ],
-      "bundle_sha256": "939fff621c14bdad28e920a99abbc78c0e85f01fa5b1d59d6ac986cc2a80540d"
+      "bundle_sha256": "deb3d3ca9de3539319ac2387f8f3c8280b011c3d213d230587900210d0369c23"
     },
     "troubleshoot-loop": {
       "revise_from": "root/develop",
@@ -140,7 +140,7 @@
       "workflows": [
         "ergora-troubleshoot-loop"
       ],
-      "bundle_sha256": "bd6fc7e1cccc4bba4ae3a445c8e4cb4bad17695f404b6943b36493b0e802535d"
+      "bundle_sha256": "ccf33979d9236d7f01324ad2c3cd69fc201bdb28dc5a279089b40f67d6af9cea"
     },
     "ergora-design-council": {
       "common_premise": true,
