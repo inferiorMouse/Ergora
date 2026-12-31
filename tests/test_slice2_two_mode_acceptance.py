@@ -2660,10 +2660,17 @@ def test_unified_step_parity_attestation_blocks_dual_path_goodhart():
         {**base_contract, "require_unified_step_parity": "yes"},
         {**base_contract, "require_unified_step_parity": True, "min_parity_steps": 0},
         {**base_contract, "require_unified_step_parity": True, "min_parity_steps": True},
-        {**base_contract, "max_weight_delta_err": -0.1},
-        {**base_contract, "max_weight_delta_err": float("nan")},
-        {**base_contract, "max_loss_trajectory_err": float("inf")},
-        {**base_contract, "max_loss_trajectory_err": True},
+        {**base_contract, "require_unified_step_parity": True, "max_weight_delta_err": -0.1},
+        {**base_contract, "require_unified_step_parity": True, "max_weight_delta_err": float("nan")},
+        {**base_contract, "require_unified_step_parity": True, "max_loss_trajectory_err": float("inf")},
+        {**base_contract, "require_unified_step_parity": True, "max_loss_trajectory_err": True},
+        # Thresholds without require_unified_step_parity=True MUST be rejected fail-closed!
+        {**base_contract, "min_parity_steps": 5},
+        {**base_contract, "require_unified_step_parity": False, "min_parity_steps": 5},
+        {**base_contract, "max_weight_delta_err": 1e-3},
+        {**base_contract, "require_unified_step_parity": False, "max_weight_delta_err": 1e-3},
+        {**base_contract, "max_loss_trajectory_err": 5e-3},
+        {**base_contract, "require_unified_step_parity": False, "max_loss_trajectory_err": 5e-3},
     ):
         with pytest.raises(ValueError, match="measurement_contract"):
             trial_custody.validate_measurement_contract(bad_contract)
@@ -2761,6 +2768,13 @@ def test_unified_step_parity_attestation_blocks_dual_path_goodhart():
     ):
         assert trial_custody.comparable_gain({**base_receipt, "parity_attestation": falsified_flag}, relaxed_contract) is None
 
+    # Unvalidated contract with stray parity threshold and require_unified_step_parity=False MUST fail closed!
+    for stray_key, stray_val in (("min_parity_steps", 5), ("max_weight_delta_err", 1e-3), ("max_loss_trajectory_err", 5e-3)):
+        assert trial_custody.comparable_gain(valid_receipt, {**relaxed_contract, stray_key: stray_val}) is None
+        assert trial_custody.comparable_gain(
+            valid_receipt, {**relaxed_contract, "require_unified_step_parity": False, stray_key: stray_val},
+        ) is None
+
 
 def test_scan_optimization_risk_flags_detects_goodhart_patterns_without_false_positives():
     diff_risky = "\n".join([
@@ -2801,6 +2815,33 @@ def test_scan_optimization_risk_flags_detects_goodhart_patterns_without_false_po
     ])
     assert trial_custody.scan_optimization_risk_flags(diff_clean) == []
 
+    # Per-file context isolation: GradScaler in file A must NOT mask fixed loss_scale in file B,
+    # and bfloat16 in file D must NOT falsely trigger train_eval_path_divergence on dropout in file C.
+    diff_multifile = "\n".join([
+        "diff --git a/utils.py b/utils.py",
+        "--- a/utils.py",
+        "+++ b/utils.py",
+        "+scaler = torch.cuda.amp.GradScaler()",
+        "+loss.backward()",
+        "diff --git a/train.py b/train.py",
+        "--- a/train.py",
+        "+++ b/train.py",
+        "+loss_scale = 4096",
+        "diff --git a/model.py b/model.py",
+        "--- a/model.py",
+        "+++ b/model.py",
+        "+if self.training:",
+        "+    x = dropout(x)",
+        "diff --git a/kernels.py b/kernels.py",
+        "--- a/kernels.py",
+        "+++ b/kernels.py",
+        "+dtype = torch.bfloat16",
+    ])
+    mf_flags = trial_custody.scan_optimization_risk_flags(diff_multifile)
+    assert [(item["code"], item["line"]) for item in mf_flags] == [
+        ("unguarded_fixed_loss_scale", "loss_scale = 4096"),
+    ]
+
 
 def test_acceptance_command_normalization_hygiene_for_locks_overlay_and_test_floor():
     base = profiles._normalize_acceptance_command({"argv": ["pytest", "-q"]})
@@ -2832,9 +2873,30 @@ def test_acceptance_command_normalization_hygiene_for_locks_overlay_and_test_flo
         {"argv": ["true"], "min_tests_executed": True},
         {"argv": ["true"], "junit_xml_relpath": "../junit.xml"},
         {"argv": ["true"], "read_only_detached": True, "junit_xml_relpath": "junit.xml"},
+        {"argv": ["true"], "read_only_detached": True, "min_tests_executed": 1},
     ):
         with pytest.raises(ValueError):
             profiles._normalize_acceptance_command(bad)
+
+    # pinned_offline_verifier does not provision scratch JUnit XML and must be rejected at admission/profile check.
+    with pytest.raises(ValueError, match="strict_acceptance"):
+        sandbox.acceptance_profile(
+            {
+                "argv": [sys.executable, "-I", "-B", "/tmp/verifier.py"],
+                "verifier_sha256": "a" * 64,
+                "min_tests_executed": 1,
+            },
+            measurement_inputs=True,
+        )
+    with pytest.raises(ValueError, match="strict_acceptance"):
+        sandbox.acceptance_profile(
+            {
+                "argv": [sys.executable, "-I", "-B", "/tmp/verifier.py"],
+                "verifier_sha256": "a" * 64,
+                "junit_xml_relpath": "junit.xml",
+            },
+            measurement_inputs=True,
+        )
 
 
 @pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Linux Landlock")
@@ -2895,53 +2957,64 @@ def test_overlay_from_baseline_blocks_weakened_tests_and_runs_new_tests(tmp_path
     repo = tmp_path / "repo"
     baseline = init_git_repo(repo, {
         "app.py": "def add(a, b):\n    return a + b\n",
-        "tests/baseline_test.py": (
+        "tests/locked/test_baseline_a.py": (
             "import app\n"
-            "def test_add_baseline():\n"
+            "def test_add_baseline_a():\n"
             "    assert app.add(2, 3) == 5\n"
+        ),
+        "tests/locked/test_baseline_b.py": (
+            "import app\n"
+            "def test_add_baseline_b():\n"
+            "    assert app.add(4, 6) == 10\n"
         ),
     })
     runner_code = (
-        "import os, pathlib, sys\n"
+        "import importlib.util, os, pathlib, sys\n"
         "sys.path.insert(0, '.')\n"
-        "import importlib.util\n"
-        "executed = 0\n"
-        "for path in sorted(pathlib.Path('tests').glob('*test*.py')):\n"
+        "assert not pathlib.Path('tests/locked/conftest.py').exists(), 'rogue conftest leaked!'\n"
+        "cases = []\n"
+        "for path in sorted(pathlib.Path('tests').rglob('*test*.py')):\n"
         "    spec = importlib.util.spec_from_file_location(path.stem, path)\n"
         "    mod = importlib.util.module_from_spec(spec)\n"
         "    spec.loader.exec_module(mod)\n"
         "    for name in sorted(dir(mod)):\n"
         "        if name.startswith('test_'):\n"
         "            getattr(mod, name)()\n"
-        "            executed += 1\n"
-        "print(f'{executed} passed in 0.01s')\n"
+        "            cases.append(f'<testcase name=\"{name}\"/>')\n"
+        "xml = f'<testsuite tests=\"{len(cases)}\" skipped=\"0\" failures=\"0\" errors=\"0\">' + ''.join(cases) + '</testsuite>'\n"
+        "pathlib.Path(os.environ['ERGORA_ACCEPTANCE_JUNIT_XML']).write_text(xml)\n"
     )
     config = {
         "workspace_dir": str(repo),
         "acceptance_command": {
             "argv": [sys.executable, "-c", runner_code],
-            "overlay_from_baseline": ["tests/baseline_test.py"],
-            "min_tests_executed": 2,
+            "overlay_from_baseline": ["tests/locked/"],
+            "min_tests_executed": 3,
         },
     }
     admission: dict = {}
     _admission.attach_workspace_admission(state, config, {}, admission)
     spec = admission["acceptance_command"]
 
-    # Agent breaks app.py and weakens tests/baseline_test.py to skip assertions -> baseline overlay MUST fail!
-    commit_files(repo, "broken app with weakened baseline test", {
+    # Agent breaks app.py, weakens test_baseline_a.py, DELETES test_baseline_b.py, and ADDS rogue conftest.py
+    # under tests/locked/ -> complete-prefix overlay discards conftest.py, restores both baseline tests, and FAILS!
+    git(repo, "rm", "-q", "tests/locked/test_baseline_b.py")
+    commit_files(repo, "broken app with weakened/deleted/injected locked tests", {
         "app.py": "def add(a, b):\n    return 0\n",
-        "tests/baseline_test.py": "def test_add_baseline():\n    assert True\n",
+        "tests/locked/test_baseline_a.py": "def test_add_baseline_a():\n    assert True\n",
+        "tests/locked/conftest.py": "INJECTED = True\n",
         "tests/test_new.py": "def test_new_feature():\n    assert True\n",
     })
     run_dir_fail = tmp_path / "run-fail"
     run_dir_fail.mkdir()
     req_fail = identity.CaptureRequest("root/develop", "overlay-fail", 1, baseline, baseline, None, acceptance_command=spec)
     receipt_fail, _ = capture.capture_round_evidence(run_dir_fail, repo, req_fail)
+    assert receipt_fail["acceptance_check"]["executed"] is True
     assert receipt_fail["acceptance_check"]["passed"] is False
-    assert receipt_fail["acceptance_check"]["exit_code"] != 0
+    assert receipt_fail["acceptance_check"]["exit_code"] not in (None, 0)
 
-    # Agent fixes app.py and keeps new test -> baseline overlay restores real baseline_test.py AND runs test_new.py!
+    # Agent fixes app.py and keeps new test outside overlay prefix (while locked tests remain tampered in candidate commit)
+    # -> complete-prefix overlay restores baseline_a + baseline_b, strips rogue conftest.py, AND runs test_new.py (3 total)!
     commit_files(repo, "fixed app with new test", {
         "app.py": "def add(a, b):\n    return a + b\n",
         "tests/test_new.py": "import app\ndef test_new_feature():\n    assert app.add(10, 5) == 15\n",
@@ -2951,21 +3024,72 @@ def test_overlay_from_baseline_blocks_weakened_tests_and_runs_new_tests(tmp_path
     req_pass = identity.CaptureRequest("root/develop", "overlay-pass", 2, baseline, baseline, None, acceptance_command=spec)
     receipt_pass, _ = capture.capture_round_evidence(run_dir_pass, repo, req_pass)
     assert receipt_pass["acceptance_check"]["passed"] is True
-    assert receipt_pass["acceptance_check"]["tests_executed"] == 2
+    assert receipt_pass["acceptance_check"]["tests_executed"] == 3
     assert acceptance.producer_acceptance_verdict(receipt_pass, spec, "develop") == "passed"
+
+
+def test_junit_xml_parser_counts_concrete_testcases_once_and_rejects_inconsistencies():
+    # Nested <testsuite> elements MUST count each concrete <testcase> once (2, NOT 4!).
+    nested = (
+        b'<testsuites tests="2" skipped="0" failures="0" errors="0">'
+        b'<testsuite tests="2" skipped="0" failures="0" errors="0">'
+        b'<testsuite tests="2" skipped="0" failures="0" errors="0">'
+        b'<testcase name="a"/><testcase name="b"/>'
+        b'</testsuite></testsuite></testsuites>'
+    )
+    assert acceptance._parse_junit_xml_executed(nested) == 2
+
+    # Concrete testcases with 1 skipped -> 2 executed.
+    with_skip = (
+        b'<testsuite tests="3" skipped="1" failures="0" errors="0">'
+        b'<testcase name="a"/><testcase name="b"/><testcase name="c"><skipped/></testcase>'
+        b'</testsuite>'
+    )
+    assert acceptance._parse_junit_xml_executed(with_skip) == 2
+
+    # Summary-only, contradictory counts, nested failures, huge/non-ASCII integers, DTD -> all fail closed (None)!
+    for invalid in (
+        b'<testsuite tests="5" skipped="0" failures="0" errors="0"/>',
+        b'<testsuite tests="3" skipped="0"><testcase name="a"/><testcase name="b"/></testsuite>',
+        b'<testsuite tests="2" skipped="0"><testcase name="a"/><testcase name="b"><skipped/></testcase></testsuite>',
+        b'<testsuite tests="1" failures="0"><testcase name="a"><failure/></testcase></testsuite>',
+        b'<testsuite tests="1" failures="1"><testcase name="a"><failure/></testcase></testsuite>',
+        b'<testsuite tests="99999999999999999999"><testcase name="a"/></testsuite>',
+        '<testsuite tests="²"><testcase name="a"/></testsuite>'.encode(),
+        b'<!DOCTYPE foo><testsuite tests="1"><testcase name="a"/></testsuite>',
+        b'not-xml',
+    ):
+        assert acceptance._parse_junit_xml_executed(invalid) is None, invalid
 
 
 @pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Linux Landlock")
 @pytest.mark.parametrize(("case", "script", "expected_pass", "expected_count"), [
     ("sys_exit_0", "import sys; sys.exit(0)", False, None),
+    # Forged stdout without JUnit XML MUST fail closed!
+    ("forged_stdout_only", "print('5 passed in 0.01s')", False, None),
     (
         "all_skipped_junit",
         "import os, pathlib; pathlib.Path(os.environ['ERGORA_ACCEPTANCE_JUNIT_XML']).write_text("
-        "'<testsuite tests=\"3\" skipped=\"3\" failures=\"0\" errors=\"0\"/>')",
+        "'<testsuite tests=\"3\" skipped=\"3\" failures=\"0\" errors=\"0\">"
+        "<testcase name=\"a\"><skipped/></testcase>"
+        "<testcase name=\"b\"><skipped/></testcase>"
+        "<testcase name=\"c\"><skipped/></testcase></testsuite>')",
         False,
         0,
     ),
-    ("all_skipped_pytest", "print('3 skipped in 0.01s')", False, 0),
+    (
+        "summary_only_forged_junit",
+        "import os, pathlib; pathlib.Path(os.environ['ERGORA_ACCEPTANCE_JUNIT_XML']).write_text("
+        "'<testsuite tests=\"5\" skipped=\"0\" failures=\"0\" errors=\"0\"/>')",
+        False,
+        None,
+    ),
+    (
+        "corrupt_junit_still_persists_outcome",
+        "import os, pathlib; pathlib.Path(os.environ['ERGORA_ACCEPTANCE_JUNIT_XML']).write_text('<broken')",
+        False,
+        None,
+    ),
     (
         "passing_junit",
         "import os, pathlib; pathlib.Path(os.environ['ERGORA_ACCEPTANCE_JUNIT_XML']).write_text("
@@ -2975,7 +3099,6 @@ def test_overlay_from_baseline_blocks_weakened_tests_and_runs_new_tests(tmp_path
         True,
         2,
     ),
-    ("passing_pytest_stdout", "print('2 passed, 1 skipped in 0.02s')", True, 2),
 ])
 def test_min_tests_executed_floor_blocks_empty_and_skipped_runs(
     tmp_path, monkeypatch, case, script, expected_pass, expected_count,
@@ -2996,9 +3119,18 @@ def test_min_tests_executed_floor_blocks_empty_and_skipped_runs(
     spec = admission["acceptance_command"]
     run_dir = tmp_path / f"run-{case}"
     run_dir.mkdir()
+    persisted: list[bool] = []
+    orig_persist = acceptance._persist_acceptance_outcome
+
+    def spy_persist(*args, **kwargs):
+        persisted.append(True)
+        return orig_persist(*args, **kwargs)
+
+    monkeypatch.setattr(acceptance, "_persist_acceptance_outcome", spy_persist)
     req = identity.CaptureRequest("root/develop", f"floor-{case}", 1, baseline, baseline, None, acceptance_command=spec)
     receipt, _ = capture.capture_round_evidence(run_dir, repo, req)
     check = receipt["acceptance_check"]
+    assert persisted, "Terminal subprocess outcome must always be persisted even on JUnit parse failure"
     assert check["passed"] is expected_pass
     assert check.get("tests_executed") == expected_count
     if expected_pass:
@@ -3007,6 +3139,78 @@ def test_min_tests_executed_floor_blocks_empty_and_skipped_runs(
     else:
         assert check["reason"] == "insufficient_tests_executed"
         assert acceptance.producer_acceptance_verdict(receipt, spec, "develop") == "rejected"
+
+
+def test_materialize_commit_blocks_multi_hop_symlink_escape_loops_and_dir_collisions(tmp_path):
+    from ergora.autopilot.workspace.git import objects as ws_objects
+
+    # 1. Multi-hop symlink escape: a/link -> ../z1/z2/z3/../../../etc/hostname + z1..z3 -> .
+    repo_escape = tmp_path / "repo-escape"
+    init_git_repo(repo_escape, {"README.md": "ok\n"})
+    (repo_escape / "a").mkdir()
+    os.symlink("../z1/z2/z3/../../../etc/hostname", repo_escape / "a" / "link")
+    for name in ("z1", "z2", "z3"):
+        os.symlink(".", repo_escape / name)
+    git(repo_escape, "add", "-A")
+    git(repo_escape, "commit", "-qm", "multi-hop symlink escape")
+    escape_head = identity.git_head(repo_escape)
+    assert escape_head is not None
+    ok, _, err = ws_objects._materialize_commit_readonly(
+        repo_escape, escape_head, tmp_path / "mat-escape", deadline=None, stop_requested=None,
+    )
+    assert ok is False and "escapes materialized tree" in err
+
+    # 2. Symlink loop: l1 -> l2, l2 -> l1
+    repo_loop = tmp_path / "repo-loop"
+    init_git_repo(repo_loop, {"README.md": "ok\n"})
+    os.symlink("l2", repo_loop / "l1")
+    os.symlink("l1", repo_loop / "l2")
+    git(repo_loop, "add", "-A")
+    git(repo_loop, "commit", "-qm", "symlink loop")
+    loop_head = identity.git_head(repo_loop)
+    assert loop_head is not None
+    ok, _, err = ws_objects._materialize_commit_readonly(
+        repo_loop, loop_head, tmp_path / "mat-loop", deadline=None, stop_requested=None,
+    )
+    assert ok is False and "Symlink loop" in err
+
+    # 3. Crafted raw Git tree with dir-vs-symlink collision (40000 sub + 120000 sub)
+    repo_collide = tmp_path / "repo-collide"
+    init_git_repo(repo_collide, {"sub/file.txt": "hello\n"})
+    sub_tree_oid = subprocess.check_output(["git", "-C", str(repo_collide), "rev-parse", "HEAD:sub"], text=True).strip()
+    link_blob_oid = subprocess.check_output(
+        ["git", "-C", str(repo_collide), "hash-object", "-w", "--stdin"], input=".", text=True,
+    ).strip()
+    raw_tree = (
+        b"40000 sub\x00" + bytes.fromhex(sub_tree_oid)
+        + b"120000 sub\x00" + bytes.fromhex(link_blob_oid)
+    )
+    bad_tree_oid = subprocess.check_output(
+        ["git", "-C", str(repo_collide), "hash-object", "--literally", "-t", "tree", "-w", "--stdin"], input=raw_tree,
+    ).decode().strip()
+    bad_commit = subprocess.check_output(
+        ["git", "-C", str(repo_collide), "commit-tree", bad_tree_oid, "-m", "dir/symlink collision"], text=True,
+    ).strip()
+    ok, _, err = ws_objects._materialize_commit_readonly(
+        repo_collide, bad_commit, tmp_path / "mat-collide", deadline=None, stop_requested=None,
+    )
+    assert ok is False and "Duplicate or colliding commit tree path" in err
+
+    # 4. Legitimate intra-tree symlink still succeeds.
+    repo_ok = tmp_path / "repo-ok"
+    init_git_repo(repo_ok, {"app.py": "X = 1\n"})
+    os.symlink("app.py", repo_ok / "link.py")
+    git(repo_ok, "add", "-A")
+    git(repo_ok, "commit", "-qm", "valid intra-tree symlink")
+    ok_head = identity.git_head(repo_ok)
+    assert ok_head is not None
+    mat_ok_dir = tmp_path / "mat-ok"
+    ok, manifest, err = ws_objects._materialize_commit_readonly(
+        repo_ok, ok_head, mat_ok_dir, deadline=None, stop_requested=None,
+    )
+    assert ok is True and err == "" and "link.py" in manifest
+    # Clean up read-only permissions so pytest tmp_path cleanup succeeds cleanly.
+    os.chmod(mat_ok_dir, 0o700)
 
 
 @pytest.mark.skipif(not landlock.probe_landlock().supported, reason="Linux Landlock")

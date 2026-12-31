@@ -70,7 +70,7 @@ pytestmark = pytest.mark.usefixtures("supported_headless_preflight")
 
 @pytest.mark.parametrize(("review", "expected"), [
     ({}, ("codex", "gpt-6.2-sol", "max")),
-    ({"review_backend": "antigravity-cli"}, ("antigravity-cli", None, "xhigh")),
+    ({"review_backend": "antigravity-cli"}, ("antigravity-cli", None, "high")),
     ({"review_backend": "claude-code"}, ("claude-code", None, None)),
     ({"review_backend": "antigravity-cli", "review_model": "gemini-4-neon-high", "review_effort": "high"},
      ("antigravity-cli", "gemini-4-neon-high", "high")),
@@ -1213,28 +1213,28 @@ def test_task_mcp_mode_fails_closed_on_permission_or_receipt_mismatch(tmp_path, 
     assert gated["status"] == "awaiting_decision"
     assert gated["pending_decision"]["kind"] == "workspace_handoff_required"
 
-    # Gemini (antigravity-cli) reviewer & supervisor default to xhigh even when primary effort is lower or omitted
+    # Gemini (antigravity-cli) reviewer & supervisor default to high even when primary effort is lower or omitted
     gemini_review_cfg = profiles.normalize_config({
         "project": "ap-proj",
         "workflow": "test-training-dag",
         "routing": {
             "backend": "codex",
-            "effort": "high",
+            "effort": "low",
             "review_backend": "antigravity-cli",
         },
     })
-    assert gemini_review_cfg["routing"]["review_effort"] == "xhigh"
-    assert _routing.routing_for_leaf(gemini_review_cfg["routing"], "reviewer")["effort"] == "xhigh"
-    assert _routing.routing_for_leaf(gemini_review_cfg["routing"], "implementer")["effort"] == "high"
+    assert gemini_review_cfg["routing"]["review_effort"] == "high"
+    assert _routing.routing_for_leaf(gemini_review_cfg["routing"], "reviewer")["effort"] == "high"
+    assert _routing.routing_for_leaf(gemini_review_cfg["routing"], "implementer")["effort"] == "low"
 
     gemini_primary_cfg = profiles.normalize_config({
         "project": "ap-proj",
         "workflow": "test-training-dag",
         "routing": {"backend": "antigravity-cli"},
     })
-    assert gemini_primary_cfg["routing"]["review_effort"] == "xhigh"
-    assert _routing.routing_for_leaf(gemini_primary_cfg["routing"], "reviewer")["effort"] == "xhigh"
-    assert _routing.routing_for_leaf(gemini_primary_cfg["routing"], "supervisor")["effort"] == "xhigh"
+    assert gemini_primary_cfg["routing"]["review_effort"] == "high"
+    assert _routing.routing_for_leaf(gemini_primary_cfg["routing"], "reviewer")["effort"] == "high"
+    assert _routing.routing_for_leaf(gemini_primary_cfg["routing"], "supervisor")["effort"] == "high"
 
 
 def test_dynamic_compiled_prompt_budgets_and_exact_shortfall(

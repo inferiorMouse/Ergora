@@ -97,6 +97,12 @@ def validate_measurement_contract(raw: dict) -> dict:
                 )
     if "require_unified_step_parity" in raw and type(raw["require_unified_step_parity"]) is not bool:
         raise ValueError("measurement_contract.require_unified_step_parity must be a boolean")
+    parity_required = raw.get("require_unified_step_parity") is True
+    for parity_key in ("min_parity_steps", "max_weight_delta_err", "max_loss_trajectory_err"):
+        if parity_key in raw and not parity_required:
+            raise ValueError(
+                f"measurement_contract.{parity_key} requires measurement_contract.require_unified_step_parity=True"
+            )
     if "min_parity_steps" in raw and (type(raw["min_parity_steps"]) is not int or raw["min_parity_steps"] < 1):
         raise ValueError("measurement_contract.min_parity_steps must be an integer >= 1")
     for tol_key in ("max_weight_delta_err", "max_loss_trajectory_err"):
@@ -304,6 +310,10 @@ def _parity_attestation_satisfied(receipt: dict, contract: dict) -> bool:
     require_parity = contract.get("require_unified_step_parity", False)
     if type(require_parity) is not bool:
         return False
+    if not require_parity and any(
+        key in contract for key in ("min_parity_steps", "max_weight_delta_err", "max_loss_trajectory_err")
+    ):
+        return False
     att = receipt.get("parity_attestation")
     if att is None:
         return not require_parity
@@ -313,7 +323,7 @@ def _parity_attestation_satisfied(receipt: dict, contract: dict) -> bool:
         return False
     if valid["timed_path_matches_parity_path"] is not True or valid["grad_norm_finite"] is not True:
         return False
-    if require_parity or "min_parity_steps" in contract:
+    if require_parity:
         min_steps = contract.get("min_parity_steps", _DEFAULT_MIN_PARITY_STEPS)
         if type(min_steps) is not int or min_steps < 1 or valid["step_count"] < min_steps:
             return False
@@ -687,23 +697,34 @@ def _has_fixed_loss_scale(code: str, *, has_backward: bool) -> bool:
     return False
 
 
-def scan_optimization_risk_flags(diff_text: str) -> list[dict[str, str]]:
-    """Deterministically flag high-risk optimization patterns on added diff lines (advisory only)."""
-    if not isinstance(diff_text, str) or not diff_text:
-        return []
-    added: list[str] = []
+def _diff_added_lines_by_file(diff_text: str) -> list[list[str]]:
+    groups: list[list[str]] = []
+    current: list[str] | None = None
     for raw in diff_text.splitlines():
-        if not raw.startswith("+") or raw.startswith("+++"):
+        if raw.startswith("diff --git "):
+            current = []
+            groups.append(current)
+            continue
+        if raw.startswith("+++ "):
+            if current is None or current:
+                current = []
+                groups.append(current)
+            continue
+        if not raw.startswith("+"):
             continue
         code = re.sub(r"\s+#.*$", "", raw[1:].strip())
         if code and not code.startswith(("#", "//", "/*", "*")):
-            added.append(code)
-    if not added:
+            if current is None:
+                current = []
+                groups.append(current)
+            current.append(code)
+    return [lines for lines in groups if lines]
+
+
+def scan_optimization_risk_flags(diff_text: str) -> list[dict[str, str]]:
+    """Deterministically flag high-risk optimization patterns on added diff lines per file (advisory only)."""
+    if not isinstance(diff_text, str) or not diff_text:
         return []
-    joined = "\n".join(added)
-    has_dynamic_scaler = bool(_DYNAMIC_SCALER_RE.search(joined))
-    has_path_cue = bool(_PATH_SWITCH_CUE_RE.search(joined))
-    has_backward = "backward" in joined
     flags: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
 
@@ -713,14 +734,19 @@ def scan_optimization_risk_flags(diff_text: str) -> list[dict[str, str]]:
             seen.add((code_id, snippet))
             flags.append({"code": code_id, "line": snippet, "summary": summary})
 
-    for line in added:
-        if _PRIVATE_ATEN_RE.search(line):
-            _emit("private_aten_internal_op", line,
-                  "Private ATen/C++ internal op call; justify ABI/numerical stability and parity coverage.")
-        if not has_dynamic_scaler and _has_fixed_loss_scale(line, has_backward=has_backward):
-            _emit("unguarded_fixed_loss_scale", line,
-                  "Fixed loss/grad scale without GradScaler or overflow guard; verify grad finiteness and multi-step stability.")
-        if _EVAL_DEF_RE.search(line) or (has_path_cue and _MODE_BRANCH_RE.search(line)):
-            _emit("train_eval_path_divergence", line,
-                  "Train-vs-eval path/precision fork; verify timed training step matches parity-checked path.")
+    for added in _diff_added_lines_by_file(diff_text):
+        joined = "\n".join(added)
+        has_dynamic_scaler = bool(_DYNAMIC_SCALER_RE.search(joined))
+        has_path_cue = bool(_PATH_SWITCH_CUE_RE.search(joined))
+        has_backward = "backward" in joined
+        for line in added:
+            if _PRIVATE_ATEN_RE.search(line):
+                _emit("private_aten_internal_op", line,
+                      "Private ATen/C++ internal op call; justify ABI/numerical stability and parity coverage.")
+            if not has_dynamic_scaler and _has_fixed_loss_scale(line, has_backward=has_backward):
+                _emit("unguarded_fixed_loss_scale", line,
+                      "Fixed loss/grad scale without GradScaler or overflow guard; verify grad finiteness and multi-step stability.")
+            if _EVAL_DEF_RE.search(line) or (has_path_cue and _MODE_BRANCH_RE.search(line)):
+                _emit("train_eval_path_divergence", line,
+                      "Train-vs-eval path/precision fork; verify timed training step matches parity-checked path.")
     return flags

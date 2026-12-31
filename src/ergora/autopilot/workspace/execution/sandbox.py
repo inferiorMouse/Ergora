@@ -119,6 +119,12 @@ def acceptance_profile(command: dict, *, measurement_inputs: bool | None = None)
         profile = "pinned_offline_verifier"
     else:
         profile = "strict_acceptance"
+    if profile != "strict_acceptance" and (
+        command.get("min_tests_executed") is not None or command.get("junit_xml_relpath") is not None
+    ):
+        raise ValueError(
+            f"acceptance_command.min_tests_executed and junit_xml_relpath require strict_acceptance profile, not {profile}"
+        )
     if command.get("acceptance_profile", profile) != profile:
         raise ValueError("Acceptance profile differs from frozen admission")
     return profile

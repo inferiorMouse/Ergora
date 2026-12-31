@@ -61,7 +61,7 @@ DEFAULT_MAX_RETRIES = 1
 MAX_ROUNDS = 20
 REVIEW_DEFAULT_MAX_ROUNDS = 1
 DEFAULT_MAX_PROMPT_BYTES = 131_072
-GEMINI_REVIEW_DEFAULT_EFFORT = "xhigh"
+GEMINI_REVIEW_DEFAULT_EFFORT = "high"
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _NODE_TARGET_RE = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
@@ -1276,8 +1276,11 @@ def _normalize_acceptance_command(raw: Any) -> dict[str, Any]:
         junit_xml_relpath = relative_input_path(raw_junit)
         if ".git" in junit_xml_relpath.split("/"):
             raise ValueError("acceptance_command.junit_xml_relpath must not reference .git")
-        if read_only:
-            raise ValueError("acceptance_command.junit_xml_relpath cannot be used with read_only_detached")
+    if read_only and (min_tests_executed is not None or junit_xml_relpath is not None):
+        raise ValueError(
+            "acceptance_command.min_tests_executed and junit_xml_relpath require a writable scratch profile "
+            "(cannot be used with read_only_detached)"
+        )
     normalized: dict[str, Any] = {
         "argv": argv,
         "timeout_seconds": timeout,

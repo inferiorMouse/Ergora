@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 import subprocess
 import time
 import uuid
@@ -465,15 +464,8 @@ def _check_candidate(resolved_ws: Path, end_head: str, isolation: str, request: 
 
 
 _MAX_JUNIT_XML_BYTES = 4 * 1024 * 1024
-_PYTEST_SUMMARY_LINE_RE = re.compile(
-    r"^\s*=*\s*(?:\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?)(?:,\s*)?)+\s+in\s+\d+(?:\.\d+)?s\b.*=*\s*$",
-    re.IGNORECASE,
-)
-_PYTEST_PASSED_RE = re.compile(r"\b(\d+)\s+passed\b", re.IGNORECASE)
-_PYTEST_FAIL_ERR_RE = re.compile(r"\b\d+\s+(?:failed|errors?)\b", re.IGNORECASE)
-_UNITTEST_RAN_RE = re.compile(r"^Ran\s+(\d+)\s+tests?\s+in\s+\d+(?:\.\d+)?s\s*$", re.MULTILINE)
-_UNITTEST_OK_RE = re.compile(r"^OK(?:\s*\(([^)]*)\))?\s*$", re.MULTILINE)
-_UNITTEST_SKIPPED_RE = re.compile(r"\bskipped=(\d+)\b")
+_MAX_JUNIT_XML_DEPTH = 64
+_MAX_JUNIT_INT_DIGITS = 12
 
 
 def _xml_local_tag(tag: str) -> str:
@@ -484,57 +476,85 @@ def _parse_nonneg_int(raw: str | None, *, default: int = 0) -> int | None:
     if raw is None:
         return default
     text = raw.strip()
-    if not text.isdigit():
+    if not text or len(text) > _MAX_JUNIT_INT_DIGITS or not (text.isascii() and text.isdigit()):
         return None
     return int(text)
 
 
+def _count_junit_node(elem: ET.Element, *, depth: int = 0) -> tuple[int, int, int, int] | None:
+    """Walk concrete ``<testcase>`` nodes exactly once, returning (total, executed, failed_or_errored, skipped)."""
+    if depth > _MAX_JUNIT_XML_DEPTH:
+        return None
+    tag = _xml_local_tag(elem.tag)
+    if tag not in ("testsuite", "testsuites"):
+        return None
+    total = executed = failed_or_errored = skipped = 0
+    for child in elem:
+        child_tag = _xml_local_tag(child.tag)
+        if child_tag == "testcase":
+            if tag != "testsuite":
+                return None
+            # Reject nested testcase/testsuite inside a testcase.
+            if any(_xml_local_tag(sub.tag) in ("testcase", "testsuite", "testsuites") for sub in child.iter() if sub is not child):
+                return None
+            total += 1
+            sub_tags = {_xml_local_tag(sub.tag) for sub in child}
+            if sub_tags & {"failure", "error"}:
+                failed_or_errored += 1
+            elif "skipped" in sub_tags:
+                skipped += 1
+            else:
+                executed += 1
+        elif child_tag == "testsuite":
+            sub = _count_junit_node(child, depth=depth + 1)
+            if sub is None:
+                return None
+            total += sub[0]
+            executed += sub[1]
+            failed_or_errored += sub[2]
+            skipped += sub[3]
+        elif child_tag == "testsuites":
+            return None
+        else:
+            for descendant in child.iter():
+                if _xml_local_tag(descendant.tag) in {
+                    "testcase", "testsuite", "testsuites", "failure", "error", "skipped",
+                }:
+                    return None
+
+    # Validate declared summary attributes (when present) against exact concrete <testcase> counts.
+    if "tests" in elem.attrib:
+        decl_tests = _parse_nonneg_int(elem.attrib["tests"])
+        if decl_tests is None or decl_tests != total:
+            return None
+    if "failures" in elem.attrib or "errors" in elem.attrib:
+        decl_fail = _parse_nonneg_int(elem.attrib.get("failures"), default=0)
+        decl_err = _parse_nonneg_int(elem.attrib.get("errors"), default=0)
+        if decl_fail is None or decl_err is None or decl_fail > 0 or decl_err > 0 or (decl_fail + decl_err) != failed_or_errored:
+            return None
+    if "skipped" in elem.attrib or "disabled" in elem.attrib:
+        decl_skip = _parse_nonneg_int(elem.attrib.get("skipped"), default=0)
+        decl_dis = _parse_nonneg_int(elem.attrib.get("disabled"), default=0)
+        if decl_skip is None or decl_dis is None or (decl_skip + decl_dis) != skipped:
+            return None
+    return total, executed, failed_or_errored, skipped
+
+
 def _parse_junit_xml_executed(raw: bytes) -> int | None:
+    if not raw or len(raw) > _MAX_JUNIT_XML_BYTES:
+        return None
     upper = raw.upper()
     if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
         return None
     try:
         root = ET.fromstring(raw)
-    except (ET.ParseError, ValueError):
+        counts = _count_junit_node(root, depth=0)
+    except (ET.ParseError, ValueError, LookupError, OverflowError, RecursionError):
         return None
-    root_tag = _xml_local_tag(root.tag)
-    if root_tag == "testsuite":
-        suites = [root]
-    elif root_tag == "testsuites":
-        suites = [elem for elem in root.iter() if _xml_local_tag(elem.tag) == "testsuite"]
-        if not suites and "tests" in root.attrib:
-            suites = [root]
-    else:
+    if counts is None:
         return None
-    total_executed = 0
-    for suite in suites:
-        if "tests" not in suite.attrib:
-            return None
-        tests = _parse_nonneg_int(suite.attrib.get("tests"))
-        skipped = _parse_nonneg_int(suite.attrib.get("skipped"), default=0)
-        disabled = _parse_nonneg_int(suite.attrib.get("disabled"), default=0)
-        failures = _parse_nonneg_int(suite.attrib.get("failures"), default=0)
-        errors = _parse_nonneg_int(suite.attrib.get("errors"), default=0)
-        if any(v is None for v in (tests, skipped, disabled, failures, errors)):
-            return None
-        if tests is None or skipped is None or disabled is None or failures is None or errors is None:
-            return None
-        if failures > 0 or errors > 0:
-            return None
-        cases = [child for child in suite if _xml_local_tag(child.tag) == "testcase"]
-        if cases:
-            if len(cases) != tests:
-                return None
-            if any(any(_xml_local_tag(sub.tag) in ("failure", "error") for sub in case) for case in cases):
-                return None
-            case_skipped = sum(1 for case in cases if any(_xml_local_tag(sub.tag) == "skipped" for sub in case))
-            effective_skipped = max(skipped + disabled, case_skipped)
-        else:
-            effective_skipped = skipped + disabled
-        if effective_skipped > tests:
-            return None
-        total_executed += tests - effective_skipped
-    return total_executed
+    _, executed, failed_or_errored, _ = counts
+    return None if failed_or_errored > 0 else executed
 
 
 def _read_scratch_junit_xml(scratch_dir: Path, junit_xml_path: Path) -> bytes | None:
@@ -548,7 +568,7 @@ def _read_scratch_junit_xml(scratch_dir: Path, junit_xml_path: Path) -> bytes | 
         return None
     try:
         with fixed_file(junit_xml_path.parent, junit_xml_path.name, "Acceptance JUnit XML") as (stream, info):
-            if info.st_size > _MAX_JUNIT_XML_BYTES:
+            if info.st_nlink != 1 or info.st_size <= 0 or info.st_size > _MAX_JUNIT_XML_BYTES:
                 return None
             raw = stream.read(_MAX_JUNIT_XML_BYTES + 1)
     except (OSError, ValueError):
@@ -560,32 +580,15 @@ def _observe_tests_executed(
     *,
     scratch_dir: Path,
     junit_xml_path: Path | None,
-    require_junit: bool,
-    res: ws_sandbox._AcceptanceExecResult,
 ) -> int | None:
-    if junit_xml_path is not None and os.path.lexists(junit_xml_path):
+    """Authoritative test execution floor verification via host-provisioned scratch JUnit XML only."""
+    if junit_xml_path is None:
+        return None
+    try:
         raw = _read_scratch_junit_xml(scratch_dir, junit_xml_path)
         return _parse_junit_xml_executed(raw) if raw is not None else None
-    if require_junit:
+    except (OSError, ValueError, LookupError, ET.ParseError, OverflowError, RecursionError):
         return None
-    if not res.out_trunc:
-        stdout_text = res.out_bytes.decode("utf-8", errors="replace")
-        for line in reversed(stdout_text.splitlines()):
-            if _PYTEST_SUMMARY_LINE_RE.match(line):
-                if _PYTEST_FAIL_ERR_RE.search(line):
-                    return None
-                matched = _PYTEST_PASSED_RE.search(line)
-                return int(matched.group(1)) if matched else 0
-    if not res.err_trunc:
-        stderr_text = res.err_bytes.decode("utf-8", errors="replace")
-        ran = _UNITTEST_RAN_RE.search(stderr_text)
-        ok = _UNITTEST_OK_RE.search(stderr_text)
-        if ran and ok:
-            total = int(ran.group(1))
-            skip_match = _UNITTEST_SKIPPED_RE.search(ok.group(1) or "")
-            skipped = int(skip_match.group(1)) if skip_match else 0
-            return (total - skipped) if skipped <= total else None
-    return None
 
 
 def _run_acceptance_command(
@@ -673,10 +676,14 @@ def _run_acceptance_command(
             argv[ws_sandbox.host_script_index(argv)] = str(script)
         inputs = _stage_verifier_inputs(run_dir, policy_dir, spec, request, end_head)
         junit_xml_path: Path | None = None
-        if (min_tests is not None or junit_rel is not None) and base["requested_isolation"] == "strict_acceptance":
+        if min_tests is not None or junit_rel is not None:
+            if base["requested_isolation"] != "strict_acceptance":
+                return {**base, "reason": "junit_xml_requires_strict_acceptance"}, None
             junit_xml_path = scratch_dir / (junit_rel or "junit.xml")
             if junit_xml_path.parent != scratch_dir:
                 junit_xml_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if os.path.lexists(junit_xml_path):
+                return {**base, "reason": "stale_junit_xml_before_launch"}, None
         launch = ws_sandbox.AcceptanceLaunch(
             run_dir, request, resolved_ws, mat_dir, scratch_dir, policy_dir, timeout_seconds, end_head,
             verifier=None if packaging else script,
@@ -686,18 +693,16 @@ def _run_acceptance_command(
             junit_xml=junit_xml_path,
         )
         res = ws_sandbox._execute_acceptance_subprocess(launch, argv)
-        if min_tests is not None:
-            tests_executed = _observe_tests_executed(
-                scratch_dir=scratch_dir,
-                junit_xml_path=junit_xml_path,
-                require_junit=junit_rel is not None,
-                res=res,
-            )
-        # Persist terminal outcome durably (never silently suppressed) before post-tree observation.
+        # Persist terminal outcome durably FIRST so downstream evidence parsing can never skip persistence.
         _persist_acceptance_outcome(
             run_dir, res, end_head,
             capture_context=capture_context,
         )
+        if min_tests is not None:
+            tests_executed = _observe_tests_executed(
+                scratch_dir=scratch_dir,
+                junit_xml_path=junit_xml_path,
+            )
         try:
             if packaging and res.executed and not res.timed_out:
                 launch.validate_staged(argv)
