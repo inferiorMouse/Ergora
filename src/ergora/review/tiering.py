@@ -23,11 +23,6 @@ ALLOWED_AXES_BY_LEAF_ID = {
     "correctness-and-tests": frozenset({"correctness", "test-quality"}),
     "triage": frozenset({"architecture", "code-quality", "correctness", "test-quality"}),
 }
-ALLOWED_AXES_BY_AGENT_ID = {
-    "ergora-structure-quality-reviewer": ALLOWED_AXES_BY_LEAF_ID["structure-and-quality"],
-    "ergora-correctness-test-reviewer": ALLOWED_AXES_BY_LEAF_ID["correctness-and-tests"],
-    "ergora-review-triage-reviewer": ALLOWED_AXES_BY_LEAF_ID["triage"],
-}
 SMALL_TIER_MAX_CHANGED_LINES = 400
 SMALL_TIER_MAX_FILES = 6
 SLICE_HINT = ("use review prepare --from-plan <plan_dir> --slice <id>, then review bundle-slices "

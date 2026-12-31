@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from ergora.configuration import validation
+from ergora.definitions import workflows as workflow_definitions
 from ergora.definitions.graph_contracts import ENGINEERING_REVIEW_CONTRACT
 from ergora.definitions.graph_contracts import response_binding as response_binding
 from ergora.review import ledger, tiering
@@ -254,6 +255,32 @@ def interpret(response: str | None, *, axis: str | None, verdict: str | None = N
     return rows, issue is not None
 
 
+def _bundled_embedded_compact_leaf(run: dict, leaf: dict, axis: str) -> bool:
+    workflow = run.get("workflow")
+    if not isinstance(workflow, dict) or axis not in tiering.ALLOWED_AXES_BY_LEAF_ID:
+        return False
+    wf_id, wf_version = workflow.get("id"), workflow.get("version")
+    root_digest = workflow.get("digest") or ((run.get("admission") or {}).get("coverage") or {}).get("root_digest")
+    if (
+        not isinstance(wf_id, str) or not wf_id
+        or not isinstance(wf_version, str) or not wf_version
+        or not isinstance(root_digest, str) or not root_digest
+    ):
+        return False
+    compact_roots, agents_by_leaf = workflow_definitions.bundled_compact_workspace_bindings()
+    expected_preset = compact_roots.get((wf_id, wf_version, root_digest))
+    if expected_preset is None:
+        return False
+    preset = workflow.get("preset")
+    if preset is not None and preset != expected_preset:
+        return False
+    expected_agent = agents_by_leaf.get(axis)
+    ref = leaf.get("ref")
+    if expected_agent is None or not isinstance(ref, dict):
+        return False
+    return (ref.get("id"), ref.get("version"), ref.get("digest")) == expected_agent
+
+
 def leaf_axes(run: dict, path: str) -> frozenset[str] | None:
     leaf = _leaf(run, path)
     if leaf is None or not is_engineering_review_leaf(leaf):
@@ -261,9 +288,8 @@ def leaf_axes(run: dict, path: str) -> frozenset[str] | None:
     axis = path.rsplit("/", 1)[-1]
     if tiering.bundled(run.get("workflow")) and axis in tiering.ALLOWED_AXES_BY_LEAF_ID:
         return tiering.ALLOWED_AXES_BY_LEAF_ID[axis]
-    ref = leaf.get("ref")
-    if isinstance(ref, dict) and (ref_id := ref.get("id")) in tiering.ALLOWED_AXES_BY_AGENT_ID:
-        return tiering.ALLOWED_AXES_BY_AGENT_ID[ref_id]
+    if _bundled_embedded_compact_leaf(run, leaf, axis):
+        return tiering.ALLOWED_AXES_BY_LEAF_ID[axis]
     return frozenset({axis})
 
 

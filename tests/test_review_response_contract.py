@@ -387,6 +387,7 @@ def test_nested_workspace_loop_leaf_axes_and_response_contract_lines(tmp_path, p
     from ergora.autopilot.coordination import engine
     from ergora.autopilot.prompts import _task_context
     from ergora.configuration import projects
+    from ergora.definitions import workflows
     from ergora.storage.state import State
 
     state = State(tmp_path / "state")
@@ -402,13 +403,31 @@ def test_nested_workspace_loop_leaf_axes_and_response_contract_lines(tmp_path, p
     assert findings.leaf_axes(run, "root/review/structure-and-quality") == frozenset({"architecture", "code-quality"})
     assert findings.leaf_axes(run, "root/review/correctness-and-tests") == frozenset({"correctness", "test-quality"})
 
-    # Standalone 4-axis and custom non-bundled reviewers keep single-axis behavior.
-    custom_run = {
-        "workflow": {"id": "custom-review", "response_contract": "engineering-review-v1"},
-        "leaves": [{"path": "root/structure-and-quality", "role": "reviewer", "response_contract": "engineering-review-v1",
-                    "ref": {"kind": "agent", "id": "custom-agent", "version": "1.0.0", "digest": "a" * 64}}],
+    # P1 #2 regressions: never expand axes on raw agent_id alone for custom workflows or modified digests.
+    bundled_corr_ref = workflows.preset_reference(workflows._PRESETS, "agent", "ergora-correctness-test-reviewer")
+    custom_same_agent_single_axis = {
+        "workflow": {"id": "custom-review", "version": "1.0.0", "digest": "a" * 64, "response_contract": "engineering-review-v1"},
+        "leaves": [{"path": "root/correctness", "role": "reviewer", "response_contract": "engineering-review-v1",
+                    "ref": bundled_corr_ref}],
     }
-    assert findings.leaf_axes(custom_run, "root/structure-and-quality") == frozenset({"structure-and-quality"})
+    assert findings.leaf_axes(custom_same_agent_single_axis, "root/correctness") == frozenset({"correctness"})
+
+    custom_same_path_nonbundled_root = {
+        "workflow": {"id": "custom-dev-loop", "version": "1.0.0", "digest": "b" * 64},
+        "leaves": [{"path": "root/review/correctness-and-tests", "role": "reviewer",
+                    "response_contract": "engineering-review-v1", "ref": bundled_corr_ref}],
+    }
+    assert findings.leaf_axes(custom_same_path_nonbundled_root, "root/review/correctness-and-tests") == frozenset(
+        {"correctness-and-tests"}
+    )
+
+    forged_agent_run = deepcopy(run)
+    for leaf in forged_agent_run["leaves"]:
+        if leaf["path"] == "root/review/correctness-and-tests":
+            leaf["ref"] = {**leaf["ref"], "digest": "f" * 64}
+    assert findings.leaf_axes(forged_agent_run, "root/review/correctness-and-tests") == frozenset(
+        {"correctness-and-tests"}
+    )
 
     for path, expected_axes in (
         ("root/review/structure-and-quality", "architecture, code-quality"),
@@ -419,9 +438,24 @@ def test_nested_workspace_loop_leaf_axes_and_response_contract_lines(tmp_path, p
         assert f"Allowed axis values: {expected_axes}." in joined
         assert "dispositions" not in joined
 
+    # P2 #3 regression: both dev-loop and troubleshoot-loop review leaves inherit the single-owner workspace contract.
+    manifest_dir = state.root / "autopilot" / "runs" / run["run_id"] / "manifest"
+    checked = workflows.inspect_manifest(manifest_dir, material=True)
+    for instance in checked["composition"]["instances"]:
+        if instance["kind"] == "agent" and instance["role"] == "reviewer":
+            prompt = instance["prompt"]
+            assert "workspace evidence overrides `static-only` for required checks" in prompt
+            assert "zero-test exit-0 receipts" in prompt
+            assert "revisions may substantiate a rebuttal on unchanged `HEAD`" in prompt
+            assert "blocked repair stays `request-changes`" in prompt
+
 
 def test_order_independent_preset_resolution_and_nested_compact_review_timeouts(tmp_path, monkeypatch):
+    from fixtures.git_support import init_git_repo
+
+    from ergora.autopilot.coordination import engine
     from ergora.autopilot.policy import profiles
+    from ergora.configuration import projects
     from ergora.definitions import workflows
     from ergora.storage.state import State
 
@@ -436,7 +470,12 @@ def test_order_independent_preset_resolution_and_nested_compact_review_timeouts(
         assert workflows.preset_for_workflow(mapping, compact_ref)["id"] == "engineering-review"
         assert workflows.preset_for_workflow(mapping, dev_ref)["id"] == "dev-loop"
         assert workflows.preset_for_workflow(mapping, troubleshoot_ref)["id"] == "troubleshoot-loop"
-        assert workflows.preset_for_workflow(mapping, compact_ref, preset_id="dev-loop")["id"] == "dev-loop"
+        # P1 #1: workspace-loop presets reject shared child compact_ref as top-level root; engineering-review accepts it.
+        assert workflows.preset_for_workflow(mapping, compact_ref, preset_id="dev-loop") is None
+        assert workflows.preset_for_workflow(mapping, compact_ref, preset_id="troubleshoot-loop") is None
+        assert workflows.preset_for_workflow(mapping, compact_ref, preset_id="engineering-review")["id"] == "engineering-review"
+        assert workflows.preset_for_workflow(mapping, dev_ref, preset_id="dev-loop")["id"] == "dev-loop"
+        assert workflows.preset_for_workflow(mapping, troubleshoot_ref, preset_id="troubleshoot-loop")["id"] == "troubleshoot-loop"
         assert workflows.preset_for_workflow_id(mapping, tiering.COMPACT_WORKFLOW_ID)["id"] == "engineering-review"
         assert workflows.preset_for_workflow_id(mapping, "ergora-dev-loop")["id"] == "dev-loop"
         assert workflows.preset_for_workflow_id(mapping, "ergora-troubleshoot-loop")["id"] == "troubleshoot-loop"
@@ -460,6 +499,34 @@ def test_order_independent_preset_resolution_and_nested_compact_review_timeouts(
         assert policies["root/develop"]["leaf_timeout_seconds"]["value"] == 2400
         assert policies["root/review/structure-and-quality"]["leaf_timeout_seconds"]["value"] == 3600
         assert policies["root/review/correctness-and-tests"]["leaf_timeout_seconds"]["value"] == 3600
+
+    # P1 #1 admission gate: attempting to admit compact as pinned root of dev-loop/troubleshoot-loop fails closed,
+    # while standalone compact under engineering-review succeeds.
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"app.py": "VALUE = 1\n"})
+    projects.create(state, "demo", repo)
+    workflows.install_preset(state, "engineering-review")
+    standalone = engine.start_run(
+        state,
+        raw_config={"project": "demo", "workflow": tiering.COMPACT_WORKFLOW_ID, "goal": "Standalone compact review"},
+        options=engine.StartOptions(auto_advance=False),
+    )
+    assert standalone["workflow"]["preset"] == "engineering-review"
+    assert standalone["workflow"]["id"] == tiering.COMPACT_WORKFLOW_ID
+
+    for bad_preset in ("dev-loop", "troubleshoot-loop"):
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                engine,
+                "_resolve_workflow",
+                lambda _s, _c, _p, _w, _i, bp=bad_preset: (compact_ref["id"], compact_ref["version"], bp),
+            )
+            with pytest.raises(ValueError, match="Installed workflow differs from the pinned preset root"):
+                engine.start_run(
+                    state,
+                    raw_config={"project": "demo", "workflow": bad_preset, "workspace_dir": str(repo), "goal": "Bad root"},
+                    options=engine.StartOptions(auto_advance=False),
+                )
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace loop requires Linux")
