@@ -58,6 +58,11 @@ _MANIFEST_ALLOWED_FIELDS = frozenset({
     "writer_arm",
     "workspace_sha256",
     "improvement_objective",
+    "pricing_table",
+    "pricing_table_sha256",
+    "split",
+    "holdout_epoch",
+    "max_holdout_queries",
 })
 _SCAFFOLD_METADATA_FIELDS = frozenset({
     "template_schema_version",
@@ -450,12 +455,35 @@ def _resolve_arm_grant(arm_paths: Mapping[str, Path], explicit_grant: dict[str, 
     return _default_grant_for_arm(anchor)
 
 
+def extract_arm_runtime_configs(
+    manifest_doc: Mapping[str, Any],
+    arm_roles: Collection[str],
+) -> dict[str, dict[str, Any]] | None:
+    declared_arms = manifest_doc.get("arms")
+    configs: dict[str, dict[str, Any]] = {}
+    if isinstance(declared_arms, Mapping):
+        for role in arm_roles:
+            arm_entry = declared_arms.get(role)
+            if isinstance(arm_entry, Mapping) and isinstance(arm_entry.get("runtime_config"), Mapping):
+                configs[role] = dict(arm_entry["runtime_config"])
+    raw_model = manifest_doc.get("model_id")
+    if isinstance(raw_model, str) and "/" in raw_model:
+        backend, model = raw_model.split("/", 1)
+        if backend.strip() and model.strip():
+            fallback = {"backend": backend.strip(), "model_id": model.strip()}
+            for role in arm_roles:
+                if role not in configs:
+                    configs[role] = dict(fallback)
+    return configs or None
+
+
 def stage_arms(
     arm_paths: Mapping[str, Path],
     stage_root: Path,
     *,
     grant: dict[str, Any] | None = None,
     arm_grants: Mapping[str, dict[str, Any]] | None = None,
+    arm_runtime_configs: Mapping[str, Mapping[str, Any]] | None = None,
     deps_dir: Path | None = None,
     state: State | None = None,
 ) -> tuple[dict[str, forge.StagedArm], dict[str, Any]]:
@@ -473,8 +501,9 @@ def stage_arms(
     effective_grant = _resolve_arm_grant(arm_paths, grant)
     staged: dict[str, forge.StagedArm] = {}
     for role, path in arm_paths.items():
+        role_runtime = dict(arm_runtime_configs[role]) if arm_runtime_configs and role in arm_runtime_configs else {}
         if (path / "manifest.json").is_file():
-            staged[role] = forge.StagedArm(arm_id=role, role=role, manifest=path)
+            staged[role] = forge.StagedArm(arm_id=role, role=role, manifest=path, runtime_config=role_runtime)
             continue
         if not (path / "workflow.json").is_file():
             raise ValueError(f"Arm {role!r} must be a compiled manifest or workflow bundle directory: {path}")
@@ -482,14 +511,16 @@ def stage_arms(
         dest.parent.mkdir(parents=True, exist_ok=True)
         role_grant = dict(arm_grants[role]) if arm_grants is not None else effective_grant
         if deps_dir is not None:
-            staged[role] = forge.StagedWorkflow(path, deps_dir).stage(dest, arm_id=role, role=role, grant=role_grant)
+            staged[role] = forge.StagedWorkflow(path, deps_dir).stage(
+                dest, arm_id=role, role=role, grant=role_grant, runtime_config=role_runtime,
+            )
             continue
         with tempfile.TemporaryDirectory(prefix="forge-cli-stage-") as tmp:
             temp_home = Path(tmp)
             root_doc = _import_workflow_closure(temp_home, path, state=state)
             defn = root_doc["definition"]
             workflows.prepare_manifest(temp_home, defn["id"], defn["version"], role_grant, dest)
-        staged[role] = forge.StagedArm(arm_id=role, role=role, manifest=dest)
+        staged[role] = forge.StagedArm(arm_id=role, role=role, manifest=dest, runtime_config=role_runtime)
     return staged, effective_grant
 
 
@@ -600,12 +631,14 @@ def run_comparison(
     explicit_grant = manifest_doc.get("grant")
     if explicit_grant is not None and not isinstance(explicit_grant, dict):
         raise ValueError("Comparison manifest 'grant' must be a JSON object")
+    arm_runtime_configs = extract_arm_runtime_configs(manifest_doc, arm_paths.keys())
     with tempfile.TemporaryDirectory(prefix="ergora-exp-compare-") as tmp:
         tmp_path = Path(tmp)
         staged_arms, effective_grant = stage_arms(
             arm_paths,
             tmp_path / "arms",
             grant=explicit_grant,
+            arm_runtime_configs=arm_runtime_configs,
             deps_dir=deps_dir,
             state=state,
         )

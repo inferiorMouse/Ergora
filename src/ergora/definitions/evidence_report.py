@@ -469,6 +469,7 @@ _REF_DEF_RE = re.compile(
     r"(?:[ \t]+(?:\"[^\"\n]*\"|'[^'\n]*'|\([^)\n]*\)))?[ \t]*$"
 )
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_SINGLE_CODE_CITE_RE = re.compile(r"^`\[[^`\[\]\n]+\]`$")
 _BRACKET_REF_RE = re.compile(r"(?<!\!)\[([^\[\]\n]+)\](?!\()")
 _PREFIX_NUM_ID_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*?)\d+$")
 _NUMBER_RE = re.compile(
@@ -526,7 +527,10 @@ def reconcile_report(report: Mapping[str, Any], *, redact: bool = False) -> dict
             declared_positions[sid] = pos
 
     unfenced = _FENCED_CODE_RE.sub("", markdown)
-    prose = _INLINE_CODE_RE.sub("", _REF_DEF_RE.sub("", unfenced))
+    prose = _INLINE_CODE_RE.sub(
+        lambda m: m.group(0)[1:-1] if _SINGLE_CODE_CITE_RE.fullmatch(m.group(0)) else "",
+        _REF_DEF_RE.sub("", unfenced),
+    )
     cite_re = _citation_pattern(declared_positions)
     cited: set[str] = set()
     phantom: list[str] = []

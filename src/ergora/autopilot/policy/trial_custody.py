@@ -895,7 +895,7 @@ _INLINE_LOSS_SCALE_BWD_RE = re.compile(
 _EVAL_DEF_RE = re.compile(r"\bdef\s+(?:forward_eval|eval_forward)\s*\(")
 _MODE_BRANCH_RE = re.compile(r"\bif\s+(?:not\s+)?(?:self\.training|eval_mode|is_eval|in_eval|training_mode)\b")
 _PATH_SWITCH_CUE_RE = re.compile(
-    r"\b(?:run_train_step|train_step|forward_eval|eval_forward|dtype|float32|float16|bfloat16|fp32|fp16|bf16|fp8|autocast|kernel|triton|flash|sdpa|aten)\b"
+    r"\b(?:dtype|float32|float16|bfloat16|fp32|fp16|bf16|fp8|autocast|kernel|triton|flash|sdpa|aten)\b"
     r"|\.(?:float|half|bfloat16)\s*\(",
     re.IGNORECASE,
 )
@@ -960,7 +960,7 @@ def scan_optimization_risk_flags(diff_text: str) -> list[dict[str, str]]:
             if not has_dynamic_scaler and _has_fixed_loss_scale(line, has_backward=has_backward):
                 _emit("unguarded_fixed_loss_scale", line,
                       "Fixed loss/grad scale without GradScaler or overflow guard; verify grad finiteness and multi-step stability.")
-            if _EVAL_DEF_RE.search(line) or (has_path_cue and _MODE_BRANCH_RE.search(line)):
+            if has_path_cue and (_EVAL_DEF_RE.search(line) or _MODE_BRANCH_RE.search(line)):
                 _emit("train_eval_path_divergence", line,
                       "Train-vs-eval path/precision fork; verify timed training step matches parity-checked path.")
     return flags

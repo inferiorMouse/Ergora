@@ -215,11 +215,17 @@ def load(spec_path: Path, admission: dict[str, Any], *, state: State | None = No
                         f"Counterfactual arm roles {sorted(arm_paths)} do not match archive arms {sorted(manifest.arms)}"
                     )
                 arm_grants = {role: dict(pin["grant"]) for role, pin in manifest.arms.items()}
+                arm_runtime_configs = {
+                    role: dict(pin["runtime_config"])
+                    for role, pin in manifest.arms.items()
+                    if isinstance(pin.get("runtime_config"), dict)
+                }
                 staged_arms, _ = forge_compare.stage_arms(
                     arm_paths,
                     work_base / "arms",
                     grant=dict(manifest.grant),
                     arm_grants=arm_grants,
+                    arm_runtime_configs=arm_runtime_configs or None,
                     deps_dir=deps_dir,
                     state=state,
                 )
@@ -232,10 +238,12 @@ def load(spec_path: Path, admission: dict[str, Any], *, state: State | None = No
             explicit_grant = manifest_doc.get("grant")
             if explicit_grant is not None and not isinstance(explicit_grant, dict):
                 raise ValueError("Counterfactual manifest 'grant' must be a JSON object")
+            arm_runtime_configs = forge_compare.extract_arm_runtime_configs(manifest_doc, arm_paths.keys())
             staged_arms, effective_grant = forge_compare.stage_arms(
                 arm_paths,
                 work_base / "arms",
                 grant=explicit_grant,
+                arm_runtime_configs=arm_runtime_configs,
                 deps_dir=deps_dir,
                 state=state,
             )

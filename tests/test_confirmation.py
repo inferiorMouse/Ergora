@@ -1570,7 +1570,7 @@ def test_b4_out_of_order_final_request_fails_cleanly_without_needs_reconciliatio
     from ergora.autopilot.dispatch import _invocation
     from ergora.autopilot.policy._types import DispatchTicket, ExecContext, LeafOutcome
 
-    def fake_submit(_ctx, _ticket, _req, _stop):
+    def fake_submit(_ctx, _ticket, _req, _stop, **_kwargs):
         raise _measurements.MeasurementRequestRejected(
             "Cold final confirmation requires a prior durable comparable selection"
         )
