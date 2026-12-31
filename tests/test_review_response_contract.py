@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import sys
 from copy import deepcopy
 
 import pytest
@@ -377,3 +378,178 @@ def test_run_subcommands_accept_json_alias_and_reject_human_conflict(argv: list[
     start_conflict = parser.parse_args(["run", "start", "--json", "--format", "human"])
     with pytest.raises(ValueError, match="--json conflicts with --format human"):
         autopilot_cli.handle_autopilot(start_conflict)
+
+
+@pytest.mark.parametrize("preset", ["dev-loop", "troubleshoot-loop"])
+def test_nested_workspace_loop_leaf_axes_and_response_contract_lines(tmp_path, preset: str):
+    from fixtures.git_support import init_git_repo
+
+    from ergora.autopilot.coordination import engine
+    from ergora.autopilot.prompts import _task_context
+    from ergora.configuration import projects
+    from ergora.storage.state import State
+
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"app.py": "VALUE = 1\n"})
+    projects.create(state, "demo", repo)
+    run = engine.start_run(
+        state,
+        raw_config={"project": "demo", "workflow": preset, "workspace_dir": str(repo), "goal": "Verify 2-axis contract"},
+        options=engine.StartOptions(auto_advance=False),
+    )
+    assert findings.leaf_axes(run, "root/develop") is None
+    assert findings.leaf_axes(run, "root/review/structure-and-quality") == frozenset({"architecture", "code-quality"})
+    assert findings.leaf_axes(run, "root/review/correctness-and-tests") == frozenset({"correctness", "test-quality"})
+
+    # Standalone 4-axis and custom non-bundled reviewers keep single-axis behavior.
+    custom_run = {
+        "workflow": {"id": "custom-review", "response_contract": "engineering-review-v1"},
+        "leaves": [{"path": "root/structure-and-quality", "role": "reviewer", "response_contract": "engineering-review-v1",
+                    "ref": {"kind": "agent", "id": "custom-agent", "version": "1.0.0", "digest": "a" * 64}}],
+    }
+    assert findings.leaf_axes(custom_run, "root/structure-and-quality") == frozenset({"structure-and-quality"})
+
+    for path, expected_axes in (
+        ("root/review/structure-and-quality", "architecture, code-quality"),
+        ("root/review/correctness-and-tests", "correctness, test-quality"),
+    ):
+        lines = _task_context._context_lines(run, path)
+        joined = "\n".join(lines)
+        assert f"Allowed axis values: {expected_axes}." in joined
+        assert "dispositions" not in joined
+
+
+def test_order_independent_preset_resolution_and_nested_compact_review_timeouts(tmp_path, monkeypatch):
+    from ergora.autopilot.policy import profiles
+    from ergora.definitions import workflows
+    from ergora.storage.state import State
+
+    catalog = workflows.presets_by_id()
+    compact_ref = next(ref for ref in catalog["engineering-review"]["workflows"] if ref["id"] == tiering.COMPACT_WORKFLOW_ID)
+    dev_ref = catalog["dev-loop"]["root"]
+    troubleshoot_ref = catalog["troubleshoot-loop"]["root"]
+
+    # Reverse catalog order so workspace-loop presets appear BEFORE engineering-review.
+    reversed_catalog = {k: catalog[k] for k in ("troubleshoot-loop", "dev-loop", "engineering-review")}
+    for mapping in (catalog, reversed_catalog):
+        assert workflows.preset_for_workflow(mapping, compact_ref)["id"] == "engineering-review"
+        assert workflows.preset_for_workflow(mapping, dev_ref)["id"] == "dev-loop"
+        assert workflows.preset_for_workflow(mapping, troubleshoot_ref)["id"] == "troubleshoot-loop"
+        assert workflows.preset_for_workflow(mapping, compact_ref, preset_id="dev-loop")["id"] == "dev-loop"
+        assert workflows.preset_for_workflow_id(mapping, tiering.COMPACT_WORKFLOW_ID)["id"] == "engineering-review"
+        assert workflows.preset_for_workflow_id(mapping, "ergora-dev-loop")["id"] == "dev-loop"
+        assert workflows.preset_for_workflow_id(mapping, "ergora-troubleshoot-loop")["id"] == "troubleshoot-loop"
+
+    monkeypatch.setattr(workflows, "presets_by_id", lambda: reversed_catalog)
+    assert profiles._workflow_budget_kind(tiering.COMPACT_WORKFLOW_ID, None) == "review-leaves"
+    assert profiles._workflow_budget_kind("ergora-dev-loop", None) == "workspace-loop"
+
+    state = State(tmp_path / "state")
+    root = workflows.install_preset(state, "dev-loop")["root"]
+    definition = workflows.get(state, root["id"], root["version"])["definition"]
+    grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
+    previewed = workflows.preview(state.root, root["id"], root["version"], grant)
+    leaves = [
+        {"path": n["path"], "role": n["role"], "readonly_safe": not n["permissions"]["write"], "permissions": n["permissions"]}
+        for n in previewed["instances"] if n["kind"] == "agent"
+    ]
+    cfg = profiles.normalize_config({"project": "demo", "workflow": "dev-loop", "goal": "Timeout resolution check"})
+    for mapping in (catalog, reversed_catalog):
+        policies = profiles.resolve_timeouts(cfg, leaves, previewed["instances"], mapping, "workspace-loop")
+        assert policies["root/develop"]["leaf_timeout_seconds"]["value"] == 2400
+        assert policies["root/review/structure-and-quality"]["leaf_timeout_seconds"]["value"] == 3600
+        assert policies["root/review/correctness-and-tests"]["leaf_timeout_seconds"]["value"] == 3600
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Workspace loop requires Linux")
+def test_dev_loop_2axis_parallel_split_verdict_auto_revises_and_approves_round2(tmp_path):
+    from fixtures.git_support import commit_files, init_git_repo
+
+    from ergora.autopilot.coordination import engine
+    from ergora.configuration import projects
+    from ergora.storage.state import State
+
+    state = State(tmp_path / "state")
+    repo = tmp_path / "repo"
+    init_git_repo(repo, {"counter.py": "EPOCH = 0\n"})
+    projects.create(state, "demo", repo)
+    seen: list[tuple[int, str]] = []
+    writer_tasks: dict[int, str] = {}
+
+    def runner(attempt: dict):
+        rnd = attempt["round"]
+        path = attempt["leaf"]["path"]
+        seen.append((rnd, path))
+        if path == "root/develop":
+            writer_tasks[rnd] = attempt["task_text"]
+            commit_files(repo, f"round {rnd}", {"counter.py": f"EPOCH = {rnd}\n"})
+            return {"status": "succeeded", "result": {"summary": f"Committed round {rnd}"}}
+        if rnd == 1 and path == "root/review/structure-and-quality":
+            return {
+                "status": "succeeded",
+                "result": {
+                    "summary": "Structure and quality clean",
+                    "decision": "approve",
+                    "artifacts": {"response": json.dumps({"findings": [], "evidence": ["counter.py clean"], "limitations": []})},
+                },
+            }
+        if rnd == 1 and path == "root/review/correctness-and-tests":
+            return {
+                "status": "succeeded",
+                "result": {
+                    "summary": "Stale epoch check missing",
+                    "decision": "request-changes",
+                    "artifacts": {
+                        "response": json.dumps({
+                            "findings": [{
+                                "axis": "correctness",
+                                "severity": "P1",
+                                "file": "counter.py",
+                                "line": 1,
+                                "summary": "Missing monotonic epoch guard",
+                                "trigger": "Replay stale state update",
+                                "fix": "Reject updates with epoch <= EPOCH",
+                            }],
+                            "evidence": ["checked counter.py:1"],
+                            "limitations": [],
+                        })
+                    },
+                },
+            }
+        return {
+            "status": "succeeded",
+            "result": {
+                "summary": "Round 2 verified",
+                "decision": "approve",
+                "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified round 2"], "limitations": []})},
+            },
+        }
+
+    run = engine.start_run(
+        state,
+        raw_config={
+            "project": "demo",
+            "workflow": "dev-loop",
+            "workspace_dir": str(repo),
+            "goal": "Add monotonic epoch guard",
+            "auto_accept": True,
+            "budget": {"max_rounds": 3},
+        },
+        options=engine.StartOptions(leaf_runner=runner),
+    )
+    assert run["status"] == "completed", run.get("stop_reason")
+    assert run["round"] == 2
+    assert set(seen) == {
+        (1, "root/develop"),
+        (1, "root/review/structure-and-quality"),
+        (1, "root/review/correctness-and-tests"),
+        (2, "root/develop"),
+        (2, "root/review/structure-and-quality"),
+        (2, "root/review/correctness-and-tests"),
+    }
+    assert "Missing monotonic epoch guard" in writer_tasks[2]
+    verdicts = run["acceptance_report"]["review_verdicts"]
+    assert len(verdicts) == 2
+    assert all(row["verdict"] == "approve" and not row.get("review_contract_gap") for row in verdicts)
+    assert all("review_contract_diagnostic" not in row for row in verdicts)

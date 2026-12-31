@@ -2677,7 +2677,8 @@ def _rca_project(tmp_path):
 
     rca_skills = {
         "root/develop": "ergora-root-cause-diagnosis",
-        "root/review": "ergora-root-cause-diagnosis",
+        "root/review/structure-and-quality": "ergora-root-cause-diagnosis",
+        "root/review/correctness-and-tests": "ergora-root-cause-diagnosis",
     }
     cfg = profiles.normalize_config(
         {
@@ -2739,15 +2740,33 @@ def test_dev_loop_with_rca_leaf_skills_budget_revision_and_diagnosis_only(tmp_pa
                 (drop / "verify.txt").write_text(f"HEAD={head}\nEXIT=0\n", encoding="utf-8")
             return {"status": "succeeded", "result": {"summary": "r2 root cause fixed"}}
         if attempt["round"] == 1:
+            axis = "architecture" if attempt["leaf"]["path"].endswith("structure-and-quality") else "correctness"
             return {
                 "status": "succeeded",
                 "result": {
                     "summary": "Leftover [DEBUG-probe] and missing RED repro",
                     "decision": "request-changes",
-                    "artifacts": {"response": "BLOCKER: buggy.py:1 leaves [DEBUG-probe]"},
+                    "artifacts": {
+                        "response": json.dumps({
+                            "findings": [{
+                                "axis": axis, "severity": "P1", "file": "buggy.py", "line": 1,
+                                "summary": "BLOCKER: buggy.py:1 leaves [DEBUG-probe]",
+                                "trigger": "Inspect buggy.py", "fix": "Remove probe",
+                            }],
+                            "evidence": ["checked buggy.py"],
+                            "limitations": [],
+                        })
+                    },
                 },
             }
-        return {"status": "succeeded", "result": {"summary": "Verified RED->GREEN fix", "decision": "approve"}}
+        return {
+            "status": "succeeded",
+            "result": {
+                "summary": "Verified RED->GREEN fix",
+                "decision": "approve",
+                "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})},
+            },
+        }
 
     run = engine.start_run(
         state,
@@ -2763,16 +2782,16 @@ def test_dev_loop_with_rca_leaf_skills_budget_revision_and_diagnosis_only(tmp_pa
         options=engine.StartOptions(leaf_runner=fix_runner),
     )
     assert run["status"] == "completed" and run["round"] == 2
-    assert set(run["admission"]["leaf_skills"]) == {"root/develop", "root/review"}
-    assert seen == [
-        (1, "root/develop"),
-        (1, "root/review"),
-        (2, "root/develop"),
-        (2, "root/review"),
-    ]
+    assert set(run["admission"]["leaf_skills"]) == {
+        "root/develop", "root/review/structure-and-quality", "root/review/correctness-and-tests",
+    }
+    assert set(seen) == {
+        (1, "root/develop"), (1, "root/review/structure-and-quality"), (1, "root/review/correctness-and-tests"),
+        (2, "root/develop"), (2, "root/review/structure-and-quality"), (2, "root/review/correctness-and-tests"),
+    }
     run_dir = _store.run_dir(state, run["run_id"])
     artifact = run["node_states"]["root/develop"]["workspace_artifact"]
-    reviewer_leaf = next(item for item in run["leaves"] if item["path"] == "root/review")
+    reviewer_leaf = next(item for item in run["leaves"] if item["path"] == "root/review/correctness-and-tests")
     external, repo_view = _views.leaf_read_grants(
         run_dir, run, reviewer_leaf, extra_grants=(None, [artifact]), verify=True,
     )
@@ -2805,7 +2824,14 @@ def test_dev_loop_with_rca_leaf_skills_budget_revision_and_diagnosis_only(tmp_pa
             if drop is not None:
                 (drop / "diagnosis.txt").write_text(f"HEAD={head_before}\nRED_REPRO=failed_as_reported\n", encoding="utf-8")
             return {"status": "succeeded", "result": {"summary": "Diagnosis proven; code untouched"}}
-        return {"status": "succeeded", "result": {"summary": "Diagnosis verified", "decision": "approve"}}
+        return {
+            "status": "succeeded",
+            "result": {
+                "summary": "Diagnosis verified",
+                "decision": "approve",
+                "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})},
+            },
+        }
 
     diag_run = engine.start_run(
         state,
@@ -3266,15 +3292,32 @@ def test_dev_loop_workspace_cycle_auto_revises_and_freezes_untouched_repo_view(t
             subprocess.run(["git", "commit", "-qm", "r2 reuse canonical helper"], cwd=ws, check=True)
             return {"status": "succeeded", "result": {"summary": "r2 reused pricing.normalize_currency"}}
         if attempt["round"] == 1:
+            axis = "architecture" if attempt["leaf"]["path"].endswith("structure-and-quality") else "correctness"
             return {
                 "status": "succeeded",
                 "result": {
                     "summary": "BLOCKER: forked normalize_currency",
                     "decision": "request-changes",
-                    "artifacts": {"response": "BLOCKER: checkout.py:1 duplicates pricing.py:1 normalize_currency."},
+                    "artifacts": {
+                        "response": json.dumps({
+                            "findings": [{
+                                "axis": axis, "severity": "P1", "file": "checkout.py", "line": 1,
+                                "summary": "BLOCKER: checkout.py:1 duplicates pricing.py:1 normalize_currency.",
+                                "trigger": "Format checkout currency", "fix": "Reuse pricing.normalize_currency",
+                            }],
+                            "evidence": ["checked checkout.py"], "limitations": [],
+                        })
+                    },
                 },
             }
-        return {"status": "succeeded", "result": {"summary": "Verified single-source fix", "decision": "approve", "artifacts": {"response": "OK"}}}
+        return {
+            "status": "succeeded",
+            "result": {
+                "summary": "Verified single-source fix",
+                "decision": "approve",
+                "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})},
+            },
+        }
 
     run = engine.start_run(
         state,
@@ -3297,7 +3340,7 @@ def test_dev_loop_workspace_cycle_auto_revises_and_freezes_untouched_repo_view(t
     # Downstream reviewer automatically gets both workspace/ws-*.md and frozen repo/ at round_end_head.
     run_dir = _store.run_dir(state, run["run_id"])
     artifact = run["node_states"]["root/develop"]["workspace_artifact"]
-    review_leaf = next(item for item in run["leaves"] if item["path"] == "root/review")
+    review_leaf = next(item for item in run["leaves"] if item["path"] == "root/review/structure-and-quality")
     external, repo_view = _views.leaf_read_grants(run_dir, run, review_leaf, extra_grants=(None, [artifact]), verify=True)
     assert external is not None and artifact["uri"] in external
     assert repo_view is not None and repo_view["commit"] == ws_identity.git_head(repo)

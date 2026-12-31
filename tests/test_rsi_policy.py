@@ -1234,7 +1234,15 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=Fals
         path = stage / "workflow.json"
         definition = json.loads(path.read_bytes())
         definition["id"] = workflow
-        definition["nodes"].append({**definition["nodes"][-1], "id": "review-peer"})
+        compact_ref = definition["nodes"][1]["ref"]
+        compact_doc = workflows.get(state, compact_ref["id"], compact_ref["version"])["definition"]
+        base_reviewer = {
+            **compact_doc["nodes"][0],
+            "id": "review",
+            "depends_on": ["develop"],
+            "inputs": definition["nodes"][1]["inputs"],
+        }
+        definition["nodes"] = [definition["nodes"][0], base_reviewer, {**base_reviewer, "id": "review-peer"}]
         path.write_text(json.dumps(definition))
         workflows.import_bundle(state, stage)
     else:
@@ -1264,9 +1272,27 @@ def _workspace_run(base, monkeypatch, workflow, *, incomplete=False, linked=Fals
                     (drop / f"{index:02d}.log").write_text(log)
             if trial:
                 return {"summary": "Observed numerical rejection", **persistence.measure_request(candidate)}
-            return {"summary": "Patched epoch abort path", "artifacts": {"response": replies.get("writer", "fixed")}}
+            writer_response = (
+                json.dumps({"evidence_incomplete": True})
+                if incomplete and workflow in ("dev-loop", "troubleshoot-loop")
+                else replies.get("writer", "fixed")
+            )
+            return {"summary": "Patched epoch abort path", "artifacts": {"response": writer_response}}
         assert "Target Leaf: root/review" in request.prompt and candidate
-        response = json.dumps({"evidence_incomplete": True}) if incomplete and "Target Leaf: root/review-peer " not in request.prompt else "ok"
+        if workflow in ("dev-loop", "troubleshoot-loop"):
+            if approve:
+                response = json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})
+            else:
+                axis = "architecture" if "structure-and-quality" in request.prompt else "correctness"
+                response = json.dumps({
+                    "findings": [{
+                        "axis": axis, "severity": "P1", "file": "model.py", "line": 1,
+                        "summary": "Needs fix", "trigger": "Run model", "fix": "Fix model",
+                    }],
+                    "evidence": ["checked model.py"], "limitations": [],
+                })
+        else:
+            response = json.dumps({"evidence_incomplete": True}) if incomplete and "Target Leaf: root/review-peer " not in request.prompt else "ok"
         if trial:
             response = persistence.trial_review("discard_to_incumbent", prompt=request.prompt)["artifacts"]["response"]
         return {"summary": "Verified non-collective abort on real callers", "decision": "approve" if approve else "request-changes",
@@ -1345,7 +1371,7 @@ def test_distill_workspace_resolution_from_original_review(base, monkeypatch, wo
             assert not read()["verified"]
         return
 
-    attempt = run["node_states"]["root/review"]["last_run_id"]
+    attempt = run["node_states"]["root/review/correctness-and-tests"]["last_run_id"]
     uri = f"runs/{attempt}/result.json"
     result = state.root / uri
     card, = memory.records(state, "demo")
@@ -1396,7 +1422,8 @@ def test_matching_resolution_reaches_only_the_authorized_workspace_writer(base, 
     assert recalled["handles"] and rerun["initial_context"]["recalled_lessons"]["sha256"] == recalled["sha256"]
     advice = recalled["text"].encode()
     assert advice in _task_context.shared_task_prefix(rerun, "root/develop")
-    assert advice not in _task_context.shared_task_prefix(rerun, "root/review")
+    assert advice not in _task_context.shared_task_prefix(rerun, "root/review/structure-and-quality")
+    assert advice not in _task_context.shared_task_prefix(rerun, "root/review/correctness-and-tests")
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Native workspace routes require Linux")
@@ -1459,7 +1486,8 @@ def test_verified_resolution_excludes_incomplete_structured_results(base, monkey
         template = json.dumps({"padding": "", "evidence_incomplete": True})
         response = template.replace('""', '"' + "x" * (payload - len(template)) + '"')
         assert len(response.encode()) == payload
-    state, run, _, _ = _workspace_run(base, monkeypatch, "dev-loop", responses={role: response})
+    workflow = "dev-loop" if role == "writer" else "dual-review"
+    state, run, _, _ = _workspace_run(base, monkeypatch, workflow, responses={role: response})
     assert not _resolution_evidence(state, run) and not memory.records(state, "demo")
 
 

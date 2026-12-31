@@ -22,8 +22,12 @@ def is_engineering_review_leaf(leaf: dict[str, Any]) -> bool:
     return "capability" not in leaf and leaf.get("response_contract") == ENGINEERING_REVIEW_CONTRACT
 
 
+def _leaf(run: dict, path: str) -> dict | None:
+    return next((item for item in run.get("leaves", ()) if isinstance(item, dict) and item.get("path") == path), None)
+
+
 def engineering_leaf(run: dict, path: str) -> bool:
-    leaf = next((item for item in run.get("leaves", ()) if item.get("path") == path), None)
+    leaf = _leaf(run, path)
     return leaf is not None and is_engineering_review_leaf(leaf)
 
 
@@ -251,11 +255,15 @@ def interpret(response: str | None, *, axis: str | None, verdict: str | None = N
 
 
 def leaf_axes(run: dict, path: str) -> frozenset[str] | None:
-    if not engineering_leaf(run, path):
+    leaf = _leaf(run, path)
+    if leaf is None or not is_engineering_review_leaf(leaf):
         return None
     axis = path.rsplit("/", 1)[-1]
     if tiering.bundled(run.get("workflow")) and axis in tiering.ALLOWED_AXES_BY_LEAF_ID:
         return tiering.ALLOWED_AXES_BY_LEAF_ID[axis]
+    ref = leaf.get("ref")
+    if isinstance(ref, dict) and (ref_id := ref.get("id")) in tiering.ALLOWED_AXES_BY_AGENT_ID:
+        return tiering.ALLOWED_AXES_BY_AGENT_ID[ref_id]
     return frozenset({axis})
 
 
@@ -291,8 +299,8 @@ _MAX_CHECKLIST_DIAG_ID_CHARS = 64
 
 
 def _leaf_role(run: dict, path: str) -> str | None:
-    leaf = next((item for item in run.get("leaves", ()) if isinstance(item, dict) and item.get("path") == path), None)
-    return leaf.get("role") if isinstance(leaf, dict) else None
+    leaf = _leaf(run, path)
+    return leaf.get("role") if leaf is not None else None
 
 
 def _clip_checklist_id(value: str) -> str:

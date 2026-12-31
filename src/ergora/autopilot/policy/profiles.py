@@ -302,10 +302,8 @@ def _require_int_range(value: Any, label: str, minimum: int, maximum: int) -> in
 
 
 def _workflow_budget_kind(workflow: str, version: str | None) -> str | None:
-    presets = workflow_definitions.presets_by_id()
-    item = presets.get(workflow) or next((p for p in presets.values() for ref in p["workflows"]
-        if workflow == ref["id"] and version in (None, ref["version"])), {})
-    return item.get("runtime")
+    item = workflow_definitions.preset_for_workflow_id(workflow_definitions.presets_by_id(), workflow, version)
+    return item.get("runtime") if item is not None else None
 
 
 def _workflow_defaults(kind: str | None) -> dict[str, int | None]:
@@ -570,8 +568,11 @@ def resolve_timeouts(config: dict, leaves: list[dict], instances: list[dict], pr
     template_kinds = {}
     for node in instances:
         if node["kind"] == "workflow":
-            kind = runtime if node["path"] == "root" else next(
-                (p["runtime"] for p in presets.values() if node["ref"] in p["workflows"]), None)
+            if node["path"] == "root":
+                kind = runtime
+            else:
+                matched = workflow_definitions.preset_for_workflow(presets, node["ref"])
+                kind = matched["runtime"] if matched is not None else None
             if kind in ("review-leaves", "workspace-loop", "optimization-loop"):
                 template_kinds[node["path"]] = kind
     # Custom graphs receive this runtime only after trial_roles admission. Re-inferring

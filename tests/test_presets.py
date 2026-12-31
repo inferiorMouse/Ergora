@@ -298,7 +298,7 @@ def test_readonly_analysis_presets_freeze_complete_material(tmp_path, preset, le
     ('evidence-report', 'root/author', 'ergora-optimization-report'),
     ('engineering-review', 'root/correctness', 'ergora-security-review'),
     ('dev-loop', 'root/develop', 'ergora-mr-compaction'),
-    ('dev-loop', 'root/review', 'ergora-mr-compaction'),
+    ('dev-loop', 'root/review/structure-and-quality', 'ergora-mr-compaction'),
 ])
 def test_opt_in_skill_is_frozen_only_on_selected_leaf(tmp_path, preset, leaf, skill):
     state = State(tmp_path / 'state')
@@ -320,7 +320,20 @@ def test_opt_in_skill_is_frozen_only_on_selected_leaf(tmp_path, preset, leaf, sk
     assert selected['path'] == leaf
     attached, = (r for r in selected['resources'] if r['kind'] == 'skill' and r['skill']['name'] == skill)
     assert attached['digest'] == digest_tree(source)[0]
-    declared = {f"root/{node['id']}": node['permissions'] for node in definition['nodes'] if 'ref' in node}
+    def _declared_agent_permissions(defn, prefix='root'):
+        perms = {}
+        for node in defn['nodes']:
+            ref = node.get('ref')
+            if not isinstance(ref, dict):
+                continue
+            child_path = f"{prefix}/{node['id']}"
+            if ref['kind'] == 'agent':
+                perms[child_path] = node['permissions']
+            elif ref['kind'] == 'workflow':
+                child_defn = workflows.get(state, ref['id'], ref['version'])['definition']
+                perms.update(_declared_agent_permissions(child_defn, child_path))
+        return perms
+    declared = _declared_agent_permissions(definition)
     assert {node['path']: node['permissions'] for node in graph['instances'] if node['kind'] == 'agent'} == declared
     if skill == 'ergora-optimization-report':
         template = 'optimization-report-template.md'
@@ -765,37 +778,52 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
     root = recipe['root']
     assert (recipe['runtime'], root['id']) == ('workspace-loop', 'ergora-dev-loop')
     assert workflows.presets_by_id()['dev-loop']['revise_from'] == 'root/develop'
-    assert recipe['workflows'] == [root]
+    compact_ref = workflows.preset_reference(_PRESETS_ROOT, 'workflow', 'ergora-orthogonal-review-compact')
+    assert recipe['workflows'] == [compact_ref, root]
 
     manifest = _manifest(state, root, tmp_path / 'manifest')
     _remove_definition_libraries(state)
 
     checked = workflows.inspect_manifest(manifest, material=True)
-    workflow, develop, review = checked['composition']['instances']
+    by_path = {node['path']: node for node in checked['composition']['instances']}
+    workflow = by_path['root']
+    develop = by_path['root/develop']
+    review_wf = by_path['root/review']
+    struct_rev = by_path['root/review/structure-and-quality']
+    corr_rev = by_path['root/review/correctness-and-tests']
     task = {'input': 'task'}
     dev_output = {'node': 'develop', 'output': 'result'}
     assert workflow['ref'] == root
     assert workflow['outputs'] == {'develop': dev_output, 'result': {'node': 'review', 'output': 'result'}}
     assert (develop['path'], develop['role'], develop['depends_on']) == ('root/develop', 'implementer', [])
     assert develop['inputs'] == {'task': task}
-    assert (review['path'], review['role'], review['review_requirement']) == ('root/review', 'reviewer', 'required')
-    assert review['depends_on'] == ['root/develop']
-    assert review['inputs'] == {'task': {'fields': {'task': task, 'develop': dev_output}}}
-    assert recipe['agents'] == [develop['ref'], review['ref']]
-    assert develop['ref']['digest'] != review['ref']['digest']
+    assert (review_wf['kind'], review_wf['ref'], review_wf['depends_on']) == ('workflow', compact_ref, ['root/develop'])
+    assert review_wf['inputs'] == {'task': {'fields': {'task': task, 'develop': dev_output}}}
+    assert (struct_rev['role'], struct_rev['review_requirement'], struct_rev['response_contract']) == (
+        'reviewer', 'required', 'engineering-review-v1',
+    )
+    assert (corr_rev['role'], corr_rev['review_requirement'], corr_rev['response_contract']) == (
+        'reviewer', 'required', 'engineering-review-v1',
+    )
+    assert recipe['agents'] == [develop['ref'], struct_rev['ref'], corr_rev['ref']]
+    assert len({develop['ref']['digest'], struct_rev['ref']['digest'], corr_rev['ref']['digest']}) == 3
 
     ws_perms = {'read': ['workspace', 'definitions'], 'write': ['workspace'], 'shell': True, 'network': []}
     ro_perms = {'read': ['workspace', 'definitions'], 'write': [], 'shell': False, 'network': []}
     assert workflow['permissions'] == ws_perms
     assert develop['permissions'] == ws_perms
-    assert review['permissions'] == ro_perms
+    assert review_wf['permissions'] == ro_perms
+    assert struct_rev['permissions'] == ro_perms
+    assert corr_rev['permissions'] == ro_perms
 
     expected_gemini = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-high', 'effort': 'high'}
     expected_astra_exec_min = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}
     expected_astra_exec = {**expected_astra_exec_min, 'sandbox': 'current-container'}
+    expected_astra_rev = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'xhigh'}
     for leaf, agent_id, expected_req, expected_min in (
         (develop, 'ergora-dev-implementer', expected_astra_exec, expected_astra_exec_min),
-        (review, 'ergora-dev-reviewer', expected_gemini, expected_gemini),
+        (struct_rev, 'ergora-structure-quality-reviewer', expected_gemini, expected_gemini),
+        (corr_rev, 'ergora-correctness-test-reviewer', expected_astra_rev, expected_astra_rev),
     ):
         assert leaf['ref'] == workflows.preset_reference(_PRESETS_ROOT, 'agent', agent_id)
         assert leaf['backend_request'] == expected_req
@@ -808,13 +836,14 @@ def test_dev_loop_freezes_stage2_workspace_loop_and_single_rule_ownership(tmp_pa
         assert attached[agent_id]['digest'] == digest_tree(embedded)[0]
         assert attached[agent_id]['instruction_sha256'] == sha256((embedded / 'SKILL.md').read_bytes()).hexdigest()
 
-    # Scoped port compilation & frozen Task MCP resource scope work cleanly for both leaves.
-    for path, port in (
-        ('root/develop', {'task': 'Add currency formatting via canonical helper.'}),
-        ('root/review', {'task': 'Add currency formatting.', 'develop': {'summary': 'Done', 'artifacts': {'response': 'HEAD ok'}}}),
+    # Scoped port compilation & frozen Task MCP resource scope work cleanly for all leaves.
+    for path, port, fill in (
+        ('root/develop', {'task': 'Add currency formatting via canonical helper.'}, '2'),
+        ('root/review/structure-and-quality', {'task': 'Add currency formatting.', 'develop': {'summary': 'Done', 'artifacts': {'response': 'HEAD ok'}}}, '3'),
+        ('root/review/correctness-and-tests', {'task': 'Add currency formatting.', 'develop': {'summary': 'Done', 'artifacts': {'response': 'HEAD ok'}}}, '4'),
     ):
         payload = json.dumps(port, separators=(',', ':')).encode()
-        run_id = ('2' if path.endswith('develop') else '3') * 32
+        run_id = fill * 32
         source = tmp_path / f'{run_id}.input'
         workflows.prepare_input_from_manifest(
             manifest, path, payload, source, checked['composition']['grant']['limits']['material_bytes'],
@@ -838,10 +867,11 @@ def test_dev_loop_attaches_shared_rca_skill_for_troubleshooting_and_diagnosis_on
     rca_raw = (shared_rca / 'SKILL.md').read_bytes()
     assert skills.metadata(shared_rca)['name'] == 'ergora-root-cause-diagnosis'
     leaf_skill_root = tmp_path / 'leaf-skills'
+    review_leaves = ['root/review/structure-and-quality', 'root/review/correctness-and-tests']
     workflows.stage_leaf_skills(
         leaf_skill_root,
-        {'root/develop': ['ergora-root-cause-diagnosis'], 'root/review': ['ergora-root-cause-diagnosis']},
-        indexed_leaves={'root/develop', 'root/review'},
+        {'root/develop': ['ergora-root-cause-diagnosis'], **{p: ['ergora-root-cause-diagnosis'] for p in review_leaves}},
+        indexed_leaves={'root/develop', *review_leaves},
     )
     definition = workflows.get(state, root['id'], root['version'])['definition']
     grant = {'schema_version': 1, 'permissions': definition['permissions'], 'limits': definition['limits']}
@@ -852,8 +882,9 @@ def test_dev_loop_attaches_shared_rca_skill_for_troubleshooting_and_diagnosis_on
     _remove_definition_libraries(state)
 
     checked = workflows.inspect_manifest(manifest, material=True)
-    _, develop, reviewer = checked['composition']['instances']
-    for leaf in (develop, reviewer):
+    agent_leaves = [node for node in checked['composition']['instances'] if node['kind'] == 'agent']
+    assert [node['path'] for node in agent_leaves] == ['root/develop', *review_leaves]
+    for leaf in agent_leaves:
         assert leaf['material_bytes'] == len(leaf['prompt'].encode())
         attached_skills = {r['id']: r for r in leaf['resources'] if r['kind'] == 'skill'}
         assert 'ergora-root-cause-diagnosis' in attached_skills
@@ -861,7 +892,7 @@ def test_dev_loop_attaches_shared_rca_skill_for_troubleshooting_and_diagnosis_on
     run_id = '2' * 32
     source = tmp_path / f'{run_id}.input'
     workflows.prepare_input_from_manifest(
-        manifest, 'root/review', b'{"task":"Audit fix","develop":{"summary":"fixed"}}',
+        manifest, 'root/review/correctness-and-tests', b'{"task":"Audit fix","develop":{"summary":"fixed"}}',
         source, grant['limits']['material_bytes'], inventory_root=tmp_path, manifest_digest=checked['digest'],
     )
     selected = workflows.inspect_input(source, material=True)
@@ -1044,29 +1075,37 @@ def test_troubleshoot_loop_shares_diagnosis_without_a_separate_planner_or_pre_ed
     root = recipe['root']
     assert (recipe['runtime'], root['id']) == ('workspace-loop', 'ergora-troubleshoot-loop')
     assert workflows.presets_by_id()['troubleshoot-loop']['revise_from'] == 'root/develop'
-    assert recipe['workflows'] == [root]
+    compact_ref = workflows.preset_reference(_PRESETS_ROOT, 'workflow', 'ergora-orthogonal-review-compact')
+    assert recipe['workflows'] == [compact_ref, root]
 
     manifest = _manifest(state, root, tmp_path / 'manifest')
     _remove_definition_libraries(state)
     checked = workflows.inspect_manifest(manifest, material=True)
-    workflow, develop, review = checked['composition']['instances']
+    by_path = {node['path']: node for node in checked['composition']['instances']}
+    workflow = by_path['root']
+    develop = by_path['root/develop']
+    review_wf = by_path['root/review']
+    struct_rev = by_path['root/review/structure-and-quality']
+    corr_rev = by_path['root/review/correctness-and-tests']
     assert workflow['ref'] == root and 'stop_on' not in checked['composition']
     assert (develop['path'], develop['role'], develop['depends_on']) == ('root/develop', 'implementer', [])
-    assert (review['path'], review['role'], review['review_requirement'], review['depends_on']) == (
-        'root/review', 'reviewer', 'required', ['root/develop'],
-    )
-    assert not review.get('min_start_seconds')
+    assert (review_wf['kind'], review_wf['ref'], review_wf['depends_on']) == ('workflow', compact_ref, ['root/develop'])
+    assert (struct_rev['role'], struct_rev['review_requirement']) == ('reviewer', 'required')
+    assert (corr_rev['role'], corr_rev['review_requirement']) == ('reviewer', 'required')
+    assert not struct_rev.get('min_start_seconds') and not corr_rev.get('min_start_seconds')
     ro_perms = {'read': ['workspace', 'definitions'], 'write': [], 'shell': False, 'network': []}
     ws_perms = {'read': ['workspace', 'definitions'], 'write': ['workspace'], 'shell': True, 'network': ['web_search']}
     assert develop['permissions'] == ws_perms
-    assert review['permissions'] == ro_perms
+    assert struct_rev['permissions'] == ro_perms and corr_rev['permissions'] == ro_perms
 
     expected_gemini = {'tool': 'antigravity-cli', 'model': 'gemini-4-neon-high', 'effort': 'high'}
     expected_astra_exec_min = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'high'}
     expected_astra_exec = {**expected_astra_exec_min, 'sandbox': 'current-container'}
+    expected_astra_rev = {'tool': 'codex', 'model': 'gpt-6.3-astra', 'reasoning_effort': 'xhigh'}
     for leaf, agent_id, expected_req, expected_min in (
         (develop, 'ergora-dev-implementer', expected_astra_exec, expected_astra_exec_min),
-        (review, 'ergora-dev-reviewer', expected_gemini, expected_gemini),
+        (struct_rev, 'ergora-structure-quality-reviewer', expected_gemini, expected_gemini),
+        (corr_rev, 'ergora-correctness-test-reviewer', expected_astra_rev, expected_astra_rev),
     ):
         assert leaf['ref']['id'] == agent_id
         assert leaf['backend_request'] == expected_req
@@ -1094,19 +1133,24 @@ def test_troubleshoot_loop_shares_diagnosis_without_a_separate_planner_or_pre_ed
     assert admitted['initial_context']['workspace_baseline_head'] == head
     assert 'repo_view' not in admitted['initial_context']
     routes = {r['path']: r for r in admitted['admission']['routes']}
-    assert routes.keys() == {'root/develop', 'root/review'}
+    assert routes.keys() == {'root/develop', 'root/review/structure-and-quality', 'root/review/correctness-and-tests'}
     assert routes['root/develop']['tool'] == 'codex'
     assert routes['root/develop']['model'] == 'gpt-6.3-astra'
     assert routes['root/develop']['effective_effort'] == 'high'
+    assert routes['root/review/structure-and-quality']['tool'] == 'antigravity-cli'
+    assert routes['root/review/structure-and-quality']['model'] == 'gemini-4-neon-high'
+    assert routes['root/review/correctness-and-tests']['tool'] == 'codex'
+    assert routes['root/review/correctness-and-tests']['model'] == 'gpt-6.3-astra'
+    assert routes['root/review/correctness-and-tests']['effective_effort'] == 'xhigh'
     assert routes['root/develop']['mode'] == 'workspace-task-mcp'
-    assert routes['root/review']['tool'] == 'antigravity-cli'
-    assert routes['root/review']['model'] == 'gemini-4-neon-high'
-    assert routes['root/review']['mode'] == 'task-mcp'
+    assert routes['root/review/structure-and-quality']['mode'] == 'task-mcp'
+    assert routes['root/review/correctness-and-tests']['mode'] == 'task-mcp'
 
     run_dir, loaded = _store.load_run_state(run_state, admitted['run_id'])
     leaves_by_path = {leaf['path']: leaf for leaf in loaded['leaves']}
-    _, rev_view = _views.leaf_read_grants(run_dir, loaded, leaves_by_path['root/review'], verify=False)
-    assert rev_view is None  # review never falls back to pre-edit baseline repo_view
+    for review_path in ('root/review/structure-and-quality', 'root/review/correctness-and-tests'):
+        _, rev_view = _views.leaf_read_grants(run_dir, loaded, leaves_by_path[review_path], verify=False)
+        assert rev_view is None  # review never falls back to pre-edit baseline repo_view
 
     # 2-leaf dev-loop remains unaffected (no unused pre-edit repo_view frozen).
     dev_admitted = engine.start_run(
@@ -1620,11 +1664,14 @@ def test_evidence_report_and_measurement_reviewer_skill_contracts():
     ).read_text(encoding="utf-8")
     assert "measurement_ref" in reviewer_skill and "advance_incumbent" in reviewer_skill and "discard_to_incumbent" in reviewer_skill
 
-    dev_reviewer_skill_path = (
-        presets_root / "agents" / "ergora-dev-reviewer" / "skills" / "ergora-dev-reviewer" / "SKILL.md"
-    )
-    dev_reviewer_bytes = dev_reviewer_skill_path.read_bytes()
-    assert len(dev_reviewer_bytes) <= 2647
-    consequences = dev_reviewer_bytes.decode("utf-8").split("## Check consequences", 1)[1]
-    assert "adversarial execution trace" in consequences
-    assert "passing author tests alone" in consequences
+    assert not (presets_root / "agents" / "ergora-dev-reviewer").exists()
+    corr_skill = (
+        presets_root
+        / "agents"
+        / "ergora-correctness-test-reviewer"
+        / "skills"
+        / "ergora-correctness-test-reviewer"
+        / "SKILL.md"
+    ).read_text(encoding="utf-8")
+    assert "monotonic epoch/version freshness" in corr_skill
+    assert "check-vs-use key or tenant identity parity" in corr_skill

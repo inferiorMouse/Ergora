@@ -224,22 +224,31 @@ def test_diagnose_acceptance_checklist_enforces_all_failure_modes():
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Workspace admission requires Linux")
 @pytest.mark.parametrize(
-    ("pathological_payload", "expected_reason"),
+    ("pathological_payload", "expected_kind", "expected_reason"),
     [
-        pytest.param(json.dumps({"checklist_results": [None] * 50_001}), "too_many_checklist_results", id="50k-nulls"),
+        pytest.param(
+            json.dumps({"findings": [], "evidence": [], "limitations": [], "checklist_results": [None] * 50_001}),
+            "schema_violation",
+            None,
+            id="50k-nulls",
+        ),
         pytest.param(
             json.dumps({
+                "findings": [],
+                "evidence": [],
+                "limitations": [],
                 "checklist_results": [
                     {"id": "U" * 750_000, "status": "passed", "evidence": "huge id"},
-                ]
+                ],
             }),
+            findings.CHECKLIST_GAP_KIND,
             "checklist_verification_failed",
             id="750k-unknown-id",
         ),
     ],
 )
 def test_pathological_checklist_results_stay_bounded_and_survive_cold_reload(
-    tmp_path, monkeypatch, pathological_payload, expected_reason,
+    tmp_path, monkeypatch, pathological_payload, expected_kind, expected_reason,
 ):
     state, repo = _dev_loop_repo(tmp_path)
     patch_supported_task_mcp_preflight(monkeypatch, abi=3)
@@ -266,8 +275,9 @@ def test_pathological_checklist_results_stay_bounded_and_survive_cold_reload(
     )
     assert run["status"] == "awaiting_acceptance"
     diag = run["acceptance_report"]["review_verdicts"][0]["review_contract_diagnostic"]
-    assert diag["kind"] == findings.CHECKLIST_GAP_KIND
-    assert diag["reason"] == expected_reason
+    assert diag["kind"] == expected_kind
+    if expected_reason is not None:
+        assert diag["reason"] == expected_reason
     assert len(json.dumps(diag)) < 1024
     if "unknown_ids" in diag:
         assert len(diag["unknown_ids"][0]) == 64 and diag["unknown_ids"][0].endswith("...")
@@ -345,7 +355,11 @@ def test_admission_freezes_checklist_in_immutable_bindings_and_detects_coordinat
         raw_bindings = json.loads(
             conn.execute("SELECT admission_bindings FROM autopilot_runs WHERE run_id=?", (run["run_id"],)).fetchone()[0]
         )
-        assert raw_bindings["acceptance_checklist_leaves"] == ["root/develop", "root/review"]
+        assert raw_bindings["acceptance_checklist_leaves"] == [
+            "root/develop",
+            "root/review/correctness-and-tests",
+            "root/review/structure-and-quality",
+        ]
         tampered_bindings = {**raw_bindings, "acceptance_checklist_leaves": ["root/develop"]}
         conn.execute(
             "UPDATE autopilot_runs SET admission_bindings=? WHERE run_id=?",
@@ -394,15 +408,17 @@ def test_checklist_projects_to_non_blind_leaves_and_exempts_blind_reviewers_with
         options=engine.StartOptions(auto_advance=False),
     )
     develop_leaf = next(leaf for leaf in dev_run["leaves"] if leaf["path"] == "root/develop")
-    review_leaf = next(leaf for leaf in dev_run["leaves"] if leaf["path"] == "root/review")
+    review_leaves = [leaf for leaf in dev_run["leaves"] if leaf["role"] == "reviewer"]
+    assert len(review_leaves) == 2
     dev_task = _tasks.build_leaf_task(dev_run, develop_leaf).content.decode("utf-8")
-    rev_task = _tasks.build_leaf_task(dev_run, review_leaf).content.decode("utf-8")
     assert _projections.ACCEPTANCE_CHECKLIST_HEADING in dev_task
     assert marker_req in dev_task
     assert "cannot be edited by the writer" in dev_task
-    assert _projections.ACCEPTANCE_CHECKLIST_HEADING in rev_task
-    assert marker_req in rev_task
-    assert '"checklist_results"' in rev_task
+    for review_leaf in review_leaves:
+        rev_task = _tasks.build_leaf_task(dev_run, review_leaf).content.decode("utf-8")
+        assert _projections.ACCEPTANCE_CHECKLIST_HEADING in rev_task
+        assert marker_req in rev_task
+        assert '"checklist_results"' in rev_task
 
     # 2. Strict blind_problem_brief (training-optimization-fork root/propose) MUST NOT see checklist.
     fork_cfg = {
@@ -671,32 +687,49 @@ def test_incompatible_closed_key_reviewer_contracts_rejected_at_admission(tmp_pa
 @pytest.mark.parametrize(
     ("bad_response", "expected_key"),
     [
-        ("All good, approved!", "missing_ids"),
-        (json.dumps({"checklist_results": [{"id": "req-1", "status": "passed", "evidence": "app.py:1"}]}), "missing_ids"),
+        (json.dumps({"findings": [], "evidence": [], "limitations": []}), "missing_ids"),
         (
             json.dumps({
+                "findings": [],
+                "evidence": [],
+                "limitations": [],
+                "checklist_results": [{"id": "req-1", "status": "passed", "evidence": "app.py:1"}],
+            }),
+            "missing_ids",
+        ),
+        (
+            json.dumps({
+                "findings": [],
+                "evidence": [],
+                "limitations": [],
                 "checklist_results": [
                     {"id": "req-1", "status": "passed", "evidence": "app.py:1"},
                     {"id": "req-2", "status": "unverified", "evidence": "skipped"},
-                ]
+                ],
             }),
             "unpassed_ids",
         ),
         (
             json.dumps({
+                "findings": [],
+                "evidence": [],
+                "limitations": [],
                 "checklist_results": [
                     {"id": "req-1", "status": "passed", "evidence": "app.py:1"},
                     {"id": "req-2", "status": "failed", "evidence": "missing impl"},
-                ]
+                ],
             }),
             "unpassed_ids",
         ),
         (
             json.dumps({
+                "findings": [],
+                "evidence": [],
+                "limitations": [],
                 "checklist_results": [
                     {"id": "req-1", "status": "passed", "evidence": "app.py:1"},
                     {"id": "req-2", "status": "passed", "evidence": ""},
-                ]
+                ],
             }),
             "missing_evidence_ids",
         ),
@@ -768,7 +801,10 @@ def test_dev_loop_manual_approve_control_succeeds_when_all_checklist_items_pass(
                 "summary": "Verified",
                 "artifacts": {
                     "response": json.dumps({
-                        "checklist_results": [{"id": "req-1", "status": "passed", "evidence": "app.py:2 returns 2"}]
+                        "findings": [],
+                        "evidence": ["verified"],
+                        "limitations": [],
+                        "checklist_results": [{"id": "req-1", "status": "passed", "evidence": "app.py:2 returns 2"}],
                     })
                 },
             },
@@ -812,6 +848,7 @@ def test_dev_loop_checklist_revises_on_request_changes_and_accepts_when_all_pass
             commit_files(repo, "feat: add helper for req-2", {"app.py": "def run():\n    return 2\n\ndef helper():\n    return 3\n"})
             return {"status": "succeeded", "summary": "Implemented req-2", "result": {"summary": "r2"}}
         if rnd == 1:
+            axis = "architecture" if path.endswith("structure-and-quality") else "correctness"
             return {
                 "status": "succeeded",
                 "summary": "req-2 still missing",
@@ -820,10 +857,16 @@ def test_dev_loop_checklist_revises_on_request_changes_and_accepts_when_all_pass
                     "summary": "req-2 still missing",
                     "artifacts": {
                         "response": json.dumps({
+                            "findings": [{
+                                "axis": axis, "severity": "P1", "file": "app.py", "line": 1,
+                                "summary": "helper() absent", "trigger": "Call helper()", "fix": "Add helper()",
+                            }],
+                            "evidence": ["checked app.py"],
+                            "limitations": [],
                             "checklist_results": [
                                 {"id": "req-1", "status": "passed", "evidence": "app.py:2 returns 2"},
                                 {"id": "req-2", "status": "failed", "evidence": "helper() absent in app.py"},
-                            ]
+                            ],
                         })
                     },
                 },
@@ -836,10 +879,13 @@ def test_dev_loop_checklist_revises_on_request_changes_and_accepts_when_all_pass
                 "summary": "All checklist items verified",
                 "artifacts": {
                     "response": json.dumps({
+                        "findings": [],
+                        "evidence": ["checked app.py"],
+                        "limitations": [],
                         "checklist_results": [
                             {"id": "req-1", "status": "passed", "evidence": "app.py:2 returns 2"},
                             {"id": "req-2", "status": "passed", "evidence": "app.py:4 defines helper()"},
-                        ]
+                        ],
                     })
                 },
             },
@@ -850,7 +896,10 @@ def test_dev_loop_checklist_revises_on_request_changes_and_accepts_when_all_pass
         raw_config=_dev_loop_config(repo, checklist=checklist, auto_accept=True, max_rounds=2),
         options=engine.StartOptions(leaf_runner=runner),
     )
-    assert seen_rounds == [(1, "root/develop"), (1, "root/review"), (2, "root/develop"), (2, "root/review")]
+    assert set(seen_rounds) == {
+        (1, "root/develop"), (1, "root/review/structure-and-quality"), (1, "root/review/correctness-and-tests"),
+        (2, "root/develop"), (2, "root/review/structure-and-quality"), (2, "root/review/correctness-and-tests"),
+    }
     assert run["status"] == "completed"
     assert run["round"] == 2
     assert run["acceptance_report"]["all_reviews_approved"] is True
@@ -1543,11 +1592,13 @@ def test_omitted_acceptance_checklist_has_zero_overhead_in_compiled_prompts(tmp_
             return {"status": "succeeded", "summary": "Updated app.py", "result": {"summary": "done"}}
         return {
             "status": "succeeded",
-            "summary": "Approved in plain prose",
+            "summary": "Approved cleanly",
             "result": {
                 "decision": "approve",
-                "summary": "Approved in plain prose",
-                "artifacts": {"response": "Verified app.py diff cleanly; approved."},
+                "summary": "Approved cleanly",
+                "artifacts": {
+                    "response": json.dumps({"findings": [], "evidence": ["Verified app.py diff cleanly."], "limitations": []}),
+                },
             },
         }
 
@@ -1558,7 +1609,7 @@ def test_omitted_acceptance_checklist_has_zero_overhead_in_compiled_prompts(tmp_
     )
     assert "acceptance_checklist" not in run["initial_context"]
     assert "acceptance_checklist_sha256" not in run["admission"]
-    for leaf_path in ("root/develop", "root/review"):
+    for leaf_path in ("root/develop", "root/review/structure-and-quality", "root/review/correctness-and-tests"):
         leaf = next(item for item in run["leaves"] if item["path"] == leaf_path)
         assert _projections.render_acceptance_checklist_lines(run, leaf) == []
         assert _projections.ACCEPTANCE_CHECKLIST_HEADING not in captured_tasks[leaf_path]
@@ -1639,9 +1690,11 @@ def test_cli_surfaces_acceptance_checklist_warning_for_non_engineering_reviewers
 def test_dev_loop_skills_keep_concise_long_horizon_hygiene_and_zero_unconditional_checklist_bloat():
     presets_root = workflows._PRESETS
     impl_skill = (presets_root / "agents/ergora-dev-implementer/skills/ergora-dev-implementer/SKILL.md").read_text(encoding="utf-8")
-    rev_skill = (presets_root / "agents/ergora-dev-reviewer/skills/ergora-dev-reviewer/SKILL.md").read_text(encoding="utf-8")
+    struct_skill = (presets_root / "agents/ergora-structure-quality-reviewer/skills/ergora-structure-quality-reviewer/SKILL.md").read_text(encoding="utf-8")
+    corr_skill = (presets_root / "agents/ergora-correctness-test-reviewer/skills/ergora-correctness-test-reviewer/SKILL.md").read_text(encoding="utf-8")
     assert "reusable check or smoke command on Round 1" in impl_skill
     assert "context compaction or a review-triggered revision reopen" in impl_skill
     assert "baseline health check before stacking new edits" in impl_skill
-    assert "checklist_results" not in rev_skill
-    assert "Acceptance Checklist" not in rev_skill
+    for rev_skill in (struct_skill, corr_skill):
+        assert "checklist_results" not in rev_skill
+        assert "Acceptance Checklist" not in rev_skill

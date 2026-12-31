@@ -3308,8 +3308,10 @@ def test_exp_compare_declared_arm_digests_grader_validation_and_transitive_prese
     digests = staged["incumbent"].digests()
     closure_ids = {(ref["kind"], ref["id"]) for ref in digests["dependency_closure"]}
     assert ("workflow", "ergora-dev-loop") in closure_ids
+    assert ("workflow", "ergora-orthogonal-review-compact") in closure_ids
     assert ("agent", "ergora-dev-implementer") in closure_ids
-    assert ("agent", "ergora-dev-reviewer") in closure_ids
+    assert ("agent", "ergora-structure-quality-reviewer") in closure_ids
+    assert ("agent", "ergora-correctness-test-reviewer") in closure_ids
 
 
 

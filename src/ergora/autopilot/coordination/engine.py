@@ -967,7 +967,7 @@ def _prepare_start_admission(
     if previewed["instances"][0].get("completion", {}).get("continue_after_failure"):
         raise ValueError("Autopilot cannot honor continue_after_failure; run via `ergora workflow plumbing run`")
     declared_leaves = _scheduler.extract_leaves(previewed)
-    bundled = next((item for item in preset_map.values() if previewed["root"] in item["workflows"]), {})
+    bundled = workflow_definitions.preset_for_workflow(preset_map, previewed["root"], preset_id=preset_id) or {}
     if preset_id and preset_id != bundled.get("id"):
         raise ValueError("Installed workflow differs from the pinned preset root")
     admission_meta = _initial_admission_meta(previewed["root"], declared_leaves, preset_map)

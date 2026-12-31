@@ -1570,11 +1570,21 @@ def test_troubleshooting_2400_seconds_keeps_required_review_time(sprint):
             commit_files(repo, "Repair", {"model.py": "value = 4\n"})
             now[0] += req["hard_timeout_seconds"]
             return {"status": "succeeded", "summary": "Reproduced and fixed"}
-        return {"status": "succeeded", "verdict": "approve", "summary": "Verified independently"}
+        return {
+            "status": "succeeded",
+            "verdict": "approve",
+            "summary": "Verified independently",
+            "result": {
+                "summary": "Verified independently",
+                "decision": "approve",
+                "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})},
+            },
+        }
 
     run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner, clock=lambda: now[0]))
     assert run["status"] == "completed", run.get("stop_reason")
-    assert grants == [("develop", 1800), ("review", 600)]
+    assert grants[0] == ("develop", 1800)
+    assert sorted(grants[1:]) == [("review/correctness-and-tests", 600), ("review/structure-and-quality", 600)]
     previous_writer, interrupted_review = 2315.8296, 84.2328
     assert 2400 - previous_writer < interrupted_review < grants[1][1]
 
@@ -1588,8 +1598,17 @@ def test_troubleshooting_wait_preserves_short_writer_grant(sprint):
     windows = []
 
     def runner(req):
-        if req["leaf"]["short_path"] == "review":
-            return {"status": "succeeded", "verdict": "approve", "summary": "Confirmed the fix"}
+        if req["leaf"]["role"] == "reviewer":
+            return {
+                "status": "succeeded",
+                "verdict": "approve",
+                "summary": "Confirmed the fix",
+                "result": {
+                    "summary": "Confirmed the fix",
+                    "decision": "approve",
+                    "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})},
+                },
+            }
         windows.append(req["campaign_time"])
         if len(windows) == 1:
             commit_files(repo, "Repair", {"model.py": "value = 5\n"})

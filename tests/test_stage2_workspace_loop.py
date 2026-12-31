@@ -273,7 +273,15 @@ def test_custom_downstream_view_depends_on_workspace_read_grant(tmp_path: Path) 
         engine.start_run(state, raw_config=config, options=options)
 
     doc["id"] = "artifact-only-review"
-    doc["nodes"][1]["permissions"]["read"].remove("workspace")
+    compact_ref = doc["nodes"][1]["ref"]
+    compact_doc = workflow_definitions.get(state, compact_ref["id"], compact_ref["version"])["definition"]
+    doc["nodes"][1] = {
+        **compact_doc["nodes"][0],
+        "id": "review",
+        "depends_on": ["develop"],
+        "inputs": doc["nodes"][1]["inputs"],
+        "permissions": {**compact_doc["nodes"][0]["permissions"], "read": ["definitions"]},
+    }
     manifest.write_text(json.dumps(doc), encoding="utf-8")
     workflow_definitions.import_bundle(state, bundle)
     admitted = engine.start_run(state, raw_config={**config, "workflow": doc["id"]}, options=options)
@@ -1407,7 +1415,7 @@ def test_direct_producer_repo_view_beats_stale_initial_and_transitive_and_feedba
             evidence_drop_dir=None,
         ),
     )
-    review_leaf = next(item for item in run["leaves"] if item["path"] == "root/review")
+    review_leaf = next(item for item in run["leaves"] if item["role"] == "reviewer")
     run["node_states"]["root/develop"]["workspace_artifact"] = art_b
     # Pass direct producer first and transitive ancestor second (matching _dispatch.py order).
     _, selected_view = _views.leaf_read_grants(
@@ -1503,7 +1511,9 @@ def _compose_forge(state, tmp_path, *, dev=False):
     if dev:
         nodes = [wf.child("dev", dev_root), forge]
     else:
-        author, reviewer = workflow_definitions.get(state, dev_root["id"], dev_root["version"])["definition"]["nodes"]
+        author, review_node = workflow_definitions.get(state, dev_root["id"], dev_root["version"])["definition"]["nodes"]
+        compact_doc = workflow_definitions.get(state, review_node["ref"]["id"], review_node["ref"]["version"])["definition"]
+        reviewer = compact_doc["nodes"][0]
         prepare = {**wf.leaf("prepare", author["ref"]), "role": "implementer"}
         forge["depends_on"] = ["prepare"]
         notes = {**wf.leaf("notes", author["ref"]), "role": "implementer", "depends_on": ["prepare"]}
@@ -1529,6 +1539,17 @@ def test_composed_forge_settles_against_its_own_writer(workspace_project, tmp_pa
     def runner(req):
         path = req["leaf"]["path"]
         if req["leaf"]["role"] == "reviewer":
+            if req["leaf"].get("response_contract") == "engineering-review-v1":
+                return {
+                    "status": "succeeded",
+                    "summary": "Reviewed",
+                    "verdict": "approve",
+                    "result": {
+                        "summary": "Reviewed",
+                        "decision": "approve",
+                        "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})},
+                    },
+                }
             return {"status": "succeeded", "summary": "Reviewed", "verdict": "approve"}
         if path != "root/dev/develop":
             commit_files(repo, "Pack", {"proposal.txt": "Pack"})
@@ -1539,7 +1560,7 @@ def test_composed_forge_settles_against_its_own_writer(workspace_project, tmp_pa
         "workspace_dir": str(repo), "auto_accept": False,
     }, options=engine.StartOptions(leaf_runner=runner, acceptance_command=forge_host.command, counterfactual_provider=forge_host))
     assert paused["status"] == "awaiting_acceptance", paused.get("pending_decision")
-    assert len(paused["acceptance_report"]["review_verdicts"]) == 2
+    assert len(paused["acceptance_report"]["review_verdicts"]) == 3
     assert "approve" in paused["pending_decision"]["options"]
     with pytest.raises(ValueError, match="unique workspace writer"):
         graph_contracts.admit_workflow_topology(paused["leaves"], runtime_kind="workspace-loop")
@@ -2299,8 +2320,15 @@ def _assert_dispatch_binds_host_checks(cold, rid, reviewer):
 def test_custom_required_host_check_binds_dispatch_snapshot(workspace_project, tmp_path):
     state, repo, head = workspace_project
     root = workflow_definitions.install_preset(state, "dev-loop")["root"]
-    writer, reviewer = workflow_definitions.get(state, root["id"], root["version"])["definition"]["nodes"]
-    reviewer["required_host_check"] = "package.integrity"
+    writer, review_node = workflow_definitions.get(state, root["id"], root["version"])["definition"]["nodes"]
+    compact_doc = workflow_definitions.get(state, review_node["ref"]["id"], review_node["ref"]["version"])["definition"]
+    reviewer = {
+        **compact_doc["nodes"][0],
+        "id": "review",
+        "depends_on": ["develop"],
+        "inputs": review_node["inputs"],
+        "required_host_check": "package.integrity",
+    }
     workflow = _install_composition(state, tmp_path, [writer, reviewer])
 
     def runner(request):
@@ -2416,7 +2444,7 @@ def test_reviewer_rejects_stale_and_unidentified_workspace_views(workspace_proje
         workspace_project, schema_version=1, auto_accept=False, inputs={"repo_view": {"commit": base}},
     )
     identity = ws_identity.verify_workspace_identity(repo, None, check_git_root=True)
-    reviewer = next(item for item in run["leaves"] if item["path"] == "root/review")
+    reviewer = next(item for item in run["leaves"] if item["role"] == "reviewer")
 
     def capture(instance, attempt, round_num, start):
         request = ws_identity.CaptureRequest(
@@ -2457,7 +2485,7 @@ def test_workspace_reviewer_requires_mcp_even_without_initial_repo_view(workspac
     _, _, base = workspace_project
     _, run = _admit_loop(workspace_project, schema_version=1, auto_accept=False, inputs={"repo_view": {"commit": base}})
     run["initial_context"].pop("repo_view")
-    reviewer = next(item for item in run["leaves"] if item["path"] == "root/review")
+    reviewer = next(item for item in run["leaves"] if item["role"] == "reviewer")
     assert _agent_receipts.requires_mcp_receipt(run, reviewer) is True
 
 
@@ -2765,7 +2793,14 @@ def test_stage2_workspace_retry_failed_preserves_wip_on_writer_timeout(tmp_path:
             subprocess.run(["git", "add", "wip_feature.py"], cwd=ws, check=True)
             subprocess.run(["git", "commit", "-qm", "resume wip cleanly"], cwd=ws, check=True)
             return {"status": "succeeded", "result": {"summary": "Resumed WIP and committed"}}
-        return {"status": "succeeded", "result": {"summary": "Verified resumed WIP", "decision": "approve"}}
+        return {
+            "status": "succeeded",
+            "result": {
+                "summary": "Verified resumed WIP",
+                "decision": "approve",
+                "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})},
+            },
+        }
 
     failed_a = engine.start_run(
         state_a,
@@ -2817,7 +2852,11 @@ def test_stage2_workspace_retry_failed_preserves_wip_on_writer_timeout(tmp_path:
 
     resumed_a = engine.retry_failed_run(state_a, failed_a["run_id"], leaf_runner=writer_timeout_once)
     assert orig_input_dir_a and resumed_a["status"] == "completed" and resumed_a["round"] == 1
-    assert calls_a == {"root/develop": 2, "root/review": 1}
+    assert calls_a == {
+        "root/develop": 2,
+        "root/review/structure-and-quality": 1,
+        "root/review/correctness-and-tests": 1,
+    }
     assert seen_retry_task and "- Retry Context:" in seen_retry_task[0] and "leaf_timeout" in seen_retry_task[0]
     assert resumed_a["feedback_notes"] == []
     assert (repo_a / "wip_feature.py").exists()
@@ -2832,6 +2871,8 @@ def test_stage2_workspace_retry_failed_preserves_completed_writer(tmp_path: Path
     projects.create(state_b, "retry-b", repo_b)
     calls_b: dict[str, int] = {}
 
+    target_rev = "root/review/structure-and-quality"
+
     def reviewer_timeout_once(attempt: dict[str, Any]) -> dict[str, Any]:
         path = attempt["leaf"]["path"]
         calls_b[path] = calls_b.get(path, 0) + 1
@@ -2839,9 +2880,16 @@ def test_stage2_workspace_retry_failed_preserves_completed_writer(tmp_path: Path
             ws = attempt["workspace_dir"]
             commit_files(ws, "clean fix", {"clean_fix.py": "OK = True\n"})
             return {"status": "succeeded", "result": {"summary": "Committed clean fix"}}
-        if calls_b[path] == 1:
+        if path == target_rev and calls_b[path] == 1:
             return {"status": "timed_out", "error": "Reviewer idle timeout", "timeout_reason": "inactivity"}
-        return {"status": "succeeded", "result": {"summary": "Approved on retry", "decision": "approve"}}
+        return {
+            "status": "succeeded",
+            "result": {
+                "summary": "Approved on retry",
+                "decision": "approve",
+                "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})},
+            },
+        }
 
     failed_b = engine.start_run(
         state_b,
@@ -2857,8 +2905,8 @@ def test_stage2_workspace_retry_failed_preserves_completed_writer(tmp_path: Path
     )
     assert failed_b["status"] == "failed"
     assert failed_b["node_states"]["root/develop"]["status"] == "completed"
-    assert failed_b["node_states"]["root/review"]["status"] == "failed"
-    record_native_failure(state_b, failed_b, "root/review", "timed_out")
+    assert failed_b["node_states"][target_rev]["status"] == "failed"
+    record_native_failure(state_b, failed_b, target_rev, "timed_out")
 
     # Tampering with completed writer's sealed workspace sidecar OR repo_view metadata must block reviewer retry before mutating state.
     run_dir_b = _store.run_dir(state_b, failed_b["run_id"])
@@ -2882,7 +2930,7 @@ def test_stage2_workspace_retry_failed_preserves_completed_writer(tmp_path: Path
     repo_meta_b.chmod(0o400)
     with pytest.raises(ValueError, match="Workspace repository view differs from its original capture"):
         engine.retry_failed_run(state_b, failed_b["run_id"], leaf_runner=reviewer_timeout_once)
-    assert engine.inspect_run(state_b, failed_b["run_id"])["node_states"]["root/review"]["last_run_id"] == failed_b["node_states"]["root/review"]["last_run_id"]
+    assert engine.inspect_run(state_b, failed_b["run_id"])["node_states"][target_rev]["last_run_id"] == failed_b["node_states"][target_rev]["last_run_id"]
     repo_meta_b.chmod(0o600)
     repo_meta_b.write_bytes(orig_repo_meta)
     repo_meta_b.chmod(0o400)
@@ -2898,7 +2946,7 @@ def test_stage2_workspace_retry_failed_preserves_completed_writer(tmp_path: Path
     repo_root_b.chmod(0o500)
     with pytest.raises(ValueError, match="Repository materialization"):
         engine.retry_failed_run(state_b, failed_b["run_id"], leaf_runner=reviewer_timeout_once)
-    assert engine.inspect_run(state_b, failed_b["run_id"])["node_states"]["root/review"]["last_run_id"] == failed_b["node_states"]["root/review"]["last_run_id"]
+    assert engine.inspect_run(state_b, failed_b["run_id"])["node_states"][target_rev]["last_run_id"] == failed_b["node_states"][target_rev]["last_run_id"]
     repo_root_b.chmod(0o700)
     member_b.chmod(0o600)
     member_b.write_bytes(orig_member)
@@ -2923,7 +2971,7 @@ def test_stage2_workspace_retry_failed_preserves_completed_writer(tmp_path: Path
     try:
         with pytest.raises(ValueError, match="object ID"):
             engine.retry_failed_run(state_b, failed_b["run_id"], leaf_runner=reviewer_timeout_once)
-        assert engine.inspect_run(state_b, failed_b["run_id"])["node_states"]["root/review"]["last_run_id"] == failed_b["node_states"]["root/review"]["last_run_id"]
+        assert engine.inspect_run(state_b, failed_b["run_id"])["node_states"][target_rev]["last_run_id"] == failed_b["node_states"][target_rev]["last_run_id"]
     finally:
         loose_blob.write_bytes(orig_loose)
         loose_blob.chmod(0o444)
@@ -2952,7 +3000,7 @@ def test_stage2_workspace_retry_failed_preserves_completed_writer(tmp_path: Path
 
     resumed_b = engine.retry_failed_run(state_b, failed_b["run_id"], leaf_runner=reviewer_timeout_once)
     assert resumed_b["status"] == "completed" and resumed_b["round"] == 1
-    assert calls_b == {"root/develop": 1, "root/review": 2}
+    assert calls_b["root/develop"] == 1 and calls_b[target_rev] == 2
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Sealed read-only artifact verification requires Linux")
@@ -3203,7 +3251,14 @@ def test_workspace_attempt_owner_and_interrupted_retry_head(tmp_path, monkeypatc
         if attempt["leaf"]["path"] == "root/develop":
             seen_resumed_task.append(attempt["task_text"])
             return {"status": "succeeded", "result": {"summary": "Resumed"}}
-        return {"status": "succeeded", "result": {"summary": "Approved", "decision": "approve"}}
+        return {
+            "status": "succeeded",
+            "result": {
+                "summary": "Approved",
+                "decision": "approve",
+                "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})},
+            },
+        }
 
     advanced = engine.advance_run(state_env, failed_env["run_id"], leaf_runner=resume_runner)
     assert advanced["status"] == "completed"
@@ -3974,16 +4029,26 @@ def test_review_timeout_requires_admitted_policy_even_with_matching_preset(works
 def test_reviewer_retry_checks_admission_before_changing_failed_state(workspace_project) -> None:
     state, repo, _ = workspace_project
     review_attempts = 0
+    target_rev = "root/review/structure-and-quality"
 
     def fail_review_once(attempt):
         nonlocal review_attempts
-        if attempt["leaf"]["path"] == "root/develop":
+        path = attempt["leaf"]["path"]
+        if path == "root/develop":
             commit_files(repo, "commit fix", {"fix.py": "X = 1\n"})
             return {"status": "succeeded", "result": {"summary": "Committed"}}
-        review_attempts += 1
-        if review_attempts == 1:
-            return {"status": "failed", "error": "transient review crash"}
-        return {"status": "succeeded", "result": {"summary": "Approved", "decision": "approve"}}
+        if path == target_rev:
+            review_attempts += 1
+            if review_attempts == 1:
+                return {"status": "failed", "error": "transient review crash"}
+        return {
+            "status": "succeeded",
+            "result": {
+                "summary": "Approved",
+                "decision": "approve",
+                "artifacts": {"response": json.dumps({"findings": [], "evidence": ["verified"], "limitations": []})},
+            },
+        }
 
     failed = engine.start_run(
         state,
@@ -3995,14 +4060,14 @@ def test_reviewer_retry_checks_admission_before_changing_failed_state(workspace_
     )
     assert failed["status"] == "failed"
     run_id = failed["run_id"]
-    record_native_failure(state, failed, "root/review", "failed")
+    record_native_failure(state, failed, target_rev, "failed")
     for fault, reason in (
         ("timeout", "timeout policies differ from the original admission"),
         ("dependencies", "dependencies differ from its frozen graph"),
     ):
         run_dir, run = _store.load_run_state(state, run_id)
         if fault == "timeout":
-            original = run["admission"]["resolved_timeouts"]["root/review"].pop("inactivity_timeout_seconds")
+            original = run["admission"]["resolved_timeouts"][target_rev].pop("inactivity_timeout_seconds")
         else:
             original = run["leaves"][1]["depends_on"]
             run["leaves"][1]["depends_on"] = []
@@ -4011,10 +4076,10 @@ def test_reviewer_retry_checks_admission_before_changing_failed_state(workspace_
         with pytest.raises(ValueError, match=reason):
             engine.retry_failed_run(state, run_id, leaf_runner=fail_review_once)
         _, after = _store.load_run_state(state, run_id)
-        assert after["status"] == after["node_states"]["root/review"]["status"] == "failed"
+        assert after["status"] == after["node_states"][target_rev]["status"] == "failed"
         assert review_attempts == 1
         if fault == "timeout":
-            after["admission"]["resolved_timeouts"]["root/review"]["inactivity_timeout_seconds"] = original
+            after["admission"]["resolved_timeouts"][target_rev]["inactivity_timeout_seconds"] = original
         else:
             after["leaves"][1]["depends_on"] = original
         with _store.state_lock(run_dir):
@@ -4025,7 +4090,7 @@ def test_reviewer_retry_checks_admission_before_changing_failed_state(workspace_
 
 @_LINUX_WORKSPACE
 @pytest.mark.parametrize(("workflow", "omitted", "leaf_count", "options", "decision_key", "reason"), [
-    ("dev-loop", "root/develop", 2, {}, "decision", "frozen manifest selection"),
+    ("dev-loop", "root/develop", 3, {}, "decision", "frozen manifest selection"),
     ("training-optimization-loop", "root/execute", 2,
      {"with_workspace": False, "budget": {"wall_seconds": 60, "max_concurrency": 2, "max_rounds": 1}},
      "verdict", "admitted leaf bindings|frozen (manifest|graph)"),
