@@ -145,6 +145,15 @@ def index_entry(contract: dict, pending: dict, observed: dict, bound: dict, arti
         row["score"] = paired._paired_score({**observed, "window_sha256": observed["scoring_window_digest"]})
         row["comparator_score"] = paired.comparator_score(observed)
         row["delta_score"] = row["score"] - row["comparator_score"]
+        if ci_summary := trial_custody.paired_ci_summary(observed, bound):
+            row["ci_summary"] = ci_summary
+    elif observed.get("paired_samples") and observed["status"] in ("numerical_rejected", "oom", "measured"):
+        row["raw_score"] = paired._paired_score({**observed, "window_sha256": observed["scoring_window_digest"]})
+        row["raw_comparator_score"] = paired.comparator_score(observed)
+    if "failed_comparison" in observed:
+        row["failed_comparison"] = dict(observed["failed_comparison"])
+    if "profile_summary" in observed:
+        row["profile_summary"] = observed["profile_summary"]
     if host_summary_ref is not None:
         row["host_summary_ref"] = host_summary_ref
     if "peak_hbm_gib" in observed:
@@ -439,11 +448,78 @@ def inventory(run: dict, through: int, opening: dict, head: str | None) -> dict:
             **{key: anchor[key] for key in ("candidate_commit", "candidate_ref", "measurement_ref", "peak_hbm_gib", "comparator_commit") if key in anchor},
             "comparator_matches_head": anchor["comparator_commit"] == head,
         }
+
+    # Identify up to 2 non-advancing numerical_rejected/oom commits whose raw_score or peak_hbm_gib beat incumbent.
+    head_scores = [r["score"] for r in contract_comparable if r.get("candidate_commit") == head and "score" in r]
+    if head_scores:
+        incumbent_score: float | None = best(head_scores)
+    else:
+        comp_scores = [r["comparator_score"] for r in comparable if "comparator_score" in r]
+        incumbent_score = comp_scores[-1] if comp_scores else None
+    head_hbms = [r["peak_hbm_gib"] for r in contract_comparable if r.get("candidate_commit") == head and "peak_hbm_gib" in r]
+    incumbent_hbm: float | None = min(head_hbms) if head_hbms else None
+
+    near_miss_by_commit: dict[str, tuple[tuple[int, float, float, int], dict]] = {}
+    for idx, row in enumerate(rows):
+        if (
+            row.get("contract_sha256") != contract
+            or row.get("status") not in ("numerical_rejected", "oom")
+            or row.get("verified_gain") is True
+            or not row.get("candidate_ref")
+            or row.get("candidate_commit") == head
+        ):
+            continue
+        beats_score = False
+        score_margin = 0.0
+        if "raw_score" in row:
+            baseline = (
+                row["raw_comparator_score"]
+                if row.get("comparator_commit") == head and "raw_comparator_score" in row
+                else incumbent_score
+            )
+            if baseline is not None and baseline > 0:
+                if direction == "at_most":
+                    beats_score = row["raw_score"] < baseline
+                    score_margin = (baseline - row["raw_score"]) / baseline
+                else:
+                    beats_score = row["raw_score"] > baseline
+                    score_margin = (row["raw_score"] - baseline) / baseline
+        beats_hbm = bool(
+            incumbent_hbm is not None
+            and "peak_hbm_gib" in row
+            and row["peak_hbm_gib"] < incumbent_hbm
+        )
+        if not (beats_score or beats_hbm):
+            continue
+        rank = (
+            0 if beats_score else 1,
+            -score_margin if beats_score else 0.0,
+            float(row["peak_hbm_gib"]) if "peak_hbm_gib" in row else float("inf"),
+            -idx,
+        )
+        entry = {
+            k: row[k]
+            for k in (
+                "candidate_commit", "candidate_ref", "measurement_ref", "status",
+                "raw_score", "raw_comparator_score", "peak_hbm_gib", "failed_comparison",
+            )
+            if k in row
+        }
+        commit = row["candidate_commit"]
+        prev = near_miss_by_commit.get(commit)
+        if prev is None or rank < prev[0]:
+            near_miss_by_commit[commit] = (rank, entry)
+    repairable_near_miss = [
+        item for _, item in sorted(near_miss_by_commit.values(), key=lambda pair: pair[0])[:2]
+    ]
+
     window = run["admission"].get("ledger_window") or len(rows)
-    keys = ("op_id", "measurement_ref", "candidate_commit", "configuration_ref", "measurement_role", "status",
-            "score", "comparator_score", "delta_score", "peak_hbm_gib",
-            "verified_gain", "control_refs", "warning_signatures_sha256")
+    keys = ("op_id", "measurement_ref", "candidate_commit", "candidate_ref", "configuration_ref", "measurement_role",
+            "status", "score", "comparator_score", "delta_score", "raw_score", "raw_comparator_score",
+            "peak_hbm_gib", "verified_gain", "ci_summary", "failed_comparison", "profile_summary",
+            "control_refs", "warning_signatures_sha256")
     return {**opening, "reference_anchors": anchors,
+            **({"repairable_near_miss": repairable_near_miss} if repairable_near_miss else {}),
             "trial_measurements": [{k: row[k] for k in keys if k in row} for row in rows[-window:]]}
 
 

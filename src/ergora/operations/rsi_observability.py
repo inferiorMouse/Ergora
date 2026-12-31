@@ -1335,8 +1335,8 @@ def scaffold_forge_from_opportunity(
         "reasoning_mode": "<REASONING_MODE>",
         "effort": "<EFFORT>",
         "sampling": {"temperature": 0},
-        "repeats": 1,
-        "min_repeats": 1,
+        "repeats": 3,
+        "min_repeats": 3,
         "budget_micros": 10_000_000,
         "wall_seconds": 600.0,
     }

@@ -3299,3 +3299,124 @@ def test_optimization_risk_flags_surface_only_on_measurement_runs_as_advisory(tm
     assert {item["code"] for item in manifest["optimization_risk_flags"]} == codes
     ws_evidence.verify_host_summary(meas_dir, contract, manifest, None)
 
+
+@pytest.mark.parametrize("non_advance_label", ["oom", "miss"])
+def test_deterministic_non_advancing_milestone_fast_settles_without_llm_review(sprint, non_advance_label):
+    """Non-advancing milestone shots discard directly to incumbent without LLM review, and pass cold replay."""
+    state, repo, base, config = sprint
+    config["budget"]["max_rounds"] = 2
+    config["measurement_contract"]["shot_limit"] = 4
+    reviews, writer_rounds, candidates, ledgers = [], [], [], []
+
+    def runner(req):
+        if req["leaf"]["short_path"] == "review":
+            reviews.append(req["round"])
+            return _review(req, "advance_incumbent")
+        writer_rounds.append(req["round"])
+        ledgers.append(_ledger(req))
+        head = commit_files(repo, f"Round {req['round']}", {"model.py": f"VALUE = {50 + req['round']}\n"})
+        candidates.append(head)
+        if req["round"] == 1:
+            return _writer(head, "milestone", non_advance_label)
+        return _writer(head, "milestone", "matched")
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "completed", run.get("stop_reason")
+    assert writer_rounds == [1, 2]
+    # Round 1 skipped LLM review; Round 2 promoted through independent LLM review!
+    assert reviews == [2]
+    assert run["working_incumbent_head"] == candidates[1]
+    assert identity.git_head(repo) == candidates[1]
+
+    archive, = run["round_history"]
+    assert archive["partial"] is True
+    assert "settlement" not in archive
+    assert archive["node_states"]["root/review"]["last_run_id"] is None
+    skip = archive["review_skip"]
+    assert skip["reason"] == "deterministic_non_advancing_milestone"
+    assert skip["candidate_disposition"] == "discard_to_incumbent"
+    assert skip["measured_candidate"] == candidates[0]
+    assert skip["comparator_commit"] == base
+    assert skip["working_incumbent_head"] == base
+    assert git(repo, "rev-parse", skip["abandoned_ref"]) == candidates[0]
+
+    # Round 2 ledger saw the fast-settled discard in trajectory and started from incumbent.
+    assert ledgers[1]["working_incumbent_head"] == base
+    assert ledgers[1]["trajectory"][0]["candidate_disposition"] == "discard_to_incumbent"
+    assert ledgers[1]["trajectory"][0]["measured_candidate"] == candidates[0]
+
+    # Cold verification passes cleanly and rejects any forged review_skip tampering (including abandoned_ref!).
+    directory, cold = _store.load_run_state(State(state.root), run["run_id"])
+    assert cold["working_incumbent_head"] == candidates[1]
+    assert not list(directory.glob("*rollback*json"))
+    for field, forged in (
+        ("working_incumbent_head", candidates[0]),
+        ("abandoned_ref", f"refs/ergora/abandoned/{run['run_id']}/r99"),
+        ("abandoned_ref", "refs/heads/main"),
+    ):
+        tampered = json.loads(json.dumps(cold))
+        tampered["round_history"][0]["review_skip"][field] = forged
+        with pytest.raises(ValueError, match="deterministic non-advancing milestone"):
+            _rounds.incumbent_at(tampered, 2, _rounds.trial_slots(tampered))
+    # Cold replay also rejects a review_skip archive if an unmaterialized assumption_challenges entry is present.
+    tampered_challenge = json.loads(json.dumps(cold))
+    tampered_challenge["round_history"][0]["assumption_challenges"] = [{"subject": "parity"}]
+    with pytest.raises(ValueError, match="deterministic non-advancing milestone"):
+        _rounds.incumbent_at(tampered_challenge, 2, _rounds.trial_slots(tampered_challenge))
+
+
+def test_non_advancing_milestone_with_risk_flags_still_runs_llm_review(sprint):
+    """Deterministic fast-settle never bypasses review when optimization_risk_flags are present."""
+    state, repo, base, config = sprint
+    config["budget"]["max_rounds"] = 2
+    config["measurement_contract"]["shot_limit"] = 4
+    reviews = []
+
+    def runner(req):
+        if req["leaf"]["short_path"] == "review":
+            reviews.append(req["round"])
+            return _review(req, "discard_to_incumbent", "request-changes")
+        head = commit_files(repo, f"Risky {req['round']}", {
+            "model.py": f"loss_scale = 4096\nVALUE = {req['round']}\n",
+        })
+        return _writer(head, "milestone", "miss")
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    assert reviews == [1, 2]
+    assert "review_skip" not in run["round_history"][0]
+    assert run["working_incumbent_head"] == base
+
+
+def test_non_advancing_milestone_with_unmaterialized_assumption_challenge_still_runs_llm_review(sprint):
+    """An unmaterialized writer assumption_challenge (even if advisory/unholdable) must block milestone fast-settle."""
+    state, repo, base, config = sprint
+    config["budget"]["max_rounds"] = 2
+    config["measurement_contract"]["shot_limit"] = 4
+    reviews = []
+
+    def runner(req):
+        if req["leaf"]["short_path"] == "review":
+            reviews.append(req["round"])
+            return _review(req, "discard_to_incumbent", "request-changes")
+        head = commit_files(repo, f"Challenged {req['round']}", {"model.py": f"VALUE = {200 + req['round']}\n"})
+        ledger = _ledger(req)
+        base_result = measure_request(head, "milestone", configuration="miss")
+        payload = {
+            **json.loads(base_result["artifacts"]["response"]),
+            "assumption_challenge": {
+                "subject": "parity",
+                "contract_sha256": ledger["contract_sha256"],
+                "claim": "Advisory observation on comparison window.",
+                "evidence_refs": [],
+                "requested_change": "Review comparison assumptions.",
+            },
+        }
+        return {"status": "succeeded", "result": {"artifacts": {"response": json.dumps(payload)}}}
+
+    run = engine.start_run(state, raw_config=config, options=engine.StartOptions(leaf_runner=runner))
+    assert run["status"] == "awaiting_acceptance", run.get("stop_reason")
+    assert reviews == [1, 2]
+    assert "review_skip" not in run["round_history"][0]
+    assert run["working_incumbent_head"] == base
+

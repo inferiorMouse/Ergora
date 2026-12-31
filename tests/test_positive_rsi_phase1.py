@@ -2908,6 +2908,7 @@ def test_scaffold_forge_manifest_schema_valid_cases_arms_and_model_id(tmp_path, 
     assert "+" not in tpl_2arm["model_id"]
     assert tpl_2arm["model_id"] == "<MODEL_ID>"
     assert tpl_2arm["observed_model_regimes"] == ["antigravity-cli/gemini-4-neon-high", "codex/gpt-5.4"]
+    assert tpl_2arm["repeats"] == 3 and tpl_2arm["min_repeats"] == 3
     assert len(tpl_2arm["cases"]) == 2
     for idx, raw_case in enumerate(tpl_2arm["cases"]):
         assert raw_case["kind"] in forge._KINDS

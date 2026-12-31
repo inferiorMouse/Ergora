@@ -127,11 +127,13 @@ def test_trial_opening_projects_compact_factual_stagnation_advisory():
             "triggering_receipt_sha256": "d" * 64,
             "key": key,
             "advisory_only": True,
-            "recommended_action": "ergora-design-council",
+            "recommended_action": "ergora-training-optimization-fork",
         },
         "measurement_cohort": {
             "cohort_id": cohort_id,
             "comparable_non_improvements": 2,
+            "oom_streak": 1,
+            "numerical_rejection_streak": 0,
             "recent_misses": ["r1/m1", "r1/m3"],
             "same_nonempty_warnings": True,
         },
@@ -141,8 +143,10 @@ def test_trial_opening_projects_compact_factual_stagnation_advisory():
     assert proj == {
         "key": key,
         "advisory_only": True,
-        "recommended_action": "ergora-design-council",
+        "recommended_action": "ergora-training-optimization-fork",
         "comparable_non_improvements": 2,
+        "oom_streak": 1,
+        "numerical_rejection_streak": 0,
         "direction": "at_most",
         "recent_misses": ["r1/m1", "r1/m3"],
         "same_nonempty_warnings": True,
@@ -323,3 +327,130 @@ def test_patch_history_detects_trial_settlement_constraints_and_inplace_narrow_c
     assert patch_history_notice([_ws_round(1, ["app.py"]), _ws_round(2, ["app.py"])], _WRITER, 3) is None
     ws_notice = patch_history_notice([_ws_round(1, ["app.py"]), _ws_round(2, ["app.py"]), _ws_round(3, ["app.py"])], _WRITER, 4)
     assert ws_notice == 'Patch history — narrow-file churn across rounds 1-3 without advance on "app.py".'
+
+
+def test_index_entry_and_inventory_preserve_near_miss_and_profile_telemetry():
+    contract_sha = _BASE_CONTRACT["contract_sha256"]
+    h0 = _BASE_CONTRACT["comparator_commit"]
+    c_fast_rej = "1" * 40
+    c_slow_rej = "2" * 40
+    c_low_hbm_oom = "3" * 40
+    c_screen = "4" * 40
+
+    prof = {
+        "bottleneck_class": "compute_bound",
+        "top_kernels": ["fused_gemm (55%)"],
+        "gpu_busy_pct": 94.0,
+        "sol_compute_pct": 81.0,
+    }
+    failed_cmp = {"subject": "parity", "absolute_error": 0.015, "other_checks_passed": True}
+
+    def _build_entry(ordinal: int, candidate: str, *, status: str, role: str = "comparable", **overrides) -> dict:
+        shot = _shot(ordinal, candidate=candidate, status=status, **overrides)
+        contract = {
+            **shot,
+            "configuration_ref": "screen" if role == "search_only" else "matched",
+            "purpose": "trial",
+            "measurement_role": role,
+            "authenticated_receipts": {shot["op_id"]: canonical_sha256(shot)},
+        }
+        pending = {
+            "op_id": shot["op_id"],
+            "attempt_id": f"{ordinal:032x}",
+            "contract_ref": "c" * 64,
+            "request_sha256": shot["request_sha256"],
+            "provider": "pinned_local_verifier",
+        }
+        return _measurement_history.index_entry(
+            contract, pending, shot, contract, "a" * 64, "b" * 64,
+        )
+
+    # Fast numerical_rejected near-miss (beats baseline 100ms -> 82ms, plus profiler summary & failed_comparison).
+    row_fast_rej = _build_entry(
+        1, c_fast_rej, status="numerical_rejected",
+        paired_samples=[[100.0, 82.0], [100.0, 82.0]],
+        peak_hbm_gib=44.0,
+        failed_comparison=failed_cmp,
+        profile_summary=prof,
+    )
+    assert row_fast_rej["verified_gain"] is None
+    assert not row_fast_rej.keys() & {"score", "comparator_score", "delta_score"}
+    assert row_fast_rej["raw_score"] == 82.0 and row_fast_rej["raw_comparator_score"] == 100.0
+    assert row_fast_rej["failed_comparison"] == failed_cmp
+    assert row_fast_rej["profile_summary"] == prof
+    assert row_fast_rej["candidate_ref"].endswith("/r1/m1")
+
+    # Slower numerical_rejected (worse than baseline, higher HBM) must NOT appear in repairable_near_miss.
+    row_slow_rej = _build_entry(
+        2, c_slow_rej, status="numerical_rejected",
+        paired_samples=[[100.0, 125.0], [100.0, 125.0]],
+        peak_hbm_gib=78.0,
+        failed_comparison=failed_cmp,
+    )
+    # Search-only screen preserves raw_score without entering repairable_near_miss.
+    row_screen = _build_entry(
+        3, c_screen, status="measured", role="search_only",
+        paired_samples=[[100.0, 75.0]], peak_hbm_gib=30.0,
+    )
+    assert row_screen["verified_gain"] is None and row_screen["raw_score"] == 75.0
+
+    # Incumbent baseline measured shot establishing incumbent HBM=60 GiB, plus an OOM with lower peak HBM (40 GiB).
+    row_inc = _build_entry(4, h0, status="measured", paired_samples=[[100.0, 100.0]], peak_hbm_gib=60.0)
+    # For incumbent peak_hbm_gib anchor, include a comparable shot whose candidate_commit == h0 via earlier advance.
+    row_inc_comp = {**row_inc, "verified_gain": True, "score": 100.0, "comparator_score": 105.0, "delta_score": -5.0}
+    row_low_hbm_oom = _build_entry(
+        5, c_low_hbm_oom, status="oom", paired_samples=None, peak_hbm_gib=40.0,
+    )
+    row_low_hbm_oom.pop("raw_score", None)
+    row_low_hbm_oom.pop("raw_comparator_score", None)
+
+    run = {
+        "round": 2,
+        "admission": {
+            "measurement_contract": {
+                "direction": "at_most",
+                "measurement_roles": {"matched": "comparable", "screen": "search_only"},
+            },
+        },
+        "round_history": [{"round": 1, "trial_measurements": [row_fast_rej, row_slow_rej, row_screen, row_inc_comp, row_low_hbm_oom]}],
+        "trial_measurements": [],
+    }
+    inv = _measurement_history.inventory(run, 2, {"count": 5, "contract_sha256": contract_sha}, h0)
+    near_misses = inv["repairable_near_miss"]
+    assert len(near_misses) == 2
+    assert near_misses[0]["candidate_commit"] == c_fast_rej
+    assert near_misses[0]["candidate_ref"].endswith("/r1/m1")
+    assert near_misses[0]["raw_score"] == 82.0
+    assert near_misses[0]["peak_hbm_gib"] == 44.0
+    assert near_misses[0]["failed_comparison"] == failed_cmp
+    assert near_misses[1]["candidate_commit"] == c_low_hbm_oom
+    assert near_misses[1]["peak_hbm_gib"] == 40.0
+    # Ledger trial_measurements also exposes profile_summary, raw_score, candidate_ref, failed_comparison.
+    tm0 = inv["trial_measurements"][0]
+    assert tm0["profile_summary"] == prof and tm0["raw_score"] == 82.0 and tm0["failed_comparison"] == failed_cmp
+    assert tm0["candidate_ref"].endswith("/r1/m1")
+
+
+def test_index_entry_attaches_ci_summary_when_paired_ci_computed():
+    shot = _shot(1, candidate="9" * 40, status="measured", paired_samples=[[100.0, 90.0]] * 6)
+    contract = {
+        **shot,
+        "configuration_ref": "matched",
+        "purpose": "milestone",
+        "require_paired_ci": True,
+        "min_relative_improvement": 0.05,
+        "authenticated_receipts": {shot["op_id"]: canonical_sha256(shot)},
+    }
+    pending = {
+        "op_id": shot["op_id"],
+        "attempt_id": "1" * 32,
+        "contract_ref": "c" * 64,
+        "request_sha256": shot["request_sha256"],
+        "provider": "pinned_local_verifier",
+    }
+    row = _measurement_history.index_entry(contract, pending, shot, contract, "a" * 64, "b" * 64)
+    assert row["verified_gain"] is True
+    assert row["ci_summary"]["status"] == "ok"
+    assert row["ci_summary"]["enforced"] is True
+    assert row["ci_summary"]["cleared"] is True
+    assert row["ci_summary"]["pair_count"] == 6

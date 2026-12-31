@@ -8,21 +8,25 @@ from typing import Any
 
 from ergora.autopilot.attempts import _agent_receipts, _completion
 from ergora.autopilot.inputs import _admission
-from ergora.autopilot.policy import _control_flow, profiles, slice_metrics, trial_custody
+from ergora.autopilot.policy import _control_flow, confirmation, profiles, slice_metrics, trial_custody
 from ergora.autopilot.policy._types import TERMINAL_STATUSES, ExecContext
 from ergora.autopilot.prompts import _task_context
 from ergora.autopilot.settlement import _acceptance, _challenges, _pauses, _preverify, _progression
 from ergora.autopilot.state import _checkpoints, _measurement_history, _store, external_ops
 from ergora.autopilot.state._rounds import (
+    _capture_exclusion,
     advancement_measurement,
+    has_round_assumption_challenge,
     incumbent_at,
     require_conclusive_check,
     trial_exclusion,
     trial_slots,
+    verified_shot,
 )
 from ergora.autopilot.workspace.execution import drops as ws_drops
 from ergora.autopilot.workspace.execution import rollback as ws_rollback
 from ergora.autopilot.workspace.git import identity as ws_identity
+from ergora.autopilot.workspace.receipts import acceptance as ws_acceptance
 from ergora.evidence.workspace import capture_complete, evidence_exclusion
 from ergora.review import findings, ledger, tiering
 from ergora.storage.assets import canonical_sha256
@@ -219,10 +223,95 @@ def sprint_boundary(ctx: ExecContext, run: dict) -> dict | None:
         except (OSError, ValueError) as error:
             return record_reconciliation(ctx, run, slots.writer, str(error))
     shot = run["trial_measurements"][-1]
-    if shot["purpose"] != "trial" or (writer["workspace_receipt"].get("acceptance_check") or {}).get("reused_attempt"):
-        return None
     receipt = writer["workspace_receipt"]
+    check = receipt.get("acceptance_check") or {}
+    if check.get("reused_attempt"):
+        return None
     candidate = receipt["round_end_head"]
+    incumbent = run["working_incumbent_head"]
+    has_challenge = has_round_assumption_challenge(run, writer, run=run)
+    if shot["purpose"] == "milestone":
+        if writer["last_run_id"] != shot["attempt_id"]:
+            return None
+        grant = run.get("revised_contract") or (run.get("admission") or {}).get("measurement_contract") or {}
+        role_map = grant.get("measurement_roles")
+        shot_role = shot.get("measurement_role") or confirmation.resolve_measurement_role(
+            shot["configuration_ref"], role_map,
+        )
+        command = (run.get("admission") or {}).get("acceptance_command")
+        try:
+            verdict_ok = (
+                isinstance(command, dict)
+                and ws_acceptance.producer_acceptance_verdict(receipt, command, "Trial writer") == "passed"
+            )
+        except (KeyError, ValueError):
+            verdict_ok = False
+        custody_ok = bool(
+            verdict_ok
+            and not _capture_exclusion(receipt)
+            and check.get("producer_kind") in trial_custody._INDEPENDENT
+            and check.get("measurement_ref") == shot["measurement_ref"]
+            and receipt.get("round_start_head") == incumbent
+        )
+        shots_exhausted = type(grant.get("shot_limit")) is int and run.get("shots_spent", 0) >= grant["shot_limit"]
+        if not trial_custody.should_skip_milestone_review(
+            purpose=shot["purpose"],
+            admitted_optimization_sprint=True,
+            round_end_head=candidate,
+            incumbent_commit=incumbent,
+            has_held_challenge=has_challenge,
+            is_final_delivery=run["round"] >= run["config"]["budget"]["max_rounds"] or shots_exhausted,
+            needs_reconciliation=bool(run.get("pending_measurement") or run.get("reconciliation")),
+            workspace_clean=ws_identity.verified_clean(receipt) and capture_complete(receipt),
+            measurement_status=shot["status"],
+            verified_gain=shot.get("verified_gain"),
+            has_contradictory_controls=bool(shot.get("control_refs")),
+            has_optimization_risk_flags=bool(check.get("optimization_risk_flags")),
+            custody_verified=custody_ok,
+            is_cold_final=confirmation.role_is_final(shot_role),
+        ):
+            return None
+        try:
+            leaf = next(item for item in run["leaves"] if item["path"] == slots.writer)
+            _completion.verify_completed_workspace_leaf(ctx.run_dir, run, leaf)
+            entering, _ = incumbent_at(run, run["round"], slots)
+            if entering != incumbent or receipt.get("round_start_head") != incumbent:
+                raise ValueError("Unverified or mismatched experiment workspace")
+            verified_shot(run, receipt, check)
+            workspace = Path(run["config"]["workspace_dir"])
+            context = run["initial_context"]
+            intent_id = canonical_sha256({"run": run["run_id"], "discard": run["round"]})[:16]
+            result = ws_rollback.rollback_workspace_to_commit(workspace, ws_rollback.WorkspaceRollbackRequest(
+                run_id=run["run_id"], from_round=run["round"], decision_id=intent_id, intent_dir=ctx.run_dir,
+                target_head=incumbent, expected_identity=context["workspace_identity"],
+                expected_abandoned_head=candidate, expected_branch=context["workspace_branch"],
+            ))
+            run["review_skip"] = skip = {
+                "reason": "deterministic_non_advancing_milestone",
+                "candidate_disposition": "discard_to_incumbent",
+                "round": run["round"],
+                "measured_candidate": candidate,
+                "comparator_commit": incumbent,
+                "working_incumbent_head": incumbent,
+                "artifact_sha256": receipt["artifact_sha256"],
+                "measurement_ref": shot["measurement_ref"],
+                "measurement_status": shot["status"],
+                "abandoned_ref": result.abandoned_ref,
+            }
+            details = _progression.begin_next_round(run, source="exploration", note="")
+            run["round_history"][-1]["partial"] = True
+            epoch = run["fencing_epoch"]
+            try:
+                return _store.save_run_state(ctx.run_dir, run, changes=[
+                    ("milestone_review_skipped", skip), ("round_started", details),
+                ], on_event=ctx.on_event)
+            finally:
+                if run["fencing_epoch"] == epoch + 1:
+                    ws_rollback.clear_rollback_intent(ctx.run_dir, intent_id)
+        except (OSError, ValueError) as error:
+            return record_reconciliation(ctx, run, slots.writer, str(error))
+    if shot["purpose"] != "trial":
+        return None
     if writer["last_run_id"] == shot["attempt_id"]:
         _measurement_history.retain_attempt(ctx.state, run, slots.writer)
         writer.pop("timeout_grant", None)  # The cumulative sprint grant excludes external waiting.
@@ -232,10 +321,9 @@ def sprint_boundary(ctx: ExecContext, run: dict) -> dict | None:
         return _store.save_run_state(ctx.run_dir, run, changes=[("trial_writer_reopened", {
             "round": run["round"], "node": slots.writer, "measurement_ref": shot["measurement_ref"],
         })], on_event=ctx.on_event)
-    incumbent = run["working_incumbent_head"]
     if not trial_custody.should_skip_milestone_review(
         purpose=shot["purpose"], admitted_optimization_sprint=True, round_end_head=candidate,
-        incumbent_commit=incumbent, has_held_challenge=bool(run.get("sprint_challenge")),
+        incumbent_commit=incumbent, has_held_challenge=has_challenge,
         is_final_delivery=run["round"] >= run["config"]["budget"]["max_rounds"],
         needs_reconciliation=bool(run.get("pending_measurement") or run.get("reconciliation")),
         workspace_clean=ws_identity.verified_clean(receipt) and capture_complete(receipt),
