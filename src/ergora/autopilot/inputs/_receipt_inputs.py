@@ -265,11 +265,13 @@ def task_header(
     run: dict[str, Any], leaf: dict[str, Any], dispatch_round: int, *, max_rounds: int | None = None,
 ) -> list[str]:
     effective_max = max_rounds if max_rounds is not None else int(_effective_budget_for_leaf(run, leaf)["max_rounds"])
-    run_line = f"Autopilot Run: {run['run_id']} (round {dispatch_round}/{effective_max})"
     lines = [f"Target Leaf: {leaf['path']} (role={leaf['role']})"]
     if len(run["leaves"]) > 1:
         lines.append(workflow_definitions.LEAF_SCOPE_NOTE.removesuffix("\n"))
-    lines.extend([run_line, f"Projection Policy: {run['projection_policy']}"])
+    lines.extend([
+        f"Projection Policy: {run['projection_policy']}",
+        f"Autopilot Run: {run['run_id']} (round {dispatch_round}/{effective_max})",
+    ])
     return lines
 
 
@@ -365,7 +367,7 @@ def read_bound_leaf_task(
         raise ReceiptVerificationError(path, "has no valid original dispatch round")
     _verify_task_envelope(supplied.get("leaf_envelope"), run, leaf, dispatch_round, eff_budget)
     header = ("\n".join(task_header(run, leaf, dispatch_round, max_rounds=int(eff_budget["max_rounds"]))) + "\n").encode("utf-8")
-    if bool(request.get("compact_sources")) != bool((run.get("admission") or {}).get("ledger_window")):
+    if request.get("compact_sources") is not True:
         raise ReceiptVerificationError(path, "resource rendering differs from admission")
     shared_size = request.get("shared_task_bytes")
     if type(shared_size) is not int or shared_size <= 0:

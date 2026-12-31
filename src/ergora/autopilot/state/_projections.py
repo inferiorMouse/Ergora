@@ -260,14 +260,17 @@ def binding_note(note: dict) -> bool:
     """Only generated narrative is expendable. Keep unresolved high-priority findings in full."""
     if note.get("source") not in ("loop-feedback", "independent-reviewer"):
         return True
-    if note.get("status") == "resolved":
+    if note.get("status") in ("resolved", "superseded"):
         return False
     return note.get("binding") is True or note.get("severity") in ("P0", "P1") or note.get("priority") in ("P0", "P1")
 
 
 def dispatch_notes(run: dict, leaf: dict) -> list[dict]:
     """Replace accumulated experiment reviews with the ledger before both prompt sizing passes."""
-    notes: list[dict] = list(run.get("feedback_notes") or ())
+    notes: list[dict] = [
+        note for note in (run.get("feedback_notes") or ())
+        if not (note.get("source") == "independent-reviewer" and note.get("status") == "superseded")
+    ]
     if not (slots := _rounds.trial_slots(run)):
         return notes
     return [note for note in notes if note["source"] != "independent-reviewer" or binding_note(note)

@@ -301,6 +301,7 @@ def test_automatic_baseline_view_admission_and_dispatch_recheck(tmp_path: Path) 
     doc["id"] = "diagnose-and-develop"
     doc["resources"] = [item for item in doc["resources"] if item["kind"] == "instructions"]
     doc["nodes"].pop()
+    doc["nodes"][0].pop("resources", None)
     planner, _, _ = wf.trial_control_agents(state)
     doc["nodes"][0]["depends_on"] = ["diagnose"]
     doc["nodes"].insert(0, {**wf.leaf("diagnose", planner), "role": "experiment-planner"})
@@ -5097,3 +5098,63 @@ def test_workspace_report_avoids_duplicating_multi_kb_tier0_files_into_ws_markdo
     assert _tasks._workspace_retry_context_line(struct_run, ws_leaf) is not None
     diag_line = _tasks._retry_diagnostic_line(struct_run, ws_leaf)
     assert diag_line and "incomplete_evidence_delivery" in diag_line and "workspace/ws-1.md" not in diag_line
+
+
+def test_rolling_feedback_notes_supersede_prior_reviewer_blockers_while_keeping_operator_notes(tmp_path: Path) -> None:
+    """Multi-round reviewer rejections supersede prior reviewer blockers without disturbing operator notes."""
+    from ergora.autopilot.settlement import _progression
+
+    state, repo = State(tmp_path / "state"), tmp_path / "repo"
+    init_git_repo(repo)
+    _register_project(state, repo)
+    run = engine.start_run(
+        state,
+        raw_config={"project": "demo", "workflow": "dev-loop", "goal": "Fix race", "workspace_dir": str(repo)},
+        options=engine.StartOptions(auto_advance=False),
+    )
+    develop_leaf = next(item for item in run["leaves"] if item["path"] == "root/develop")
+
+    # Round 1 -> Round 2: reviewer rejects with R1 P1 blocker.
+    _progression.begin_next_round(
+        run,
+        source="independent-reviewer",
+        note="",
+        review_blockers="R1_P1_STALE_LOCK: acquire lock before write",
+        review_context="R1_CTX: minor naming suggestion",
+    )
+    assert run["round"] == 2
+    r1_blocker = next(n for n in run["feedback_notes"] if "R1_P1_STALE_LOCK" in n["note"])
+    assert _projections.binding_note(r1_blocker) is True
+    assert r1_blocker.get("status") != "superseded"
+
+    # Operator adds explicit guidance; operator-extend must NOT supersede open reviewer blockers.
+    run["feedback_notes"].append({"round": 2, "source": "operator-guidance", "note": "OP_KEEP_ZERO_COPY"})
+    _progression.begin_next_round(run, source="operator-extend", note="Extend budget for profiling")
+    assert run["round"] == 3
+    r1_after_extend = next(n for n in run["feedback_notes"] if "R1_P1_STALE_LOCK" in n["note"])
+    assert _projections.binding_note(r1_after_extend) is True and r1_after_extend.get("status") != "superseded"
+
+    # Next reviewer rejection supersedes prior reviewer binding blockers while keeping operator notes binding.
+    _progression.begin_next_round(
+        run,
+        source="independent-reviewer",
+        note="",
+        review_blockers="R3_P1_NEW_REGRESSION: handle empty batch",
+        review_context="R3_CTX: update docstring",
+    )
+    assert run["round"] == 4
+    r1_superseded = next(n for n in run["feedback_notes"] if "R1_P1_STALE_LOCK" in n["note"])
+    r3_active = next(n for n in run["feedback_notes"] if "R3_P1_NEW_REGRESSION" in n["note"])
+    op_note = next(n for n in run["feedback_notes"] if "OP_KEEP_ZERO_COPY" in n["note"])
+    assert r1_superseded["status"] == "superseded" and _projections.binding_note(r1_superseded) is False
+    assert r3_active.get("status") is None and _projections.binding_note(r3_active) is True
+    assert op_note.get("status") is None and _projections.binding_note(op_note) is True
+
+    dispatched = _projections.dispatch_notes(run, develop_leaf)
+    dispatched_text = "\n".join(item["note"] for item in dispatched)
+    assert "R1_P1_STALE_LOCK" not in dispatched_text
+    assert "R3_P1_NEW_REGRESSION" in dispatched_text and "OP_KEEP_ZERO_COPY" in dispatched_text
+
+    prompt = _tasks.build_leaf_task(run, develop_leaf).content.decode("utf-8")
+    assert "R1_P1_STALE_LOCK" not in prompt
+    assert "R3_P1_NEW_REGRESSION" in prompt and "OP_KEEP_ZERO_COPY" in prompt
