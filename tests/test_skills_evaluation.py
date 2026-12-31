@@ -16,7 +16,6 @@ import ergora.configuration.projects as projects
 import ergora.definitions.skills as skill_assets
 import ergora.improvement.evaluation as evaluation
 import ergora.improvement.memory as memory
-import ergora.improvement.skill_adoption as skills
 from ergora.agents import run_inspection
 from ergora.agents.attempts import run_admission
 from ergora.storage.state import State
@@ -75,7 +74,7 @@ def test_candidate_evaluation_adoption_and_rollback(skill_project, tmp_path):
     candidate_run = evaluation.evaluate(state, "demo", candidate["digest"], suite["digest"])
     comparison = evaluation.compare(state, "demo", base_run["id"], candidate_run["id"])
     assert comparison["eligible"] and comparison["averages"]["candidate"]["holdout"] == .9
-    skills.adopt(state, "demo", base_run["id"], candidate_run["id"], skill_assets.HeadDecision(1, "Reviewed fixture evidence"))
+    evaluation.adopt_skill(state, "demo", base_run["id"], candidate_run["id"], skill_assets.HeadDecision(1, "Reviewed fixture evidence"))
     active = skill_assets.versions(State(state.root), "demo")["active"][0]
     assert active["digest"] == candidate["digest"] and active["revision"] == 2
     projects.bind(state, "demo", "implementer", {"tool": "command", "argv": [sys.executable, "-c", "import sys;print(sys.stdin.read())"]}, 1)
@@ -85,7 +84,7 @@ def test_candidate_evaluation_adoption_and_rollback(skill_project, tmp_path):
     assert invocation["context"]["memories"][0]["id"] == note["id"]
     assert "IMPROVED" in Path(invocation["output"], "stdin.txt").read_text()
     with pytest.raises(ValueError, match="Active skill changed"):
-        skills.adopt(state, "demo", base_run["id"], candidate_run["id"], skill_assets.HeadDecision(1, "stale"))
+        evaluation.adopt_skill(state, "demo", base_run["id"], candidate_run["id"], skill_assets.HeadDecision(1, "stale"))
     skill_assets.rollback(state, "demo", "test-skill", baseline["digest"], skill_assets.HeadDecision(2, "Restore previous active skill"))
     assert skill_assets.versions(state, "demo")["active"][0]["digest"] == baseline["digest"]
     after_rollback = agent_runs.run_agent(state, "demo", "implementer", "Check restored context", skill_names=["test-skill"])
@@ -105,7 +104,7 @@ def test_holdout_regression_partial_evidence_and_mutation_are_rejected(skill_pro
     bad = evaluation.evaluate(state, "demo", candidate["digest"], suite["digest"])
     assert "holdout" in " ".join(evaluation.compare(state, "demo", base["id"], bad["id"])["reasons"])
     with pytest.raises(ValueError, match="not eligible"):
-        skills.adopt(state, "demo", base["id"], bad["id"], skill_assets.HeadDecision(1, "must not pass"))
+        evaluation.adopt_skill(state, "demo", base["id"], bad["id"], skill_assets.HeadDecision(1, "must not pass"))
     partial = evaluation.evaluate(state, "demo", candidate["digest"], suite["digest"], ["validation"])
     assert not evaluation.compare(state, "demo", base["id"], partial["id"])["eligible"]
     (repo / "evaluate.py").write_text("print('changed scorer')")
@@ -164,7 +163,7 @@ def test_historical_split_overlap_remains_readable_but_cannot_support_adoption(s
     comparison = evaluation.compare(state, "demo", base_id, candidate_id)
     assert not comparison["eligible"] and "split overlap" in " ".join(comparison["reasons"])
     with pytest.raises(ValueError, match="not eligible.*split overlap"):
-        skills.adopt(state, "demo", base_id, candidate_id, skill_assets.HeadDecision(1, "Duplicate train and holdout evidence"))
+        evaluation.adopt_skill(state, "demo", base_id, candidate_id, skill_assets.HeadDecision(1, "Duplicate train and holdout evidence"))
     assert skill_assets.versions(state, "demo")["active"][0]["digest"] == baseline["digest"]
     assert evaluation.get(state, "demo", candidate_id) == runs[-1]
 
@@ -258,7 +257,7 @@ def test_adoption_requires_matching_original_evaluation_archive(skill_project, m
     assert not result["eligible"] and any("candidate" in reason for reason in result["reasons"])
     assert evaluation.get(state, "demo", proposed["id"]) == proposed
     with pytest.raises(ValueError, match="not eligible"):
-        skills.adopt(state, "demo", original["id"], proposed["id"], skill_assets.HeadDecision(1, "Incomplete archived proof"))
+        evaluation.adopt_skill(state, "demo", original["id"], proposed["id"], skill_assets.HeadDecision(1, "Incomplete archived proof"))
     assert skill_assets.versions(state, "demo")["active"][0]["digest"] == baseline["digest"]
 
 
@@ -298,7 +297,7 @@ print(json.dumps(result))
     if drift is None:
         assert run["status"] == "succeeded" and run["reported_cost"] == .375
         assert run["reported_cost_complete"] and all(row["execution_identity"] == identity for row in run["cases"])
-        skills.adopt(state, "demo", base_run["id"], run["id"], skill_assets.HeadDecision(1, "Controlled identity and correctness evidence"))
+        evaluation.adopt_skill(state, "demo", base_run["id"], run["id"], skill_assets.HeadDecision(1, "Controlled identity and correctness evidence"))
     else:
         assert run["status"] == "failed" and [row["id"] for row in run["cases"]] == ["train", "validation"]
         row = run["cases"][-1]
@@ -307,7 +306,7 @@ print(json.dumps(result))
         assert run["reported_cost"] == (.25 if drift in ("provider", "model") else .125)
         assert comparison["reported_cost_complete"] is (drift in ("provider", "model"))
         with pytest.raises(ValueError, match="not eligible"):
-            skills.adopt(state, "demo", base_run["id"], run["id"], skill_assets.HeadDecision(1, "Cannot adopt on mismatched evidence"))
+            evaluation.adopt_skill(state, "demo", base_run["id"], run["id"], skill_assets.HeadDecision(1, "Cannot adopt on mismatched evidence"))
 
 
 def test_selected_evaluation_archive_omits_unselected_case_material(skill_project):
@@ -432,7 +431,6 @@ def test_concurrent_skill_imports_publish_one_complete_version(skill_project, tm
     start = tmp_path / "start"
     script = """import json,sys,time
 from pathlib import Path
-import ergora.improvement.skill_adoption as skills
 import ergora.definitions.skills as skill_assets
 from ergora.storage.state import State
 state = State(Path(sys.argv[1]))
@@ -478,7 +476,7 @@ def test_adoption_rejects_evidence_from_a_different_suite(skill_project):
     base_run = evaluation.evaluate(state, "demo", baseline["digest"], suite["digest"])
     candidate_run = evaluation.evaluate(state, "demo", candidate["digest"], other_suite["digest"])
     with pytest.raises(ValueError, match="same frozen evaluation suite"):
-        skills.adopt(state, "demo", base_run["id"], candidate_run["id"], skill_assets.HeadDecision(1, "Different evidence"))
+        evaluation.adopt_skill(state, "demo", base_run["id"], candidate_run["id"], skill_assets.HeadDecision(1, "Different evidence"))
     assert skill_assets.versions(state, "demo")["active"][0]["digest"] == baseline["digest"]
 
 
@@ -601,7 +599,7 @@ print({scored_response!r})
     assert not comparison["eligible"] and "candidate" not in comparison["averages"]
     assert comparison["reported_cost"] == .375 + subtotal and comparison["reported_cost_complete"] is complete
     with pytest.raises(ValueError, match="not eligible"):
-        skills.adopt(state, "demo", base_run["id"], result["id"], skill_assets.HeadDecision(1, "Cannot adopt unevaluable candidate"))
+        evaluation.adopt_skill(state, "demo", base_run["id"], result["id"], skill_assets.HeadDecision(1, "Cannot adopt unevaluable candidate"))
     assert skill_assets.versions(state, "demo")["active"][0]["digest"] == baseline["digest"]
 
 
@@ -857,7 +855,7 @@ def test_comparison_rejects_inconsistent_completed_cost_evidence(skill_project, 
     assert comparison["reported_cost"] == base_run["reported_cost"]
     assert any(detail in reason for reason in comparison["reasons"])
     with pytest.raises(ValueError, match="not eligible"):
-        skills.adopt(state, "demo", base_run["id"], candidate_run["id"], skill_assets.HeadDecision(1, "Unverified original cost"))
+        evaluation.adopt_skill(state, "demo", base_run["id"], candidate_run["id"], skill_assets.HeadDecision(1, "Unverified original cost"))
     assert skill_assets.versions(state, "demo")["active"][0]["digest"] == baseline["digest"]
     assert evaluation.get(state, "demo", candidate_run["id"]) == candidate_run
 
@@ -898,278 +896,7 @@ def test_completed_evaluation_checks_cap_at_archived_precision(skill_project, mo
     if ambiguous:
         assert any("cost limit is ambiguous" in reason for reason in comparison["reasons"])
         with pytest.raises(ValueError, match="not eligible"):
-            skills.adopt(state, "demo", base_run["id"], candidate_run["id"], skill_assets.HeadDecision(1, "Ambiguous recorded cap"))
-
-
-@pytest.fixture
-def retrospective_case(tmp_path):
-    from fixtures.workflow_support import make_evidence, readonly_proposal_manifest, text_evidence
-
-    import ergora.definitions.skills as skill_assets
-    import ergora.evidence.handoff as handoff
-
-    repo = tmp_path / 'repo'
-    subprocess.run(['git', 'init', str(repo)], check=True, capture_output=True)
-    state = State(tmp_path / 'control')
-    projects.create(state, 'demo', repo)
-    source = tmp_path / 'source/retrospective-skill'
-    source.mkdir(parents=True)
-    (source / 'SKILL.md').write_bytes(b'---\nname: retrospective-skill\ndescription: Verify complete evidence\n---\nRetain uncertainty.\n')
-    (source / 'references').mkdir()
-    (source / 'references/evidence.md').write_bytes(('完整保留观察与未知成本。\n' * 400).encode('utf-8'))
-    baseline = skill_assets.import_bundle(state, 'demo', source)
-    index, blobs = text_evidence(make_evidence(), ['Original failed observation; cost unknown.\n'])
-    packet = tmp_path / 'source.zip'
-    collected = handoff.create(index, lambda artifact: blobs[artifact['sha256']], packet)
-    manifest = readonly_proposal_manifest(state, tmp_path / 'manifest')
-    return state, packet, source, baseline, {
-        'packet_sha256': collected['sha256'], 'name': baseline['name'], 'digest': baseline['digest'],
-        'head_revision': 1, 'objective': 'Improve evidence applicability without inventing measurements.',
-        'manifest': manifest, 'instance': 'root/propose', 'destination': tmp_path / 'input',
-        'max_prompt_bytes': 200000}
-
-
-def retrospective_result(input_path, result_path):
-    from copy import deepcopy
-
-    task = json.loads((input_path / 'task.txt').read_bytes())
-    artifact = task['evidence']['artifacts'][0]
-    files = deepcopy(task['baseline']['files'])
-    files['SKILL.md']['text'] += 'State whether each source observation generalizes to the requested task.\n'
-    proposal = {'schema_version': 1, 'evidence_sha256': task['evidence']['sha256'],
-        'baseline_digest': task['baseline']['digest'], 'head_revision': task['baseline']['head_revision'],
-        'observations': [{'claim': 'The source records an unsuccessful observation.', 'uncertainty': 'General applicability needs evaluation.',
-            'citations': [{'job_id': artifact['job_id'], 'name': artifact['artifact']['name'], 'sha256': artifact['artifact']['sha256']}]}],
-        'negative_results': ['Original failed outcome retained.'], 'cost_and_uncertainty': 'Original cost is not recorded; benefit unknown.',
-        'candidate': {'name': task['baseline']['name'], 'hypothesis': 'Explicit applicability reduces overgeneralization.',
-            'applicability': 'Source-bound retrospectives.', 'evaluation_plan': 'Compare the same trusted suite and holdout.', 'files': files}}
-    result_path.write_text(json.dumps({'summary': 'Bounded proposed improvement.', 'artifacts': {'response': json.dumps(proposal)}}))
-    return proposal
-
-
-def test_retrospective_freezes_full_baseline_and_rechecks_without_live_sources(retrospective_case, tmp_path):
-    import ergora.definitions.skills as skill_assets
-    import ergora.definitions.workflows as workflows
-    import ergora.improvement.retrospectives as retrospectives
-
-    state, packet, source, baseline, options = retrospective_case
-    before = skill_assets.versions(state, 'demo')
-    prepared = retrospectives.prepare(state, 'demo', packet, [{'job_id': 'job-1', 'name': 'record'}], **options)
-    task = json.loads((options['destination'] / 'task.txt').read_bytes())
-    frozen = workflows.inspect_input(options['destination'], material=True)
-    assert prepared['digest'] == frozen['digest']
-    assert task['baseline']['files']['references/evidence.md']['text'].encode('utf-8') == (source / 'references/evidence.md').read_bytes()
-    assert task['evidence']['index']['temporal_status'] == 'FAILED'
-    assert task['evidence']['index']['usage']['cost'] == {'state': 'not_recorded', 'value': None}
-    for leaf in (item for item in frozen['composition']['instances'] if item['kind'] == 'agent'):
-        assert all(resource['text'] in leaf['prompt'] for resource in leaf['resources'])
-        assert not leaf['permissions']['write'] and not leaf['permissions']['shell'] and not leaf['permissions']['network']
-    result_path = tmp_path / 'result.json'
-    proposal = retrospective_result(options['destination'], result_path)
-    packet.unlink()
-    shutil.rmtree(baseline['path'])
-    readback = retrospectives.inspect_input(options['destination'], project_id='demo')
-    assert readback['digest'] == prepared['digest'] and readback['retrospective_request'] == task
-    with pytest.raises(ValueError, match='different project'):
-        retrospectives.inspect_input(options['destination'], project_id='another-project')
-    checked = retrospectives.check(options['destination'], result_path)
-    assert checked['request'] == task and checked['input_digest'] == prepared['digest']
-    assert retrospectives.check(options['destination'], result_path, project_id='demo', input_digest=prepared['digest']) == checked
-    assert checked['quality_evaluated'] is checked['adoption_authorized'] is False
-    assert skill_assets.versions(state, 'demo') == before
-    changed = workflows.prepare_input_from_manifest(options['manifest'], options['instance'],
-        json.dumps({**task, 'objective': 'Review the same evidence for a different objective.'}).encode(),
-        tmp_path / 'other-input', options['max_prompt_bytes'])
-    changed_source = Path(changed['path'])
-    assert retrospectives.check(changed_source, result_path)['candidate_digest'] == checked['candidate_digest']
-    blocked = tmp_path / 'blocked' / baseline['name']
-    for project_id, input_digest, reason in [('another-project', changed['digest'], 'different project'),
-                                            ('demo', prepared['digest'], 'input differs')]:
-        with pytest.raises(ValueError, match=reason):
-            retrospectives.check(changed_source, result_path, project_id=project_id, input_digest=input_digest)
-        with pytest.raises(ValueError, match=reason):
-            retrospectives.export(changed_source, result_path, blocked, result_sha256=checked['result_sha256'],
-                candidate_digest=checked['candidate_digest'], project_id=project_id, input_digest=input_digest)
-        assert not blocked.exists()
-    candidate_dir = tmp_path / 'candidate' / baseline['name']
-    for name, file in proposal['candidate']['files'].items():
-        path = candidate_dir / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(file['text'].encode('utf-8'))
-        path.chmod(0o600 | file['executable_bits'])
-    assert skill_assets.digest_tree(candidate_dir)[0] == checked['candidate_digest']
-
-
-@pytest.mark.parametrize(('change', 'reason'), [
-    ('source', 'frozen source or baseline'),
-    ('baseline', 'frozen source or baseline'),
-    ('citation', 'citation is absent'),
-    ('path', 'portable relative path'),
-    ('file-parent', 'file/directory conflict'),
-    ('case-parent', 'file/directory conflict'),
-    ('directory-case', 'prefixes require consistent'),
-])
-def test_retrospective_rejects_misbound_or_unsafe_candidate_without_partial_cli_output(retrospective_case, tmp_path, capsys, change, reason):
-    import ergora.improvement.retrospectives as retrospectives
-    import ergora.interfaces.cli as cli
-
-    state, packet, source, baseline, options = retrospective_case
-    retrospectives.prepare(state, 'demo', packet, [{'job_id': 'job-1', 'name': 'record'}], **options)
-    result_path = tmp_path / 'result.json'
-    proposal = retrospective_result(options['destination'], result_path)
-    if change == 'source':
-        proposal['evidence_sha256'] = '0' * 64
-    elif change == 'baseline':
-        proposal['baseline_digest'] = '0' * 64
-    elif change == 'citation':
-        proposal['observations'][0]['citations'][0]['job_id'] = 'another-job'
-    elif change == 'path':
-        proposal['candidate']['files']['../escape'] = {'text': 'untrusted', 'executable_bits': 0}
-    elif change == 'directory-case':
-        proposal['candidate']['files']['References/new.txt'] = {'text': 'Conflicts with the original directory spelling.', 'executable_bits': 0}
-    else:
-        path = ('SKILL.md' if change == 'file-parent' else 'skill.MD') + '/child.txt'
-        proposal['candidate']['files'][path] = {'text': 'Conflicts with the existing Skill file.', 'executable_bits': 0}
-    result_path.write_text(json.dumps({'summary': 'Proposed.', 'artifacts': {'response': json.dumps(proposal)}}))
-    unused = tmp_path / 'unused-state'
-    assert cli.main(['--home', str(unused), 'workflow', 'plumbing', 'retrospective', 'check', str(options['destination']), str(result_path)]) == 2
-    captured = capsys.readouterr()
-    assert captured.out == '' and reason in captured.err and not unused.exists()
-
-
-def test_retrospective_current_head_conflict_and_no_change_proposal(retrospective_case, tmp_path):
-    import ergora.definitions.skills as skill_assets
-    import ergora.improvement.retrospectives as retrospectives
-
-    state, packet, source, baseline, options = retrospective_case
-    skill_assets.rollback(state, 'demo', baseline['name'], baseline['digest'], skill_assets.HeadDecision(1, 'Explicit retained baseline revision'))
-    with pytest.raises(ValueError, match='Active Skill changed'):
-        retrospectives.prepare(state, 'demo', packet, [{'job_id': 'job-1', 'name': 'record'}], **options)
-    assert not options['destination'].exists()
-    options['head_revision'] = 2
-    retrospectives.prepare(state, 'demo', packet, [{'job_id': 'job-1', 'name': 'record'}], **options)
-    result_path = tmp_path / 'result.json'
-    proposal = retrospective_result(options['destination'], result_path)
-    proposal['candidate'] = None
-    result_path.write_text(json.dumps({'summary': 'No justified change.', 'artifacts': {'response': json.dumps(proposal)}}))
-    checked = retrospectives.check(options['destination'], result_path)
-    assert checked['candidate_digest'] is None and not checked['content_changed']
-
-
-def test_retrospective_accepts_crlf_metadata_without_changing_frozen_file_bytes(retrospective_case, tmp_path):
-    import ergora.definitions.skills as skill_assets
-    import ergora.improvement.retrospectives as retrospectives
-
-    old_state, packet, source, old_baseline, options = retrospective_case
-    for path in source.rglob('*'):
-        if path.is_file():
-            path.write_bytes(path.read_bytes().replace(b'\n', b'\r\n'))
-    state = State(tmp_path / 'crlf-control')
-    projects.create(state, 'demo', Path(old_state.project('demo')['repo']))
-    baseline = skill_assets.import_bundle(state, 'demo', source)
-    options['digest'] = baseline['digest']
-    retrospectives.prepare(state, 'demo', packet, [{'job_id': 'job-1', 'name': 'record'}], **options)
-    task = json.loads((options['destination'] / 'task.txt').read_bytes())
-    for name, file in task['baseline']['files'].items():
-        assert file['text'].encode('utf-8') == (source / name).read_bytes()
-    result = tmp_path / 'result.json'
-    retrospective_result(options['destination'], result)
-    assert retrospectives.check(options['destination'], result)['content_changed']
-
-
-def test_retrospective_checks_complete_candidate_with_nested_json_larger_than_input(retrospective_case, tmp_path):
-    import ergora.definitions.skills as skill_assets
-    import ergora.improvement.retrospectives as retrospectives
-
-    old_state, packet, source, old_baseline, options = retrospective_case
-    reference = '{"key":"value"}\n' * 35000
-    (source / 'references/evidence.md').write_bytes(reference.encode('utf-8'))
-    state = State(tmp_path / 'large-control')
-    projects.create(state, 'demo', Path(old_state.project('demo')['repo']))
-    baseline = skill_assets.import_bundle(state, 'demo', source)
-    options.update(digest=baseline['digest'], max_prompt_bytes=1000000)
-    retrospectives.prepare(state, 'demo', packet, [{'job_id': 'job-1', 'name': 'record'}], **options)
-    result = tmp_path / 'result.json'
-    proposal = retrospective_result(options['destination'], result)
-    assert result.stat().st_size > 1_048_576
-    checked = retrospectives.check(options['destination'], result)
-    assert checked['request']['baseline']['files']['references/evidence.md']['text'] == reference
-    assert checked['agent_result']['artifacts']['response'] == json.dumps(proposal)
-    assert checked['content_changed'] and not checked['quality_evaluated']
-
-
-@pytest.mark.parametrize('crlf', [False, True])
-def test_retrospective_exports_complete_skill_for_original_import_without_adoption(retrospective_case, tmp_path, crlf):
-    import hashlib
-
-    import ergora.definitions.skills as skill_assets
-    import ergora.definitions.workflows as workflows
-    import ergora.improvement.retrospectives as retrospectives
-
-    state, packet, source, baseline, options = retrospective_case
-    prepared = retrospectives.prepare(state, 'demo', packet, [{'job_id': 'job-1', 'name': 'record'}], **options)
-    result = tmp_path / 'result.json'
-    proposal = retrospective_result(options['destination'], result)
-    proposal['candidate']['files']['scripts/check.py'] = {'text': 'print("Keep this complete resource.")\n',
-                                                        'executable_bits': 0 if os.name == 'nt' else 0o100}
-    if crlf:
-        for file in proposal['candidate']['files'].values():
-            file['text'] = file['text'].replace('\n', '\r\n')
-    result.write_bytes(json.dumps({'summary': 'Proposed.', 'artifacts': {'response': json.dumps(proposal)}}).encode('utf-8'))
-    sha = hashlib.sha256(result.read_bytes()).hexdigest()
-    checked = retrospectives.check(options['destination'], result, result_sha256=sha)
-    before = skill_assets.versions(state, 'demo')
-    target = tmp_path / 'export' / baseline['name']
-    exported = retrospectives.export(options['destination'], result, target, result_sha256=sha,
-                                     candidate_digest=checked['candidate_digest'], project_id='demo', input_digest=prepared['digest'])
-    assert skill_assets.digest_tree(target)[0] == checked['candidate_digest']
-    for name, file in proposal['candidate']['files'].items():
-        assert (target / name).read_bytes() == file['text'].encode('utf-8')
-    assert exported['result_sha256'] == sha and exported['input_digest'] == prepared['digest']
-    assert exported['quality_evaluated'] is exported['adoption_authorized'] is exported['origin_authenticated'] is False
-    assert skill_assets.versions(state, 'demo') == before
-    imported = skill_assets.import_bundle(state, 'demo', target, 'Explicitly imported retrospective proposal')
-    assert imported['digest'] == checked['candidate_digest'] and imported['parent'] == baseline['digest']
-    assert skill_assets.versions(state, 'demo')['active'] == before['active']
-    assert workflows.inspect_input(options['destination'])['digest'] == prepared['digest']
-    assert not list(target.parent.glob('.retrospective-skill-*'))
-
-
-@pytest.mark.parametrize(('case', 'reason'), [
-    ('selection', 'explicitly selected digest'), ('null', 'no Skill candidate'),
-    ('existing', 'new retrospective export directory'), ('input', 'frozen input directory'),
-])
-def test_retrospective_export_rejects_before_partial_output_or_changing_existing_files(retrospective_case, tmp_path, capsys, case, reason):
-    import hashlib
-
-    import ergora.definitions.workflows as workflows
-    import ergora.improvement.retrospectives as retrospectives
-    import ergora.interfaces.cli as cli
-
-    state, packet, source, baseline, options = retrospective_case
-    prepared = retrospectives.prepare(state, 'demo', packet, [{'job_id': 'job-1', 'name': 'record'}], **options)
-    result = tmp_path / 'result.json'
-    proposal = retrospective_result(options['destination'], result)
-    if case == 'null':
-        proposal['candidate'] = None
-        result.write_bytes(json.dumps({'summary': 'No change.', 'artifacts': {'response': json.dumps(proposal)}}).encode('utf-8'))
-    checked = retrospectives.check(options['destination'], result)
-    target = (options['destination'] if case == 'input' else tmp_path / 'export') / baseline['name']
-    if case == 'existing':
-        target.mkdir(parents=True)
-        (target / 'sentinel').write_bytes(b'Keep existing bytes.')
-    digest = checked['candidate_digest'] if case not in ('selection', 'null') else '0' * 64
-    unused = tmp_path / 'unused-state'
-    assert cli.main(['--home', str(unused), 'workflow', 'plumbing', 'retrospective', 'export', str(options['destination']), str(result), str(target),
-        '--result-sha256', hashlib.sha256(result.read_bytes()).hexdigest(), '--candidate-digest', digest]) == 2
-    captured = capsys.readouterr()
-    assert captured.out == '' and reason in captured.err and not unused.exists()
-    if case == 'existing':
-        assert list(target.iterdir()) == [target / 'sentinel'] and (target / 'sentinel').read_bytes() == b'Keep existing bytes.'
-    else:
-        assert not target.exists()
-    assert workflows.inspect_input(options['destination'])['digest'] == prepared['digest']
-    assert not list(target.parent.glob('.retrospective-skill-*'))
+            evaluation.adopt_skill(state, "demo", base_run["id"], candidate_run["id"], skill_assets.HeadDecision(1, "Ambiguous recorded cap"))
 
 
 def _install_observer_workflow(state, tmp_path, variant):
@@ -1539,15 +1266,14 @@ def test_workspace_template_forge_rejects_data_only_replay(observer_run, tmp_pat
         )
 
 
-def test_retrospective_cli_retires_observe_and_verify(tmp_path):
+def test_retrospective_cli_is_retired_and_evaluation_ablate_is_available(tmp_path):
     from ergora.interfaces import cli
 
-    for retired in ("observe", "verify"):
-        with pytest.raises(SystemExit) as exc:
-            cli.main(["--home", str(tmp_path), "workflow", "plumbing", "retrospective", retired, "--help"])
-        assert exc.value.code == 2
     with pytest.raises(SystemExit) as exc:
-        cli.main(["--home", str(tmp_path), "workflow", "plumbing", "retrospective", "ablate", "--help"])
+        cli.main(["--home", str(tmp_path), "workflow", "plumbing", "retrospective", "--help"])
+    assert exc.value.code == 2
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--home", str(tmp_path), "workflow", "plumbing", "evaluation", "ablate", "--help"])
     assert exc.value.code == 0
 
 
@@ -1577,7 +1303,7 @@ def test_paired_trial_and_offline_readback(observer_run, mode, monkeypatch, caps
     from ergora.agents.workflows import replay
     from ergora.autopilot.coordination import observer_input
     from ergora.definitions import workflows
-    from ergora.improvement import observer_budget, retrospectives
+    from ergora.improvement import observer_budget
 
     state, run, digest, suite, cli = observer_run
     spec = json.loads(suite.read_bytes())
@@ -1595,7 +1321,7 @@ def test_paired_trial_and_offline_readback(observer_run, mode, monkeypatch, caps
         patch["after"] = "Use the new rule."
     if mode in ("optional", "broken-bypass"):
         patch["before"] = "Redundant rule."
-    candidate = retrospectives.observer_candidate(
+    candidate = evaluation.observer_candidate(
         state, source, tmp_path / "candidate-stage" / "assets", patch, spec,
         source={"leaf_projections": telemetry["leaf_projections"]},
     )
@@ -1655,7 +1381,7 @@ def test_paired_trial_and_offline_readback(observer_run, mode, monkeypatch, caps
         pytest.fail("Readback invoked an inference service or replay")
 
     monkeypatch.setattr(replay, "run_case", offline)
-    args = ["--home", str(tmp_path / "unused-home"), "workflow", "plumbing", "retrospective"]
+    args = ["--home", str(tmp_path / "unused-home"), "workflow", "plumbing", "evaluation"]
 
     def command(argv, code=0):
         status = cli.main(args + argv)
@@ -1714,23 +1440,22 @@ def test_paired_trial_and_offline_readback(observer_run, mode, monkeypatch, caps
 @pytest.mark.parametrize("observer_run", ["skill-sections", "ambiguous"], indirect=True)
 def test_ablate_root_skill_sections_preserves_exact_bytes(observer_run, tmp_path, request):
     from ergora.definitions import workflows
-    from ergora.improvement import retrospectives
 
     state, run, _, suite, _ = observer_run
     manifest = state.root / "autopilot" / "runs" / run["run_id"] / "manifest"
     spec = {**json.loads(suite.read_bytes()), "editable_text": ["guide/SKILL.md"]}
     if request.node.callspec.params["observer_run"] == "ambiguous":
         with pytest.raises(ValueError, match="unique"):
-            retrospectives.ablation_units(manifest, spec)
+            evaluation.ablation_units(manifest, spec)
         return
     before = workflows.inspect_manifest(manifest)
     with pytest.raises(ValueError, match="selector"):
-        retrospectives.ablation_units(manifest, {**spec, "optional_nodes": {"other": spec["optional_nodes"]["explain"]}})
-    units = retrospectives.ablation_units(manifest, spec)
+        evaluation.ablation_units(manifest, {**spec, "optional_nodes": {"other": spec["optional_nodes"]["explain"]}})
+    units = evaluation.ablation_units(manifest, spec)
     assert [unit["selector"]["section"] for unit in units] == [None, "Étape", "Control"]
     patch = units[1]["patch"]
     assert patch["before"] == "## Étape\r\n```md\r\n## Example\r\n```\r\n"
-    deletion = retrospectives.observer_candidate(None, manifest, tmp_path / "scratch" / "assets", patch, spec)
+    deletion = evaluation.observer_candidate(None, manifest, tmp_path / "scratch" / "assets", patch, spec)
     assert deletion["manifest"]["grant"] == before["manifest"]["grant"]
     root = deletion["manifest"]["root"]
     bundle = workflows.library(Path(deletion["path"]) / "assets").get(root["id"], root["version"])
@@ -1804,9 +1529,10 @@ def test_compaction_rejection_preserves_observed_workspace_reads(tmp_path, monke
     repo, _, _ = make_packet_source(tmp_path)
     state = State(tmp_path / "state")
     projects.create(state, "demo", repo)
+    review_leaves = ("root/review/structure-and-quality", "root/review/correctness-and-tests")
     config = native_development_config(repo)
     if compact:
-        config["leaf_skills"] = {"root/review": "ergora-mr-compaction"}
+        config["leaf_skills"] = {leaf: "ergora-mr-compaction" for leaf in review_leaves}
 
     def command(self, request):
         reply = {"summary": "Reviewed", "artifacts": {"response": "Check input size"}}
@@ -1816,13 +1542,14 @@ def test_compaction_rejection_preserves_observed_workspace_reads(tmp_path, monke
 
     monkeypatch.setattr(AntigravityBackend, "command", command)
     run = engine.start_run(state, raw_config=config)
-    node = run["node_states"]["root/review"]
-    assert node["status"] == "completed" and node["verdict"] == "request-changes", run.get("stop_reason")
-    record = run_inspection.inspect_run(state, "demo", node["last_run_id"])
-    receipt = record["run"]["task_mcp"]["native"]
-    assert receipt["ready"]
-    events = [json.loads(line) for line in Path(receipt["receipt"]).read_bytes().splitlines()]
-    assert any(event.get("read", {}).get("uri", "").startswith("workspace/ws-") for event in events) == complete
+    for review_leaf in review_leaves:
+        node = run["node_states"][review_leaf]
+        assert node["status"] == "completed" and node["verdict"] == "request-changes", run.get("stop_reason")
+        record = run_inspection.inspect_run(state, "demo", node["last_run_id"])
+        receipt = record["run"]["task_mcp"]["native"]
+        assert receipt["ready"]
+        events = [json.loads(line) for line in Path(receipt["receipt"]).read_bytes().splitlines()]
+        assert any(event.get("read", {}).get("uri", "").startswith("workspace/ws-") for event in events) == complete
 
 
 @pytest.mark.parametrize("fields", [
@@ -1962,7 +1689,7 @@ def test_workflow_evaluator_ast_fingerprint_invariance_and_tamper_resistance(tmp
         ("skill_holdout_change", source.replace('averages["candidate"]["holdout"] < averages["baseline"]["holdout"]',
                                                 'averages["candidate"]["holdout"] <= averages["baseline"]["holdout"]', 1)),
         ("import_alias_swap", source.replace("from ergora.improvement import template_forge_eval as forge",
-                                             "from ergora.improvement import retrospectives as forge", 1)),
+                                             "from ergora.improvement import memory as forge", 1)),
     ):
         assert mutated != source, name
         candidate = tmp_path / f"evaluation_{name}.py"

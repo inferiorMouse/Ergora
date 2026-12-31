@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
   "id": "ergora-design-council",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Independent read-only design proposals and focused challenges to consequential disputed claims.",
   "resources": [
     {
       "id": "ergora-design-council-instructions",
       "kind": "instructions",
       "path": "instructions.md",
-      "sha256": "42bbcd84005a41710713ed190d79cb21aa3c70c4f3ca2f9cefc865cc7c6089ba"
+      "sha256": "1373a8842e49ca859b8d92bbf36bdfefb2b2ba2dda57a49a7debc7878d1f5597"
     }
   ],
   "permissions": {

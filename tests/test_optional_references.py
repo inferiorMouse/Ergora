@@ -25,7 +25,7 @@ from ergora.configuration import projects
 from ergora.configuration import validation as contracts
 from ergora.definitions import skills, workflows
 from ergora.evidence import agent_sources, mcp_cleanup
-from ergora.improvement import eval_ledger, retrospectives
+from ergora.improvement import eval_ledger
 from ergora.operations import experience
 from ergora.storage.assets import canonical_sha256
 from ergora.storage.state import State, now
@@ -129,19 +129,10 @@ def test_parse_metadata_rejects_invalid_optional_references(bad_value):
         skills.parse_metadata(text)
 
 
-def test_metadata_and_retrospective_reject_missing_and_symlinked_optional_references(tmp_path):
+def test_metadata_rejects_missing_and_symlinked_optional_references(tmp_path):
     missing = _write_skill(tmp_path / "missing-skill", "missing-skill", optional_refs=["references/absent.md"])
     with pytest.raises(ValueError, match="missing declared optional reference"):
         skills.metadata(missing)
-
-    files = {
-        "SKILL.md": {
-            "text": "---\nname: retro-skill\ndescription: Retro test.\noptional_references:\n  - references/gone.md\n---\n\n# Body\n",
-            "executable_bits": 0,
-        },
-    }
-    with pytest.raises(ValueError, match="missing declared optional reference"):
-        retrospectives._file_manifest(files, "retro-skill")
 
     if os.name == "posix":
         outside = tmp_path / "secret.md"

@@ -33,6 +33,14 @@ _SKILL_HINT_RULES: dict[str, tuple[dict[str, str], ...]] = {
             "reason": "Review design alternatives and interface changes",
         },
     ),
+    "training-optimization-loop": (
+        {
+            "pattern": r"flow[- ]map|tensor lifetime|execution graph",
+            "path": "root/execute",
+            "skill": "ergora-training-flow-map",
+            "reason": "Emit a source-bound training flow map or trace tensor lifetimes",
+        },
+    ),
     "evidence-report": (
         {
             "pattern": r"optimi[sz]|throughput|latency|profiling|benchmark|优化|吞吐",

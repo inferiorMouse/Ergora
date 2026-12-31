@@ -1473,8 +1473,7 @@ summary {
   min-width: 0;
 }
 
-.task-context-selection,
-.retrospective-evidence {
+.task-context-selection {
   overflow-wrap: anywhere;
 }
 
@@ -1488,8 +1487,7 @@ summary {
   border: 0;
 }
 
-.task-creation-fields fieldset,
-.retrospective-evidence fieldset {
+.task-creation-fields fieldset {
   min-width: 0;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;

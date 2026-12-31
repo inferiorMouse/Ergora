@@ -90,13 +90,7 @@ _REVISION_PLAN = {
 }
 
 
-LEAF_PROJECTION_MODES = frozenset({
-    "default",
-    "reviewer_factual_manifest",
-    "blind_problem_brief",
-    "fact_rich_narrative_blind",
-    "lead_calibration",
-})
+LEAF_PROJECTION_MODES = graph_contracts.LEAF_PROJECTION_MODES
 
 PRESET_ALLOWED_PROJECTION_OVERRIDES: dict[str, frozenset[str]] = {
     "blind_problem_brief": frozenset({"blind_problem_brief"}),
@@ -217,7 +211,10 @@ def _preset_workflow_leaf_nodes(
                     _walk(child_doc, child_path, has_context)
             elif ref.get("kind") == "agent":
                 agent_doc = agents_by_id.get(ref_id)
-                leaves[child_path] = (node, has_context or graph_contracts.has_context_resource(agent_doc))
+                leaves[child_path] = (
+                    node,
+                    has_context or graph_contracts.has_context_resource(agent_doc) or graph_contracts.has_context_resource(node),
+                )
 
     _walk(root_doc, "root", False)
     return leaves
@@ -643,19 +640,8 @@ def _permissions(value: dict) -> None:
             raise ValueError(f"Network permission requires a canonical HTTP(S) origin: {origin}")
 
 
-def scope_covers(path: str, scopes: list[str]) -> bool:
-    return any(PurePosixPath(path).is_relative_to(PurePosixPath(scope)) for scope in scopes)
-
-
-def within(request: dict, ceiling: dict, path: str) -> None:
-    for access in ("read", "write"):
-        for name in request[access]:
-            if not scope_covers(name, ceiling[access]):
-                raise ValueError(f"Permission exceeds ancestor/project at {path}: {access} {name}")
-    if request["shell"] and not ceiling["shell"]:
-        raise ValueError(f"Permission exceeds ancestor/project at {path}: shell")
-    if not set(request["network"]).issubset(ceiling["network"]):
-        raise ValueError(f"Permission exceeds ancestor/project at {path}: network")
+scope_covers = graph_contracts.scope_covers
+within = graph_contracts.permissions_within
 
 
 def _levels(definition: dict) -> list[list[str]]:
@@ -721,6 +707,9 @@ def _check_bundle(root: Path, path: Path, *, material=False, inspect_revision=No
     if not material:
         for resource in document["resources"]:
             del resource["text"]
+        for items in document.get("node_resources", {}).values():
+            for resource in items:
+                del resource["text"]
     return document
 
 
@@ -740,12 +729,7 @@ def _ref_key(reference: dict) -> tuple[str, ...]:
     return tuple(reference[key] for key in ("kind", "id", "version", "digest"))
 
 
-def bundle_references(composition: dict) -> tuple[dict, ...]:
-    """Return exact definition references in dependency-first publication order."""
-    instances = composition["instances"]
-    ordered = [item["ref"] for item in instances if item["kind"] == "agent"]
-    ordered += [item["ref"] for item in reversed(instances) if item["kind"] == "workflow"]
-    return tuple({_ref_key(ref): ref for ref in ordered}.values())
+bundle_references = graph_contracts.bundle_references
 
 
 def _leaf_skill_instructions(tree: Path, files: dict) -> tuple[str, dict]:
@@ -844,13 +828,15 @@ def _leaf_skill_resources(directory: Path | None) -> dict[str, list[dict]]:
                    for identity in ids] for path, ids in selection.leaves.items()}
 
 
-def _materials(inherited: list[dict], document: dict, kind: str, path: str, attached: tuple | list = ()) -> list[dict]:
+def _materials(inherited: list[dict], document: dict, kind: str, path: str, attached: tuple | list = (),
+               *, own_resources: tuple | list | None = None) -> list[dict]:
     """Merge only the structural chain; preserve every origin even on deduplication."""
     result = deepcopy(inherited)
     logical = {identity: item for item in result for identity in item["ids"]}
     skills = {item["skill"]["name"]: item for item in result if item["kind"] == "skill"}
     reference = _reference(document, kind)
-    for resource in (*document["resources"], *attached):
+    base_resources = document["resources"] if own_resources is None else own_resources
+    for resource in (*base_resources, *attached):
         digest = resource.get("digest", resource.get("sha256"))
         same = logical.get(resource["id"])
         if same is not None and (same["kind"], same["content_digest"]) != (resource["kind"], digest):
@@ -1084,19 +1070,26 @@ class _Compilation:
                     nested = context._replace(project=project and not self._replaces(node["ref"], project))
                     self._workflow(child, child_path, nested, node["inputs"], dependencies)
                 else:
-                    self._agent(node, child_path, context, dependencies, route_choices, response_contract=contract)
+                    node_res = document.get("node_resources", {}).get(name, ())
+                    self._agent(node, child_path, context, dependencies, route_choices,
+                                response_contract=contract, parent_doc=document, node_resources=node_res)
         instance["usage"] = {key: scope[key] for key in ("instances", "material_bytes")}
         scope["complete"] = True
 
     def _agent(self, node: dict, child_path: str, context: _Inheritance, dependencies: list[str],
-               route_choices: dict, *, response_contract: str | None) -> None:
+               route_choices: dict, *, response_contract: str | None,
+               parent_doc: dict | None = None, node_resources: tuple | list = ()) -> None:
         path, name, scopes = child_path.rsplit("/", 1)[0], node["id"], context.scopes
         self._count(scopes, child_path)
         child = self._resolve(node["ref"], child_path)
         if node["role"] not in child["definition"]["roles"]:
             raise ValueError(f"Agent role not supported at {child_path}: {node['role']}")
         within(node["permissions"], context.permissions, child_path)
-        selected = _materials(context.materials, child, "agent", child_path, self.attached.get(child_path, ()))
+        inherited = (
+            _materials(context.materials, parent_doc, "workflow", child_path, own_resources=node_resources)
+            if node_resources and parent_doc is not None else context.materials
+        )
+        selected = _materials(inherited, child, "agent", child_path, self.attached.get(child_path, ()))
         _readable(selected, node["permissions"], child_path)
         prompt = self._prompt(selected)
         size = len(prompt.encode("utf-8"))

@@ -14,11 +14,12 @@ optional_references:
   - references/data-and-multimodal-pipelines.md
   - references/rl-and-checkpointing.md
   - references/pareto-and-research.md
+  - references/training-flow-map.md
 ---
 
 Separate **hard invariants** (objective, useful work, parity/quality gates, hardware budget, production-reality gates) from **challengeable baseline premises** (parallelism, schedule, batch/accum, recompute/compression, runtime/image, kernels, data defaults). Declare every changed premise explicitly.
 
-On the limiting rank, trace active callers (use `ergora-training-flow-map` for uncertain edges or tensor lifetimes). Before editing hot paths, calibrate baseline, noise floor, and exposed critical-path cost, confirm the diagnostic device runs the target backend, and run a matched canary preflight after any image, driver, or runtime upgrade. Capture an isolated short profile when traces are missing and the bottleneck is unattributed (skip if proven in source); check whether spare peak HBM removes repeated work.
+On the limiting rank, trace active callers (use `references/training-flow-map.md` for uncertain edges or tensor lifetimes). Before editing hot paths, calibrate baseline, noise floor, and exposed critical-path cost, confirm the diagnostic device runs the target backend, and run a matched canary preflight after any image, driver, or runtime upgrade. Capture an isolated short profile when traces are missing and the bottleneck is unattributed (skip if proven in source); check whether spare peak HBM removes repeated work.
 
 Use `search_only` screens or smaller-topology scouts only to filter hypotheses; require cold target-topology `final` confirmation (smaller topologies never certify target-topology claims), including production-reality gates (checkpoint save/resume, eval, real data) or explicit unverified-boundary disclosure. Retain verified HBM-reducing commits as Pareto anchors; when composing a pinned `memory_headroom_anchor`, stay on the admitted branch (never switch or detach `HEAD`) and submit one clean commit against `working_incumbent_head` (commands, calibration, 7-layer research: `references/pareto-and-research.md`). Revert only your speculative edits cleanly before pivoting when narrow edits miss the critical path; drop defeated paths, keep raw observations, and separate untested options from physical limits. Prefer native tools, shared harnesses, and an out-of-prompt scoreboard.
 

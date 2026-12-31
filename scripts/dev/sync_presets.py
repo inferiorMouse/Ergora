@@ -191,6 +191,9 @@ def sync_definitions(root: Path, released: dict[Key, dict]) -> dict[Key, dict]:
             raise ValueError(f'Unknown bundled reference: {bundle}')
         path, document = paths[bundle], docs[bundle]
         resource_pins(path.parent, document['resources'], shared)
+        for node in document.get('nodes', ()):
+            if 'resources' in node:
+                resource_pins(path.parent, node['resources'], shared)
         for dependency in dependencies(document):
             dependency.update(refs[key(dependency)])
         save_json(path, document)

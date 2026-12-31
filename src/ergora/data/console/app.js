@@ -7,7 +7,6 @@ import { toolsView } from "./tools.js";
 import { memoryView } from "./memory.js";
 import { skillsView } from "./skills.js";
 import { researchView } from "./research.js";
-import { retrospectivesView } from "./retrospectives.js";
 import { definitionsView, disposeDefinitionGraph, drawDefinitionGraph } from "./definitions.js";
 import { autopilotView } from "./autopilot.js";
 import {
@@ -171,7 +170,6 @@ function render() {
     memory: memoryView,
     skills: skillsView,
     research: researchView,
-    retrospectives: retrospectivesView,
   };
   $("#main").replaceChildren(...views[app.tab](data, base, {
     refresh, render,

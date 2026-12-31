@@ -497,6 +497,20 @@
             },
             "required_flow_map": {
               "$ref": "#/$defs/id"
+            },
+            "resources": {
+              "type": "array",
+              "maxItems": 64,
+              "items": {
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/text"
+                  },
+                  {
+                    "$ref": "#/$defs/skill"
+                  }
+                ]
+              }
             }
           },
           "allOf": [

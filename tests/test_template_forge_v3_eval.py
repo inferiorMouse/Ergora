@@ -287,10 +287,10 @@ def test_multiple_leaf_skills_index_and_empty_directory_drift(prepare, tmp_path,
 
 def test_standalone_control_cannot_inherit_the_same_deduplicated_implementer_skill(base, runner):
     state, _, tmp = base
-    root = workflows.install_preset(state, "dev-loop")["root"]
+    root = workflows.install_preset(state, "troubleshoot-loop")["root"]
     definition = workflows.get(state, root["id"], root["version"])["definition"]
     grant = {"schema_version": 1, "permissions": definition["permissions"], "limits": definition["limits"]}
-    skill = "ergora-workspace-navigation"
+    skill = "ergora-root-cause-diagnosis"
     attachments = tmp / "attached"
     workflows.stage_leaf_skills(attachments, {"root/develop": [skill]}, indexed_leaves=set())
     arms = {}

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-template-author",
-  "version": "2.0.7",
+  "version": "2.0.8",
   "description": "Package a workflow or Skill for its consumer or demonstrate unchanged reuse with exact dependency pins.",
   "roles": [
     "implementer"
@@ -23,12 +23,6 @@
       "kind": "instructions",
       "path": "instructions.md",
       "sha256": "12f44f2b91d5a3bdfdf1b30f6a30838624a4e91e91204f4d217eab046e956073"
-    },
-    {
-      "id": "ergora-workspace-navigation-skill",
-      "kind": "skill",
-      "path": "skills/ergora-workspace-navigation",
-      "digest": "1b9643fd029de90dd803835017885e16a868fd8459f3e9e77cdd2934c6cd73e9"
     }
   ],
   "invocation_minimum": {

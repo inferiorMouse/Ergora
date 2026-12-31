@@ -1494,7 +1494,6 @@ def test_console_html_declares_obsidian_studio_shell_and_preserves_contract_hook
         "tools",
         "memory",
         "skills",
-        "retrospectives",
         "research",
         "definitions",
     )
@@ -2286,7 +2285,11 @@ def test_every_bundled_skill_has_a_preset_or_discovery_route():
         for kind in ("agent", "workflow"):
             for definition in preset[kind + "s"]:
                 path = presets / (kind + "s") / definition / f"{kind}.json"
-                for resource in json.loads(path.read_bytes())["resources"]:
+                doc = json.loads(path.read_bytes())
+                resources = list(doc["resources"])
+                for node in doc.get("nodes", ()):
+                    resources.extend(node.get("resources", ()))
+                for resource in resources:
                     if resource["kind"] == "skill" and not (path.parent / resource["path"]).exists():
                         bound.add(Path(resource["path"]).name)
     routers = ("review/tiering.py", "autopilot/prompts/_project_skills.py",

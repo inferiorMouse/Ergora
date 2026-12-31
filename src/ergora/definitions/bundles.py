@@ -118,21 +118,9 @@ def check_path_spellings(names: Iterable[str], label: str) -> None:
                 raise ValueError(f"{label} has case-insensitive path collisions: {name}")
 
 
-def inspect_bundle(source: Path, filename: str, schemas: dict[int, dict], label: str, *, material: bool = False) -> dict:
-    """Check the complete tree and declared resources without executing their content."""
-    source = source.expanduser().absolute()
-    digest, files, directories = inventory_tree(source, label=label, max_directories=500, max_depth=32)
-    check_path_spellings([*directories, *files], f"{label} bundle")
-    if filename not in files:
-        raise ValueError(f"{label} bundle requires {filename}")
-    definition = read_json(source / filename, files[filename]["sha256"])
-    version = definition.get("schema_version") if isinstance(definition, dict) else None
-    if type(version) is not int or version not in schemas:
-        raise ValueError(f"Unsupported {label} definition schema version: {version!r}")
-    schema = schemas[version]
-    contracts.validate(definition, schema, f"{label} definition")
+def _inspect_resource_list(source: Path, files: dict, raw_resources: list[dict], label: str, *, material: bool) -> list[dict]:
     resources, identities = [], set()
-    for resource in definition["resources"]:
+    for resource in raw_resources:
         if resource["id"] in identities:
             raise ValueError(f"Duplicate {label} resource ID: {resource['id']}")
         identities.add(resource["id"])
@@ -158,8 +146,34 @@ def inspect_bundle(source: Path, filename: str, schemas: dict[int, dict], label:
         if not text.strip() or "\0" in text:
             raise ValueError(f"{label} instructions/context must be nonempty UTF-8 text: {resource['id']}")
         resources.append({**resource, **details, **({"text": text} if material else {})})
-    return {"digest": digest, "definition": definition, "files": files,
-            "resources": resources, "path": str(source)}
+    return resources
+
+
+def inspect_bundle(source: Path, filename: str, schemas: dict[int, dict], label: str, *, material: bool = False) -> dict:
+    """Check the complete tree and declared resources without executing their content."""
+    source = source.expanduser().absolute()
+    digest, files, directories = inventory_tree(source, label=label, max_directories=500, max_depth=32)
+    check_path_spellings([*directories, *files], f"{label} bundle")
+    if filename not in files:
+        raise ValueError(f"{label} bundle requires {filename}")
+    definition = read_json(source / filename, files[filename]["sha256"])
+    version = definition.get("schema_version") if isinstance(definition, dict) else None
+    if type(version) is not int or version not in schemas:
+        raise ValueError(f"Unsupported {label} definition schema version: {version!r}")
+    schema = schemas[version]
+    contracts.validate(definition, schema, f"{label} definition")
+    resources = _inspect_resource_list(source, files, definition["resources"], label, material=material)
+    node_resources: dict[str, list[dict]] = {}
+    for node in definition.get("nodes", ()):
+        if "resources" in node:
+            node_resources[node["id"]] = _inspect_resource_list(
+                source, files, node["resources"], f"{label} node {node['id']}", material=material,
+            )
+    result = {"digest": digest, "definition": definition, "files": files,
+              "resources": resources, "path": str(source)}
+    if node_resources:
+        result["node_resources"] = node_resources
+    return result
 
 
 def _copy_member(source: str, destination: str) -> str:
@@ -200,8 +214,15 @@ def materialize_shared_skills(
     if not isinstance(resources, list):
         return source  # The ordinary inspector validates the manifest.
 
-    additions = []
-    for resource in resources:
+    all_resources: list[Any] = list(resources)
+    nodes = definition.get("nodes") if isinstance(definition, dict) else None
+    if isinstance(nodes, list):
+        for node in nodes:
+            if isinstance(node, dict) and isinstance(node.get("resources"), list):
+                all_resources.extend(node["resources"])
+
+    additions: dict[Path, tuple[Path, Any]] = {}
+    for resource in all_resources:
         if not isinstance(resource, dict) or resource.get("kind") != "skill" or not isinstance(resource.get("path"), str):
             continue
         relative = relative_path(resource["path"])
@@ -215,7 +236,12 @@ def materialize_shared_skills(
             continue
         if embedded:
             raise ValueError(f"Bundled shared Skill collides with an embedded resource: {relative.name}")
-        additions.append((relative, shared, resource.get("digest")))
+        existing = additions.get(relative)
+        if existing is not None:
+            if existing[1] != resource.get("digest"):
+                raise ValueError(f"Bundled shared Skill digest mismatch: {relative.name}")
+            continue
+        additions[relative] = (shared, resource.get("digest"))
     if not additions:
         return source
 
@@ -233,7 +259,7 @@ def materialize_shared_skills(
     if inventory_tree(destination, label="Bundled definition", **options) != original:
         raise ValueError(f"Bundled definition changed while staging: {source.name}")
 
-    for relative, shared, pin in additions:
+    for relative, (shared, pin) in additions.items():
         target = destination / relative
         if target.exists():
             raise ValueError(f"Bundled shared Skill path collision: {relative.name}")
@@ -566,8 +592,14 @@ class DefinitionLibrary:
                     definition = deepcopy(definition)
                     contracts.validate(definition.get("resources"), {"$defs": self.schema["$defs"],
                         **self.schema["properties"]["resources"]}, f"{self.label} resource declarations")
+                    resource_lists = [definition["resources"]]
+                    for node in definition.get("nodes", ()):
+                        if isinstance(node, dict) and isinstance(node.get("resources"), list):
+                            contracts.validate(node["resources"], {"$defs": self.schema["$defs"],
+                                **self.schema["properties"]["resources"]}, f"{self.label} node resource declarations")
+                            resource_lists.append(node["resources"])
                     _, changed_files, _ = inventory_tree(copy, label=self.label, max_directories=500, max_depth=32)
-                    for resource in definition["resources"]:
+                    for resource in (r for items in resource_lists for r in items):
                         relative = relative_path(resource["path"], self.label)
                         if resource["kind"] == "skill":
                             resource["digest"] = digest_tree(copy / relative)[0]

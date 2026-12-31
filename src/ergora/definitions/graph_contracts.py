@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Callable, Iterable
 from graphlib import TopologicalSorter
 from pathlib import PurePosixPath
 from typing import Any, NamedTuple
@@ -11,6 +12,14 @@ from typing import Any, NamedTuple
 ENGINEERING_REVIEW_CONTRACT = "engineering-review-v1"
 EVIDENCE_REPORT_CONTRACT = "evidence-report-v1"
 RESPONSE_CONTRACTS = frozenset({ENGINEERING_REVIEW_CONTRACT, EVIDENCE_REPORT_CONTRACT})
+
+LEAF_PROJECTION_MODES = frozenset({
+    "default",
+    "reviewer_factual_manifest",
+    "blind_problem_brief",
+    "fact_rich_narrative_blind",
+    "lead_calibration",
+})
 
 _PRESET_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _PRESET_VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
@@ -642,3 +651,268 @@ def _review_workflow_leaf(instances: list[dict], review: dict) -> dict:
     ):
         raise RouteBlocked(review['path'], 'Candidate check requires the all-join result of its one review leaf')
     return leaf
+
+
+def scope_covers(path: str, scopes: list[str]) -> bool:
+    return any(PurePosixPath(path).is_relative_to(PurePosixPath(scope)) for scope in scopes)
+
+
+def permissions_within(request: dict, ceiling: dict, path: str) -> None:
+    for access in ("read", "write"):
+        for name in request[access]:
+            if not scope_covers(name, ceiling[access]):
+                raise ValueError(f"Permission exceeds ancestor/project at {path}: {access} {name}")
+    if request["shell"] and not ceiling["shell"]:
+        raise ValueError(f"Permission exceeds ancestor/project at {path}: shell")
+    if not set(request["network"]).issubset(ceiling["network"]):
+        raise ValueError(f"Permission exceeds ancestor/project at {path}: network")
+
+
+def _ref_key(reference: dict) -> tuple[str, ...]:
+    return tuple(reference[key] for key in ("kind", "id", "version", "digest"))
+
+
+def bundle_references(composition: dict) -> tuple[dict, ...]:
+    """Return exact definition references in dependency-first publication order."""
+    instances = composition["instances"]
+    ordered = [item["ref"] for item in instances if item["kind"] == "agent"]
+    ordered += [item["ref"] for item in reversed(instances) if item["kind"] == "workflow"]
+    return tuple({_ref_key(ref): ref for ref in ordered}.values())
+
+
+def _required_outputs(root: dict) -> set[str]:
+    return root["outputs"].keys() - set(root.get("completion", {}).get("optional_outputs", ()))
+
+
+def port_providers(graph: dict, consumer: str = "root", *, flow_map: str | None = None,
+                   include_optional: bool = False) -> dict[tuple, str]:
+    """Resolve public outputs, leaf inputs or a required FlowMap through nested scopes and joins."""
+    nodes = {n["path"]: n for n in graph["instances"]}
+    result = {}
+
+    def visit(parent, source, fields):
+        if "fields" in source:
+            for name, binding in source["fields"].items():
+                visit(parent, binding, (*fields, name))
+        elif "input" in source:
+            if parent == "root":
+                result[fields, "input", source["input"]] = parent
+            else:
+                visit(nodes[parent]["parent"], nodes[parent]["inputs"][source["input"]], fields)
+        else:
+            resolve(parent + "/" + source["node"], source["output"], fields)
+
+    def resolve(path, port, fields):
+        node = nodes[path]
+        if node["kind"] == "workflow":
+            visit(path, node["outputs"][port], fields)
+        elif node["kind"] == "join":
+            for dependency in node["depends_on"]:
+                for name in nodes[dependency]["outputs"]:
+                    resolve(dependency, name, (*fields, dependency, name))
+        else:
+            approval = node.get("role") == "reviewer" and node.get("review_requirement", "required") == "required"
+            result[fields, "approval" if approval else node["kind"], port] = path
+
+    node = nodes[consumer]
+    if flow_map is not None:
+        # A FlowMap names an enclosing workflow input, independently of the leaf's task port.
+        visit(node["parent"], {"input": flow_map}, (flow_map,))
+    elif consumer == "root":
+        for name in node["outputs"] if include_optional else _required_outputs(node):
+            visit("root", node["outputs"][name], (name,))
+    else:
+        for name, binding in node["inputs"].items():
+            visit(node["parent"], binding, (name,))
+    return result
+
+
+def _flow_map_obligations(composition: dict, graph: _Topology) -> dict:
+    nodes = {node["path"]: node for node in composition["instances"]}
+    obligations = {}
+    for leaf in graph.leaves:
+        path = leaf["path"]
+        if port := nodes[path].get("required_flow_map"):
+            providers = port_providers(composition, path, flow_map=port)
+            sources = {source: (nodes[source].get("ref"), nodes[source].get("role"), nodes[source].get("capability"),
+                                source in graph.ancestry[path]) for source in providers.values() if source != "root"}
+            obligations[path] = (leaf["role"], leaf["ref"], port, providers, sources)
+    return obligations
+
+
+def _review_obligations(composition: dict, leaves: list[dict], ancestry: dict, outputs: dict) -> Counter:
+    """A reviewer attached to an unrelated branch cannot cover the public result or writer."""
+    instances = {n["path"]: n for n in composition["instances"]}
+    optional = {path for n in instances.values() for path in n.get("completion", {}).get("continue_after_failure", ())}
+    writers = {leaf["path"] for leaf in leaves if "ref" in leaf and not leaf["readonly_safe"]}
+    obligations: Counter = Counter()
+    for reviewer in leaves:
+        if not is_required_reviewer(reviewer):
+            continue
+        path = reviewer["path"]
+        if any(path == p or path.startswith(p + "/") for p in optional):
+            continue
+        producers = [leaf for leaf in leaves if leaf["path"] in ancestry[path] and "ref" in leaf and leaf["role"] != "reviewer"]
+        if any(not is_independent_reviewer(leaf, reviewer) for leaf in producers):
+            raise ValueError("A producer cannot supply its own independent verification")
+        check = (reviewer.get("required_host_check"), instances[path].get("required_flow_map"))
+        obligations[check, "required"] += 1
+        if producers:
+            obligations[check, "producer"] += 1
+        if any(is_workspace_writer_leaf(p) for p in producers):
+            obligations[check, "writer"] += 1
+        # A final independent approval must still cover every side-effecting agent.
+        if writers and writers <= ancestry[path]:
+            obligations[check, "all_writers"] += 1
+        received = set(port_providers(composition, path).values())
+        for field, provider in outputs.items():
+            if provider == path or provider in ancestry[path]:
+                obligations[check, field] += 1
+            if provider in received:
+                obligations[check, field, "received"] += 1
+    return obligations
+
+
+def _within_permissions(leaf: dict, original: dict) -> bool:
+    try:
+        permissions_within(leaf["permissions"], original["permissions"], leaf["path"])
+    except ValueError:
+        return False
+    return True
+
+
+def _check_leaf_authority(old: list[dict], new: list[dict], additions: tuple) -> None:
+    previous = {leaf["path"]: leaf for leaf in old}
+    tools = Counter(leaf["capability"] for leaf in old if "capability" in leaf)
+    if Counter(leaf["capability"] for leaf in new if "capability" in leaf) - tools:
+        raise ValueError("Workflow changes external tool authority")
+    for leaf in new:
+        if "capability" in leaf:
+            continue
+        path = leaf["path"]
+        before = previous.get(path)
+        if before and "ref" in before:
+            permissions_within(leaf["permissions"], before["permissions"], path)
+        # Renaming a node cannot turn a read-only definition into a writer.
+        allowed = [p for p in (*old, *additions) if p.get("ref") == leaf["ref"]]
+        if not any(_within_permissions(leaf, prior) for prior in allowed):
+            raise ValueError(f"Workflow increases effective leaf authority at {path}")
+
+
+class SourcePolicyUnavailable(ValueError):
+    """The observer has not supplied the original host's complete projection policy."""
+
+
+def arm_projections(composition: dict, policy: dict) -> dict:
+    """Apply source restrictions to the actual arm, excluding deleted default leaves."""
+    return {node["path"]: policy.get(node["path"], "default") for node in composition["instances"]
+            if node["kind"] in {"agent", "tool"}}
+
+
+def revision_projections(
+    before: dict,
+    requested: dict | None,
+    *,
+    source: dict | None = None,
+    preset_projections: Callable[..., dict | None] | dict | None = None,
+) -> dict:
+    """A run-backed trial uses the host's validate_run_projections(run) snapshot, including defaults."""
+    leaves = flatten_composition_leaves(before)
+    paths = {leaf["path"] for leaf in leaves}
+    if source is None:
+        # A standalone manifest has no source run or admission receipts.
+        declared = (
+            preset_projections(before["root"], leaves=leaves)
+            if callable(preset_projections) else preset_projections
+        ) or {}
+    else:
+        declared = source.get("leaf_projections")
+        if not isinstance(declared, dict) or declared.keys() != paths:
+            raise SourcePolicyUnavailable("Missing complete source-run leaf projections")
+    if requested is not None and (not isinstance(requested, dict) or requested.keys() - paths
+                                  or any(requested.get(path, mode) != mode for path, mode in declared.items())):
+        raise ValueError("Projection differs from the frozen source policy")
+    policy = {**declared, **(requested or {})}
+    if any(not isinstance(mode, str) or mode not in LEAF_PROJECTION_MODES for mode in policy.values()):
+        raise ValueError("Invalid frozen source projection")
+    return arm_projections(before, policy)
+
+
+def _check_projections(after: dict, old: _Topology, new: _Topology, policy: dict) -> None:
+    previous = {leaf["path"]: leaf for leaf in old.leaves}
+    revised = {leaf["path"]: leaf for leaf in new.leaves}
+    protected = {path for path, mode in policy.items() if mode != "default"}
+    for path in protected:
+        if path not in revised or any(revised[path].get(k) != previous[path].get(k) for k in ("ref", "role")):
+            raise ValueError(f"Restricted source projection lost its consumer at {path}")
+    for path, leaf in revised.items():
+        # An unrestricted alias must not give a protected definition a second, broader input view.
+        if (path not in protected and leaf.get("ref") != previous.get(path, {}).get("ref")
+                and any(leaf.get("ref") == previous[p].get("ref") for p in protected)):
+            raise ValueError("Restricted definition exposed outside its source projection")
+    blind = {path for path, mode in policy.items() if mode == "blind_problem_brief"}
+    fact_rich = {path for path, mode in policy.items() if mode == "fact_rich_narrative_blind"}
+    if not blind and not fact_rich:
+        return
+    admit_workflow_topology(
+        new.leaves, bindings=after, blind_paths=frozenset(blind), fact_rich_blind_paths=frozenset(fact_rich),
+    )
+    all_blind = blind | fact_rich
+    current = {n["path"]: n for n in after["instances"]}
+    for leaf in new.leaves:
+        path = leaf["path"]
+        if path in blind and (leaf.get("ref") != previous[path].get("ref") or new.ancestry[path] - old.ancestry[path]
+                              or blind_permissions_forbidden(leaf["permissions"])
+                              or has_context_resource(current[path]) or path in after.get("leaf_skills", {})):
+            raise ValueError("Workflow weakens blind isolation")
+        if path in fact_rich and (leaf.get("ref") != previous[path].get("ref") or new.ancestry[path] - old.ancestry[path]
+                                  or fact_rich_blind_permissions_forbidden(leaf["permissions"])
+                                  or has_context_resource(current[path]) or path in after.get("leaf_skills", {})):
+            raise ValueError("Workflow weakens blind isolation")
+        if path not in all_blind and any(leaf.get("ref") == previous[p].get("ref") for p in all_blind):
+            raise ValueError("Blind definition exposed outside its isolated projection")
+
+
+def validate_revision(
+    before: dict,
+    after: dict,
+    *,
+    projections: dict | None = None,
+    additions: tuple = (),
+    source: dict | None = None,
+    preset_projections: Callable[..., dict | None] | dict | None = None,
+) -> None:
+    """Check compiled authority and observable obligations under the same frozen grant."""
+    old_root, new_root = (next(n for n in graph["instances"] if n["path"] == "root") for graph in (before, after))
+    if before["root"]["id"] != after["root"]["id"] or before["grant"] != after["grant"]:
+        raise ValueError("Workflow revision differs from the authorized identity or grant")
+    permissions_within(new_root["permissions"], old_root["permissions"], "root authority")
+    if any(value > old_root["limits"][key] for key, value in new_root["limits"].items()):
+        raise ValueError("Workflow revision exceeds the authorized resource ceiling")
+    if (not _required_outputs(old_root) <= _required_outputs(new_root)
+            or new_root["inputs"].keys() - old_root["inputs"].keys()
+            or old_root.get("response_contract") != new_root.get("response_contract")):
+        raise ValueError("Required externally observable workflow ports or response contract changed")
+    original, revised = port_providers(before), port_providers(after)
+    if original.keys() - revised.keys():
+        raise ValueError("Required output dependency or independent verification source changed")
+    old = verify_compiled_roles(before)
+    new = verify_compiled_roles(after)
+    _check_leaf_authority(old.leaves, new.leaves, additions)
+    _check_projections(
+        after, old, new,
+        revision_projections(before, projections, source=source, preset_projections=preset_projections),
+    )
+    required_maps = _flow_map_obligations(before, old)
+    revised_maps = _flow_map_obligations(after, new)
+    if any(revised_maps.get(path) != obligation for path, obligation in required_maps.items()):
+        raise ValueError("Required FlowMap consumer or provider changed")
+    expected = _review_obligations(before, old.leaves, old.ancestry, original)
+    actual = _review_obligations(after, new.leaves, new.ancestry, revised)
+    if expected - actual or any(key in before and key not in after for key in ("trial_roles", "benchmark_roles")):
+        raise ValueError("Required independent verification obligation removed")
+    # The compiler validates each reference and its full transitive closure, including unused branches.
+    authorized_refs = [node["ref"] for node in additions]
+    if not set(map(_ref_key, bundle_references(after)[:-1])) <= set(
+            map(_ref_key, (*bundle_references(before)[:-1], *authorized_refs))):
+        raise ValueError("Workflow references a dependency outside the frozen closure")

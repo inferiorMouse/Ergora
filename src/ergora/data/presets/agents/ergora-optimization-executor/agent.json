@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "ergora-optimization-executor",
-  "version": "1.0.23",
+  "version": "1.0.24",
   "description": "Investigate training bottlenecks, implement candidate changes and collect comparable observations within a granted workspace.",
   "roles": [
     "implementer"
@@ -29,25 +29,13 @@
       "id": "ergora-optimization-executor-skill",
       "kind": "skill",
       "path": "skills/ergora-optimization-executor",
-      "digest": "b389dcf5ce6d8b0d007362beaad28a18cd58f254d00b34e32d3e44b826bd1f4e"
-    },
-    {
-      "id": "ergora-workspace-navigation-skill",
-      "kind": "skill",
-      "path": "skills/ergora-workspace-navigation",
-      "digest": "1b9643fd029de90dd803835017885e16a868fd8459f3e9e77cdd2934c6cd73e9"
+      "digest": "a8d6504d526aa9949996fce0af2c1c5f47c1506dd313e300f6298e1990efbbbe"
     },
     {
       "id": "ergora-optimization-evidence-skill",
       "kind": "skill",
       "path": "skills/ergora-optimization-evidence",
       "digest": "3846a2e6ac55cf91e26019b449df5bbb0ac1d020bab2036a7484bc875ef0eb85"
-    },
-    {
-      "id": "ergora-training-flow-map-skill",
-      "kind": "skill",
-      "path": "skills/ergora-training-flow-map",
-      "digest": "fc723bdaff78749dc97c4701e24f781aae200d8633130e18b7dec212b304ae83"
     }
   ],
   "invocation_minimum": {

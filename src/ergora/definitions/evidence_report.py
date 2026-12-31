@@ -6,6 +6,7 @@ import json
 import math
 import re
 from collections.abc import Iterable, Mapping
+from decimal import Decimal
 from html import escape, unescape
 from typing import Any
 
@@ -16,7 +17,14 @@ from ergora.identity import git_oid, nonblank_text, sha256
 from ergora.storage.assets import parse_json
 
 INVALID_EVIDENCE_REPORT = "invalid_evidence_report"
-PROVENANCE_FIELDS = ("evidentiary_status", "resolved_sources", "unresolved_sources")
+PROVENANCE_FIELDS = (
+    "evidentiary_status",
+    "resolved_sources",
+    "unresolved_sources",
+    "phantom_citations",
+    "uncited_sources",
+    "unreconciled_visual_values",
+)
 _SOURCE_FIELDS = {"id", "reference", "identity", "coverage"}
 _REQUIRED_FIELDS = frozenset({"markdown", "sources", "limitations"})
 _OPTIONAL_FIELDS = frozenset({"html", "kpis", "charts"})
@@ -455,6 +463,88 @@ def _frozen_records(
             yield None, {"reference": item} if isinstance(item, str) else item
 
 
+_FENCED_CODE_RE = re.compile(r"(?m)^[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n.*?\n[ \t]{0,3}\1[ \t]*$", re.S)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_BRACKET_REF_RE = re.compile(r"(?<!\!)\[([^\[\]\n]+)\](?![\(:])")
+_PREFIX_NUM_ID_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*?)\d+$")
+_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_.])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![0-9_.])")
+
+
+def _canonical_number(raw: str | int | float) -> str:
+    value = Decimal(str(raw).strip().replace(",", "").lstrip("+"))
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return "0" if text in ("", "-0") else text
+
+
+def _citation_pattern(declared_ids: Iterable[str]) -> re.Pattern[str]:
+    patterns = [r"(?:S|SRC|REF|E|R|C|F)[-_]?\d+"]
+    for sid in declared_ids:
+        if match := _PREFIX_NUM_ID_RE.fullmatch(sid):
+            patterns.append(re.escape(match.group(1)) + r"\d+")
+        elif re.fullmatch(r"[A-Z]", sid):
+            patterns.append(r"[A-Z]")
+        elif sid.isdigit():
+            patterns.append(r"\d+")
+    return re.compile(r"^(?:" + "|".join(dict.fromkeys(patterns)) + r")$")
+
+
+def reconcile_report(report: Mapping[str, Any], *, redact: bool = False) -> dict[str, list[Any]]:
+    """Reconcile inline Markdown citations and KPI/chart numbers against declared sources and prose."""
+    markdown = report.get("markdown")
+    if not isinstance(markdown, str):
+        return {"phantom_citations": [], "uncited_sources": [], "unreconciled_visual_values": []}
+    declared_positions: dict[str, int] = {}
+    for pos, source in enumerate(report.get("sources") or ()):
+        sid = source.get("id") if isinstance(source, Mapping) else None
+        if isinstance(sid, str) and sid not in declared_positions:
+            declared_positions[sid] = pos
+
+    unfenced = _FENCED_CODE_RE.sub("", markdown)
+    prose = _INLINE_CODE_RE.sub("", unfenced)
+    cite_re = _citation_pattern(declared_positions)
+    cited: set[str] = set()
+    phantom: list[str] = []
+    seen_phantom: set[str] = set()
+    for group in _BRACKET_REF_RE.findall(prose):
+        for token in re.split(r"\s*[,;]\s*", group.strip()):
+            if not token:
+                continue
+            if token in declared_positions:
+                cited.add(token)
+            elif cite_re.fullmatch(token) and token not in seen_phantom:
+                seen_phantom.add(token)
+                phantom.append(token)
+    uncited: list[Any] = [
+        {"index": pos} if redact else sid for sid, pos in declared_positions.items() if sid not in cited
+    ]
+
+    md_numbers = {_canonical_number(tok) for tok in _NUMBER_RE.findall(unfenced)}
+    unreconciled: list[dict[str, Any]] = []
+    for idx, kpi in enumerate(report.get("kpis") or ()):
+        raw_val = kpi.get("value") if isinstance(kpi, Mapping) else None
+        if isinstance(raw_val, str):
+            tokens = _NUMBER_RE.findall(raw_val)
+            if tokens and any(_canonical_number(tok) not in md_numbers for tok in tokens):
+                entry: dict[str, Any] = {"field": f"kpis[{idx}].value"}
+                if not redact:
+                    entry["value"] = raw_val
+                unreconciled.append(entry)
+    for c_idx, chart in enumerate(report.get("charts") or ()):
+        for i_idx, item in enumerate((chart.get("items") or ()) if isinstance(chart, Mapping) else ()):
+            for key in ("value", "secondary_value"):
+                if (isinstance(item, Mapping) and key in item and _is_finite_number(item[key])
+                        and _canonical_number(item[key]) not in md_numbers):
+                    field = f"charts[{c_idx}].items[{i_idx}].{key}"
+                    unreconciled.append({"field": field} if redact else {"field": field, "value": item[key]})
+    return {
+        "phantom_citations": phantom,
+        "uncited_sources": uncited,
+        "unreconciled_visual_values": unreconciled,
+    }
+
+
 def assess_report_sources(
     document: dict[str, Any], *, frozen_sources: Iterable[Mapping[str, Any] | str] | Mapping[str, Any],
     redact: bool = False,
@@ -505,8 +595,14 @@ def assess_report_sources(
         else:
             reason = ("ambiguous" if matching_records else "identity_mismatch" if candidates else "not_in_scope")
             unresolved.append({"index": position, "reason": reason} if redact else source)
-    status = "verified_refs" if resolved and not unresolved else "unverified"
-    return {"resolved_sources": resolved, "unresolved_sources": unresolved, "evidentiary_status": status}
+    reconciled = reconcile_report(report, redact=redact)
+    status = "verified_refs" if resolved and not unresolved and not reconciled["phantom_citations"] else "unverified"
+    return {
+        "resolved_sources": resolved,
+        "unresolved_sources": unresolved,
+        "evidentiary_status": status,
+        **reconciled,
+    }
 
 
 def provenance(record: Mapping[str, Any]) -> dict[str, Any]:

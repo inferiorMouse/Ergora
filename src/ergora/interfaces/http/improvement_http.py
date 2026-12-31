@@ -1,4 +1,4 @@
-"""Improvement, retrospective, memory, skill, evaluation, and research HTTP routes."""
+"""Improvement, memory, skill, evaluation, and research HTTP routes."""
 
 from pathlib import Path
 from typing import Annotated, Literal
@@ -11,8 +11,6 @@ import ergora.evidence.handoff as handoff
 import ergora.improvement.evaluation as evaluation
 import ergora.improvement.memory as memory
 import ergora.improvement.research as research
-import ergora.improvement.retrospectives as retrospectives
-import ergora.improvement.skill_adoption as skills
 from ergora.configuration import catalog
 from ergora.interfaces.http.http_models import Payload, RevisionPayload
 from ergora.operations import tools
@@ -23,68 +21,6 @@ class HandoffEvidencePayload(Payload):
     packet: str
     packet_sha256: str
     selection: list[dict] = Field(default_factory=list)
-
-
-class RetrospectivePreparePayload(HandoffEvidencePayload):
-    objective: str
-    manifest: str
-    instance: str
-    destination: str
-    max_prompt_bytes: int = Field(strict=True)
-
-    def arguments(self) -> dict:
-        values = self.model_dump()
-        for name in ('packet', 'manifest', 'destination'):
-            values[name] = Path(values[name])
-        return values
-
-
-class SkillRetrospectivePreparePayload(RetrospectivePreparePayload):
-    name: str
-    digest: str
-    head_revision: int = Field(strict=True)
-
-
-class MemoryRetrospectivePreparePayload(RetrospectivePreparePayload):
-    memory_id: str | None
-    revision: int = Field(strict=True)
-
-
-class WorkflowRetrospectivePreparePayload(RetrospectivePreparePayload):
-    target_manifest: str
-    target_digest: str
-    next_version: str
-
-    def arguments(self) -> dict:
-        values = super().arguments()
-        values['target_manifest'] = Path(values['target_manifest'])
-        return values
-
-
-class RetrospectiveInputPayload(Payload):
-    directory: str
-
-
-class RetrospectiveResultPayload(RetrospectiveInputPayload):
-    input_digest: str
-    result: str
-    result_sha256: str
-
-    def arguments(self) -> dict:
-        values = self.model_dump()
-        values['source'] = Path(values.pop('directory'))
-        values['result'] = Path(values['result'])
-        return values
-
-
-class RetrospectiveExportPayload(RetrospectiveResultPayload):
-    candidate_digest: str
-    destination: str
-
-    def arguments(self) -> dict:
-        values = super().arguments()
-        values['destination'] = Path(values['destination'])
-        return values
 
 
 class MemoryPayload(RevisionPayload):
@@ -134,7 +70,7 @@ class ReviewPayload(RevisionPayload):
     reason: str
 
 
-def _register_retrospective_inputs_routes(router: APIRouter, state: State) -> None:
+def _register_handoff_routes(router: APIRouter, state: State) -> None:
     @router.post("/api/projects/{project_id}/handoff/evidence")
     def handoff_evidence(project_id: str, body: HandoffEvidencePayload):
         state.project(project_id)
@@ -142,55 +78,6 @@ def _register_retrospective_inputs_routes(router: APIRouter, state: State) -> No
         if selected["index"]["project"] != project_id:
             raise ValueError("Handoff evidence belongs to a different project")
         return selected
-
-    @router.post("/api/projects/{project_id}/retrospectives/skills/prepare")
-    def prepare_skill_retrospective(project_id: str, body: SkillRetrospectivePreparePayload):
-        return retrospectives.prepare(state, project_id, **body.arguments())
-
-    @router.post("/api/projects/{project_id}/retrospectives/memories/prepare")
-    def prepare_memory_retrospective(project_id: str, body: MemoryRetrospectivePreparePayload):
-        return retrospectives.prepare_memory(state, project_id, **body.arguments())
-
-    @router.post("/api/projects/{project_id}/retrospectives/workflows/prepare")
-    def prepare_workflow_retrospective(project_id: str, body: WorkflowRetrospectivePreparePayload):
-        return retrospectives.prepare_workflow(state, project_id, **body.arguments())
-
-    @router.post("/api/projects/{project_id}/retrospectives/inputs/inspect")
-    def inspect_retrospective_input(project_id: str, body: RetrospectiveInputPayload):
-        state.project(project_id)
-        return retrospectives.inspect_input(Path(body.directory), project_id=project_id)
-
-
-def _register_retrospective_results_routes(router: APIRouter, state: State) -> None:
-    @router.post("/api/projects/{project_id}/retrospectives/skills/check")
-    def check_skill_retrospective(project_id: str, body: RetrospectiveResultPayload):
-        state.project(project_id)
-        return retrospectives.check(project_id=project_id, **body.arguments())
-
-    @router.post("/api/projects/{project_id}/retrospectives/memories/check")
-    def check_memory_retrospective(project_id: str, body: RetrospectiveResultPayload):
-        state.project(project_id)
-        return retrospectives.check_memory(project_id=project_id, **body.arguments())
-
-    @router.post("/api/projects/{project_id}/retrospectives/workflows/check")
-    def check_workflow_retrospective(project_id: str, body: RetrospectiveResultPayload):
-        state.project(project_id)
-        return retrospectives.check_workflow(project_id=project_id, **body.arguments())
-
-    @router.post("/api/projects/{project_id}/retrospectives/skills/export")
-    def export_skill_retrospective(project_id: str, body: RetrospectiveExportPayload):
-        state.project(project_id)
-        return retrospectives.export(project_id=project_id, **body.arguments())
-
-    @router.post("/api/projects/{project_id}/retrospectives/memories/export")
-    def export_memory_retrospective(project_id: str, body: RetrospectiveExportPayload):
-        state.project(project_id)
-        return retrospectives.export_memory(project_id=project_id, **body.arguments())
-
-    @router.post("/api/projects/{project_id}/retrospectives/workflows/export")
-    def export_workflow_retrospective(project_id: str, body: RetrospectiveExportPayload):
-        state.project(project_id)
-        return retrospectives.export_workflow(project_id=project_id, **body.arguments())
 
 
 def _register_memory_routes(router: APIRouter, state: State) -> None:
@@ -235,7 +122,7 @@ def _register_skill_routes(router: APIRouter, state: State) -> None:
 
     @router.post("/api/projects/{project_id}/skills/adopt")
     def adopt_skill(project_id: str, body: AdoptPayload):
-        return skills.adopt(state, project_id, body.baseline_run, body.candidate_run,
+        return evaluation.adopt_skill(state, project_id, body.baseline_run, body.candidate_run,
             skill_assets.HeadDecision(body.revision, body.reason))
 
     @router.post("/api/projects/{project_id}/skills/rollback")
@@ -308,8 +195,7 @@ def _register_research_routes(router: APIRouter, state: State, *, allow_private_
 
 def build_improvement_router(state: State, *, allow_private_research: bool) -> APIRouter:
     router = APIRouter()
-    _register_retrospective_inputs_routes(router, state)
-    _register_retrospective_results_routes(router, state)
+    _register_handoff_routes(router, state)
     _register_memory_routes(router, state)
     _register_skill_routes(router, state)
     _register_evaluation_routes(router, state)
